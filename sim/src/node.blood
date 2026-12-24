@@ -1,0 +1,498 @@
+/// The process of one node: a running app, its clock tied to the real one, and a socket to the
+/// server. It asks nobody for anything and sleeps whenever the app does.
+///
+/// One more process is not a node but keeps the app exactly as it was after launch, frozen. Every
+/// node without a parent, and after a reload every node, starts as a fork of it.
+namespace node
+
+/// How a process finds the server and shows that it belongs to it.
+pub struct Home {
+    pub name: str
+    pub secret: Vec<u8>
+    pub build: u32
+}
+
+priv struct Life {
+    id: u32
+    /// Our end of the socket.
+    fd: i32
+    /// Where to read what this process itself wrote to stderr.
+    errors: i32
+    inbox: link.Inbox
+    watched: bool
+    /// The last picture has not been shown yet; sending another would only make it late.
+    waiting: bool
+    /// Version of the last picture sent.
+    shown: u64
+    /// How much of what the app printed has been sent.
+    printed: u64
+    state: u8
+    /// Pictures the server has been given the files of.
+    images: Set<u64>
+    /// Real time of the latest turn, and of the latest look at our memory.
+    turned: u64
+    measured: u64
+    /// Whether the app has done anything since that look.
+    active: bool
+    /// The app computes and has not come back yet.
+    busy: bool
+}
+
+/// For [[last_words]], which gets no arguments: words 11 and 12 of the server's slot.
+const LINK: u64 = world.ROOTS + 15 * 128 + 88
+const ERRORS: u64 = world.ROOTS + 15 * 128 + 96
+
+const MS: u64 = 1_000_000
+/// The app gets this long before we look at the socket again.
+const SLICE: u64 = 20 * MS
+/// Do not wake up more often than this: a node someone looks at, and one nobody does. App time is
+/// exact either way; the app then does more at once.
+const REST: u64 = 2 * MS
+const REST_UNSEEN: u64 = 100 * MS
+/// An app that falls this far behind real time stays behind, instead of never catching up.
+const MOST_BEHIND: u64 = 250 * MS
+const MEASURE_EVERY: u64 = 1000 * MS
+/// Real time an app may take to launch, or to get from one event in its past to the next.
+const PATIENCE: u64 = 20_000 * MS
+/// An app that uses up this many slices while its clock stands still will not stop by itself.
+const STUCK: u64 = 50
+
+const NO_MORE: str = "the system allows no more processes"
+
+const PDEATHSIG: i32 = 1
+const SIGKILL: u64 = 9
+const CLOSE_RANGE: i64 = 436
+
+// ---- launch ----
+
+/// Launches the app in this process, which the server has just forked off, and keeps it as the
+/// template of a new build. Never returns.
+pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    // Every process of this build is in one group, so that all of them can be ended at once.
+    let _ = k.Sys.set_group(0, 0)
+    // The server's connections are none of our business.
+    let _ = k.Sys.syscall6(CLOSE_RANGE, 3, 0xffff_ffff, 0, 0, 0, 0)
+    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL, 0, 0, 0)
+    // If memory runs out, the kernel should end an app before anything else on this machine.
+    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    let path = bundle.stage(app, into) catch {
+        bundle.Broken { why, unfinished } => {
+            give_up(h, unfinished, why)
+            return
+        }
+    }
+    bloody.boot(path, []) catch {
+        loader.LoadError { path: at, why } => {
+            give_up(h, false, "${bundle.file_name(at)}: $why")
+            return
+        }
+    }
+    k.w64(world.OUT_MODE, 1)
+    let errors = own_stderr()
+    k.w64(ERRORS, errors.to_u32().to_u64())
+    crash.guard()
+    session.create()
+    if !settle(world.BOOT) {
+        give_up(h, false, "the app was still busy ${PATIENCE / (1000 * MS)} seconds after it was launched")
+        return
+    }
+    if ended() is .Some(wire.CRASHED) {
+        give_up(h, false, "the app crashed while launching\n${libsystem.output(0)}${read_errors(errors)}${crash.describe()}")
+        return
+    }
+    let _ = k.Sys.close(snapshot.freeze().fd)
+    let me = Life {
+        id: link.TEMPLATE
+        fd: -1
+        errors
+        inbox: link.Inbox.new()
+        watched: false
+        waiting: false
+        shown: world.FOREVER
+        printed: 0
+        state: wire.RUNNING
+        images: Set.new()
+        turned: 0
+        measured: 0
+        active: true
+        busy: false
+    }
+    join(h, mut me, link.TEMPLATE, 0, "")
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !(socket.read(me.fd, mut raw) is .End) {
+        me.inbox.feed(raw)
+        raw.clear()
+        while me.inbox.take() is .Some(m) {
+            if m.kind != link.GROW { continue }
+            let pid = snapshot.split_beside()
+            if pid == 0 {
+                if grow(h, mut me, m.body) { live(h, mut me) }
+                crash.leave(0)
+            }
+            if pid < 0 { complain(h, false, NO_MORE) }
+        }
+    }
+    crash.leave(0)
+}
+
+/// Tells the server that this process will not become what it was started for, and ends it.
+priv fn give_up(h: Home, unfinished: bool, why: str) needs { k.Sys } {
+    complain(h, unfinished, why)
+    crash.leave(1)
+}
+
+/// Tells the server why some node will not come.
+priv fn complain(h: Home, unfinished: bool, why: str) needs { k.Sys } {
+    if (try socket.connect_local(h.name)) is .Ok(fd) {
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_bytes(h.secret)
+        body.push_u32_le(h.build)
+        body.push_byte(if unfinished { 1 } else { 0 })
+        body.push_str(why)
+        let _ = socket.send_all(fd, framed(link.FAILED, body))
+        let _ = k.Sys.close(fd)
+    }
+}
+
+priv fn framed(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5)
+    link.message(mut b, kind, body)
+    b
+}
+
+/// Runs the app up to `until` however long that takes. False if it takes too long.
+priv fn settle(until: u64) -> bool needs { std.Unsafe, k.Call } {
+    let give_up_at = std.perf.now_ns() + PATIENCE
+    session.reach(until)
+    while !sched.run_for(until, SLICE) {
+        if std.perf.now_ns() > give_up_at { return false }
+    }
+    true
+}
+
+/// Follows a plan (see `session.plan`): plays events into the app, and forks where the pasts of
+/// the nodes part. Returns once in every process that has become a node; false means there is
+/// nothing left for this one to do.
+priv fn grow(h: Home, mut me: Life, plan: Vec<u8>) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let from: u64 = 0
+    let to = plan.len()
+    while true {
+        let step = session.read_step(plan, from, to)
+        let quick = play(mut me, step.rows)
+        let choices = step.nodes.len() + step.ways.len()
+        let mine = choices
+        for i in 0..choices {
+            // This process takes the last way itself.
+            if i + 1 == choices {
+                mine = i
+                break
+            }
+            let pid = snapshot.split_beside()
+            if pid == 0 {
+                mine = i
+                break
+            }
+            if pid < 0 { complain(h, false, NO_MORE) }
+        }
+        if mine == choices { return false }
+        if mine < step.nodes.len() {
+            let n = step.nodes[mine].clone()
+            if n.fresh { session.start_clock() } else { session.set_offset(n.offset) }
+            if !quick || (!n.fresh && !repeat(mut me, n.reached)) {
+                give_up(h, false, "node ${n.node} was still busy after ${PATIENCE / (1000 * MS)} seconds of repeating what happened to it")
+            }
+            // Everybody has read what the old build printed; what happens from now on is news.
+            me.printed = if n.fresh { 0 } else { k.r64(world.OUT_LEN) }
+            let why = if ended() is .Some(wire.CRASHED) { "${tail(libsystem.output(0))}${read_errors(me.errors)}${crash.describe()}" } else { "" }
+            join(h, mut me, n.node, 0, why)
+            return true
+        }
+        let way = step.ways[mine - step.nodes.len()]
+        from = way.0
+        to = way.1
+    }
+    false
+}
+
+priv fn play(mut me: Life, rows: Vec<u8>) -> bool needs { std.Unsafe, k.Call } {
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows.view_of()[at..(at + session.ROW)]
+        if !repeat(mut me, session.row_time(row)) { return false }
+        let _ = session.give(session.row_event(row))
+        at += session.ROW
+    }
+    true
+}
+
+/// Runs the app up to `until` in its past. One that hung then may hang again, and must not keep
+/// all the others from their new build: its clock goes on without it, as in [[advance]].
+priv fn repeat(mut me: Life, until: u64) -> bool needs { std.Unsafe, k.Call } {
+    if me.busy && until <= sched.now() { return true }
+    session.reach(until)
+    let give_up_at = std.perf.now_ns() + PATIENCE
+    let clock = sched.now()
+    let slices: u64 = 0
+    while !sched.run_for(until, SLICE) {
+        if std.perf.now_ns() > give_up_at { return false }
+        slices += 1
+        if sched.now() != clock {
+            clock = sched.now()
+            slices = 0
+            me.busy = false
+        }
+        if slices == STUCK { me.busy = true }
+        if me.busy {
+            sched.pass_time(until)
+            return true
+        }
+    }
+    me.busy = false
+    true
+}
+
+priv fn tail(text: str) -> str {
+    let from = if text.len() > 2000 { text.len() - 2000 } else { 0 }
+    while !text.is_char_boundary(from) { from += 1 }
+    text[from..].clone()
+}
+
+/// Becomes node `id`: opens a socket of its own to the server and introduces itself there.
+priv fn join(h: Home, mut me: Life, id: u32, fork_us: u64, why: str) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL, 0, 0, 0)
+    if me.fd >= 0 { let _ = k.Sys.close(me.fd) }
+    let _ = k.Sys.close(me.errors)
+    me.errors = own_stderr()
+    me.fd = socket.connect_local(h.name) catch { _ => {
+        crash.leave(1)
+        return
+    } }
+    me.id = id
+    me.state = ended() ?? wire.RUNNING
+    me.inbox = link.Inbox.new()
+    me.watched = false
+    me.waiting = false
+    me.shown = world.FOREVER
+    me.measured = 0
+    me.active = true
+    k.w64(LINK, me.fd.to_u32().to_u64())
+    k.w64(ERRORS, me.errors.to_u32().to_u64())
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(h.secret)
+    body.push_u32_le(h.build)
+    body.push_u32_le(id)
+    body.push_byte(me.state)
+    body.push_u32_le(fork_us.to_u32())
+    body.push_str(why)
+    say(me, link.HELLO, body)
+}
+
+/// Gives this process a stderr that it can read back itself: our own complaints about what the
+/// app does belong in the node's log, also the ones written just before giving up.
+priv fn own_stderr() -> i32 needs { k.Sys } {
+    let (out, in) = socket.pipe(false)
+    let _ = k.Sys.duplicate(in, 2)
+    let _ = k.Sys.close(in)
+    out
+}
+
+priv fn read_errors(fd: i32) -> str needs { k.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while socket.read(fd, mut b) is .Some {}
+    std.text.from_utf8_lossy(b)
+}
+
+/// Called when this process cannot go on, from inside a signal handler, on whatever stack: sends
+/// what the server would otherwise lose, then returns to die.
+pub fn last_words(why: str) needs { std.Unsafe, k.Sys } {
+    let fd = k.r64(LINK).to_i32()
+    if fd <= 0 { return }
+    let _ = socket.send_all(fd, framed(link.PAST, session.past()))
+    let _ = socket.send_all(fd, framed(link.LOG, "${read_errors(k.r64(ERRORS).to_i32())}$why\n"))
+}
+
+// ---- life ----
+
+priv fn say(me: Life, kind: u8, body: [u8]) needs { k.Sys } {
+    // No server, no node.
+    if !socket.send_all(me.fd, framed(kind, body)) { crash.leave(0) }
+}
+
+/// How the app ended, if it has.
+priv fn ended() -> Option<u8> needs { std.Unsafe } {
+    if k.r64(world.EXITED) == 0 { return .None }
+    // Codes from 128 mean a signal, also from the app's own `abort`.
+    .Some(if k.r64(world.EXIT_CODE) >= 128 { wire.CRASHED } else { wire.EXITED })
+}
+
+/// The node's main loop: run the app up to now, tell the server what changed, sleep.
+priv fn live(h: Home, mut me: Life) needs { std.Unsafe, k.Sys, k.Call } {
+    while true {
+        let done = advance(mut me)
+        report(mut me)
+        let ns = if done { rest(mut me) } else { 0 }
+        if socket.wait_one(me.fd, ns) && !listen(h, mut me) { return }
+    }
+}
+
+/// Runs the app until its clock agrees with the real one. False if it needs longer than a slice.
+priv fn advance(mut me: Life) -> bool needs { std.Unsafe, k.Call } {
+    if ended() is .Some(_) { return true }
+    let real = std.perf.now_ns()
+    me.turned = real
+    let to = real.wrapping_add(session.offset())
+    let due = sched.next_deadline()
+    if due < to && to - due > MOST_BEHIND {
+        to = due
+        session.set_offset(to.wrapping_sub(real))
+    }
+    to = std.num.max(to, session.reached())
+    session.reach(to)
+    let before = k.r64(world.SWITCHES)
+    let done = sched.run_for(to, SLICE)
+    // Something in the background computes for a long time. The clock, and with it the main
+    // thread, must not wait for it.
+    if !done { sched.pass_time(to) }
+    me.busy = !done
+    if k.r64(world.SWITCHES) != before { me.active = true }
+    done
+}
+
+/// Sends what the app printed, how it is doing, and its picture if that changed.
+priv fn report(mut me: Life) needs { std.Unsafe, k.Sys } {
+    if k.r64(world.OUT_LEN) != me.printed {
+        let skipped = k.r64(world.OUT_LEN) - me.printed
+        if skipped > world.OUTPUT_BYTES { say(me, link.LOG, "[${skipped - world.OUTPUT_BYTES} bytes were lost here]\n") }
+        say(me, link.LOG, libsystem.output(me.printed))
+        me.printed = k.r64(world.OUT_LEN)
+    }
+    if me.active {
+        let complaints = read_errors(me.errors)
+        if !complaints.is_empty() { say(me, link.LOG, complaints) }
+    }
+    if ended() is .Some(state) && state != me.state {
+        me.state = state
+        say(me, link.LOG, if state == wire.CRASHED { crash.describe() } else { "the app exited with status ${k.r64(world.EXIT_CODE)}\n" })
+        send_state(mut me)
+    }
+    if me.watched && !me.waiting && layer.version() != me.shown && drawn() { send_picture(mut me) }
+}
+
+/// Whether the layers are a finished picture: the main thread is not in the middle of something,
+/// or will never go on, and our own code did not break off halfway through changing them.
+priv fn drawn() -> bool needs { std.Unsafe } {
+    if ended() is .Some(_) { !crash.in_our_code() } else { k.r64(sched.thread(0) + sched.STATE) != sched.READY }
+}
+
+priv fn send_picture(mut me: Life) needs { std.Unsafe, k.Sys } {
+    let list = layer.picture()
+    let names: Vec<u64> = []
+    for op in list.ops {
+        if op is .Image { hash, .. } && !names.contains(hash) { names.push(hash) }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_le(names.len().to_u32())
+    for hash in names {
+        body.push_u64_le(hash)
+        if me.images.contains(hash) { continue }
+        me.images.insert(hash)
+        if images.find(hash) is .Some(file) {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_u64_le(hash)
+            b.push_bytes(file)
+            say(me, link.IMAGE, b)
+        }
+    }
+    body.push_bytes(list.encode())
+    say(me, link.PICTURE, body)
+    me.shown = layer.version()
+    me.waiting = true
+}
+
+priv fn send_state(mut me: Life) needs { std.Unsafe, k.Sys } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_byte(me.state)
+    body.push_u32_le(private_kb().to_u32())
+    say(me, link.STATE, body)
+    me.measured = std.perf.now_ns()
+    me.active = false
+}
+
+/// Memory only this process has: what the node costs.
+priv fn private_kb() -> u64 needs { std.Unsafe, k.Sys } {
+    let path = heap.alloc(32)
+    k.put_cstr(path, "/proc/self/smaps_rollup")
+    let fd = k.Sys.open(path, 0, 0)
+    heap.free(path)
+    if fd < 0 { return 0 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = socket.read(fd, mut b)
+    let _ = k.Sys.close(fd)
+    let text = std.text.from_utf8_lossy(b)
+    farm.proc_kb(text, "Private_Dirty:") + farm.proc_kb(text, "Private_Clean:")
+}
+
+/// How long there is nothing to do, in nanoseconds: until the app's next deadline, or until our
+/// memory is worth another look. Forever if the app is idle.
+priv fn rest(mut me: Life) -> u64 needs { std.Unsafe, k.Sys } {
+    let now = std.perf.now_ns()
+    let until = world.FOREVER
+    let due = if ended() is .Some(_) { world.FOREVER } else { sched.next_deadline() }
+    if due != world.FOREVER { until = std.num.max(due.wrapping_sub(session.offset()), me.turned + (if me.watched { REST } else { REST_UNSEEN })) }
+    if me.active {
+        if now >= me.measured + MEASURE_EVERY { send_state(mut me) } else { until = std.num.min(until, me.measured + MEASURE_EVERY) }
+    }
+    if until == world.FOREVER { until } else if until > now { until - now } else { 0 }
+}
+
+/// Does what the server says. False when it is gone.
+priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if socket.read(me.fd, mut raw) is .End { return false }
+    me.inbox.feed(raw)
+    while me.inbox.take() is .Some(m) {
+        match m.kind {
+            link.EVENT => {
+                if ended() is .None && wire.event(m.body) is .Some(e) {
+                    // First let the app catch up, so that the event has its proper place in time.
+                    // One that hangs gets no turn for each: many events would take forever.
+                    if !me.busy { let _ = advance(mut me) }
+                    if !session.give(e) { say(me, link.LOG, "[the app is too busy to notice this event]\n") }
+                }
+            }
+            link.FORK => fork(h, mut me, std.bytes.load_u32_le(m.body, 0), std.bytes.load_u32_le(m.body, 4))
+            link.WATCH => { me.watched = m.body[0] != 0 }
+            link.TAKEN => { me.waiting = false }
+            link.DESCRIBE => {
+                let body = m.body.clone()
+                body.push_str(if crash.in_our_code() { "null" } else { layer.outline() })
+                say(me, link.OUTLINE, body)
+            }
+            link.TELL_PAST => say(me, link.PAST, session.past())
+            link.LEAVE => crash.leave(0)
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Makes `count` copies of this node, numbered from `first`. Returns in all of them.
+priv fn fork(h: Home, mut me: Life, first: u32, count: u32) needs { std.Unsafe, k.Sys } {
+    // Say everything first, or every copy would say it again.
+    report(mut me)
+    for i in 0..count {
+        let t0 = std.perf.now_ns()
+        let pid = snapshot.split_beside()
+        if pid == 0 {
+            join(h, mut me, first + i, (std.perf.now_ns() - t0) / 1000, "")
+            return
+        }
+        if pid < 0 {
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            body.push_u32_le(first + i)
+            body.push_u32_le(count - i)
+            say(me, link.SHORT, body)
+            return
+        }
+    }
+}
