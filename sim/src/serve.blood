@@ -58,6 +58,11 @@ priv struct Peer {
     pid: i32
     node: u32
     reader: websocket.Reader
+    /// Bytes of messages it was sent; how many of them it had been sent at the last ping; and how
+    /// many it had read by its last answer to one.
+    sent: u64
+    pinged: u64
+    heard: u64
     views: Map<u32, View>
     /// Nodes with a picture this browser has not seen, longest waiting first, from `stale_from`.
     stale: Vec<u32>
@@ -167,6 +172,9 @@ priv struct Server {
     build_text: std.bytes.Bytes
     status: wire.Status
     status_due: u64
+    /// See the functions of the same names.
+    trouble: str
+    build_trouble: str
     /// When to look for processes that never started or never ended.
     start_due: u64
     /// Since when a reload has been waiting for its first picture.
@@ -181,14 +189,18 @@ const QUIET: u64 = 15 * MS
 /// A build that is cut off gets this long to become whole.
 const UNFINISHED: u64 = 2000 * MS
 const LAUNCH_LIMIT: u64 = 30_000 * MS
-/// A node busier than this when asked for its past does not know its future either.
-const ASK_LIMIT: u64 = 1000 * MS
+/// A node that does not tell its past within this time never will. It loses it.
+const ASK_LIMIT: u64 = 5000 * MS
 const START_LIMIT: u64 = 10_000 * MS
 const STATUS_EVERY: u64 = 100 * MS
 
-/// As long as a browser has more than this to receive, new pictures wait, and are replaced by
-/// newer ones while they do.
-const ENOUGH: u64 = 256 * 1024
+/// As long as a browser has not read all but this much, new pictures wait, and are replaced by
+/// newer ones while they do. It is asked how far it is with a ping every so often: what the
+/// system keeps for it on both ends would make the picture seconds old.
+const ENOUGH: u64 = 64 * 1024
+const PING_EVERY: u64 = 16 * 1024
+/// It misses what apps print if it has this much to read.
+const PLENTY: u64 = 1024 * 1024
 /// One that lets this much pile up is not reading at all.
 const TOO_MUCH: u64 = 64 * 1024 * 1024
 /// Most of a build's output worth keeping, and worth showing.
@@ -274,6 +286,8 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
         build_text: std.bytes.Bytes.new()
         status: wire.Status { app: bundle.title(o.app), version: 0, reloads: 0, reload_ms: 0, nodes: 0, private_kb: 0, building: false, error: "" }
         status_due: NEVER
+        trouble: ""
+        build_trouble: ""
         start_due: NEVER
         timing: 0
         stop: false
@@ -385,6 +399,9 @@ priv fn nobody() -> Peer {
         pid: 0
         node: 0
         reader: websocket.Reader.new()
+        sent: 0
+        pinged: 0
+        heard: 0
         views: Map.new()
         stale: []
         stale_from: 0
@@ -438,7 +455,7 @@ priv fn flush(mut s: Server) needs { k.Sys } {
             if s.peers[at].kind == Kind.Web || s.peers[at].kind == Kind.Canvas { dismiss(mut s, fd) }
             continue
         }
-        if left == 0 && s.peers[at].stale_from < s.peers[at].stale.len() {
+        if left == 0 && s.peers[at].stale_from < s.peers[at].stale.len() && keeps_up(s.peers[at]) {
             touch(mut s, fd)
             continue
         }
@@ -552,6 +569,11 @@ priv fn hear_canvas(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
                 websocket.pong(mut s.peers[at].out.bytes, m)
                 touch(mut s, fd)
             }
+            .Pong(m) => {
+                let read = if m.len() == 8 { std.bytes.load_u64_le(m, 0) } else { 0 }
+                if read > s.peers[at].heard && read <= s.peers[at].pinged { s.peers[at].heard = read }
+                touch(mut s, fd)
+            }
             .Closed => bye(mut s, fd, 1000)
             .Broken(code) => bye(mut s, fd, code)
         }
@@ -565,9 +587,22 @@ priv fn bye(mut s: Server, fd: i32, code: u16) {
 }
 
 priv fn send(mut s: Server, fd: i32, message: std.bytes.Bytes) {
-    websocket.binary(mut s.peers[fd.to_u64()].out.bytes, message)
+    add(mut s.peers[fd.to_u64()], message)
     touch(mut s, fd)
 }
+
+priv fn add(mut p: Peer, message: std.bytes.Bytes) {
+    websocket.binary(mut p.out.bytes, message)
+    p.sent += message.len()
+    if p.sent - p.pinged < PING_EVERY { return }
+    p.pinged = p.sent
+    let mark: std.bytes.Bytes = std.bytes.Bytes.new()
+    mark.push_u64_le(p.sent)
+    websocket.ping(mut p.out.bytes, mark)
+}
+
+/// Whether a browser has read most of what it was sent.
+priv fn keeps_up(p: Peer) -> bool { p.sent - p.heard < ENOUGH }
 
 priv fn send_all(mut s: Server, message: std.bytes.Bytes) {
     for i in 0..s.browsers.len() { send(mut s, s.browsers[i], message) }
@@ -590,7 +625,7 @@ priv fn log(mut s: Server, id: u32, text: [u8]) {
     let m = wire.log(id, text)
     for i in 0..s.browsers.len() {
         let fd = s.browsers[i]
-        if s.peers[fd.to_u64()].out.left() < ENOUGH * 4 { send(mut s, fd, m) }
+        if s.peers[fd.to_u64()].out.left() < PLENTY { send(mut s, fd, m) }
     }
 }
 
@@ -600,10 +635,23 @@ priv fn status_soon(mut s: Server) { if s.status_due == NEVER { s.status_due = s
 
 priv fn status_now(mut s: Server) { s.status_due = 0 }
 
+/// Tells the user why what they last asked for did not happen, or with "" that it did.
 priv fn trouble(mut s: Server, why: str) needs { k.Sys } {
+    s.trouble = why.trim()
+    complain(mut s, s.trouble)
+}
+
+/// Tells the user why the app they see is not what is on disk, or with "" that it is. More
+/// important than anything else there may be to complain about.
+priv fn build_trouble(mut s: Server, why: str) needs { k.Sys } {
+    s.build_trouble = why.trim()
+    complain(mut s, s.build_trouble)
+}
+
+priv fn complain(mut s: Server, why: str) needs { k.Sys } {
     // Also where the server was started, for when nobody looks at the canvas.
-    if why != s.status.error && !why.is_empty() { let _ = k.Sys.write_bytes(2, "bloody: ${why.trim()}\n") }
-    s.status.error = why.trim()
+    if why != s.status.error && !why.is_empty() { let _ = k.Sys.write_bytes(2, "bloody: $why\n") }
+    s.status.error = if s.build_trouble.is_empty() { s.trouble.clone() } else { s.build_trouble.clone() }
     status_now(mut s)
 }
 
@@ -660,7 +708,7 @@ priv fn queue(mut s: Server, fd: i32, id: u32) {
 /// Gives a browser the newest pictures it lacks, as long as it keeps up.
 priv fn fill(mut s: Server, fd: i32) {
     let at = fd.to_u64()
-    while s.peers[at].stale_from < s.peers[at].stale.len() && s.peers[at].out.left() < ENOUGH {
+    while s.peers[at].stale_from < s.peers[at].stale.len() && keeps_up(s.peers[at]) {
         let id = s.peers[at].stale[s.peers[at].stale_from]
         s.peers[at].stale_from += 1
         if s.peers[at].views.get_cloned(id) is .None { continue }
@@ -670,11 +718,11 @@ priv fn fill(mut s: Server, fd: i32) {
             let hash = s.nodes[n].images[i]
             if s.peers[at].images.contains(hash) { continue }
             if s.images.get_view(hash) is .Some(file) {
-                websocket.binary(mut s.peers[at].out.bytes, wire.image(hash, file.view_of()))
+                add(mut s.peers[at], wire.image(hash, file.view_of()))
                 s.peers[at].images.insert(hash)
             }
         }
-        websocket.binary(mut s.peers[at].out.bytes, wire.picture(id, s.nodes[n].number, s.nodes[n].picture))
+        add(mut s.peers[at], wire.picture(id, s.nodes[n].number, s.nodes[n].picture))
         if s.nodes[n].owed {
             s.nodes[n].owed = false
             tell(mut s, id, link.TAKEN, "")
@@ -850,7 +898,7 @@ priv fn afford(mut s: Server, wanted: u32) -> u32 needs { k.Sys, std.sys.Fs } {
     let typical = NODE_KB + now.private_kb / std.num.max(now.nodes, 1)
     let more = if now.nodes < MAX_NODES { MAX_NODES - now.nodes } else { 0 }
     let (n, why) = limits.fit(limits.room(), wanted.to_u64(), more, typical)
-    if n < wanted.to_u64() { trouble(mut s, "only $n of $wanted copies: $why") } else if !s.status.error.is_empty() { trouble(mut s, "") }
+    if n < wanted.to_u64() { trouble(mut s, "only $n of $wanted copies: $why") } else { trouble(mut s, "") }
     n.to_u32()
 }
 
@@ -1292,7 +1340,8 @@ priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
     s.template = next.fd
     s.template_pid = next.pid
     s.status.version += 1
-    s.status.error = ""
+    trouble(mut s, "")
+    build_trouble(mut s, "")
     if old != 0 {
         s.status.reloads += 1
         s.timing = next.changed
@@ -1345,7 +1394,7 @@ priv fn reload_failed(mut s: Server, why: str, unfinished: bool) needs { k.Sys, 
         s.next.due = now + 100 * MS
         return
     }
-    trouble(mut s, why)
+    build_trouble(mut s, why)
     no_first_build(mut s, why)
 }
 
@@ -1389,7 +1438,7 @@ priv fn build(mut s: Server) needs { k.Sys } {
     let _ = k.Sys.close(in)
     if pid < 0 {
         let _ = k.Sys.close(out)
-        trouble(mut s, "the build could not start: the system allows no more processes")
+        build_trouble(mut s, "the build could not start: the system allows no more processes")
         return
     }
     let _ = k.Sys.set_group(pid, pid)
@@ -1437,11 +1486,11 @@ priv fn built(mut s: Server, status: u32) needs { std.Unsafe, k.Sys, k.Call, std
         let from = if text.len() > ERROR_TEXT { text.len() - ERROR_TEXT } else { 0 }
         while !text.is_char_boundary(from) { from += 1 }
         let why = "the build failed ${how(status)}\n${text[from..].clone()}"
-        trouble(mut s, why)
+        build_trouble(mut s, why)
         no_first_build(mut s, why)
         return
     }
-    trouble(mut s, "")
+    build_trouble(mut s, "")
     app_changed(mut s)
     watch_app(mut s)
     if s.next.changed == 0 && s.running == 0 { s.next.changed = std.perf.now_ns() }

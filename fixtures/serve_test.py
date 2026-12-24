@@ -159,10 +159,10 @@ class Canvas:
     def restart(self, node):
         self.send(struct.pack("<BI", 6, node))
 
-    def read(self, wait):
+    def read(self, wait, most=1 << 20):
         """Handles whatever arrives within `wait` seconds of now, or at once if there is some."""
         if select.select([self.sock], [], [], max(wait, 0))[0]:
-            data = self.sock.recv(1 << 20)
+            data = self.sock.recv(most)
             if not data:
                 self.closed = self.closed or "hung up"
             self.raw += data
@@ -183,6 +183,8 @@ class Canvas:
         del self.raw[:at + n]
         if opcode == 8:
             self.closed = struct.unpack(">H", body[:2])[0]
+        elif opcode == 9:
+            self.frame(10, body)
         elif opcode == 10:
             self.pongs.append(body)
         else:
@@ -709,7 +711,7 @@ def test_chaos(folder):
     """Many browsers doing anything at any time, builds coming in, nodes being killed."""
     new = build_variant(folder, WORD)
     s = Server(folder)
-    rng = random.Random(1)
+    rng = random.Random(int(os.environ.get("SEED", "1")))
     browsers = [Canvas(s.port, watch=()) for _ in range(4)]
     did = collections.Counter()
     browsers[0].until(lambda: 0 in browsers[0].nodes and browsers[0].nodes[0]["state"] == RUNNING, "the app")
@@ -823,7 +825,8 @@ def test_animation_keeps_time(folder):
     c.until(lambda: c.square(0) == 320, "the end of the animation", 20)
     took = time.monotonic() - began
     print(f"    the 20 s animation took {took:.2f} s")
-    check(19.9 < took < 20.3, "app time is real time")
+    # On a machine with too much to do, an app falls behind rather than hurry.
+    check(19.9 < took < (20.3 if os.getloadavg()[0] < os.cpu_count() else 30), "app time is real time")
     s.stop()
 
 
@@ -855,6 +858,23 @@ def test_slow_browser(folder):
     slow.shows(0, "Taps: 1", 5)
     print(f"    the slow one caught up in {(time.monotonic() - began) * 1000:.0f} ms, after {slow.seen['picture', 0]} pictures of node 0; the quick one saw {quick.seen['picture', 0]}")
     check(slow.seen["picture", 0] < quick.seen["picture", 0] / 2, "it skipped what was old")
+
+    # One that reads, but not fast enough for 41 animations: 5 KB at a time, 40 times a second.
+    lags, asked = [], None
+    end = time.monotonic() + 4
+    taps = 1
+    while time.monotonic() < end:
+        if asked is None:
+            quick.tap(0)
+            taps += 1
+            asked = time.monotonic()
+        slow.read(0, 5000)
+        quick.quiet(0.025)
+        if slow.text(0) == f"Taps: {taps}":
+            lags.append(time.monotonic() - asked)
+            asked = None
+    print(f"    at 200 KB a second a tap is on the screen after {', '.join(f'{l * 1000:.0f}' for l in lags)} ms")
+    check(len(lags) >= 3 and max(lags) < 1.5, "a slow browser is not far behind")
     s.stop()
 
 
@@ -1127,6 +1147,9 @@ def test_build_and_watch(folder):
     check("tap.m" in c.status["error"] and not c.status["building"], "it names the file")
     c.tap(0)
     c.shows(0, "Count: 2")
+    c.fork(0)
+    c.quiet(0.2)
+    check("tap.m" in c.status["error"], "the complaint stays while the user goes on")
     edit(source, ("taps++\n", "taps += 1;\n"), ('word = "Count"', 'word = "Fixed"'))
     c.shows(0, "Fixed: 2", 30)
     c.until(lambda: c.status["error"] == "", "the complaint to go")

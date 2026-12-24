@@ -16,5 +16,12 @@ sh fixtures/guests/build.sh
 ./build/bloody stress build/guests/workers 3000
 ```
 
+To see an app on the canvas, open the address this prints. Every phone on it follows along when you
+edit the app's source:
+
+```sh
+./build/bloody serve build/guests/tap --build "sh fixtures/guests/build.sh tap" --watch fixtures/guests
+```
+
 The input is a simulator build (`xcodebuild -sdk iphonesimulator`, or any toolchain that targets
 `arm64-apple-ios-simulator`). How it works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
