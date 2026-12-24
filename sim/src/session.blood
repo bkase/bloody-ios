@@ -1,0 +1,189 @@
+/// A node's past: everything the user did to it since its app was launched, each with the moment
+/// it happened. The list is in the app's own memory, so a fork starts with its parent's past.
+///
+/// The simulator is deterministic and skips waiting. So playing a past into a freshly launched
+/// app brings it to the same place, and if that app is a newer build of the same source, that is
+/// hot reload. Nodes forked from one another share the first part of their pasts; [[plan]] turns
+/// a set of pasts into a tree so that a shared part is played only once.
+namespace session
+
+/// Words 1, 2 and 10 of the server's slot in `world.ROOTS`.
+const WORDS: u64 = world.ROOTS + 15 * 128
+const OFFSET: u64 = WORDS + 8
+const COUNT: u64 = WORDS + 16
+const REACHED: u64 = WORDS + 80
+
+/// The list has a place of its own above the thread stacks, not in the app's heap: there it would
+/// push the app's own objects around, and a replay should give the app the same addresses.
+const LIST: u64 = 0x3e_0000_0000
+const LIST_BYTES: u64 = 0x1000_0000
+/// `at, kind, finger, nothing, code, x, y, dx, dy`.
+pub const ROW: u64 = 32
+
+pub fn create() needs { std.Unsafe, k.Sys } {
+    k.reserve(LIST, LIST_BYTES)
+    start_clock()
+}
+
+/// Ties app time to real time, from here on.
+pub fn start_clock() needs { std.Unsafe } { set_offset(sched.now().wrapping_sub(std.perf.now_ns())) }
+pub fn set_offset(v: u64) needs { std.Unsafe } { k.w64(OFFSET, v) }
+/// What to add to the real clock to get the app's.
+pub fn offset() -> u64 needs { std.Unsafe } { k.r64(OFFSET) }
+
+/// The time the app was last asked to run to. Events are recorded with this, not with the app's
+/// clock, which may be a little ahead: asking for the same times again repeats a run exactly.
+pub fn reached() -> u64 needs { std.Unsafe } { k.r64(REACHED) }
+pub fn reach(t: u64) needs { std.Unsafe } { k.w64(REACHED, t) }
+
+/// Adds an event at the time reached and hands it to the app. False if there is no room for it.
+pub fn give(e: events.Event) -> bool needs { std.Unsafe } {
+    let n = k.r64(COUNT)
+    if (n + 1) * ROW > LIST_BYTES || !events.has_room() { return false }
+    let at = LIST + n * ROW
+    k.w64(at, reached())
+    k.w8(at + 8, e.kind.to_u8())
+    k.w8(at + 9, e.finger.to_u8())
+    k.w32(at + 12, e.code.to_u32())
+    k.wf32(at + 16, e.x.to_f32())
+    k.wf32(at + 20, e.y.to_f32())
+    k.wf32(at + 24, e.dx.to_f32())
+    k.wf32(at + 28, e.dy.to_f32())
+    k.w64(COUNT, n + 1)
+    events.push(e)
+    true
+}
+
+/// A node's past, and where its clock stands.
+pub struct Past {
+    pub node: u32
+    pub offset: u64
+    pub reached: u64
+    /// `ROW` bytes for each event.
+    pub rows: Vec<u8>
+    /// Start from launch at the present moment instead; the rest does not matter.
+    pub fresh: bool
+}
+
+pub fn fresh(node: u32) -> Past { Past { node, offset: 0, reached: 0, rows: [], fresh: true } }
+
+/// This process's own past, as it is sent to the server.
+pub fn past() -> std.bytes.Bytes needs { std.Unsafe, k.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(offset())
+    b.push_u64_le(reached())
+    b.push_bytes(k.bytes(LIST, k.r64(COUNT) * ROW))
+    b
+}
+
+pub fn read_past(node: u32, b: [u8]) -> Past {
+    if b.len() < 16 { return fresh(node) }
+    Past { node, offset: std.bytes.load_u64_le(b, 0), reached: std.bytes.load_u64_le(b, 8), rows: std.slice.to_vec(b[16..]), fresh: false }
+}
+
+// ---- plans ----
+//
+// A plan is: how many rows, the rows, how many nodes end here, each as `node, fresh, offset,
+// reached`, then for every way the pasts part from here, the length of a smaller plan and that
+// plan.
+
+const LEAF: u64 = 24
+
+/// The least work that brings a freshly launched app to all of these places.
+pub fn plan(pasts: Vec<Past>) -> std.bytes.Bytes {
+    let all: Vec<u64> = [i for i in 0..pasts.len()]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    part(mut out, pasts, all, 0)
+    out
+}
+
+/// Plans for the pasts in `group`, which are alike in their first `from` bytes.
+priv fn part(mut out: std.bytes.Bytes, pasts: Vec<Past>, group: Vec<u64>, from: u64) {
+    let same = alike(pasts, group, from)
+    out.push_u32_le(((same - from) / ROW).to_u32())
+    if group.len() > 0 { out.push_bytes(pasts[group[0]].rows.view_of()[from..same]) }
+    let ended = [i for i in group if pasts[i].rows.len() == same]
+    out.push_u32_le(ended.len().to_u32())
+    for i in ended {
+        out.push_u32_le(pasts[i].node)
+        out.push_u32_le(if pasts[i].fresh { 1 } else { 0 })
+        out.push_u64_le(pasts[i].offset)
+        out.push_u64_le(pasts[i].reached)
+    }
+    let left = [i for i in group if pasts[i].rows.len() > same]
+    while left.len() > 0 {
+        let row = next_row(pasts[left[0]], same)
+        let together = [i for i in left if next_row(pasts[i], same) == row]
+        left = [i for i in left if next_row(pasts[i], same) != row]
+        let sub: std.bytes.Bytes = std.bytes.Bytes.new()
+        part(mut sub, pasts, together, same)
+        out.push_u32_le(sub.len().to_u32())
+        out.push_bytes(sub)
+    }
+}
+
+priv fn next_row(p: Past, at: u64) -> [u8] from { p } { p.rows.view_of()[at..(at + ROW)] }
+
+/// How far these pasts are the same, in bytes, always at the end of a row.
+priv fn alike(pasts: Vec<Past>, group: Vec<u64>, from: u64) -> u64 {
+    if group.len() == 0 { return from }
+    let first = pasts[group[0]].rows.view_of()
+    let same = first.len()
+    for i in group {
+        let rows = pasts[i].rows.view_of()
+        same = std.num.min(same, rows.len())
+        // Most forks agree to the end, so compare everything at once before looking for where.
+        if first[from..same] == rows[from..same] { continue }
+        let at = from
+        while first[at..(at + ROW)] == rows[at..(at + ROW)] { at += ROW }
+        same = at
+    }
+    same
+}
+
+/// One step of a plan: play the rows, let these nodes go, then go every other way.
+pub struct Step {
+    pub rows: Vec<u8>
+    pub nodes: Vec<Past>
+    /// Where the smaller plans are, as start and end.
+    pub ways: Vec<(u64, u64)>
+}
+
+/// Reads the plan at `from..to` of `b`, which we wrote ourselves.
+pub fn read_step(b: [u8], from: u64, to: u64) -> Step {
+    let bytes = std.bytes.load_u32_le(b, from).to_u64() * ROW
+    let at = from + 4 + bytes
+    let out = Step { rows: std.slice.to_vec(b[(from + 4)..at]), nodes: [], ways: [] }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    at += 4
+    for _ in 0..n {
+        out.nodes.push(Past {
+            node: std.bytes.load_u32_le(b, at)
+            fresh: std.bytes.load_u32_le(b, at + 4) != 0
+            offset: std.bytes.load_u64_le(b, at + 8)
+            reached: std.bytes.load_u64_le(b, at + 16)
+            rows: []
+        })
+        at += LEAF
+    }
+    while at < to {
+        let size = std.bytes.load_u32_le(b, at).to_u64()
+        out.ways.push((at + 4, at + 4 + size))
+        at += 4 + size
+    }
+    out
+}
+
+pub fn row_time(row: [u8]) -> u64 { std.bytes.load_u64_le(row, 0) }
+
+pub fn row_event(row: [u8]) -> events.Event {
+    events.Event {
+        kind: row[8].to_u64()
+        finger: row[9].to_u64()
+        code: std.bytes.load_u32_le(row, 12).to_u64()
+        x: f32.from_bits(std.bytes.load_u32_le(row, 16)).to_f64()
+        y: f32.from_bits(std.bytes.load_u32_le(row, 20)).to_f64()
+        dx: f32.from_bits(std.bytes.load_u32_le(row, 24)).to_f64()
+        dy: f32.from_bits(std.bytes.load_u32_le(row, 28)).to_f64()
+    }
+}

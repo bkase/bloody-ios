@@ -1,0 +1,211 @@
+/// What happens when an app does something the CPU refuses, or when our own code gives up while
+/// working for it: the app ends, but its process lives on. So the last picture stays, the log can
+/// say where it happened, and the list of everything the user did is still there to be replayed
+/// into the next build, the one with the bug fixed.
+namespace crash
+
+// Words 3 to 9 of the server's slot in `world.ROOTS`.
+const WORDS: u64 = world.ROOTS + 15 * 128
+const SIGNAL: u64 = WORDS + 24
+/// The address that could not be used or, when our own code gave up, its exit status.
+const DETAIL: u64 = WORDS + 32
+const PC: u64 = WORDS + 40
+const LR: u64 = WORDS + 48
+const FP: u64 = WORDS + 56
+/// 1 if our own code was running.
+const OURS: u64 = WORDS + 64
+/// A little stack for the way back to the host: the app's own may be the thing that broke.
+const LANDING: u64 = WORDS + 72
+const LANDING_BYTES: u64 = 512
+
+const SIGILL: u64 = 4
+const SIGTRAP: u64 = 5
+const SIGABRT: u64 = 6
+const SIGBUS: u64 = 7
+const SIGFPE: u64 = 8
+const SIGSEGV: u64 = 11
+const SIGSYS: u64 = 31
+const CAUGHT: [u64; 7] = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS]
+
+/// SA_SIGINFO | SA_ONSTACK | SA_NODEFER
+const FLAGS: u32 = 0x4800_0004
+
+// Where Linux puts the interrupted registers in what it hands a signal handler.
+const REGS: u64 = 184
+const REG_SP: u64 = 432
+const REG_PC: u64 = 440
+
+const EXIT: i64 = 93
+const EXIT_GROUP: u32 = 94
+
+/// Catches crashes from now on, in this process and every fork of it.
+pub fn guard() needs { std.Unsafe, k.Sys } {
+    k.w64(LANDING, world.statics(LANDING_BYTES) + LANDING_BYTES - 16)
+    let at = heap.zalloc(160)
+    k.w64(at, k.Sys.a_crash().raw())
+    k.w32(at + 136, FLAGS)
+    for s in CAUGHT { let _ = k.Sys.sigaction(s.to_i32(), at, 0) }
+    heap.free(at)
+    catch_exits()
+}
+
+/// Our own code gives up by leaving the process: a trap such as an index out of bounds, or
+/// `k.die`. Has the kernel turn that call into a signal, so it is handled like any other crash.
+/// Where the kernel does not offer this, such a fault still ends the process.
+priv fn catch_exits() needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.prctl(38, 1, 0, 0, 0)
+    let code: [u64; 4] = [
+        // Load the call's number; is it exit_group? Then trap; otherwise allow.
+        instruction(0x20, 0, 0, 0)
+        instruction(0x15, 0, 1, EXIT_GROUP)
+        instruction(0x06, 0, 0, 0x0003_0000)
+        instruction(0x06, 0, 0, 0x7fff_0000)
+    ]
+    let at = heap.zalloc(64)
+    for i in 0..4u64 { k.w64(at + 16 + i * 8, code[i]) }
+    k.w16(at, 4)
+    k.w64(at + 8, at + 16)
+    // seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_SPEC_ALLOW, program)
+    let _ = k.Sys.syscall6(277, 1, 4, at, 0, 0, 0)
+    heap.free(at)
+}
+
+priv fn instruction(code: u64, yes: u64, no: u64, operand: u32) -> u64 { code | yes << 16 | no << 24 | operand.to_u64() << 32 }
+
+/// Really ends this process.
+pub fn leave(status: i32) needs { k.Sys } { let _ = k.Sys.syscall6(EXIT, status.to_u32().to_u64(), 0, 0, 0, 0, 0) }
+
+/// The signal handler. It has a stack of its own.
+@c_fn("h_crash")
+pub fn h_crash(signal: u64, info: u64, context: u64) {
+    provide { std.Unsafe } { provide { k.Sys } {
+        // Linux describes a caught exit as a system call: its argument is still in x0.
+        let detail = if signal == SIGSYS { k.r64(context + REGS) } else { k.r64(info + 16) }
+        if k.r64(world.CUR) == 0 {
+            // Not in the app at all: there is nowhere to go back to.
+            node.last_words(name(signal, detail, true))
+            leave(if signal == SIGSYS { detail.to_i32() } else { 128 + signal.to_i32() })
+        }
+        k.w64(SIGNAL, signal)
+        k.w64(DETAIL, detail)
+        k.w64(PC, k.r64(context + REG_PC))
+        k.w64(LR, k.r64(context + REGS + 30 * 8))
+        k.w64(FP, k.r64(context + REGS + 29 * 8))
+        k.w64(OURS, k.r64(world.IN_HOST))
+        k.w64(world.IN_HOST, 1)
+        k.w64(world.EXITED, 1)
+        k.w64(world.EXIT_CODE, 128 + signal)
+        // Return from the signal into the code that switches back to the host, as if the app's
+        // thread had parked itself. It never runs again.
+        k.w64(context + REG_PC, stubs.SWITCH)
+        k.w64(context + REG_SP, k.r64(LANDING))
+        k.w64(context + REGS, k.r64(LANDING))
+        k.w64(context + REGS + 8, k.r64(world.HOST_SP))
+    } }
+}
+
+pub fn happened() -> bool needs { std.Unsafe } { k.r64(SIGNAL) != 0 }
+
+/// Whether the app ended in the middle of our own work, so what we keep about it may be half done.
+pub fn in_our_code() -> bool needs { std.Unsafe } { happened() && k.r64(OURS) != 0 }
+
+priv fn name(signal: u64, detail: u64, ours: bool) -> str {
+    let what = match signal {
+        SIGSEGV | SIGBUS => "used memory at ${hex(detail)} that is not there"
+        SIGILL | SIGTRAP => "hit an instruction that stops the program"
+        SIGFPE => "did impossible arithmetic"
+        SIGABRT => "aborted"
+        _ => "gave up (status $detail)"
+    }
+    if ours { "the simulator $what while working for the app" } else { "the app $what" }
+}
+
+priv fn hex(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("0x")
+    printf.number(mut b, v, 16, false)
+    std.text.from_utf8_lossy(b)
+}
+
+/// What went wrong and where, for the log.
+pub fn describe() -> str needs { std.Unsafe, k.Sys } {
+    if !happened() { return "the app stopped itself (status ${k.r64(world.EXIT_CODE)})\n" }
+    let out: str = "${name(k.r64(SIGNAL), k.r64(DETAIL), k.r64(OURS) != 0)}\n"
+    let last: str = ""
+    for at in calls() {
+        let line = place(at) ?? continue
+        if line != last { out.push("  in $line\n") }
+        last = line
+    }
+    out
+}
+
+/// Where the crashed thread was: the address it stopped at, then the return addresses up its
+/// stack, found through the frame pointers Apple's ABI requires.
+priv fn calls() -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = [k.r64(PC), k.r64(LR)]
+    let fp = k.r64(FP)
+    for i in 0..k.r64(world.NTHREADS) {
+        let lo = k.r64(sched.thread(i) + sched.STACK_LO)
+        let hi = k.r64(sched.thread(i) + sched.STACK_HI)
+        while fp >= lo && fp + 16 <= hi && fp % 8 == 0 && out.len() < 40 {
+            out.push(k.r64(fp + 8))
+            let next = k.r64(fp)
+            if next <= fp { break }
+            fp = next
+        }
+    }
+    out
+}
+
+/// "function + offset (binary)" for an address in the app.
+priv fn place(at: u64) -> Option<str> needs { std.Unsafe, k.Sys } {
+    let found: u64 = world.FOREVER
+    for i in 0..k.r64(world.NIMAGES) {
+        if loader.image_base(i) <= at && at < k.r64(world.IMAGE_TOP) { found = i }
+    }
+    if found == world.FOREVER { return .None }
+    let base = loader.image_base(found)
+    let path = k.cstr(loader.image_path(found))
+    let file = bundle.file_name(path)
+    let (symbol, from) = nearest_symbol(base, at - loader.image_slide(found))
+    if symbol == 0 { return .Some("${hex(at - base)} ($file)") }
+    let name = k.cstr(symbol)
+    .Some("${if name.starts_with("_") { name[1..].clone() } else { name }} + ${at - loader.image_slide(found) - from} ($file)")
+}
+
+/// The last function in the image's symbol table that starts at or before `at`, an address as the
+/// file has it: its name as a C string and its start. (0, 0) if the table was stripped.
+priv fn nearest_symbol(base: u64, at: u64) -> (u64, u64) needs { std.Unsafe } {
+    let text: u64 = 0
+    let linkedit: u64 = 0
+    let table: u64 = 0
+    let cmd = base + 32
+    for _ in 0..k.r32(base + 16) {
+        if k.r32(cmd) == 0x19 {
+            let vm = k.r64(cmd + 24)
+            // The segment names, read as numbers: "__TEXT" and "__LINKED".
+            if k.r64(cmd + 8) == 0x5458_4554_5f5f { text = vm }
+            if k.r64(cmd + 8) == 0x4445_4b4e_494c_5f5f { linkedit = vm - k.r64(cmd + 40) }
+        }
+        if k.r32(cmd) == 2 { table = cmd }
+        cmd += k.r32(cmd + 4).to_u64()
+    }
+    if table == 0 || linkedit == 0 { return (0, 0) }
+    let file = base + linkedit - text
+    let symbols = file + k.r32(table + 8).to_u64()
+    let names = file + k.r32(table + 16).to_u64()
+    let best: u64 = 0
+    let start: u64 = 0
+    for i in 0..k.r32(table + 12).to_u64() {
+        let s = symbols + i * 16
+        let kind = k.r8(s + 4)
+        let value = k.r64(s + 8)
+        // Debugging entries and names defined elsewhere are not places in this image.
+        if (kind & 0xe0) == 0 && (kind & 0x0e) == 0x0e && value <= at && value >= start {
+            best = names + k.r32(s).to_u64()
+            start = value
+        }
+    }
+    (best, start)
+}
