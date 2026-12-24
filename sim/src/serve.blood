@@ -29,8 +29,8 @@ priv enum Kind {
     /// A browser that asks for files, and one that shows the canvas.
     Web, Canvas
     /// A process that has not said who it is; then one that belongs to a node, or one that will
-    /// when the reload it is part of is complete.
-    Stranger, Node, Arrival, Template
+    /// when the reload it is part of is complete, or one that finishes its last errands.
+    Stranger, Node, Arrival, Leaving, Template
 }
 
 /// How far a browser is with a node it shows.
@@ -66,8 +66,7 @@ priv struct Peer {
 }
 
 priv struct Node {
-    /// On the canvas. Numbers are never used twice. A closed node may have a process for a moment
-    /// longer, if copies were asked of it just before.
+    /// On the canvas. Numbers are never used twice.
     open: bool
     parent: u32
     state: u8
@@ -76,7 +75,7 @@ priv struct Node {
     /// Its process, or -1 and 0.
     fd: i32
     pid: i32
-    /// When its process was told to start, or to end.
+    /// When its process was told to start.
     since: u64
     /// Messages for a process that has not arrived yet.
     unsent: std.bytes.Bytes
@@ -120,6 +119,8 @@ priv struct Reload {
     /// The process that holds the new build as it was launched.
     fd: i32
     pid: i32
+    /// Group of all its processes.
+    group: i32
     /// When the app was last written to, and whether a file is still open for writing.
     changed: u64
     writing: bool
@@ -147,7 +148,11 @@ priv struct Server {
     /// The process that holds the running build as it was launched, or -1 and 0.
     template: i32
     template_pid: i32
+    /// Group of all processes of the running build.
+    group: i32
     next: Reload
+    /// Processes that were told to end, and when to lose patience with them.
+    leaving: Vec<(i32, u64)>
     /// What browsers asked for while it could not be done, and which of them.
     held: Vec<(u32, Vec<u8>)>
     /// Our folder for copies of the app, one folder in it per build.
@@ -255,7 +260,9 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
         images: Map.new()
         template: -1
         template_pid: 0
+        group: 0
         next: no_reload()
+        leaving: []
         held: []
         stage: std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", name)
         running: 0
@@ -354,7 +361,7 @@ priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, k.Call,
             if (r.what & socket.WRITE) != 0 { touch(mut s, fd) }
             if (r.what & (socket.READ | socket.HANG_UP)) != 0 { hear_browser(mut s, fd) }
         }
-        .Stranger | .Node | .Arrival | .Template => {
+        .Stranger | .Node | .Arrival | .Leaving | .Template => {
             if (r.what & socket.WRITE) != 0 { touch(mut s, fd) }
             if (r.what & (socket.READ | socket.HANG_UP)) != 0 { hear_process(mut s, fd) }
         }
@@ -783,8 +790,8 @@ priv fn obey(mut s: Server, asked_by: u32, c: wire.Command) needs { k.Sys, std.s
         .Close(id) => { if is_open(s, id) { close(mut s, id) } }
         .Outline(id) => { if is_open(s, id) { tell(mut s, id, link.DESCRIBE, number(asked_by)) } }
         .Restart(id) => {
-            if is_open(s, id) && s.template >= 0 {
-                end_process(mut s, id)
+            if is_open(s, id) && has_template(mut s) {
+                retire(mut s, id)
                 s.nodes[id.to_u64()].past = []
                 expect_process(mut s, id)
                 grow(mut s, s.template, [session.fresh(id)])
@@ -798,6 +805,11 @@ priv fn number(v: u32) -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_u32_le(v)
     b
+}
+
+priv fn has_template(mut s: Server) -> bool needs { k.Sys } {
+    if s.template < 0 { trouble(mut s, if s.running == 0 { "there is no build that works yet" } else { "the app as it was launched is gone; build it again" }) }
+    s.template >= 0
 }
 
 priv fn grow(mut s: Server, template: i32, pasts: Vec<session.Past>) {
@@ -814,8 +826,11 @@ priv fn fork(mut s: Server, id: u32, wanted: u32) needs { k.Sys, std.sys.Fs } {
     if n == 0 { return }
     let first = s.nodes.len().to_u32()
     for _ in 0..n {
-        let new = add_node(mut s, id)
-        s.nodes[new.to_u64()].past = s.nodes[id.to_u64()].past.clone()
+        // Until it draws, a copy looks like what it is a copy of. A crashed one never draws.
+        let new = add_node(mut s, id).to_u64()
+        s.nodes[new].picture = s.nodes[id.to_u64()].picture.clone()
+        s.nodes[new].images = s.nodes[id.to_u64()].images.clone()
+        s.nodes[new].number = std.num.min(s.nodes[id.to_u64()].number, 1)
     }
     let body = number(first)
     body.push_u32_le(n)
@@ -823,7 +838,7 @@ priv fn fork(mut s: Server, id: u32, wanted: u32) needs { k.Sys, std.sys.Fs } {
 }
 
 priv fn start_fresh(mut s: Server, wanted: u32) needs { k.Sys, std.sys.Fs } {
-    if s.template < 0 { return }
+    if !has_template(mut s) { return }
     let pasts: Vec<session.Past> = []
     for _ in 0..afford(mut s, wanted) { pasts.push(session.fresh(add_node(mut s, wire.NOBODY))) }
     if pasts.len() > 0 { grow(mut s, s.template, pasts) }
@@ -833,7 +848,8 @@ priv fn start_fresh(mut s: Server, wanted: u32) needs { k.Sys, std.sys.Fs } {
 priv fn afford(mut s: Server, wanted: u32) -> u32 needs { k.Sys, std.sys.Fs } {
     let now = count(mut s)
     let typical = NODE_KB + now.private_kb / std.num.max(now.nodes, 1)
-    let (n, why) = limits.nodes(wanted.to_u64(), now.nodes, MAX_NODES, typical)
+    let more = if now.nodes < MAX_NODES { MAX_NODES - now.nodes } else { 0 }
+    let (n, why) = limits.fit(limits.room(), wanted.to_u64(), more, typical)
     if n < wanted.to_u64() { trouble(mut s, "only $n of $wanted copies: $why") } else if !s.status.error.is_empty() { trouble(mut s, "") }
     n.to_u32()
 }
@@ -851,17 +867,29 @@ priv fn end_process(mut s: Server, id: u32) needs { k.Sys } {
     }
 }
 
-priv fn close(mut s: Server, id: u32) needs { k.Sys } {
+/// Ends the process behind a node as soon as it has made the copies asked of it.
+priv fn retire(mut s: Server, id: u32) needs { k.Sys } {
     let at = id.to_u64()
-    let parting = false
+    let wanted = false
     for n in s.nodes {
-        if n.parent == id && n.state == wire.STARTING { parting = true }
+        if n.parent == id && n.state == wire.STARTING { wanted = true }
     }
-    if parting && s.nodes[at].fd >= 0 {
+    if wanted && s.nodes[at].fd >= 0 {
         tell(mut s, id, link.LEAVE, "")
-        s.nodes[at].since = std.perf.now_ns()
-        s.start_due = std.num.min(s.start_due, s.nodes[at].since + START_LIMIT)
-    } else { end_process(mut s, id) }
+        let due = std.perf.now_ns() + START_LIMIT
+        s.leaving.push((s.nodes[at].pid, due))
+        s.start_due = std.num.min(s.start_due, due)
+        s.peers[s.nodes[at].fd.to_u64()].kind = .Leaving
+        let _ = s.owners.remove(s.nodes[at].pid)
+        s.nodes[at].fd = -1
+        s.nodes[at].pid = 0
+    }
+    end_process(mut s, id)
+}
+
+priv fn close(mut s: Server, id: u32) needs { k.Sys } {
+    retire(mut s, id)
+    let at = id.to_u64()
     for fd in s.nodes[at].watchers.clone() { let _ = s.peers[fd.to_u64()].views.remove(id) }
     s.nodes[at].open = false
     s.nodes[at].watchers = []
@@ -903,7 +931,6 @@ priv fn adopt(mut s: Server, a: Arrival, fork_us: u32) needs { k.Sys } {
 /// A node whose process is gone, or never came.
 priv fn lose(mut s: Server, id: u32, why: str) needs { k.Sys, std.sys.Fs } {
     end_process(mut s, id)
-    if !is_open(s, id) { return }
     s.nodes[id.to_u64()].state = wire.CRASHED
     s.nodes[id.to_u64()].unsent = std.bytes.Bytes.new()
     log(mut s, id, "$why\n")
@@ -914,10 +941,14 @@ priv fn lose(mut s: Server, id: u32, why: str) needs { k.Sys, std.sys.Fs } {
 
 priv fn find_stillborn(mut s: Server, now: u64) needs { k.Sys, std.sys.Fs } {
     s.start_due = NEVER
+    for p in s.leaving {
+        if now >= p.1 { let _ = k.Sys.kill(p.0, SIGKILL) } else { s.start_due = std.num.min(s.start_due, p.1) }
+    }
+    s.leaving = [p for p in s.leaving if now < p.1]
     // While there is no build at all, nodes wait for the first one.
     if s.template < 0 { return }
     for i in 0..s.nodes.len() {
-        if s.nodes[i].open && s.nodes[i].state != wire.STARTING || !s.nodes[i].open && s.nodes[i].pid == 0 { continue }
+        if !s.nodes[i].open || s.nodes[i].state != wire.STARTING { continue }
         let due = s.nodes[i].since + START_LIMIT
         if now >= due { lose(mut s, i.to_u32(), "this copy did not start") } else { s.start_due = std.num.min(s.start_due, due) }
     }
@@ -960,7 +991,7 @@ priv fn act(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
     let serial = s.peers[at].serial
     while s.peers[at].serial == serial && s.peers[at].kind != Kind.Arrival {
         let .Some(m) = s.peers[at].inbox.take() else { return }
-        if s.peers[at].kind == Kind.Stranger { introduce(mut s, fd, m) } else if s.peers[at].kind == Kind.Node { hear_node(mut s, s.peers[at].node, m) }
+        if m.kind == link.SHORT { fell_short(mut s, m.body) } else if s.peers[at].kind == Kind.Stranger { introduce(mut s, fd, m) } else if s.peers[at].kind == Kind.Node { hear_node(mut s, s.peers[at].node, m) }
     }
 }
 
@@ -995,7 +1026,7 @@ priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sy
     } else if coming {
         s.peers[fd.to_u64()].kind = .Arrival
         arrived(mut s, a)
-    } else if build == s.running && s.template >= 0 {
+    } else if build == s.running {
         adopt(mut s, a, std.bytes.load_u32_le(b, 25))
     } else {
         // Left over from a reload that was given up.
@@ -1007,7 +1038,6 @@ priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sy
 priv fn hear_node(mut s: Server, id: u32, m: link.Message) needs { k.Sys, std.sys.Fs } {
     let at = id.to_u64()
     let b = m.body.view_of()
-    if !s.nodes[at].open && m.kind != link.SHORT { return }
     match m.kind {
         link.PICTURE => new_picture(mut s, id, m.body)
         link.IMAGE => s.images.insert(std.bytes.load_u64_le(b, 0), std.slice.to_vec(b[8..]))
@@ -1024,16 +1054,18 @@ priv fn hear_node(mut s: Server, id: u32, m: link.Message) needs { k.Sys, std.sy
             announce(mut s, id)
         }
         link.PAST => { if s.next.stage == Stage.Asking && s.next.missing.contains(id) { heard_past(mut s, id, m.body) } else { s.nodes[at].past = m.body.clone() } }
-        link.SHORT => {
-            let first = std.bytes.load_u32_le(b, 0)
-            let n = std.bytes.load_u32_le(b, 4)
-            for i in first..(first + n) {
-                if is_open(s, i) { close(mut s, i) }
-            }
-            trouble(mut s, "$n copies could not be made: the system allows no more processes")
-        }
         _ => {}
     }
+}
+
+/// Some copies could not be made.
+priv fn fell_short(mut s: Server, b: Vec<u8>) needs { k.Sys } {
+    let first = std.bytes.load_u32_le(b, 0)
+    let n = std.bytes.load_u32_le(b, 4)
+    for i in first..(first + n) {
+        if is_open(s, i) { close(mut s, i) }
+    }
+    trouble(mut s, "$n copies could not be made: the system allows no more processes")
 }
 
 /// Something ended: a node's process, a launch or a build. Or the user wants us to end.
@@ -1058,6 +1090,7 @@ priv fn how(status: u32) -> str {
 }
 
 priv fn ended(mut s: Server, pid: i32, status: u32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    s.leaving = [p for p in s.leaving if p.0 != pid]
     if pid == s.build_pid {
         built(mut s, status)
     } else if pid == s.next.pid {
@@ -1095,6 +1128,7 @@ priv fn no_reload() -> Reload {
         build: 0
         fd: -1
         pid: 0
+        group: 0
         changed: 0
         writing: false
         due: NEVER
@@ -1181,7 +1215,9 @@ priv fn launch(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, st
         reload_failed(mut s, "the system allows no more processes", false)
         return
     }
+    let _ = k.Sys.set_group(pid, pid)
     s.next.pid = pid
+    s.next.group = pid
 }
 
 /// The new build runs and waits. Now the pasts of the old one's nodes are needed.
@@ -1250,8 +1286,9 @@ priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
     let next = std.mem.replace(mut s.next, no_reload())
     let old = s.running
     let old_template = s.template
-    let old_pid = s.template_pid
+    let old_group = s.group
     s.running = next.build
+    s.group = next.group
     s.template = next.fd
     s.template_pid = next.pid
     s.status.version += 1
@@ -1274,7 +1311,7 @@ priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
         s.timing = 0
     }
     if old_template >= 0 { dismiss(mut s, old_template) }
-    if old_pid > 0 { let _ = k.Sys.kill(old_pid, SIGKILL) }
+    if old_group > 0 { let _ = k.Sys.kill(-old_group, SIGKILL) }
     if old != 0 { let _ = try std.sys.Fs.remove_tree(std.path.join(s.stage, "$old")) }
     status_now(mut s)
     release(mut s)
@@ -1292,11 +1329,8 @@ priv fn release(mut s: Server) needs { k.Sys, std.sys.Fs } {
 priv fn abandon(mut s: Server) needs { k.Sys, std.sys.Fs } {
     let next = std.mem.replace(mut s.next, no_reload())
     if next.fd >= 0 { dismiss(mut s, next.fd) }
-    if next.pid > 0 { let _ = k.Sys.kill(next.pid, SIGKILL) }
-    for a in next.arrivals {
-        dismiss(mut s, a.fd)
-        let _ = k.Sys.kill(a.pid, SIGKILL)
-    }
+    if next.group > 0 { let _ = k.Sys.kill(-next.group, SIGKILL) }
+    for a in next.arrivals { dismiss(mut s, a.fd) }
     release(mut s)
 }
 

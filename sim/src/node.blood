@@ -34,6 +34,8 @@ priv struct Life {
     measured: u64
     /// Whether the app has done anything since that look.
     active: bool
+    /// The app computes and has not come back yet.
+    busy: bool
 }
 
 /// For [[last_words]], which gets no arguments: words 11 and 12 of the server's slot.
@@ -50,8 +52,10 @@ const REST_UNSEEN: u64 = 100 * MS
 /// An app that falls this far behind real time stays behind, instead of never catching up.
 const MOST_BEHIND: u64 = 250 * MS
 const MEASURE_EVERY: u64 = 1000 * MS
-/// Real time an app may take to launch, or to play its past.
+/// Real time an app may take to launch, or to get from one event in its past to the next.
 const PATIENCE: u64 = 20_000 * MS
+/// An app that computes this long while its clock stands still will not stop by itself.
+const STUCK: u64 = 1000 * MS
 
 const NO_MORE: str = "the system allows no more processes"
 
@@ -64,6 +68,8 @@ const CLOSE_RANGE: i64 = 436
 /// Launches the app in this process, which the server has just forked off, and keeps it as the
 /// template of a new build. Never returns.
 pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    // Every process of this build is in one group, so that all of them can be ended at once.
+    let _ = k.Sys.set_group(0, 0)
     // The server's connections are none of our business.
     let _ = k.Sys.syscall6(CLOSE_RANGE, 3, 0xffff_ffff, 0, 0, 0, 0)
     let _ = k.Sys.prctl(PDEATHSIG, SIGKILL, 0, 0, 0)
@@ -109,6 +115,7 @@ pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, s
         turned: 0
         measured: 0
         active: true
+        busy: false
     }
     join(h, mut me, link.TEMPLATE, 0, "")
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -171,7 +178,7 @@ priv fn grow(h: Home, mut me: Life, plan: Vec<u8>) -> bool needs { std.Unsafe, k
     let to = plan.len()
     while true {
         let step = session.read_step(plan, from, to)
-        let quick = play(step.rows)
+        let quick = play(mut me, step.rows)
         let choices = step.nodes.len() + step.ways.len()
         let mine = choices
         for i in 0..choices {
@@ -191,7 +198,7 @@ priv fn grow(h: Home, mut me: Life, plan: Vec<u8>) -> bool needs { std.Unsafe, k
         if mine < step.nodes.len() {
             let n = step.nodes[mine].clone()
             if n.fresh { session.start_clock() } else { session.set_offset(n.offset) }
-            if !quick || (!n.fresh && !settle(n.reached)) {
+            if !quick || (!n.fresh && !repeat(mut me, n.reached)) {
                 give_up(h, false, "node ${n.node} was still busy after ${PATIENCE / (1000 * MS)} seconds of repeating what happened to it")
             }
             // Everybody has read what the old build printed; what happens from now on is news.
@@ -207,14 +214,40 @@ priv fn grow(h: Home, mut me: Life, plan: Vec<u8>) -> bool needs { std.Unsafe, k
     false
 }
 
-priv fn play(rows: Vec<u8>) -> bool needs { std.Unsafe, k.Call } {
+priv fn play(mut me: Life, rows: Vec<u8>) -> bool needs { std.Unsafe, k.Call } {
     let at: u64 = 0
     while at < rows.len() {
         let row = rows.view_of()[at..(at + session.ROW)]
-        if !settle(session.row_time(row)) { return false }
+        if !repeat(mut me, session.row_time(row)) { return false }
         let _ = session.give(session.row_event(row))
         at += session.ROW
     }
+    true
+}
+
+/// Runs the app up to `until` in its past. One that hung then may hang again, and must not keep
+/// all the others from their new build: its clock goes on without it, as in [[advance]].
+priv fn repeat(mut me: Life, until: u64) -> bool needs { std.Unsafe, k.Call } {
+    if me.busy && until <= sched.now() { return true }
+    session.reach(until)
+    let since = std.perf.now_ns()
+    let give_up_at = since + PATIENCE
+    let clock = sched.now()
+    while !sched.run_for(until, SLICE) {
+        let real = std.perf.now_ns()
+        if real > give_up_at { return false }
+        if sched.now() != clock {
+            clock = sched.now()
+            since = real
+            me.busy = false
+        }
+        if real > since + STUCK { me.busy = true }
+        if me.busy {
+            sched.pass_time(until)
+            return true
+        }
+    }
+    me.busy = false
     true
 }
 
@@ -320,6 +353,7 @@ priv fn advance(mut me: Life) -> bool needs { std.Unsafe, k.Call } {
     // Something in the background computes for a long time. The clock, and with it the main
     // thread, must not wait for it.
     if !done { sched.pass_time(to) }
+    me.busy = !done
     if k.r64(world.SWITCHES) != before { me.active = true }
     done
 }
@@ -345,8 +379,10 @@ priv fn report(mut me: Life) needs { std.Unsafe, k.Sys } {
 }
 
 /// Whether the layers are a finished picture: the main thread is not in the middle of something,
-/// and our own code did not break off halfway through changing them.
-priv fn drawn() -> bool needs { std.Unsafe } { k.r64(sched.thread(0) + sched.STATE) != sched.READY && !crash.in_our_code() }
+/// or will never go on, and our own code did not break off halfway through changing them.
+priv fn drawn() -> bool needs { std.Unsafe } {
+    if ended() is .Some(_) { !crash.in_our_code() } else { k.r64(sched.thread(0) + sched.STATE) != sched.READY }
+}
 
 priv fn send_picture(mut me: Life) needs { std.Unsafe, k.Sys } {
     let list = layer.picture()
@@ -419,7 +455,8 @@ priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call 
             link.EVENT => {
                 if ended() is .None && wire.event(m.body) is .Some(e) {
                     // First let the app catch up, so that the event has its proper place in time.
-                    let _ = advance(mut me)
+                    // One that hangs gets no turn for each: many events would take forever.
+                    if !me.busy { let _ = advance(mut me) }
                     if !session.give(e) { say(me, link.LOG, "[the app is too busy to notice this event]\n") }
                 }
             }

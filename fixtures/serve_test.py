@@ -7,7 +7,7 @@ real app processes. Only the Python standard library.
     python3 -I fixtures/serve_test.py reload fork  those with these words in their names
 """
 
-import base64, collections, hashlib, json, os, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import base64, collections, hashlib, json, os, random, re, resource, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOODY = os.path.join(REPO, "build/bloody")
@@ -15,7 +15,7 @@ TAP = os.path.join(REPO, "build/guests/tap")
 
 RUNNING, EXITED, STARTING, CRASHED = 1, 2, 3, 4
 NOBODY = 0xFFFFFFFF
-SLIDE, EXIT, ABORT, CRASH, HANG, MISUSE = range(6)
+SLIDE, EXIT, ABORT, CRASH, HANG, MISUSE, OVERDO = range(7)
 
 
 class Failure(Exception):
@@ -608,18 +608,19 @@ def test_crashes_stay_alone(folder):
     c = Canvas(s.port)
     c.tap(0)
     c.shows(0, "Taps: 1")
-    c.fork(0, 6)
-    for n in range(1, 7):
+    c.fork(0, 7)
+    for n in range(1, 8):
         c.watch(n)
-    c.until(lambda: all(c.text(n) == "Taps: 1" for n in range(1, 7)), "the forks")
+    c.until(lambda: all(c.text(n) == "Taps: 1" for n in range(1, 8)), "the forks")
     c.press(1, CRASH)
     c.press(2, ABORT)
     c.press(3, EXIT)
     c.press(4, MISUSE)
     c.press(5, HANG)
-    c.until(lambda: [c.nodes[n]["state"] for n in (1, 2, 3, 4)] == [CRASHED, CRASHED, EXITED, CRASHED], f"the ends of 1 to 4")
-    c.until(lambda: c.logs[1] and c.logs[2] and "status 3" in c.logs[3] and c.logs[4], "why")
-    for n in (1, 2, 3, 4):
+    c.press(7, OVERDO)
+    c.until(lambda: [c.nodes[n]["state"] for n in (1, 2, 3, 4, 7)] == [CRASHED, CRASHED, EXITED, CRASHED, CRASHED], "their ends")
+    c.until(lambda: c.logs[1] and c.logs[2] and "status 3" in c.logs[3] and c.logs[4] and c.logs[7], "why")
+    for n in (1, 2, 3, 4, 7):
         print(f"    node {n}: " + c.logs[n].strip().replace("\n", "\n            "))
     check("write_to" in c.logs[1], "the log says where it crashed")
     check(c.nodes[5]["state"] == RUNNING, "an app that hangs is not dead")
@@ -630,21 +631,141 @@ def test_crashes_stay_alone(folder):
     check(c.text(1) == "Taps: 1", "the last picture stays")
     c.close_node(5)
     c.until(lambda: 5 in c.gone, "the app that hangs to be closed")
-    # Killed from outside, as the kernel does when memory runs out.
-    victim = Canvas(s.port, watch=())
-    before = set(s.children())
-    c.fork(6)
-    c.watch(7)
-    c.shows(7, "Taps: 2")
-    os.kill((set(s.children()) - before).pop(), signal.SIGKILL)
-    c.until(lambda: c.nodes[7]["state"] == CRASHED and "killed" in c.logs[7], "the news of a killed node")
-    # Crashed nodes can be forked no more, but nothing breaks.
-    c.fork(7)
-    c.tap(7)
+    # A node killed from outside, as the kernel does when memory runs out; and one whose own
+    # simulator breaks while the app is not running.
+    for node, how, why in [(8, signal.SIGKILL, "killed"), (9, signal.SIGSEGV, "memory")]:
+        before = set(s.children())
+        c.fork(6)
+        c.watch(node)
+        c.until(lambda: c.nodes[node]["state"] == RUNNING, "a copy")
+        os.kill((set(s.children()) - before).pop(), how)
+        c.until(lambda: c.nodes[node]["state"] == CRASHED and why in c.logs[node], "the news of a dead node")
+        print(f"    node {node}: " + c.logs[node].strip().replace("\n", "\n            "))
+    # Nothing breaks when these are asked for more.
+    c.fork(8)
+    c.until(lambda: "node 8 has no process" in c.status["error"], "why it cannot be forked")
+    c.tap(8)
     c.fork(1)
+    c.watch(10)
+    c.shows(10, "Taps: 1")
+    c.until(lambda: c.nodes[10]["state"] == CRASHED, "a copy of a crashed app to be crashed")
+    # The next build brings back what still has a past.
+    shutil.copy(build_variant(folder, WORD, ("*p = 1;", ""), ("abort}", "leave}")), s.app)
+    c.until(lambda: c.text(1) == c.text(10) == "Count: 1" and c.text(9) == c.text(0) == "Count: 2" and c.text(8) == "Count: 0", "the new build")
+    c.until(lambda: [c.nodes[n]["state"] for n in (0, 1, 2, 4, 9)] == [RUNNING, RUNNING, EXITED, CRASHED, RUNNING], f"their states")
     c.tap(0)
-    c.shows(0, "Taps: 3")
-    victim.close()
+    c.shows(0, "Count: 3")
+    s.stop()
+
+
+def test_hanging_app(folder):
+    """One that never comes back must not keep the others from their new build."""
+    s = Server(folder)
+    c = Canvas(s.port)
+    c.tap(0)
+    c.fork(0, 4)
+    c.press(1, HANG)
+    for _ in range(20):
+        c.tap(1)
+    c.watch(1)
+    c.watch(2)
+    c.shows(2, "Taps: 1")
+    c.fork(1)
+    c.quiet(0.2)
+    new = build_variant(folder, WORD)
+    began = time.monotonic()
+    shutil.copy(new, s.app)
+    c.shows(2, "Count: 1")
+    print(f"    reload next to an app that hangs: {(time.monotonic() - began) * 1000:.0f} ms")
+    c.tap(2)
+    c.shows(2, "Count: 2")
+    # Without the bug it gets to everything it was asked for.
+    shutil.copy(build_variant(folder, ("for (;;)", "")), s.app)
+    c.shows(1, "Taps: 21")
+    s.stop()
+
+
+def test_no_more_processes(folder):
+    """The system refuses to make as many copies as asked for."""
+    mine = sum(os.stat(f"/proc/{p}").st_uid == os.getuid() for p in os.listdir("/proc") if p.isdigit() and os.path.exists(f"/proc/{p}"))
+    s = Server(folder)
+    c = Canvas(s.port)
+    c.shows(0, "Taps: 0")
+    # The limit counts threads of all this user's processes, so set it for the nodes only.
+    for p in s.children():
+        resource.prlimit(p, resource.RLIMIT_NPROC, (mine, mine))
+    c.fork(0, 50)
+    c.until(lambda: "no more processes" in c.status["error"], "a word about it")
+    print(f"    {c.status['error']}")
+    c.until(lambda: not any(n["state"] == STARTING for n in c.nodes.values()), "no node to be waited for")
+    c.tap(0)
+    c.shows(0, "Taps: 1")
+    c.fork(NOBODY)
+    c.quiet(0.2)
+    s.stop()
+
+
+def test_chaos(folder):
+    """Many browsers doing anything at any time, builds coming in, nodes being killed."""
+    new = build_variant(folder, WORD)
+    s = Server(folder)
+    rng = random.Random(1)
+    browsers = [Canvas(s.port, watch=()) for _ in range(4)]
+    did = collections.Counter()
+    browsers[0].until(lambda: 0 in browsers[0].nodes and browsers[0].nodes[0]["state"] == RUNNING, "the app")
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        i = rng.randrange(len(browsers))
+        c = browsers[i]
+        c.read(0)
+        node = rng.choice([*c.nodes, NOBODY, 9999])
+        what = rng.choices(["tap", "slide", "crash", "fork", "close", "restart", "watch", "unwatch", "outline", "reload", "kill", "leave", "cut", "wait"],
+                           [40, 5, 1, 6, 4, 3, 20, 5, 5, .5, 1, 1, 1, 8])[0]
+        did[what] += 1
+        if what == "tap":
+            c.tap(node, rng.randrange(402), rng.randrange(400))
+        elif what == "slide":
+            c.press(node, SLIDE)
+        elif what == "crash":
+            c.press(node, rng.choice([EXIT, ABORT, CRASH, HANG, MISUSE, OVERDO]))
+        elif what == "fork" and len(c.nodes) < 150:
+            c.fork(node, rng.randrange(8))
+        elif what == "close":
+            c.close_node(node)
+        elif what == "restart":
+            c.restart(node)
+        elif what in ("watch", "unwatch"):
+            c.send(struct.pack("<BIB", 4, node, what == "watch"))
+        elif what == "outline":
+            c.send(struct.pack("<BI", 5, node))
+        elif what == "reload":
+            shutil.copy(rng.choice([new, TAP]), s.app)
+        elif what == "kill" and s.children():
+            try:
+                os.kill(rng.choice(s.children()), rng.choice([signal.SIGKILL, signal.SIGSEGV]))
+            except ProcessLookupError:
+                pass
+        elif what in ("leave", "cut"):
+            if what == "cut":
+                c.sock.sendall(b"\x82\xfe\x01")
+            c.close()
+            browsers[i] = Canvas(s.port, watch=())
+        elif what == "wait":
+            time.sleep(0.005)
+    print("    " + ", ".join(f"{n} {w}" for w, n in did.most_common()))
+    shutil.copy(new, s.app)
+    c = Canvas(s.port, watch=())
+    c.until(lambda: c.status["error"] == "" and c.status["reloads"] > 0, "a calm server", 40)
+    c.quiet(0.3)
+    c.fork(NOBODY)
+    fresh = max(c.nodes) + 1
+    c.watch(fresh)
+    c.shows(fresh, "Count: 0")
+    check(not any(n["state"] == STARTING for n in c.nodes.values()), "no node waits for a process")
+    end = time.monotonic() + 5
+    while (left := len(s.children())) > len(c.nodes) + 1:
+        check(time.monotonic() < end, f"no process without a node: {left} for {len(c.nodes)}")
+        c.quiet(0.05)
     s.stop()
 
 

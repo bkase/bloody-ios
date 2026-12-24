@@ -33,9 +33,10 @@ static void crash(void) { write_to((int *)16); }
 static void hang(void) { for (;;) __asm__ volatile(""); }
 // Hands the simulator itself a bad pointer.
 static void misuse(void) { bare_text(label, (const char *)16, 34, 0); }
+static void overdo(void) { bare_image(label, "", 1l << 62); }
 
 static const struct { const char *name; void (*run)(void); } buttons[] = {
-    {"Slide", slide}, {"Exit", leave}, {"Abort", abort}, {"Crash", crash}, {"Hang", hang}, {"Misuse", misuse},
+    {"Slide", slide}, {"Exit", leave}, {"Abort", abort}, {"Crash", crash}, {"Hang", hang}, {"Misuse", misuse}, {"Overdo", overdo},
 };
 enum { BUTTONS = sizeof buttons / sizeof *buttons, TOP = 440, HEIGHT = 60 };
 
