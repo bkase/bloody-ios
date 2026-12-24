@@ -1,0 +1,188 @@
+/// Most Objective-C properties only keep a value and ask for a redraw. This table lists them;
+/// each row becomes a getter and a setter, and the object's `dealloc` lets go of what the rows
+/// of its class hold.
+namespace props
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A retained object.
+    Object
+    /// An object copied when it is set: text, mostly.
+    Copied
+    /// A block, copied to the heap.
+    Block
+    /// An object not kept alive; becomes nil when it goes.
+    Weak
+    Bool
+    /// 64 bits kept as they are: integers, options, selectors.
+    Int
+    /// A C `float`, kept as a double.
+    Float
+    Double
+    /// Two doubles: a point or a size.
+    Pair
+    /// Four doubles: a rectangle or insets.
+    Four
+}
+
+/// Class, name of the getter, offset in the object, kind, and what a change asks for.
+const TABLE: [(str, str, u64, Kind, uikit.After); 6] = [
+    ("CALayer", "contentsGravity", graphics.L_GRAVITY, .Object, .Layer)
+    ("CALayer", "contentsScale", graphics.L_SCALE, .Double, .Layer)
+    ("CALayer", "mask", graphics.L_MASK, .Object, .Nothing)
+    ("CALayer", "name", graphics.L_NAME, .Copied, .Nothing)
+    ("CALayer", "cornerCurve", graphics.L_CURVE, .Object, .Nothing)
+    ("CALayer", "maskedCorners", graphics.L_CORNERS, .Int, .Nothing)
+]
+
+/// Where each class's rows start, as class, first row and row count, in the app's memory.
+const INDEX: u64 = world.ROOTS + 5 * 128 + 64
+
+pub fn name(i: u64) -> str {
+    let row = TABLE[i / 2]
+    if i % 2 == 0 { "-[${row.0} ${row.1}]" } else { "-[${row.0} ${setter(row.1)}]" }
+}
+
+/// `isEnabled` is set by `setEnabled:`, `text` by `setText:`.
+pub fn setter(getter: str) -> str {
+    let base: str = if getter.starts_with("is") && getter.len() > 2 && getter.byte(2) >= 'A' && getter.byte(2) <= 'Z' { getter[2..].clone() } else { getter.clone() }
+    let first: str = base[0..1].clone()
+    "set${upper(first)}${base[1..]}:"
+}
+priv fn upper(s: str) -> str {
+    let c = s.byte(0)
+    if c >= 'a' && c <= 'z' { std.text.from_utf8_lossy([c - 32]) } else { s.clone() }
+}
+
+/// Gives every class its rows' methods. Runs after all classes are defined.
+pub fn create(library: u64) needs { std.Unsafe, k.Sys } {
+    let i: u64 = 0
+    while i < TABLE.len() {
+        let owner = TABLE[i].0.clone()
+        let methods: Vec<(u64, u64)> = []
+        let first = i
+        while i < TABLE.len() && TABLE[i].0 == owner {
+            methods.push((objc.sel(TABLE[i].1), stubs.import(api.number(library, i * 2))))
+            methods.push((objc.sel(setter(TABLE[i].1)), stubs.import(api.number(library, i * 2 + 1))))
+            i += 1
+        }
+        part.attach("-[$owner", methods)
+        for v in [objc.find(owner), first, i - first] { seq.push(INDEX, v) }
+    }
+}
+
+pub fn call(index: u64, f: frame.Frame) needs { guest.App } {
+    let row = TABLE[index / 2]
+    let at = f.x(0) + row.2
+    if index % 2 == 0 {
+        match row.3 {
+            .Float => f.set_s(0, k.rf64(at).to_f32())
+            .Double => f.ret_d(k.rf64(at))
+            .Pair => geo.ret_point(f, geo.read_point(at))
+            .Four => geo.ret_rect(f, geo.read_rect(at))
+            _ => f.ret(k.r64(at))
+        }
+        return
+    }
+    let changed = match row.3 {
+        .Object => graphics.keep(at, f.x(2))
+        .Copied => {
+            let new = copied(f.x(2))
+            let old = k.r64(at)
+            k.w64(at, new)
+            objc.release(old)
+            true
+        }
+        .Block => {
+            let new = objc_api.block_copy(f.x(2))
+            objc_api.block_release(k.r64(at))
+            k.w64(at, new)
+            true
+        }
+        .Weak => {
+            let _ = objc.store_weak(at, f.x(2))
+            true
+        }
+        .Bool => put(at, f.x(2) & 0xff)
+        .Int => put(at, f.x(2))
+        .Float => put(at, f.s(0).to_f64().to_bits())
+        .Double => put(at, f.d(0).to_bits())
+        .Pair => put_doubles(at, f, 2)
+        .Four => put_doubles(at, f, 4)
+    }
+    if changed { uikit.changed(f.x(0), row.4) }
+}
+
+priv fn put(at: u64, v: u64) -> bool needs { std.Unsafe } {
+    if k.r64(at) == v { return false }
+    k.w64(at, v)
+    true
+}
+
+priv fn put_doubles(at: u64, f: frame.Frame, n: u64) -> bool needs { std.Unsafe } {
+    let any = false
+    for i in 0..n {
+        if put(at + i * 8, f.d(i).to_bits()) { any = true }
+    }
+    any
+}
+
+/// A copy the app cannot change behind our back. Text that never changes is only retained.
+pub fn copied(o: u64) -> u64 needs { guest.App } {
+    if o == 0 || !heap.owns(o) { return o }
+    if foundation.is_string(o) { return foundation.new_string(foundation.text(o)) }
+    if objc.responds(o, objc.sel("copyWithZone:")) { guest.tell(o, "copyWithZone:", [0]) } else { objc.retain(o) }
+}
+
+/// Runs `visit(offset, kind)` for each row of an object's class and its parents.
+priv fn each(o: u64, visit: (u64, Kind) -> ()) needs { std.Unsafe } {
+    let c = objc.isa(o)
+    while c != 0 {
+        for i in 0..(seq.len(INDEX) / 3) {
+            if seq.get(INDEX, i * 3) != c { continue }
+            let first = seq.get(INDEX, i * 3 + 1)
+            for row in first..(first + seq.get(INDEX, i * 3 + 2)) { visit(TABLE[row].2, TABLE[row].3) }
+        }
+        c = objc.superclass(c)
+    }
+}
+
+/// Lets go of everything an object's properties hold.
+pub fn release_all(o: u64) needs { guest.App } {
+    let held: Vec<(u64, Kind)> = []
+    each(o) { at, kind => held.push((at, kind)) }
+    for h in held {
+        let v = k.r64(o + h.0)
+        if v == 0 { continue }
+        match h.1 {
+            .Object | .Copied => {
+                k.w64(o + h.0, 0)
+                objc.release(v)
+            }
+            .Block => {
+                k.w64(o + h.0, 0)
+                objc_api.block_release(v)
+            }
+            .Weak => { let _ = objc.store_weak(o + h.0, 0) }
+            _ => {}
+        }
+    }
+}
+
+/// After a byte-for-byte copy of an object: makes the copy an owner of what it points at.
+pub fn retain_all(o: u64) needs { std.Unsafe, k.Sys } {
+    let held: Vec<(u64, Kind)> = []
+    each(o) { at, kind => held.push((at, kind)) }
+    for h in held {
+        let v = k.r64(o + h.0)
+        if v == 0 { continue }
+        match h.1 {
+            .Object | .Copied | .Block => { let _ = objc.retain(v) }
+            .Weak => {
+                k.w64(o + h.0, 0)
+                let _ = objc.store_weak(o + h.0, v)
+            }
+            _ => {}
+        }
+    }
+}

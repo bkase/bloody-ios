@@ -1,0 +1,308 @@
+/// CGContext: turns an app's drawing calls into display-list operations.
+///
+/// The operations gather as encoded bytes in the app's memory, because the app draws one call at
+/// a time and may be frozen in between. Outlines are kept in the context's outer coordinates.
+namespace graphics
+
+// A CGContext: the operations so far, then what `CGContextSaveGState` saves.
+const X_OPS: u64 = 8
+const X_LEN: u64 = 16
+const X_ROOM: u64 = 24
+const X_COUNT: u64 = 32
+const X_PATH: u64 = 40
+const X_SAVED: u64 = 48
+const X_SIZE: u64 = 56
+const X_SCALE: u64 = 72
+const X_STATE: u64 = 80
+const X_CTM: u64 = X_STATE
+const X_FILL: u64 = X_STATE + 48
+const X_STROKE: u64 = X_STATE + 52
+const X_SHADE: u64 = X_STATE + 56
+/// Clips opened since the last save, to be closed by the restore.
+const X_CLIPS: u64 = X_STATE + 60
+const X_ALPHA: u64 = X_STATE + 64
+const X_WIDTH: u64 = X_STATE + 72
+const X_SHADE_X: u64 = X_STATE + 80
+const X_SHADE_Y: u64 = X_STATE + 88
+const X_SHADE_BLUR: u64 = X_STATE + 96
+const X_CLIP: u64 = X_STATE + 104
+const X_DASHES: u64 = X_STATE + 136
+const X_PHASE: u64 = X_STATE + 144
+const X_DASH: u64 = X_STATE + 152
+const MAX_DASHES: u64 = 8
+const STATE_BYTES: u64 = 216
+const CONTEXT_BYTES: u64 = X_STATE + STATE_BYTES
+
+/// The header `draw.List.encode` puts before the operations.
+const LIST_HEADER: u64 = 16
+
+/// A context that draws into an area of this size. The caller owns it.
+pub fn new_context(s: geo.Size) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = objc.create(objc.find("CGContext"), 0)
+    geo.write_size(c + X_SIZE, s)
+    k.wf64(c + X_SCALE, ui.SCALE)
+    geo.write_affine(c + X_CTM, geo.IDENTITY)
+    k.w32(c + X_FILL, 0xff)
+    k.w32(c + X_STROKE, 0xff)
+    k.wf64(c + X_ALPHA, 1.0)
+    k.wf64(c + X_WIDTH, 1.0)
+    geo.write_rect(c + X_CLIP, geo.rect(0.0, 0.0, s.w, s.h))
+    k.w64(c + X_PATH, new_path())
+    c
+}
+
+pub fn free_context(c: u64) needs { guest.App } {
+    heap.free(k.r64(c + X_OPS))
+    objc.release(k.r64(c + X_PATH))
+    for s in seq.items(c + X_SAVED) { heap.free(s) }
+    seq.clear(c + X_SAVED)
+}
+
+/// Adds one operation, in the context's outer coordinates.
+pub fn emit(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
+    let b = (draw.List { width: 0.0, height: 0.0, ops: [op.clone()] }).encode()
+    let n = b.len() - LIST_HEADER
+    let len = k.r64(c + X_LEN)
+    if len + n > k.r64(c + X_ROOM) {
+        let room = std.num.max(k.r64(c + X_ROOM) * 2, len + n + 256)
+        k.w64(c + X_OPS, heap.realloc(k.r64(c + X_OPS), room))
+        k.w64(c + X_ROOM, room)
+    }
+    k.put_bytes(k.r64(c + X_OPS) + len, b.view_of()[LIST_HEADER..])
+    k.w64(c + X_LEN, len + n)
+    k.w64(c + X_COUNT, k.r64(c + X_COUNT) + 1)
+}
+
+/// Everything drawn so far, with every open clip closed.
+pub fn drawn(c: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let head = (draw.List { width: 0.0, height: 0.0, ops: [] }).encode()
+    let all: Vec<u8> = head.view_of()[..12].to_vec()
+    let n = k.r64(c + X_COUNT).to_u32()
+    for i in 0..4u32 { all.push((n >> (i * 8)).to_u8()) }
+    all.append_copy(k.bytes(k.r64(c + X_OPS), k.r64(c + X_LEN)))
+    let list = draw.decode(all) catch { _ => return [] }
+    let open = k.r32(c + X_CLIPS)
+    for s in seq.items(c + X_SAVED) { open += k.r32(s + X_CLIPS - X_STATE) }
+    for _ in 0..open { list.ops.push(.Pop) }
+    list.ops
+}
+
+/// The context `UIGraphicsGetCurrentContext` answers, or 0.
+pub fn current_context() -> u64 needs { std.Unsafe } { seq.last(CONTEXTS) }
+pub fn push_context(c: u64) needs { std.Unsafe, k.Sys } { seq.push(CONTEXTS, objc.retain(c)) }
+pub fn pop_context() needs { guest.App } {
+    let c = seq.last(CONTEXTS)
+    if c == 0 { return }
+    seq.remove_at(CONTEXTS, seq.len(CONTEXTS) - 1)
+    objc.release(c)
+}
+
+pub fn save(c: u64) needs { std.Unsafe, k.Sys } {
+    let s = heap.alloc(STATE_BYTES)
+    let _ = k.Sys.memcpy(s, c + X_STATE, STATE_BYTES)
+    seq.push(c + X_SAVED, s)
+    k.w32(c + X_CLIPS, 0)
+}
+
+pub fn restore(c: u64) needs { std.Unsafe, k.Sys } {
+    let n = seq.len(c + X_SAVED)
+    if n == 0 { return }
+    for _ in 0..k.r32(c + X_CLIPS) { emit(c, .Pop) }
+    let s = seq.last(c + X_SAVED)
+    seq.remove_at(c + X_SAVED, n - 1)
+    let _ = k.Sys.memcpy(c + X_STATE, s, STATE_BYTES)
+    heap.free(s)
+}
+
+pub fn ctm(c: u64) -> geo.Affine needs { std.Unsafe } { geo.read_affine(c + X_CTM) }
+/// Puts `t` between what is drawn from now on and the coordinates used so far.
+pub fn concat(c: u64, t: geo.Affine) needs { std.Unsafe } { geo.write_affine(c + X_CTM, t.then(ctm(c))) }
+
+pub fn fill_word(c: u64) -> u32 needs { std.Unsafe } { color.fade(k.r32(c + X_FILL), k.rf64(c + X_ALPHA)) }
+pub fn stroke_word(c: u64) -> u32 needs { std.Unsafe } { color.fade(k.r32(c + X_STROKE), k.rf64(c + X_ALPHA)) }
+
+/// Adds to the current outline; `add` works in the coordinates the app draws in.
+pub fn outline_add(c: u64, add: (mut path.Path) -> ()) needs { std.Unsafe, k.Sys } {
+    let p = k.r64(c + X_PATH)
+    let t = ctm(c)
+    extend(p, t) { mut q => add(mut q) }
+    // An upright rectangle stays one, which is smaller to send and sharper to draw.
+    if (t.b != 0.0 || t.c != 0.0) && k.r64(p + P_SHAPE) != 0 { k.w64(p + P_SHAPE, 0) }
+}
+
+/// Fills the current outline and starts a new one.
+pub fn fill(c: u64, even_odd: bool) needs { std.Unsafe, k.Sys } {
+    fill_path(c, k.r64(c + X_PATH), even_odd)
+    clear_path(k.r64(c + X_PATH))
+}
+
+pub fn stroke(c: u64) needs { std.Unsafe, k.Sys } {
+    stroke_path(c, k.r64(c + X_PATH))
+    clear_path(k.r64(c + X_PATH))
+}
+
+/// Fills a CGPath object whose points are already in outer coordinates.
+pub fn fill_path(c: u64, p: u64, even_odd: bool) needs { std.Unsafe, k.Sys } {
+    let word = fill_word(c)
+    if k.r64(p + P_SHAPE) == ROUND_RECT {
+        let r = geo.read_rect(p + P_RECT)
+        fill_round(c, r, k.rf64(p + P_RADIUS), word)
+        return
+    }
+    let q = path_of(p)
+    if q.is_empty() || (word & 0xff) == 0 { return }
+    emit(c, (if even_odd { q.for_even_odd() } else { q }).op(0.0, word))
+}
+
+priv fn fill_round(c: u64, r: geo.Rect, radius: f64, word: u32) needs { std.Unsafe, k.Sys } {
+    let shade = k.r32(c + X_SHADE)
+    let x = r.x.to_f32()
+    let y = r.y.to_f32()
+    let w = r.w.to_f32()
+    let h = r.h.to_f32()
+    if (shade & 0xff) != 0 {
+        emit(c, .Shadow { x: x + k.rf64(c + X_SHADE_X).to_f32(), y: y + k.rf64(c + X_SHADE_Y).to_f32(), w, h, radius: radius.to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade })
+    }
+    if (word & 0xff) != 0 { emit(c, .Rect { x, y, w, h, radius: radius.to_f32(), color: word }) }
+}
+
+pub fn stroke_path(c: u64, p: u64) needs { std.Unsafe, k.Sys } {
+    let word = stroke_word(c)
+    let q = path_of(p)
+    if q.is_empty() || (word & 0xff) == 0 { return }
+    let scale = ctm(c).scale()
+    let n = k.r64(c + X_DASHES)
+    if n > 0 {
+        let pattern: Vec<f64> = []
+        for i in 0..n { pattern.push(k.rf64(c + X_DASH + i * 8) * scale) }
+        q = q.dashed(pattern, k.rf64(c + X_PHASE) * scale)
+    }
+    emit(c, q.op(k.rf64(c + X_WIDTH) * scale, word))
+}
+
+/// Fills a rectangle given in the app's coordinates.
+pub fn fill_rect(c: u64, r: geo.Rect) needs { std.Unsafe, k.Sys } {
+    let t = ctm(c)
+    if t.b == 0.0 && t.c == 0.0 {
+        fill_round(c, t.apply_rect(r), 0.0, fill_word(c))
+        return
+    }
+    let p = path.new()
+    p.add_rect(r)
+    emit(c, p.transformed(t).op(0.0, fill_word(c)))
+}
+
+/// Limits drawing to an outline until the state is restored. Lists can clip to round rectangles
+/// only; anything else is cut to its box.
+pub fn clip(c: u64) needs { std.Unsafe, k.Sys } {
+    let p = k.r64(c + X_PATH)
+    let known = k.r64(p + P_SHAPE) == ROUND_RECT
+    let r = if known { geo.read_rect(p + P_RECT) } else { path_of(p).bounds(false) }
+    clip_to(c, r, if known { k.rf64(p + P_RADIUS) } else { 0.0 })
+    clear_path(p)
+}
+
+/// The same for a rectangle in outer coordinates.
+pub fn clip_to(c: u64, r: geo.Rect, radius: f64) needs { std.Unsafe, k.Sys } {
+    if r.is_null() { return }
+    let s = geo.read_size(c + X_SIZE)
+    // The clip is a layer; the next one moves everything back to where it was.
+    emit(c, .Push { id: 0, x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: true, radius: radius.to_f32() })
+    emit(c, .Push { id: 0, x: (-r.x).to_f32(), y: (-r.y).to_f32(), w: s.w.to_f32(), h: s.h.to_f32(), a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: false, radius: 0.0 })
+    k.w32(c + X_CLIPS, k.r32(c + X_CLIPS) + 2)
+    let now = geo.read_rect(c + X_CLIP).intersect(r)
+    geo.write_rect(c + X_CLIP, if now.is_null() { geo.ZERO } else { now })
+}
+
+/// Fills the clip area with a gradient between two points in the app's coordinates.
+pub fn linear_gradient(c: u64, stops: Vec<Stop>, from: geo.Point, to: geo.Point) needs { std.Unsafe, k.Sys } {
+    let area = geo.read_rect(c + X_CLIP)
+    if area.is_empty() { return }
+    let t = ctm(c)
+    let a = t.apply(from)
+    let b = t.apply(to)
+    let faded: Vec<Stop> = []
+    for s in stops { faded.push(Stop { at: s.at, word: color.fade(s.word, k.rf64(c + X_ALPHA)) }) }
+    for op in gradient_ops(area, 0.0, faded, geo.point((a.x - area.x) / area.w, (a.y - area.y) / area.h), geo.point((b.x - area.x) / area.w, (b.y - area.y) / area.h)) { emit(c, op) }
+}
+
+@derive(Copy)
+pub struct Stop {
+    pub at: f64
+    pub word: u32
+}
+
+/// A gradient with any number of colors, from operations that know two. Along an edge of the
+/// rectangle each pair gets its own strip; at an angle only the first and last color are used.
+pub fn gradient_ops(r: geo.Rect, radius: f64, stops: Vec<Stop>, from: geo.Point, to: geo.Point) -> Vec<draw.Op> {
+    let out: Vec<draw.Op> = []
+    let n = stops.len()
+    if n == 0 || r.w <= 0.0 || r.h <= 0.0 { return out }
+    let first = stops[0]
+    let last = stops[n - 1]
+    let plain = n == 1 || (n == 2 && first.at == 0.0 && last.at == 1.0)
+    let down = from.x == to.x
+    let across = from.y == to.y
+    if plain || (!down && !across) || (down && across) {
+        out.push(.Gradient { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), radius: radius.to_f32(), x0: from.x.to_f32(), y0: from.y.to_f32(), x1: to.x.to_f32(), y1: to.y.to_f32(), from: first.word, to: last.word })
+        return out
+    }
+    // Positions along the rectangle, low to high, whichever way the gradient runs.
+    let lo = if down { from.y } else { from.x }
+    let hi = if down { to.y } else { to.x }
+    let marks: Vec<Stop> = []
+    for s in stops { marks.push(Stop { at: lo + (hi - lo) * s.at, word: s.word }) }
+    if hi < lo { marks.reverse() }
+    if marks[0].at > 0.0 { let _ = try marks.insert(0, Stop { at: 0.0, word: marks[0].word }) }
+    if marks[marks.len() - 1].at < 1.0 { marks.push(Stop { at: 1.0, word: marks[marks.len() - 1].word }) }
+    for i in 1..marks.len() {
+        let a = marks[i - 1]
+        let b = marks[i]
+        if b.at <= a.at { continue }
+        let strip = if down { geo.rect(r.x, r.y + r.h * a.at, r.w, r.h * (b.at - a.at)) } else { geo.rect(r.x + r.w * a.at, r.y, r.w * (b.at - a.at), r.h) }
+        out.push(.Gradient {
+            x: strip.x.to_f32()
+            y: strip.y.to_f32()
+            w: strip.w.to_f32()
+            h: strip.h.to_f32()
+            radius: 0.0
+            x0: 0.0
+            y0: 0.0
+            x1: if down { 0.0 } else { 1.0 }
+            y1: if down { 1.0 } else { 0.0 }
+            from: a.word
+            to: b.word
+        })
+    }
+    out
+}
+
+/// Draws finished operations made for an area of `s` into a rectangle, stretched to fit.
+pub fn place_ops(ops: Vec<draw.Op>, s: geo.Size, r: geo.Rect) -> Vec<draw.Op> {
+    if s.w <= 0.0 || s.h <= 0.0 { return [] }
+    // Lists scale a layer around its center.
+    let out: Vec<draw.Op> = [.Push {
+        id: 0
+        x: (r.mid_x() - s.w / 2.0).to_f32()
+        y: (r.mid_y() - s.h / 2.0).to_f32()
+        w: s.w.to_f32()
+        h: s.h.to_f32()
+        a: (r.w / s.w).to_f32()
+        b: 0.0
+        c: 0.0
+        d: (r.h / s.h).to_f32()
+        opacity: 1.0
+        clip: false
+        radius: 0.0
+    }]
+    for op in ops { out.push(op.clone()) }
+    out.push(.Pop)
+    out
+}
+
+/// One line of text with its baseline starting at a point in the app's coordinates.
+pub fn show_text(c: u64, text: str, at: geo.Point, size: f64, weight: u32, word: u32) needs { std.Unsafe, k.Sys } {
+    let t = ctm(c)
+    let p = t.apply(at)
+    emit(c, .Text { x: p.x.to_f32(), y: p.y.to_f32(), size: (size * t.scale()).to_f32(), weight, color: color.fade(word, k.rf64(c + X_ALPHA)), text: text.clone() })
+}
