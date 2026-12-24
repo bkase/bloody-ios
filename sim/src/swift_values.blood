@@ -1,0 +1,557 @@
+/// Copying, moving and destroying values whose type is only known at run time.
+///
+/// Every type's metadata points at a value witness table: functions, a size and flags. The app
+/// brings tables for its own types; for ours, and for anything the runtime puts together
+/// (tuples, optionals, existentials), the table is one of the blocks made here. Behind the part
+/// Apple defines it says how the type is built (its shape), so one set of functions serves all.
+namespace swift.values
+
+// Behind the table: the shape, the number of parts, and their (type, offset) pairs.
+const SHAPE: u64 = 0x70
+const PARTS: u64 = 0x78
+const LIST: u64 = 0x80
+/// For enums: bytes before the tag. For aggregates: which part has the most unused patterns.
+const DETAIL: u64 = 0x88
+/// For enums: how many cases have no payload.
+const EMPTY: u64 = 0x90
+const BYTES: u64 = 0x98
+
+/// A plain number or pointer.
+pub const POD: u64 = 0
+/// Parts one after the other: structs and tuples.
+pub const AGGREGATE: u64 = 1
+/// At most one case with a payload; the other cases are patterns the payload never uses.
+pub const SINGLE: u64 = 2
+/// Several payloads in the same place, with the case number behind them.
+pub const MULTI: u64 = 3
+/// One counted pointer: a Swift object, or any object.
+pub const OBJECT: u64 = 4
+/// A counted pointer with flags in its unused bits.
+pub const BRIDGE: u64 = 5
+/// A function and its counted context.
+pub const CLOSURE: u64 = 6
+/// Three words of value or a box, the type, then witness tables.
+pub const ANY: u64 = 7
+/// An object and witness tables.
+pub const OBJECT_AND_TABLES: u64 = 8
+/// A reference that does not keep its object alive.
+pub const WEAK: u64 = 9
+
+/// Pointers below this never lead to an object, so enums use them for their other cases.
+const LEAST_POINTER: u64 = 0x1_0000_0000
+const POINTER_EXTRA: u32 = 0x7fff_ffff
+
+/// Is this one of the tables made here, rather than the app's?
+@inline
+priv fn ours(w: u64) -> bool { (w >> 32) == (world.BASE >> 32) }
+@inline
+pub fn shape(t: u64) -> u64 needs { std.Unsafe } { k.r64(swift.abi.vwt(t) + SHAPE) }
+
+pub fn part_type(t: u64, i: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(swift.abi.vwt(t) + LIST) + i * 16) }
+pub fn part_offset(t: u64, i: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(swift.abi.vwt(t) + LIST) + i * 16 + 8) }
+
+// ---- making tables ----
+
+/// A new table for a type of this size. `align` is a power of two.
+pub fn table(shape: u64, size: u64, align: u64, flags: u32, extra: u32) -> u64 needs { std.Unsafe, k.Sys } {
+    let w = world.statics(BYTES)
+    let functions: [swift.Fn; 8] = [.ValueInitBuffer, .ValueDestroy, .ValueInitCopy, .ValueAssignCopy, .ValueInitTake, .ValueAssignTake, .ValueGetTag, .ValueStoreTag]
+    for i in 0..8u64 { k.w64(w + i * 8, stubs.import(swift.number(functions[i]))) }
+    resize(w, size, align, flags, extra)
+    k.w64(w + SHAPE, shape)
+    w
+}
+
+/// Writes the numbers of a table: size, stride, flags, unused patterns.
+pub fn resize(w: u64, size: u64, align: u64, flags: u32, extra: u32) needs { std.Unsafe } {
+    k.w64(w + swift.abi.SIZE, size)
+    k.w64(w + swift.abi.STRIDE, std.num.max(k.round_up(size, align), 1))
+    let bits = flags | (align - 1).to_u32()
+    // An `Any` holds three words itself, if moving the value is as simple as copying its bytes.
+    if size > 24 || align > 8 || (flags & swift.abi.NON_TAKABLE) != 0 { bits |= swift.abi.NON_INLINE }
+    k.w32(w + swift.abi.VWT_FLAGS, bits)
+    k.w32(w + swift.abi.EXTRA, extra)
+}
+
+pub fn pod(size: u64, align: u64, extra: u32) -> u64 needs { std.Unsafe, k.Sys } { table(POD, size, align, 0, extra) }
+pub fn object() -> u64 needs { std.Unsafe, k.Sys } { table(OBJECT, 8, 8, swift.abi.NON_POD, POINTER_EXTRA) }
+pub fn bridge() -> u64 needs { std.Unsafe, k.Sys } { table(BRIDGE, 8, 8, swift.abi.NON_POD, POINTER_EXTRA) }
+pub fn closure() -> u64 needs { std.Unsafe, k.Sys } { table(CLOSURE, 16, 8, swift.abi.NON_POD, POINTER_EXTRA) }
+pub fn weak() -> u64 needs { std.Unsafe, k.Sys } { table(WEAK, 8, 8, swift.abi.NON_POD | swift.abi.NON_TAKABLE, 0) }
+pub fn pointer() -> u64 needs { std.Unsafe, k.Sys } { table(POD, 8, 8, 0, 1) }
+pub fn any(tables: u64) -> u64 needs { std.Unsafe, k.Sys } { table(ANY, 32 + tables * 8, 8, swift.abi.NON_POD, POINTER_EXTRA) }
+pub fn object_and(tables: u64) -> u64 needs { std.Unsafe, k.Sys } { table(OBJECT_AND_TABLES, 8 + tables * 8, 8, swift.abi.NON_POD, POINTER_EXTRA) }
+
+/// The place of each part after the ones before it, and what that makes of the whole.
+pub struct Layout {
+    pub size: u64 = 0
+    pub align: u64 = 1
+    pub flags: u32 = 0
+    pub extra: u32 = 0
+    /// Which part's unused patterns stand for the whole's.
+    pub spare: u64 = 0
+    pub offsets: Vec<u64>
+}
+
+pub fn lay_out(parts: [u64]) -> Layout needs { std.Unsafe } {
+    let out = Layout { offsets: [] }
+    for i in 0..parts.len() {
+        let t = parts[i]
+        let mask = swift.abi.align_mask(t)
+        out.size = swift.abi.align_up(out.size, mask)
+        out.offsets.push(out.size)
+        out.size += swift.abi.size(t)
+        out.align = std.num.max(out.align, mask + 1)
+        out.flags |= swift.abi.flags(t) & (swift.abi.NON_POD | swift.abi.NON_TAKABLE)
+        if swift.abi.extra(t) > out.extra {
+            out.extra = swift.abi.extra(t)
+            out.spare = i
+        }
+    }
+    out
+}
+
+priv fn list(w: u64, parts: [u64], offsets: [u64]) needs { std.Unsafe, k.Sys } {
+    let at = world.statics(parts.len() * 16)
+    for i in 0..parts.len() {
+        k.w64(at + i * 16, parts[i])
+        k.w64(at + i * 16 + 8, offsets[i])
+    }
+    k.w64(w + PARTS, parts.len())
+    k.w64(w + LIST, at)
+}
+
+pub fn aggregate(parts: [u64], l: Layout) -> u64 needs { std.Unsafe, k.Sys } {
+    let w = table(AGGREGATE, l.size, l.align, l.flags, l.extra)
+    list(w, parts, l.offsets)
+    k.w64(w + DETAIL, l.spare)
+    w
+}
+
+/// Bytes for the case number, when `payloads` cases share `size` bytes and `empty` cases have
+/// nothing to say but their number, which goes into the payload as far as it fits.
+priv fn tag_bytes(size: u64, empty: u64, payloads: u64) -> (u64, u64) {
+    let tags = payloads
+    if empty > 0 { tags += if size >= 4 { 1 } else { (empty + (1u64 << (size * 8)) - 1) >> (size * 8) } }
+    (if tags <= 1 { 0 } else if tags < 256 { 1 } else if tags < 65536 { 2 } else { 4 }, tags)
+}
+
+/// An enum with one payload type (or none: pass 0) and `empty` other cases.
+pub fn single(payload: u64, empty: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let size = if payload == 0 { 0 } else { swift.abi.size(payload) }
+    let have = if payload == 0 { 0 } else { swift.abi.extra(payload).to_u64() }
+    let over = if empty > have { empty - have } else { 0 }
+    let (bytes, tags) = if payload == 0 { tag_bytes(0, empty, 0) } else { tag_bytes(size, over, 1) }
+    let left: u64 = if payload == 0 && bytes == 1 { 256 - tags } else if have > empty { have - empty } else { 0 }
+    let flags = if payload == 0 { 0 } else { swift.abi.flags(payload) & (swift.abi.NON_POD | swift.abi.NON_TAKABLE) }
+    let align = if payload == 0 { std.num.max(bytes, 1) } else { swift.abi.align_mask(payload) + 1 }
+    let w = table(SINGLE, size + bytes, align, flags | swift.abi.HAS_ENUM, left.to_u32())
+    if payload != 0 { list(w, [payload], [0]) }
+    k.w64(w + DETAIL, size)
+    k.w64(w + EMPTY, empty)
+    enum_functions(w)
+    w
+}
+
+/// An enum with several payload types and `empty` cases without one.
+pub fn multi(payloads: [u64], empty: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let size: u64 = 0
+    let align: u64 = 1
+    let flags: u32 = 0
+    let zeros: Vec<u64> = []
+    for t in payloads {
+        size = std.num.max(size, swift.abi.size(t))
+        align = std.num.max(align, swift.abi.align_mask(t) + 1)
+        flags |= swift.abi.flags(t) & (swift.abi.NON_POD | swift.abi.NON_TAKABLE)
+        zeros.push(0)
+    }
+    let (bytes, tags) = tag_bytes(size, empty, payloads.len())
+    let w = table(MULTI, size + bytes, align, flags | swift.abi.HAS_ENUM, if bytes == 4 { POINTER_EXTRA } else { ((1u64 << (bytes * 8)) - tags).to_u32() })
+    list(w, payloads, zeros)
+    k.w64(w + DETAIL, size)
+    k.w64(w + EMPTY, empty)
+    enum_functions(w)
+    w
+}
+
+priv fn enum_functions(w: u64) needs { std.Unsafe } {
+    k.w64(w + swift.abi.ENUM_TAG, stubs.import(swift.number(.ValueEnumTag)))
+    k.w64(w + swift.abi.ENUM_PROJECT, stubs.import(swift.number(.ValueEnumProject)))
+    k.w64(w + swift.abi.ENUM_INJECT, stubs.import(swift.number(.ValueEnumInject)))
+}
+
+// ---- the operations ----
+
+priv fn move_bytes(to: u64, from: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    if n == 8 { k.w64(to, k.r64(from)) } else if n > 0 && to != from { let _ = k.Sys.memcpy(to, from, n) }
+}
+
+/// Gives up a value. The memory it was in is garbage afterwards.
+pub fn destroy(p: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if (k.r32(w + swift.abi.VWT_FLAGS) & swift.abi.NON_POD) == 0 { return }
+    if !ours(w) {
+        let _ = guest.call(k.r64(w + swift.abi.DESTROY), p, t, 0, 0)
+        return
+    }
+    match k.r64(w + SHAPE) {
+        AGGREGATE => {
+            for i in 0..k.r64(w + PARTS) { destroy(p + part_offset(t, i), part_type(t, i)) }
+        }
+        SINGLE | MULTI => {
+            let c = case_of(p, t)
+            if c < k.r64(w + PARTS) { destroy(p, part_type(t, c)) }
+        }
+        OBJECT | OBJECT_AND_TABLES => objc.release(k.r64(p))
+        BRIDGE => release_bridge(k.r64(p))
+        CLOSURE => objc.release(k.r64(p + 8))
+        ANY => {
+            let held = k.r64(p + 24)
+            if (swift.abi.flags(held) & swift.abi.NON_INLINE) != 0 { objc.release(k.r64(p)) } else { destroy(p, held) }
+        }
+        WEAK => { let _ = objc.store_weak(p, 0) }
+        _ => {}
+    }
+}
+
+/// Makes a second value from the one at `from`. `to` is garbage before.
+pub fn copy(to: u64, from: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if (k.r32(w + swift.abi.VWT_FLAGS) & swift.abi.NON_POD) == 0 {
+        move_bytes(to, from, k.r64(w + swift.abi.SIZE))
+        return
+    }
+    if !ours(w) {
+        let _ = guest.call(k.r64(w + swift.abi.INIT_COPY), to, from, t, 0)
+        return
+    }
+    match k.r64(w + SHAPE) {
+        AGGREGATE => {
+            for i in 0..k.r64(w + PARTS) {
+                let off = part_offset(t, i)
+                copy(to + off, from + off, part_type(t, i))
+            }
+            return
+        }
+        SINGLE | MULTI => {
+            let c = case_of(from, t)
+            move_bytes(to, from, k.r64(w + swift.abi.SIZE))
+            if c < k.r64(w + PARTS) { copy(to, from, part_type(t, c)) }
+            return
+        }
+        WEAK => {
+            k.w64(to, 0)
+            let _ = objc.store_weak(to, k.r64(from))
+            return
+        }
+        _ => {}
+    }
+    move_bytes(to, from, k.r64(w + swift.abi.SIZE))
+    match k.r64(w + SHAPE) {
+        OBJECT | OBJECT_AND_TABLES => { let _ = objc.retain(k.r64(from)) }
+        BRIDGE => retain_bridge(k.r64(from))
+        CLOSURE => { let _ = objc.retain(k.r64(from + 8)) }
+        ANY => {
+            let held = k.r64(from + 24)
+            if (swift.abi.flags(held) & swift.abi.NON_INLINE) != 0 { let _ = objc.retain(k.r64(from)) } else { copy(to, from, held) }
+        }
+        _ => {}
+    }
+}
+
+/// Moves a value. `to` is garbage before, `from` afterwards.
+pub fn take(to: u64, from: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if (k.r32(w + swift.abi.VWT_FLAGS) & swift.abi.NON_TAKABLE) == 0 {
+        move_bytes(to, from, k.r64(w + swift.abi.SIZE))
+        return
+    }
+    if !ours(w) {
+        let _ = guest.call(k.r64(w + swift.abi.INIT_TAKE), to, from, t, 0)
+        return
+    }
+    copy(to, from, t)
+    destroy(from, t)
+}
+
+/// Replaces the value at `to` with a copy of another. Both may be the same place.
+pub fn assign(to: u64, from: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if to == from { return }
+    let tmp = heap.alloc(swift.abi.size(t))
+    copy(tmp, from, t)
+    destroy(to, t)
+    take(to, tmp, t)
+    heap.free(tmp)
+}
+
+/// Replaces the value at `to` with the one at `from`, which is garbage afterwards.
+pub fn assign_take(to: u64, from: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if to == from { return }
+    destroy(to, t)
+    take(to, from, t)
+}
+
+/// Room for one value on the heap.
+pub fn room(t: u64) -> u64 needs { std.Unsafe, k.Sys } { heap.alloc_aligned(swift.abi.align_mask(t) + 1, std.num.max(swift.abi.size(t), 1)) }
+
+/// Destroys a value and frees its room.
+pub fn drop(p: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    destroy(p, t)
+    heap.free(p)
+}
+
+// ---- pointers with flags ----
+
+const FLAG_BITS: u64 = 0xf000_0000_0000_0007
+
+/// The object a bridge object points at, or 0 if it is something else.
+pub fn bridged(v: u64) -> u64 { if (v >> 63) != 0 { 0 } else { v & ~FLAG_BITS } }
+pub fn retain_bridge(v: u64) needs { std.Unsafe } { let _ = objc.retain(bridged(v)) }
+pub fn release_bridge(v: u64) needs { std.Unsafe, k.Sys, k.Call } { objc.release(bridged(v)) }
+
+// ---- values inside `Any` ----
+
+/// Address of the value in an existential container at `p`.
+pub fn any_value(p: u64) -> u64 needs { std.Unsafe } {
+    let t = k.r64(p + 24)
+    if (swift.abi.flags(t) & swift.abi.NON_INLINE) != 0 { k.r64(p) + swift.abi.boxed_at(t) } else { p }
+}
+
+/// Copies a value into the first three words of a container, in a box if it is large.
+pub fn put_any(p: u64, from: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    k.w64(p + 24, t)
+    if (swift.abi.flags(t) & swift.abi.NON_INLINE) == 0 {
+        copy(p, from, t)
+        return
+    }
+    let b = swift.classes.box(t)
+    copy(b + swift.abi.boxed_at(t), from, t)
+    k.w64(p, b)
+}
+
+// ---- unused bit patterns ----
+
+/// Which of its unused patterns is at `p`: 0 if it is a real value of `t`, else a number from 1.
+/// `cases` is how many the caller put to use.
+pub fn tag(p: u64, cases: u64, t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if !ours(w) { return guest.call(k.r64(w + swift.abi.GET_TAG), p, cases, t, 0) & 0xffff_ffff }
+    single_tag(p, cases, t, 0)
+}
+
+pub fn store_tag(p: u64, which: u64, cases: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if !ours(w) {
+        let _ = guest.call(k.r64(w + swift.abi.STORE_TAG), p, which, cases, t)
+        return
+    }
+    store_single_tag(p, which, cases, t, 0)
+}
+
+priv fn load(p: u64, n: u64) -> u64 needs { std.Unsafe } {
+    match n {
+        0 => 0
+        1 => k.r8(p).to_u64()
+        2 => k.r16(p).to_u64()
+        3 => k.r16(p).to_u64() | k.r8(p + 2).to_u64() << 16
+        _ => k.r32(p).to_u64()
+    }
+}
+
+/// Writes a number into a field of `n` bytes, zeroing what it does not need.
+priv fn store(p: u64, n: u64, v: u64) needs { std.Unsafe } {
+    for i in 0..n { k.w8(p + i, if i < 4 { (v >> (i * 8)).to_u8() } else { 0 }) }
+}
+
+/// The case of an enum around `t` with one payload: first the patterns `t` does not use, then a
+/// number behind the payload. `reader` is the app's function for the former, or 0.
+pub fn single_tag(p: u64, cases: u64, t: u64, reader: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let size = swift.abi.size(t)
+    let have = swift.abi.extra(t).to_u64()
+    if cases == 0 { return 0 }
+    if cases > have {
+        let (bytes, _) = tag_bytes(size, cases - have, 1)
+        let extra = load(p + size, bytes)
+        if extra > 0 {
+            let high = if size >= 4 { 0 } else { (extra - 1) << (size * 8) }
+            return (high | load(p, std.num.min(size, 4))) + have + 1
+        }
+    }
+    if have == 0 { return 0 }
+    if reader != 0 { return guest.call(reader, p, have, t, 0) & 0xffff_ffff }
+    unused(p, have, t)
+}
+
+pub fn store_single_tag(p: u64, which: u64, cases: u64, t: u64, writer: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let size = swift.abi.size(t)
+    let have = swift.abi.extra(t).to_u64()
+    let bytes = if cases > have { tag_bytes(size, cases - have, 1).0 } else { 0 }
+    if which <= have {
+        store(p + size, bytes, 0)
+        if which == 0 { return }
+        if writer != 0 { let _ = guest.call(writer, p, which, have, t) } else { store_unused(p, which, t) }
+        return
+    }
+    let index = which - 1 - have
+    let extra: u64 = 1
+    if size < 4 {
+        extra += index >> (size * 8)
+        index &= (1u64 << (size * 8)) - 1
+    }
+    store(p, size, index)
+    store(p + size, bytes, extra)
+}
+
+priv fn unused(p: u64, have: u64, t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    match k.r64(w + SHAPE) {
+        POD => {
+            // Numbers from the top down: 0xff is the first unused `Bool`. A null pointer is the
+            // only unused raw pointer.
+            let size = k.r64(w + swift.abi.SIZE)
+            if size == 8 { return if k.r64(p) < have { k.r64(p) + 1 } else { 0 } }
+            let v = load(p, size)
+            let first = (1u64 << (size * 8)) - have
+            if v < first { 0 } else { v - first + 1 }
+        }
+        AGGREGATE => {
+            let i = k.r64(w + DETAIL)
+            tag(p + part_offset(t, i), swift.abi.extra(part_type(t, i)).to_u64(), part_type(t, i))
+        }
+        SINGLE => {
+            if k.r64(w + PARTS) == 0 {
+                let first = k.r64(w + EMPTY)
+                let v = load(p, k.r64(w + swift.abi.SIZE))
+                return if v < first { 0 } else { v - first + 1 }
+            }
+            let inner = part_type(t, 0)
+            let v = tag(p, swift.abi.extra(inner).to_u64(), inner)
+            if v <= k.r64(w + EMPTY) { 0 } else { v - k.r64(w + EMPTY) }
+        }
+        MULTI => {
+            let size = k.r64(w + DETAIL)
+            let bytes = k.r64(w + swift.abi.SIZE) - size
+            let v = load(p + size, bytes)
+            let first = (1u64 << (bytes * 8)) - have
+            if v < first { 0 } else { (1u64 << (bytes * 8)) - v }
+        }
+        ANY => {
+            let v = k.r64(p + 24)
+            if v < LEAST_POINTER { v + 1 } else { 0 }
+        }
+        _ => {
+            let v = k.r64(p)
+            if v < LEAST_POINTER { v + 1 } else { 0 }
+        }
+    }
+}
+
+priv fn store_unused(p: u64, which: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    let have = k.r32(w + swift.abi.EXTRA).to_u64()
+    match k.r64(w + SHAPE) {
+        POD => {
+            let size = k.r64(w + swift.abi.SIZE)
+            if size == 8 { k.w64(p, which - 1) } else { store(p, size, (1u64 << (size * 8)) - have + which - 1) }
+        }
+        AGGREGATE => {
+            let i = k.r64(w + DETAIL)
+            store_tag(p + part_offset(t, i), which, swift.abi.extra(part_type(t, i)).to_u64(), part_type(t, i))
+        }
+        SINGLE => {
+            if k.r64(w + PARTS) == 0 {
+                store(p, k.r64(w + swift.abi.SIZE), k.r64(w + EMPTY) + which - 1)
+                return
+            }
+            let inner = part_type(t, 0)
+            store_tag(p, which + k.r64(w + EMPTY), swift.abi.extra(inner).to_u64(), inner)
+        }
+        MULTI => {
+            let size = k.r64(w + DETAIL)
+            let bytes = k.r64(w + swift.abi.SIZE) - size
+            store(p + size, bytes, (1u64 << (bytes * 8)) - which)
+        }
+        ANY => k.w64(p + 24, which - 1)
+        _ => k.w64(p, which - 1)
+    }
+}
+
+// ---- enums ----
+
+/// The case at `p`, counting those with a payload first.
+pub fn case_of(p: u64, t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if !ours(w) { return guest.call(k.r64(w + swift.abi.ENUM_TAG), p, t, 0, 0) & 0xffff_ffff }
+    if k.r64(w + SHAPE) == MULTI { return multi_case(p, k.r64(w + DETAIL), k.r64(w + swift.abi.SIZE) - k.r64(w + DETAIL), k.r64(w + PARTS)) }
+    if k.r64(w + PARTS) == 0 { return load(p, k.r64(w + swift.abi.SIZE)) }
+    single_tag(p, k.r64(w + EMPTY), part_type(t, 0), 0)
+}
+
+pub fn set_case(p: u64, which: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if !ours(w) {
+        let _ = guest.call(k.r64(w + swift.abi.ENUM_INJECT), p, which, t, 0)
+        return
+    }
+    if k.r64(w + SHAPE) == MULTI {
+        set_multi_case(p, k.r64(w + DETAIL), k.r64(w + swift.abi.SIZE) - k.r64(w + DETAIL), k.r64(w + PARTS), which)
+        return
+    }
+    if k.r64(w + PARTS) == 0 { store(p, k.r64(w + swift.abi.SIZE), which) } else { store_single_tag(p, which, k.r64(w + EMPTY), part_type(t, 0), 0) }
+}
+
+/// Turns the enum at `p` into its payload.
+pub fn project(p: u64, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let w = swift.abi.vwt(t)
+    if !ours(w) { let _ = guest.call(k.r64(w + swift.abi.ENUM_PROJECT), p, t, 0, 0) }
+}
+
+/// Payload bytes, tag bytes and number of payload cases of a multi-payload enum, from whichever
+/// table describes it: ours, or an app's whose metadata the runtime laid out.
+pub fn multi_case(p: u64, size: u64, bytes: u64, payloads: u64) -> u64 needs { std.Unsafe } {
+    let which = load(p + size, bytes)
+    if which < payloads { return which }
+    let v = load(p, std.num.min(size, 4))
+    if size >= 4 { payloads + v } else { payloads + ((which - payloads) << (size * 8) | v) }
+}
+
+pub fn set_multi_case(p: u64, size: u64, bytes: u64, payloads: u64, which: u64) needs { std.Unsafe } {
+    if which < payloads {
+        store(p + size, bytes, which)
+        return
+    }
+    let empty = which - payloads
+    let high = if size >= 4 { 0 } else { empty >> (size * 8) }
+    store(p + size, bytes, payloads + high)
+    store(p, size, if size >= 4 { empty } else { empty & ((1u64 << (size * 8)) - 1) })
+}
+
+/// The same for an enum of the app's with this payload size.
+pub fn multi_bytes(size: u64, empty: u64, payloads: u64) -> u64 { tag_bytes(size, empty, payloads).0 }
+
+// ---- the functions the app calls ----
+
+pub fn call(what: swift.Fn, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    match what {
+        .ValueInitBuffer => {
+            // Copies three words: the value itself, or its box.
+            let t = f.x(2)
+            if (swift.abi.flags(t) & swift.abi.NON_INLINE) != 0 {
+                k.w64(f.x(0), objc.retain(k.r64(f.x(1))))
+                f.ret(k.r64(f.x(0)) + swift.abi.boxed_at(t))
+            } else { copy(f.x(0), f.x(1), t) }
+        }
+        .ValueDestroy => destroy(f.x(0), f.x(1))
+        .ValueInitCopy => copy(f.x(0), f.x(1), f.x(2))
+        .ValueAssignCopy => assign(f.x(0), f.x(1), f.x(2))
+        .ValueInitTake => take(f.x(0), f.x(1), f.x(2))
+        .ValueAssignTake => assign_take(f.x(0), f.x(1), f.x(2))
+        .ValueGetTag => f.ret(tag(f.x(0), f.x(1) & 0xffff_ffff, f.x(2)))
+        .ValueStoreTag => store_tag(f.x(0), f.x(1) & 0xffff_ffff, f.x(2) & 0xffff_ffff, f.x(3))
+        .ValueEnumTag => f.ret(case_of(f.x(0), f.x(1)))
+        // The payload starts where the enum does, and taking it out needs no change.
+        .ValueEnumProject => {}
+        .ValueEnumInject => set_case(f.x(0), f.x(1) & 0xffff_ffff, f.x(2))
+        _ => {}
+    }
+}

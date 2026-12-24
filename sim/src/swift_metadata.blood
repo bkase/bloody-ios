@@ -1,0 +1,451 @@
+/// Type metadata made at run time: generic types with their arguments, tuples, functions,
+/// existentials. Each is made once and found again by its parts, so two mentions of a type are
+/// always the same pointer.
+namespace swift.meta
+
+// Builtin types, by the name in a mangled type: "Bo" is one word of a table entry.
+priv fn builtin_key(name: str) -> u64 { swift.table.text_key(name) }
+
+/// The metadata of `Builtin.Int64` ("Bi64_"), `Builtin.NativeObject` ("Bo") and so on, or 0.
+pub fn builtin(name: str) -> u64 needs { std.Unsafe } { swift.table.get(swift.table.BUILTIN, [builtin_key(name)]) }
+
+priv fn put_builtin(name: str, vwt: u64) needs { std.Unsafe, k.Sys } {
+    let at = world.statics(24)
+    k.w64(at, vwt)
+    k.w64(at + 8, swift.abi.OPAQUE)
+    let _ = swift.table.add(swift.table.BUILTIN, [builtin_key(name)], at + 8)
+}
+
+/// Runs first: every other type is made of these.
+pub fn create_builtins() needs { std.Unsafe, k.Sys } {
+    // `Bool` has 254 values to spare; plain numbers have none.
+    put_builtin("Bi1_", swift.values.pod(1, 1, 254))
+    for bytes in [1u64, 2, 4, 8, 16] {
+        put_builtin("Bi${bytes * 8}_", swift.values.pod(bytes, bytes, 0))
+        if bytes > 1 { put_builtin("Bf${bytes * 8}_", swift.values.pod(bytes, bytes, 0)) }
+    }
+    put_builtin("Bw", swift.values.pod(8, 8, 0))
+    put_builtin("Bo", swift.values.object())
+    put_builtin("BO", swift.values.object())
+    put_builtin("Bb", swift.values.bridge())
+    put_builtin("BB", swift.values.pod(24, 8, 0))
+    put_builtin("Bp", swift.values.pointer())
+    put_builtin("Xw", swift.values.weak())
+}
+
+/// Metadata of a type without generic parameters.
+pub fn of(d: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if !swift.types.ours(d) { return guest.call(swift.abi.direct(d + 12), 0, 0, 0, 0) }
+    let slot = swift.types.metadata_slot(d)
+    if k.r64(slot) == 0 { k.w64(slot, build(d, [])) }
+    k.r64(slot)
+}
+
+/// Metadata of a generic type with these arguments: its types, then the witness tables its
+/// requirements call for. Missing witness tables are looked up.
+pub fn generic(d: u64, given: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let arguments = complete_arguments(d, given)
+    let keys: Vec<u64> = [d]
+    for a in arguments { keys.push(a) }
+    let e = swift.table.find(swift.table.GENERIC, keys)
+    if e == 0 {
+        if swift.types.ours(d) {
+            let m = build(d, arguments)
+            let _ = swift.table.add(swift.table.GENERIC, keys, m)
+            return m
+        }
+        e = swift.table.add(swift.table.GENERIC, keys, instantiate(d, arguments))
+        k.w64(e + swift.table.STATE, if swift.abi.direct(swift.abi.pattern(d) + 4) == 0 { DONE } else { WAITING })
+    }
+    let m = k.r64(e + swift.table.VALUE)
+    if k.r64(e + swift.table.STATE) == WAITING {
+        let p = swift.abi.pattern(d)
+        finish(e, m, swift.abi.direct(p + 4), p)
+    }
+    m
+}
+
+// What is left to do for a type whose layout only the app's code can work out.
+const DONE: u64 = 0
+const WAITING: u64 = 1
+const RUNNING: u64 = 2
+
+/// Runs the app's function that completes a type. It may ask for the same type again (a tree's
+/// node holds nodes); then it gets the unfinished one, which is all it needs.
+priv fn finish(e: u64, m: u64, function: u64, pattern: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    k.w64(e + swift.table.STATE, RUNNING)
+    let context = heap.zalloc(32)
+    let c = swift.code.Call.to(function)
+    c.x(0, m)
+    c.x(1, context)
+    c.x(2, pattern)
+    c.run()
+    // It names a type it needs first, if that is unfinished too; then somebody will ask again.
+    k.w64(e + swift.table.STATE, if c.got(0) == 0 { DONE } else { WAITING })
+    c.done()
+    heap.free(context)
+}
+
+/// The state Swift's functions answer with beside a type: 0 finished, 0xff only a pointer yet.
+pub fn state(m: u64) -> u64 needs { std.Unsafe } {
+    if swift.abi.kind(m) != swift.abi.CLASS && (swift.abi.flags(m) & swift.abi.INCOMPLETE) != 0 { 0xff } else { 0 }
+}
+
+/// A type of the app's without parameters whose layout depends on ours: `struct` with a `@State`.
+pub fn singleton(d: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let at = swift.abi.generics(d).end
+    if swift.abi.context_kind(d) == swift.abi.CLASS_TYPE && swift.abi.has_growing_parent(d) { at += 4 }
+    let cache = swift.abi.direct(at)
+    if k.r64(cache) != 0 { return k.r64(cache) }
+    let e = swift.table.find(swift.table.SINGLETON, [d])
+    if e == 0 {
+        let first = swift.abi.direct(at + 4)
+        if swift.abi.context_kind(d) == swift.abi.CLASS_TYPE && swift.abi.has_growing_parent(d) { first = swift.classes.relocate(d, first) }
+        e = swift.table.add(swift.table.SINGLETON, [d], first)
+        k.w64(e + swift.table.STATE, WAITING)
+    }
+    let m = k.r64(e + swift.table.VALUE)
+    if k.r64(e + swift.table.STATE) == WAITING { finish(e, m, swift.abi.direct(at + 8), 0) }
+    if k.r64(e + swift.table.STATE) == DONE { k.w64(cache, m) }
+    m
+}
+
+/// Types, then a witness table for each requirement that has one.
+pub fn complete_arguments(d: u64, given: [u64]) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let g = swift.abi.generics(d)
+    let out: Vec<u64> = []
+    for a in given { out.push(a) }
+    if out.len() >= g.keys || out.len() < g.params { return out }
+    // Requirements may be about `Content.Element`, a name that needs the types before it.
+    let tmp = heap.zalloc(g.keys * 8)
+    for i in 0..out.len() { k.w64(tmp + i * 8, out[i]) }
+    for t in swift.witness.requirements(d, tmp) { out.push(t) }
+    heap.free(tmp)
+    out
+}
+
+// ---- the app's generic types ----
+
+/// Makes metadata from the pattern in the app. The app's own function does it, calling us back
+/// for the memory; see [[allocate_value]].
+priv fn instantiate(d: u64, arguments: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = swift.abi.pattern(d)
+    let tmp = heap.alloc(arguments.len() * 8 + 8)
+    for i in 0..arguments.len() { k.w64(tmp + i * 8, arguments[i]) }
+    let make = swift.abi.direct(p)
+    let m = if make == 0 { allocate_value(d, tmp, p, arguments.len() * 8) } else { guest.call(make, d, tmp, p, 0) }
+    heap.free(tmp)
+    m
+}
+
+/// New metadata of a generic struct or enum: `extra` bytes follow kind and descriptor, for the
+/// arguments and field offsets.
+pub fn allocate_value(d: u64, arguments: u64, pattern: u64, extra: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let m = world.statics(8 + 16 + extra) + 8
+    let flags = k.r32(pattern + 8)
+    k.w64(m - 8, swift.abi.indirect(pattern + 12))
+    k.w64(m, (flags >> 21).to_u64())
+    k.w64(m + 8, d)
+    if (flags & 1) != 0 {
+        let at = pattern + 16
+        let _ = k.Sys.memcpy(m + 16 + k.r16(at + 4).to_u64() * 8, swift.abi.direct(at), k.r16(at + 6).to_u64() * 8)
+    }
+    let _ = k.Sys.memcpy(m + 16, arguments, swift.abi.generics(d).keys * 8)
+    m
+}
+
+/// Works out where the fields of an app's struct go, for the app's completion function.
+/// `layouts` points at the size words of each field type's witness table.
+pub fn init_struct(m: u64, flags: u64, n: u64, layouts: u64, offsets: u64) needs { std.Unsafe, k.Sys } {
+    let size: u64 = 0
+    let mask: u64 = 0
+    let bits: u32 = 0
+    let extra: u32 = 0
+    for i in 0..n {
+        let l = k.r64(layouts + i * 8)
+        let f = k.r32(l + 16)
+        size = swift.abi.align_up(size, (f & 0xff).to_u64())
+        k.w32(offsets + i * 4, size.to_u32())
+        size += k.r64(l)
+        mask |= (f & 0xff).to_u64()
+        bits |= f & (swift.abi.NON_POD | swift.abi.NON_TAKABLE)
+        extra = std.num.max(extra, k.r32(l + 20))
+    }
+    swift.values.resize(own_table(m, (flags & MUTABLE_TABLE) != 0), size, mask + 1, bits, extra)
+}
+
+const MUTABLE_TABLE: u64 = 0x100
+
+/// The witness table to write the layout into: the one in place, if it is this type's alone.
+priv fn own_table(m: u64, mutable: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if mutable { return swift.abi.vwt(m) }
+    let copy = heap.alloc(0x70)
+    let _ = k.Sys.memcpy(copy, swift.abi.vwt(m), 0x70)
+    k.w64(m - 8, copy)
+    copy
+}
+
+/// The same for an enum with one payload type.
+pub fn init_single(m: u64, flags: u64, payload: u64, empty: u64) needs { std.Unsafe, k.Sys } {
+    let size = k.r64(payload)
+    let have = k.r32(payload + 20).to_u64()
+    let f = k.r32(payload + 16)
+    let bytes = if empty > have { swift.values.multi_bytes(size, empty - have, 1) } else { 0 }
+    let w = own_table(m, (flags & MUTABLE_TABLE) != 0)
+    let left = if have > empty { have - empty } else { 0 }
+    swift.values.resize(w, size + bytes, (f & 0xff).to_u64() + 1, f & (swift.abi.NON_POD | swift.abi.NON_TAKABLE) | swift.abi.HAS_ENUM, left.to_u32())
+}
+
+/// And for one with several. The payload's size is kept in the metadata.
+pub fn init_multi(m: u64, flags: u64, n: u64, payloads: u64) needs { std.Unsafe, k.Sys } {
+    let size: u64 = 0
+    let mask: u64 = 0
+    let bits: u32 = 0
+    for i in 0..n {
+        let l = k.r64(payloads + i * 8)
+        size = std.num.max(size, k.r64(l))
+        mask |= (k.r32(l + 16) & 0xff).to_u64()
+        bits |= k.r32(l + 16) & (swift.abi.NON_POD | swift.abi.NON_TAKABLE)
+    }
+    let d = swift.abi.descriptor(m)
+    let word = (k.r32(d + 20) >> 24).to_u64()
+    if word != 0 { k.w64(m + word * 8, size) }
+    let empty = k.r32(d + 24).to_u64()
+    let bytes = swift.values.multi_bytes(size, empty, n)
+    let tags = n + (if empty == 0 { 0 } else if size >= 4 { 1 } else { (empty + (1u64 << (size * 8)) - 1) >> (size * 8) })
+    let extra: u64 = if bytes >= 4 { 0x7fff_ffff } else { (1u64 << (bytes * 8)) - tags }
+    swift.values.resize(own_table(m, (flags & MUTABLE_TABLE) != 0), size + bytes, mask + 1, bits | swift.abi.HAS_ENUM, extra.to_u32())
+}
+
+/// Payload size, tag bytes and payload cases of an enum with several payloads.
+pub fn multi_layout(m: u64) -> (u64, u64, u64) needs { std.Unsafe } {
+    let d = swift.abi.descriptor(m)
+    let packed = k.r32(d + 20)
+    let n = (packed & 0xff_ffff).to_u64()
+    let size = if (packed >> 24) != 0 { k.r64(m + (packed >> 24).to_u64() * 8) } else { swift.abi.size(m) - swift.values.multi_bytes(4, k.r32(d + 24).to_u64(), n) }
+    (size, swift.values.multi_bytes(size, k.r32(d + 24).to_u64(), n), n)
+}
+
+// ---- our own types ----
+
+/// Metadata of a type we declare, from its fields.
+priv fn build(d: u64, arguments: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let sort = swift.abi.context_kind(d)
+    if sort == swift.abi.CLASS_TYPE { return build_class(d, arguments) }
+    let n = swift.abi.field_count(d)
+    let words = swift.abi.VALUE_ARGUMENTS + arguments.len()
+    let m = world.statics(8 + words * 8 + 8 + n * 4) + 8
+    k.w64(m, if sort == swift.abi.STRUCT_TYPE { swift.abi.STRUCT } else if swift.types.path(d) == "Sq" { swift.abi.OPTIONAL } else { swift.abi.ENUM })
+    k.w64(m + 8, d)
+    for i in 0..arguments.len() { k.w64(m + 16 + i * 8, arguments[i]) }
+    let env = swift.names.Env { context: d, arguments: m + 16 }
+    let parts: Vec<u64> = []
+    for i in 0..n {
+        let name = swift.abi.field(d, i).type_name
+        if name != 0 { parts.push(swift.names.type_at(name, env)) }
+    }
+    if sort == swift.abi.STRUCT_TYPE {
+        let l = swift.values.lay_out(parts)
+        for i in 0..n { k.w32(m + words * 8 + i * 4, l.offsets[i].to_u32()) }
+        k.w64(m - 8, swift.values.aggregate(parts, l))
+        return m
+    }
+    if parts.len() > 1 {
+        k.w64(m - 8, swift.values.multi(parts, n - parts.len()))
+        k.w64(m + words * 8, swift.abi.size(m) - swift.values.multi_bytes(swift.abi.size(m), n - parts.len(), parts.len()))
+    } else { k.w64(m - 8, swift.values.single(if parts.len() == 0 { 0 } else { parts[0] }, n - parts.len())) }
+    m
+}
+
+priv fn build_class(d: u64, arguments: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let name = "Swift.${swift.types.title(d)}"
+    let number = k.r32(d + 12).to_u64()
+    let cls = swift.classes.define(name, k.r64(swift.classes.ROOT), k.r32(d + 20).to_u64(), stubs.import(number), arguments.len())
+    k.w64(cls + swift.abi.CLASS_DESCRIPTOR, d)
+    for i in 0..arguments.len() { k.w64(cls + swift.classes.WORDS * 8 + i * 8, arguments[i]) }
+    cls
+}
+
+/// The unbound declaration `name` applied to arguments, for our own code.
+pub fn apply(name: str, arguments: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let d = swift.types.find(name)
+    if d == 0 { k.die("no Swift type $name") }
+    if arguments.len() == 0 { of(d) } else { generic(d, arguments) }
+}
+
+pub fn optional(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { apply("Sq", [t]) }
+pub fn array(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { apply("Sa", [t]) }
+
+/// Is `t` this declaration with some arguments?
+pub fn is(t: u64, name: str) -> bool needs { std.Unsafe } {
+    let d = swift.abi.descriptor(t)
+    d != 0 && d == swift.types.find(name)
+}
+
+// ---- types without a declaration ----
+
+/// `labels` are separated by spaces, one for each element, empty where there is none.
+pub fn tuple(parts: [u64], labels: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let named = labels.replace(" ", "").len() > 0
+    let keys: Vec<u64> = [if named { swift.table.text_key(labels) } else { 0 }]
+    for p in parts { keys.push(p) }
+    let have = swift.table.get(swift.table.TUPLE, keys)
+    if have != 0 { return have }
+    let l = swift.values.lay_out(parts)
+    let m = world.statics(8 + 24 + parts.len() * 16) + 8
+    k.w64(m - 8, swift.values.aggregate(parts, l))
+    k.w64(m, swift.abi.TUPLE)
+    k.w64(m + 8, parts.len())
+    if named { k.w64(m + 16, world.static_str("$labels ")) }
+    for i in 0..parts.len() {
+        k.w64(m + 24 + i * 16, parts[i])
+        k.w32(m + 32 + i * 16, l.offsets[i].to_u32())
+    }
+    let _ = swift.table.add(swift.table.TUPLE, keys, m)
+    m
+}
+
+pub fn tuple_count(t: u64) -> u64 needs { std.Unsafe } { k.r64(t + 8) }
+pub fn tuple_type(t: u64, i: u64) -> u64 needs { std.Unsafe } { k.r64(t + 24 + i * 16) }
+pub fn tuple_offset(t: u64, i: u64) -> u64 needs { std.Unsafe } { k.r32(t + 32 + i * 16).to_u64() }
+pub fn tuple_label(t: u64, i: u64) -> str needs { std.Unsafe, k.Sys } {
+    if k.r64(t + 16) == 0 { return "" }
+    let labels = k.cstr(k.r64(t + 16)).split(" ")
+    if i < labels.len() { labels[i].clone() } else { "" }
+}
+
+/// `flags` as in Apple's metadata, but for the number of parameters.
+pub fn function(flags: u64, result: u64, parameters: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let all = flags | parameters.len()
+    let keys: Vec<u64> = [all, result]
+    for p in parameters { keys.push(p) }
+    let have = swift.table.get(swift.table.FUNCTION, keys)
+    if have != 0 { return have }
+    let m = world.statics(8 + 24 + parameters.len() * 8) + 8
+    // Swift functions are a pointer and a context; blocks an object, C functions a pointer.
+    let shape: u64 = (flags >> 16) & 0xff
+    k.w64(m - 8, if shape == 0 { swift.values.closure() } else if shape == 1 { swift.values.object() } else { swift.values.pointer() })
+    k.w64(m, swift.abi.FUNCTION)
+    k.w64(m + 8, all)
+    k.w64(m + 16, result)
+    for i in 0..parameters.len() { k.w64(m + 24 + i * 8, parameters[i]) }
+    let _ = swift.table.add(swift.table.FUNCTION, keys, m)
+    m
+}
+
+const ANY_CLASS: u32 = 0x8000_0000
+const HAS_PARENT: u32 = 0x4000_0000
+const ERROR: u32 = 0x100_0000
+
+/// `any P & Q`, or `Any` for none. With `object` only class instances fit.
+pub fn existential(protocols: [u64], object: bool, parent: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let only_objects = object || parent != 0
+    let tables: u64 = 0
+    let is_error = false
+    let keys: Vec<u64> = [if object { 1 } else { 0 }, parent]
+    for p in protocols {
+        keys.push(p)
+        // Objective-C protocols are found by asking the object, not in a table.
+        if swift.abi.context_kind(p) == swift.abi.PROTOCOL {
+            tables += 1
+            if !swift.types.ours(p) && (k.r32(p) & 0x1_0000) == 0 { only_objects = true }
+            if protocols.len() == 1 && swift.types.ours(p) && swift.types.path(p) == "s5ErrorP" { is_error = true }
+        } else { only_objects = true }
+    }
+    let have = swift.table.get(swift.table.EXISTENTIAL, keys)
+    if have != 0 { return have }
+    let head: u64 = if parent != 0 { 24 } else { 16 }
+    let m = world.statics(8 + head + protocols.len() * 8) + 8
+    k.w64(m - 8, if is_error { swift.values.object() } else if only_objects { swift.values.object_and(tables) } else { swift.values.any(tables) })
+    k.w64(m, swift.abi.EXISTENTIAL)
+    k.w32(m + 8, tables.to_u32() | (if only_objects { 0 } else { ANY_CLASS }) | (if parent != 0 { HAS_PARENT } else { 0 }) | (if is_error { ERROR } else { 0 }))
+    k.w32(m + 12, protocols.len().to_u32())
+    if parent != 0 { k.w64(m + 16, parent) }
+    for i in 0..protocols.len() { k.w64(m + head + i * 8, protocols[i]) }
+    let _ = swift.table.add(swift.table.EXISTENTIAL, keys, m)
+    m
+}
+
+pub fn metatype(t: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let have = swift.table.get(swift.table.METATYPE, [t])
+    if have != 0 { return have }
+    let m = world.statics(24) + 8
+    k.w64(m - 8, swift.values.pod(8, 8, 1))
+    k.w64(m, swift.abi.METATYPE)
+    k.w64(m + 8, t)
+    let _ = swift.table.add(swift.table.METATYPE, [t], m)
+    m
+}
+
+/// The type of an Objective-C class's instances. A Swift class is its own metadata.
+pub fn object_type(cls: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if cls == 0 || swift.abi.is_swift_class(cls) { return cls }
+    let have = swift.table.get(swift.table.OBJC_CLASS, [cls])
+    if have != 0 { return have }
+    let m = world.statics(24) + 8
+    k.w64(m - 8, k.r64(swift.classes.OBJECT))
+    k.w64(m, swift.abi.OBJC_WRAPPER)
+    k.w64(m + 8, cls)
+    let _ = swift.table.add(swift.table.OBJC_CLASS, [cls], m)
+    m
+}
+
+/// The class of a type, or 0 if it is not a class.
+pub fn class_of(t: u64) -> u64 needs { std.Unsafe } {
+    match swift.abi.kind(t) {
+        swift.abi.CLASS => t
+        swift.abi.OBJC_WRAPPER => k.r64(t + 8)
+        _ => 0
+    }
+}
+
+// ---- fields ----
+
+/// The stored properties of a struct or class of the app's or ours, or the cases of an enum, in a
+/// block that is kept: the number, then name, type (0: no payload) and offset of each.
+pub fn fields(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let have = swift.table.get(swift.table.FIELDS, [t])
+    if have != 0 { return have }
+    let d = swift.abi.descriptor(t)
+    let n = if d == 0 { 0 } else { swift.abi.field_count(d) }
+    let at = world.statics(8 + n * 24)
+    k.w64(at, n)
+    if n > 0 {
+        let env = swift.names.Env { context: d, arguments: swift.abi.arguments(t) }
+        let offsets = if swift.abi.context_kind(d) == swift.abi.ENUM_TYPE { 0 } else { swift.abi.field_offsets(t) }
+        let wide = swift.abi.kind(t) == swift.abi.CLASS
+        for i in 0..n {
+            let f = swift.abi.field(d, i)
+            let row = at + 8 + i * 24
+            k.w64(row, f.name)
+            k.w64(row + 8, if f.type_name == 0 { 0 } else { swift.names.type_at(f.type_name, env) })
+            if offsets != 0 { k.w64(row + 16, if wide { k.r64(offsets + i * 8) } else { k.r32(offsets + i * 4).to_u64() }) }
+        }
+    }
+    let _ = swift.table.add(swift.table.FIELDS, [t], at)
+    at
+}
+
+@derive(Copy)
+pub struct Field {
+    pub name: u64
+    pub type_: u64
+    pub offset: u64
+}
+
+/// Field `i` of the block [[fields]] returns.
+pub fn field(block: u64, i: u64) -> Field needs { std.Unsafe } {
+    let row = block + 8 + i * 24
+    Field { name: k.r64(row), type_: k.r64(row + 8), offset: k.r64(row + 16) }
+}
+
+/// The field of this name: its type and place.
+pub fn field_named(t: u64, name: str) -> Field needs { std.Unsafe, k.Sys, k.Call } {
+    let block = fields(t)
+    for i in 0..k.r64(block) {
+        let f = field(block, i)
+        if k.cstr(f.name) == name { return f }
+    }
+    k.die("no field $name")
+    Field { name: 0, type_: 0, offset: 0 }
+}

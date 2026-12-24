@@ -1,0 +1,702 @@
+/// From a mangled type name to the type's metadata.
+///
+/// The app asks for most of its types by name: `ModifiedContent<Text, _PaddingLayout>` is a string
+/// in its binary, with the declarations it mentions as pointers. A mangled name is a program for a
+/// stack machine, so reading it once from left to right builds the type.
+///
+/// The operators and the order in which substitutions are numbered follow
+/// https://github.com/swiftlang/swift/blob/main/docs/ABI/Mangling.rst.
+namespace swift.names
+
+/// Where a name's generic parameters come from: a declaration, and the address of the arguments
+/// for it (types, then witness tables).
+@derive(Copy)
+pub struct Env {
+    pub context: u64 = 0
+    pub arguments: u64 = 0
+}
+
+pub enum Node {
+    Type(u64)
+    /// A declaration, with the arguments of enclosing generic types if they are known.
+    Nominal { d: u64, arguments: Vec<u64> }
+    Protocol(u64)
+    /// The path of a module.
+    Module(str)
+    Ident(str)
+    /// The declaration of a `some View`.
+    Opaque(u64)
+    /// `y`: an empty list, and `_`: the first element of one.
+    Empty
+    First
+    /// Something about a function or a parameter, by its operator.
+    Mark(u8)
+    /// Parts of names that do not change which type is meant.
+    Conformance
+}
+
+priv struct Reader {
+    text: Vec<u8>
+    /// Address of the text, which references in it are relative to.
+    base: u64
+    at: u64 = 0
+    stack: Vec<Node> = []
+    known: Vec<Node> = []
+    words: Vec<str> = []
+    env: Env
+    /// The witness table an accessor in the name returned, if that is what the name is for.
+    found: u64 = 0
+    bad: bool = false
+}
+
+/// The type a name in the app's memory stands for, or 0.
+pub fn type_at(name: u64, env: Env) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if name == 0 { return 0 }
+    type_of(name, swift.abi.name_length(name), env)
+}
+
+pub fn type_of(name: u64, length: u64, env: Env) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    read(k.bytes(name, length), name, env)
+}
+
+pub fn type_named(name: str, env: Env) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let b: Vec<u8> = Vec.with_capacity(name.len())
+    let bytes: [u8] = name
+    for c in bytes { b.push(c) }
+    read(move b, 0, env)
+}
+
+priv fn read(move text: Vec<u8>, base: u64, env: Env) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let r = Reader { text: move text, base, env }
+    while r.at < r.text.len() && !r.bad && r.found == 0 { step(mut r) }
+    if r.found != 0 { return r.found }
+    let t = if r.bad { 0 } else { pop_type(mut r) }
+    if t == 0 { complain(r) }
+    t
+}
+
+/// A name we cannot read is a gap to fill, so say which.
+priv fn complain(r: Reader) needs { std.Unsafe, k.Sys } {
+    let shown: str = ""
+    let i: u64 = 0
+    while i < r.text.len() {
+        let c = r.text[i]
+        if c >= 32 && c < 127 {
+            shown.push(std.text.from_utf8_lossy([c]))
+            i += 1
+        } else {
+            if c > 0 && c < 0x18 && i + 5 <= r.text.len() {
+                let d = if c == 2 { k.r64(k.relative(r.base + i + 1)) } else { k.relative(r.base + i + 1) }
+                shown.push(if c <= 2 && swift.abi.context_kind(d) != swift.abi.OPAQUE_TYPE { "{${swift.types.path(d)}}" } else { "{$c}" })
+            }
+            i += if c < 0x18 { 5 } else { 1 }
+        }
+    }
+    api.report("the type name `$shown`")
+}
+
+// ---- reading ----
+
+priv fn peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+
+priv fn next(mut r: Reader) -> u8 {
+    let c = peek(r)
+    r.at += 1
+    c
+}
+
+priv fn accept(mut r: Reader, c: u8) -> bool {
+    if peek(r) != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+/// A decimal number, or nothing if there is none here.
+priv fn natural(mut r: Reader) -> Option<u64> {
+    if !digit(peek(r)) { return .None }
+    let n: u64 = 0
+    while digit(peek(r)) && n < 1_000_000_000 { n = n * 10 + (next(mut r) - '0').to_u64() }
+    .Some(n)
+}
+
+/// `_` is 0, `0_` is 1, and so on.
+priv fn index(mut r: Reader) -> u64 {
+    if accept(mut r, '_') { return 0 }
+    let n = natural(mut r) ?? 0
+    if !accept(mut r, '_') { r.bad = true }
+    n + 1
+}
+
+priv fn push(mut r: Reader, move n: Node) { r.stack.push(move n) }
+
+priv fn pop(mut r: Reader) -> Node {
+    if (try r.stack.pop()).ok() is .Some(n) { return n }
+    r.bad = true
+    .Empty
+}
+
+/// Takes the top of the stack if it is this kind of marker.
+priv fn pop_mark(mut r: Reader, want: Node) -> bool {
+    let n = r.stack.len()
+    if n == 0 { return false }
+    let same = match r.stack[n - 1] {
+        .Empty => want is .Empty
+        .First => want is .First
+        .Conformance => want is .Conformance
+        _ => false
+    }
+    if same { r.stack.truncate(n - 1) }
+    same
+}
+
+priv fn top_is_type(r: Reader) -> bool {
+    let n = r.stack.len()
+    n > 0 && (r.stack[n - 1] is .Type(_) || r.stack[n - 1] is .Nominal { .. })
+}
+
+/// Pushes a node and gives it the next substitution number.
+priv fn push_known(mut r: Reader, move n: Node) {
+    r.known.push(n.clone())
+    r.stack.push(move n)
+}
+
+priv fn pop_type(mut r: Reader) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match pop(mut r) {
+        .Type(t) => t
+        .Nominal { d, arguments } => {
+            let g = swift.abi.generics(d)
+            if g.params == 0 { return swift.meta.of(d) }
+            if arguments.len() < g.params {
+                r.bad = true
+                return 0
+            }
+            swift.meta.generic(d, arguments)
+        }
+        // A protocol in a type's place is `any P`.
+        .Protocol(p) => swift.meta.existential([p], false, 0)
+        _ => {
+            r.bad = true
+            0
+        }
+    }
+}
+
+priv fn pop_ident(mut r: Reader) -> str {
+    match pop(mut r) {
+        .Ident(s) => s
+        _ => {
+            r.bad = true
+            ""
+        }
+    }
+}
+
+priv fn pop_protocol(mut r: Reader) -> u64 {
+    match pop(mut r) {
+        .Protocol(p) => p
+        _ => {
+            r.bad = true
+            0
+        }
+    }
+}
+
+priv fn step(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let c = peek(r)
+    if digit(c) {
+        identifier(mut r)
+        return
+    }
+    r.at += 1
+    if c < 0x20 {
+        reference(mut r, c)
+        return
+    }
+    match c {
+        // In front of a name that is relative to a protocol. Only accessors are, in practice.
+        0xff => {}
+        'A' => substitutions(mut r)
+        'B' => builtin(mut r)
+        'C' | 'V' | 'O' | 'P' | 'a' => declaration(mut r, c)
+        'D' | 'l' => {}
+        'G' => bound(mut r)
+        'H' => conformance(mut r)
+        'L' => {
+            // A private declaration: its file's fingerprint, then the name.
+            if accept(mut r, 'L') {
+                let name = pop_ident(mut r)
+                let _ = pop_ident(mut r)
+                push(mut r, .Ident(name))
+            } else { let _ = index(mut r) }
+        }
+        'Q' => archetype(mut r)
+        'S' => standard(mut r)
+        'X' => special(mut r)
+        'Y' => {
+            let what = next(mut r)
+            if what == 'c' || what == 'K' { let _ = pop_type(mut r) }
+            push(mut r, .Mark(what))
+        }
+        'K' | 'z' | 'd' | 'h' | 'n' | 'k' => push(mut r, .Mark(c))
+        '_' => push(mut r, .First)
+        'c' => function(mut r, 0, true)
+        'g' => {
+            let _ = index(mut r)
+            if !pop_mark(mut r, .Conformance) { r.bad = true }
+            push(mut r, .Conformance)
+        }
+        'm' => push(mut r, .Type(swift.meta.metatype(pop_type(mut r))))
+        'p' => push(mut r, .Type(swift.meta.existential(protocol_list(mut r), false, 0)))
+        'q' => parameter(mut r)
+        's' => push(mut r, .Module("s"))
+        't' => tuple(mut r)
+        'x' => push(mut r, .Type(argument(mut r, 0, 0)))
+        'y' => push(mut r, .Empty)
+        _ => { r.bad = true }
+    }
+}
+
+/// Pieces of an identifier that start with a capital count as words, and later identifiers may
+/// use them by letter.
+priv fn identifier(mut r: Reader) {
+    let reuse = false
+    if accept(mut r, '0') {
+        // Names outside ASCII, in Punycode.
+        if accept(mut r, '0') { r.bad = true }
+        reuse = true
+    }
+    let name: str = ""
+    while true {
+        while reuse && (lower(peek(r)) || upper(peek(r))) {
+            let c = next(mut r)
+            let i = if lower(c) { (c - 'a').to_u64() } else { (c - 'A').to_u64() }
+            if upper(c) { reuse = false }
+            if i >= r.words.len() {
+                r.bad = true
+                return
+            }
+            name.push(r.words[i])
+        }
+        if accept(mut r, '0') { break }
+        let n = natural(mut r) ?? 0
+        if n == 0 || r.at + n > r.text.len() {
+            r.bad = true
+            return
+        }
+        find_words(mut r, r.at, n)
+        name.push(std.text.from_utf8_lossy(r.text.view_of()[r.at..(r.at + n)]))
+        r.at += n
+        if !reuse { break }
+    }
+    push_known(mut r, .Ident(name))
+}
+
+priv fn find_words(mut r: Reader, from: u64, n: u64) {
+    let start: Option<u64> = .None
+    for i in 0..(n + 1) {
+        let c: u8 = if i < n { r.text[from + i] } else { 0 }
+        if start is .Some(s) {
+            let ends = c == '_' || c == 0 || (upper(c) && !upper(r.text[from + i - 1]))
+            if ends {
+                if i - s >= 2 && r.words.len() < 26 {
+                    r.words.push(std.text.from_utf8_lossy(r.text.view_of()[(from + s)..(from + i)]))
+                }
+                start = .None
+            }
+        }
+        if start is .None && !digit(c) && c != '_' && c != 0 { start = .Some(i) }
+    }
+}
+
+priv fn substitutions(mut r: Reader) {
+    let repeat: u64 = 0
+    while !r.bad {
+        let c = next(mut r)
+        if lower(c) || upper(c) {
+            let i = if lower(c) { (c - 'a').to_u64() } else { (c - 'A').to_u64() }
+            if i >= r.known.len() {
+                r.bad = true
+                return
+            }
+            for _ in 0..std.num.max(repeat, 1) {
+                let n = r.known[i].clone()
+                r.stack.push(move n)
+            }
+            if upper(c) { return }
+            repeat = 0
+        } else if c == '_' {
+            // What looked like a count was the number of a substitution past the 26th.
+            if repeat + 27 > r.known.len() {
+                r.bad = true
+                return
+            }
+            let n = r.known[repeat + 26].clone()
+            r.stack.push(move n)
+            return
+        } else {
+            r.at -= 1
+            let .Some(n) = natural(mut r) else {
+                r.bad = true
+                return
+            }
+            repeat = if peek(r) == '_' { n + 1 } else { n }
+        }
+    }
+}
+
+/// A pointer in the name: to a declaration, or to a function that makes the type.
+priv fn reference(mut r: Reader, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
+    if r.base == 0 || r.at + 4 > r.text.len() {
+        r.bad = true
+        return
+    }
+    let to = k.relative(r.base + r.at)
+    r.at += 4
+    match kind {
+        1 | 2 => {
+            let d = if kind == 2 { k.r64(to) } else { to }
+            let n: Node = match swift.abi.context_kind(d) {
+                swift.abi.OPAQUE_TYPE => {
+                    push(mut r, .Opaque(d))
+                    return
+                }
+                swift.abi.PROTOCOL => .Protocol(d)
+                swift.abi.MODULE => .Module(swift.types.path(d))
+                _ => .Nominal { d, arguments: [] }
+            }
+            push_known(mut r, move n)
+        }
+        9 => {
+            let c = swift.code.Call.to(to)
+            c.x(0, r.env.arguments)
+            c.run()
+            r.found = c.got(0)
+            c.done()
+        }
+        _ => { r.bad = true }
+    }
+}
+
+priv fn builtin(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let c = next(mut r)
+    let name: str = "B"
+    name.push(std.text.from_utf8_lossy([c]))
+    if c == 'i' || c == 'f' {
+        let n = natural(mut r) ?? 0
+        if !accept(mut r, '_') { r.bad = true }
+        name.push("${n}_")
+    }
+    let t = swift.meta.builtin(name)
+    if t == 0 { r.bad = true }
+    push(mut r, .Type(t))
+}
+
+/// `context name V`: a declaration by its path.
+priv fn declaration(mut r: Reader, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
+    let name = pop_ident(mut r)
+    let path: str = ""
+    let outer: Vec<u64> = []
+    let from_c = false
+    match pop(mut r) {
+        .Module(m) => {
+            path = m.clone()
+            from_c = m == "So"
+        }
+        .Ident(m) => { path = "${m.len()}$m" }
+        .Nominal { d, arguments } => {
+            path = swift.types.path(d)
+            for a in arguments { outer.push(a) }
+        }
+        .Type(t) => { path = swift.types.path(swift.abi.descriptor(t)) }
+        .Protocol(p) => { path = swift.types.path(p) }
+        _ => { r.bad = true }
+    }
+    if r.bad { return }
+    if from_c && kind == 'C' {
+        let cls = objc.find(name)
+        push_known(mut r, .Type(swift.meta.object_type(if cls == 0 { objc.placeholder(name) } else { cls })))
+        return
+    }
+    path.push("${name.len()}$name")
+    path.push(std.text.from_utf8_lossy([kind]))
+    let d = swift.types.find(path)
+    if d == 0 { d = swift.witness.app_declaration(path) }
+    if d == 0 {
+        r.bad = true
+        return
+    }
+    if swift.abi.context_kind(d) == swift.abi.PROTOCOL { push_known(mut r, .Protocol(d)) } else { push_known(mut r, .Nominal { d, arguments: outer }) }
+}
+
+/// `Type y arguments _ outer arguments G`: innermost declaration's arguments last.
+priv fn bound(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let arguments = argument_lists(mut r)
+    if r.bad { return }
+    match pop(mut r) {
+        .Nominal { d, arguments: outer } => {
+            let all: Vec<u64> = []
+            if arguments.len() < swift.abi.generics(d).params {
+                for a in outer { all.push(a) }
+            }
+            for a in arguments { all.push(a) }
+            push_known(mut r, .Nominal { d, arguments: all })
+        }
+        _ => { r.bad = true }
+    }
+}
+
+/// All arguments, those of the outermost declaration first.
+priv fn argument_lists(mut r: Reader) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    while pop_mark(mut r, .Conformance) {}
+    // Popping gives them back to front, which is also the order of the lists.
+    let backwards: Vec<u64> = []
+    while !r.bad {
+        while top_is_type(r) { backwards.push(pop_type(mut r)) }
+        if pop_mark(mut r, .Empty) { break }
+        if !pop_mark(mut r, .First) { r.bad = true }
+    }
+    backwards.reverse()
+    backwards
+}
+
+/// Names of conformances from another module than the type's or the protocol's. Which module it
+/// was makes no difference here.
+priv fn conformance(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    match next(mut r) {
+        'P' | 'p' => {
+            let _ = pop_protocol(mut r)
+            push(mut r, .Conformance)
+        }
+        'C' => {
+            if !pop_mark(mut r, .Empty) {
+                while pop_mark(mut r, .Conformance) {}
+                let _ = pop_mark(mut r, .First)
+                let _ = pop_mark(mut r, .Conformance)
+            }
+            let _ = pop_mark(mut r, .Conformance)
+            let _ = pop_type(mut r)
+            push(mut r, .Conformance)
+        }
+        _ => { r.bad = true }
+    }
+}
+
+priv fn standard(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let repeat = natural(mut r) ?? 1
+    let c = next(mut r)
+    if c == 'o' || c == 'C' {
+        push(mut r, .Module("So"))
+        return
+    }
+    if c == 'g' {
+        let t = pop_type(mut r)
+        push_known(mut r, .Type(if r.bad { 0 } else { swift.meta.optional(t) }))
+        return
+    }
+    let name: str = "S"
+    name.push(std.text.from_utf8_lossy([c]))
+    if c == 'c' { name.push(std.text.from_utf8_lossy([next(mut r)])) }
+    let d = swift.types.find(name)
+    if d == 0 {
+        r.bad = true
+        return
+    }
+    for _ in 0..repeat {
+        if swift.abi.context_kind(d) == swift.abi.PROTOCOL { push(mut r, .Protocol(d)) } else { push(mut r, .Nominal { d, arguments: [] }) }
+    }
+}
+
+priv fn protocol_list(mut r: Reader) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pop_mark(mut r, .Empty) { return out }
+    while !r.bad {
+        let first = pop_mark(mut r, .First)
+        out.push(pop_protocol(mut r))
+        if first { break }
+    }
+    out.reverse()
+    out
+}
+
+priv fn special(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    match next(mut r) {
+        'E' | 'K' => function(mut r, 0, false)
+        'A' => function(mut r, 0, true)
+        'B' | 'L' => function(mut r, 1, true)
+        'C' => function(mut r, 3, true)
+        'f' => function(mut r, 2, true)
+        'p' => {
+            let _ = pop_type(mut r)
+            push(mut r, .Type(swift.meta.builtin("Bp")))
+        }
+        'l' => push(mut r, .Type(swift.meta.existential(protocol_list(mut r), true, 0)))
+        'c' => {
+            let parent = pop_type(mut r)
+            push(mut r, .Type(swift.meta.existential(protocol_list(mut r), true, parent)))
+        }
+        'w' => {
+            let _ = pop_type(mut r)
+            push(mut r, .Type(swift.meta.builtin("Xw")))
+        }
+        'o' => {
+            let _ = pop_type(mut r)
+            push(mut r, .Type(swift.meta.builtin("Bo")))
+        }
+        'u' => {
+            let _ = pop_type(mut r)
+            push(mut r, .Type(swift.meta.builtin("Bp")))
+        }
+        'M' | 'm' => {
+            // `t` thin, `T` thick, `o` Objective-C.
+            r.at += 1
+            push(mut r, .Type(swift.meta.metatype(pop_type(mut r))))
+        }
+        _ => { r.bad = true }
+    }
+}
+
+priv fn parameter(mut r: Reader) needs { std.Unsafe } {
+    let depth: u64 = 0
+    let at: u64 = 0
+    if accept(mut r, 'd') {
+        depth = index(mut r) + 1
+        at = index(mut r)
+    } else if !accept(mut r, 'z') { at = index(mut r) + 1 }
+    let t = argument(mut r, depth, at)
+    push(mut r, .Type(t))
+}
+
+/// Generic parameter `at` of the declaration `depth` levels in.
+priv fn argument(mut r: Reader, depth: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let i = parameter_number(r.env.context, depth, at)
+    if r.env.arguments == 0 || i == NONE {
+        r.bad = true
+        return 0
+    }
+    k.r64(r.env.arguments + i * 8)
+}
+
+const NONE: u64 = 0xffff
+
+/// Which argument a parameter is, counting from the outermost declaration.
+priv fn parameter_number(context: u64, depth: u64, at: u64) -> u64 needs { std.Unsafe } {
+    if context == 0 { return if depth == 0 { at } else { NONE } }
+    // How many parameters there are up to each generic declaration on the way in.
+    let totals: Vec<u64> = []
+    let d = context
+    while d != 0 {
+        if swift.abi.is_generic(d) {
+            let n = swift.abi.generics(d).params
+            // A declaration without parameters of its own does not make a level.
+            if totals.len() == 0 || totals[totals.len() - 1] != n { totals.push(n) }
+        }
+        d = swift.abi.parent(d)
+    }
+    if depth >= totals.len() { return NONE }
+    let level = totals.len() - 1 - depth
+    let before = if level + 1 < totals.len() { totals[level + 1] } else { 0 }
+    if before + at >= totals[level] { NONE } else { before + at }
+}
+
+priv fn archetype(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    match next(mut r) {
+        'z' => {
+            let base = argument(mut r, 0, 0)
+            member(mut r, base, false)
+        }
+        'y' => {
+            parameter(mut r)
+            let base = pop_type(mut r)
+            member(mut r, base, false)
+        }
+        'Z' => {
+            let base = argument(mut r, 0, 0)
+            member(mut r, base, true)
+        }
+        'Y' => {
+            parameter(mut r)
+            let base = pop_type(mut r)
+            member(mut r, base, true)
+        }
+        'x' => member(mut r, 0, false)
+        'X' => member(mut r, 0, true)
+        'o' => {
+            let at = index(mut r)
+            let arguments = argument_lists(mut r)
+            match pop(mut r) {
+                .Opaque(d) => {
+                    let t = swift.witness.opaque(d, arguments, at)
+                    if t == 0 { r.bad = true }
+                    push_known(mut r, .Type(t))
+                }
+                _ => { r.bad = true }
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+/// An associated type such as `Content.Body`: name and protocol are on the stack, and so is the
+/// type itself if `base` is 0. A compound one lists several, outermost last.
+priv fn member(mut r: Reader, base: u64, compound: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let steps: Vec<(str, u64)> = []
+    while !r.bad {
+        let first = !compound || pop_mark(mut r, .First)
+        let p = pop_protocol(mut r)
+        steps.push((pop_ident(mut r), p))
+        if first { break }
+    }
+    let t = if base == 0 { pop_type(mut r) } else { base }
+    while !r.bad && (try steps.pop()).ok() is .Some(s) {
+        t = swift.witness.member(t, s.1, s.0)
+        if t == 0 { r.bad = true }
+    }
+    push_known(mut r, .Type(t))
+}
+
+priv fn tuple(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let parts: Vec<u64> = []
+    let labels: Vec<str> = []
+    if !pop_mark(mut r, .Empty) {
+        while !r.bad {
+            let first = pop_mark(mut r, .First)
+            let n = r.stack.len()
+            if n > 0 && r.stack[n - 1] is .Mark(_) { let _ = pop(mut r) }
+            let m = r.stack.len()
+            labels.push(if m > 0 && r.stack[m - 1] is .Ident(_) { pop_ident(mut r) } else { "" })
+            parts.push(pop_type(mut r))
+            if first { break }
+        }
+    }
+    parts.reverse()
+    labels.reverse()
+    push(mut r, .Type(if r.bad { 0 } else { swift.meta.tuple(parts, std.text.join(labels, " ")) }))
+}
+
+/// What a function takes and returns: `y` is nothing, a tuple its elements.
+priv fn function(mut r: Reader, convention: u64, escaping: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let flags = convention << 16 | (if escaping { 1u64 << 26 } else { 0 })
+    while r.stack.len() > 0 && r.stack[r.stack.len() - 1] is .Mark(m) {
+        match m {
+            'K' => { flags |= 1u64 << 24 }
+            'a' => { flags |= 1u64 << 29 }
+            'b' => { flags |= 1u64 << 30 }
+            _ => {}
+        }
+        let _ = pop(mut r)
+    }
+    let parameters: Vec<u64> = []
+    if !pop_mark(mut r, .Empty) {
+        while r.stack.len() > 0 && r.stack[r.stack.len() - 1] is .Mark(_) { let _ = pop(mut r) }
+        let t = pop_type(mut r)
+        if !r.bad && swift.abi.kind(t) == swift.abi.TUPLE {
+            for i in 0..swift.meta.tuple_count(t) { parameters.push(swift.meta.tuple_type(t, i)) }
+        } else { parameters.push(t) }
+    }
+    let result = if pop_mark(mut r, .Empty) { swift.meta.tuple([], "") } else { pop_type(mut r) }
+    push(mut r, .Type(if r.bad { 0 } else { swift.meta.function(flags, result, parameters) }))
+}
