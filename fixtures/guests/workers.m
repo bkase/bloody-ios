@@ -65,6 +65,18 @@ static void *worker(void *arg) {
     }
 }
 
+// The main thread spins on a flag without ever calling into the system. Only a timer can help.
+static volatile long flag;
+static void *setter(void *arg) { flag = 1; return 0; }
+static long spin(double x) {
+    pthread_t t; long turns = 0; double y = x;
+    flag = 0;
+    pthread_create(&t, 0, setter, 0);
+    while (!flag) { turns++; y = y * 1.0000001 + 0.5; }
+    pthread_join(t, 0);
+    return turns > 1000 && y > x;
+}
+
 int main(int argc, char **argv) {
     printf("hello from iOS: argc=%d pi=%.3f hex=%#x '%5d' '%-5s' %lu\n", argc, 3.14159, 255, 42, "ab", 18446744073709551615ul);
     pthread_t t[4];
@@ -80,7 +92,8 @@ int main(int argc, char **argv) {
             while (total < want) pthread_cond_wait(&changed, &lock);
             pthread_mutex_unlock(&lock);
             printf("waited, total=%ld\n", total);
-        } else if (!strcmp(line, "quit\n")) break;
+        } else if (!strcmp(line, "spin\n")) printf("spin ended=%ld\n", spin(argc));
+        else if (!strcmp(line, "quit\n")) break;
     }
     pthread_mutex_lock(&lock); stopping = 1; pthread_mutex_unlock(&lock);
     long sum = 0;
