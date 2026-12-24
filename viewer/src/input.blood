@@ -1,0 +1,508 @@
+/// What the user does with a mouse, fingers, wheel and keys, and what comes of it.
+namespace viewer
+
+pub const SHIFT: u32 = 1
+pub const CONTROL: u32 = 2
+pub const ALT: u32 = 4
+pub const COMMAND: u32 = 8
+
+/// Keys that type nothing, as the page numbers them. The others are their Unicode code point.
+pub const BACKSPACE: u32 = 8
+pub const ENTER: u32 = 10
+pub const ESCAPE: u32 = 27
+pub const DELETE: u32 = 127
+pub const UP: u32 = 0xf700
+pub const DOWN: u32 = 0xf701
+pub const LEFT: u32 = 0xf702
+pub const RIGHT: u32 = 0xf703
+
+/// The mouse button that also pans.
+const MIDDLE: u32 = 1
+
+/// How far a press may wander, in page pixels, and still be a click.
+const STEADY: f64 = 4.0
+const STEADY_FINGER: f64 = 10.0
+const DOUBLE_CLICK_MS: f64 = 350.0
+/// Wheel events closer together than this belong to one gesture, and stay with what it began on.
+const WHEEL_PAUSE_MS: f64 = 180.0
+/// How much one notch of a mouse wheel zooms.
+const NOTCH: f64 = 1.2
+
+@derive(Copy)
+priv enum Holding {
+    /// The canvas. If it does not move, it was a click on this node, or on nothing.
+    Canvas { node: u32 }
+    /// The canvas, wherever it was pressed.
+    Pan
+    /// The screen of the selected app. With `twin`, a second finger mirrors this one.
+    Screen { node: u32, finger: u8, twin: bool }
+    Button { act: Act }
+}
+
+/// A finger on the page, or the mouse while a button is down.
+@derive(Copy)
+priv struct Finger {
+    id: i32
+    touch: bool
+    holding: Holding
+    x: f64
+    y: f64
+    from_x: f64
+    from_y: f64
+    moved: bool = false
+    /// Its speed in page pixels per millisecond, for letting go of the canvas in motion.
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    at: f64
+}
+
+@derive(Copy)
+priv struct Wheel {
+    last: f64 = -1000.0
+    /// The app being scrolled, or [[NOBODY]] for the canvas.
+    node: u32 = NOBODY
+}
+
+@derive(Copy)
+priv struct Click {
+    node: u32 = NOBODY
+    at: f64 = -1000.0
+}
+
+/// The screen of a node on the page.
+pub fn App.screen_of(a: App, node: u32) -> Option<Rect> {
+    let n = a.tree.get(node) ?? return .None
+    .Some(a.camera.on_page(n.place()))
+}
+
+/// Whether the selected app takes touches at this point of the page.
+priv fn App.touchable(a: App, x: f64, y: f64) -> bool {
+    if !(a.side is .Layers) && a.link is .Open && a.screen_of(a.selected) is .Some(r) { r.w >= USABLE && r.contains(x, y) } else { false }
+}
+
+/// From the page to points in a node's app.
+priv fn App.in_app(a: App, node: u32, x: f64, y: f64) -> (f64, f64) {
+    let r = a.screen_of(node) ?? return (0.0, 0.0)
+    ((x - r.x) * a.camera.step, (y - r.y) * a.camera.step)
+}
+
+pub fn App.act_at(a: App, x: f64, y: f64) -> Option<Act> {
+    for back in 0..a.zones.len() {
+        let z = a.zones[a.zones.len() - 1 - back]
+        if z.at.contains(x, y) { return .Some(z.act) }
+    }
+    .None
+}
+
+pub fn App.node_at(a: App, x: f64, y: f64) -> u32 {
+    a.tree.at(a.camera.world_x(x), a.camera.world_y(y), BEZEL_W) ?? NOBODY
+}
+
+pub fn App.press(mut a: App, id: i32, touch: bool, button: u32, x: f64, y: f64, mods: u32, now: f64) {
+    a.time = now
+    a.dirty = true
+    let holding: Holding = if a.space || button == MIDDLE {
+        .Pan
+    } else if a.act_at(x, y) is .Some(act) {
+        .Button(act)
+    } else if a.touchable(x, y) {
+        let used: u8 = 0
+        for f in a.fingers { if f.holding is .Screen { finger, .. } { used = std.num.max(used, finger + 1) } }
+        .Screen { node: a.selected, finger: used, twin: mods & ALT != 0 }
+    } else {
+        .Canvas(a.node_at(x, y))
+    }
+    if !(holding is .Button(_)) {
+        a.homing = false
+        a.follow = .None
+        if !(holding is .Screen { .. }) { a.camera.hold() }
+    }
+    let f = Finger { id, touch, holding, x, y, from_x: x, from_y: y, at: now }
+    a.fingers.push(f)
+    if holding is .Screen { node, finger, .. } {
+        if finger == 0 {
+            // Asked before the touch, so the answer is about the screen that was touched.
+            a.touched = .Some((node, a.in_app(node, x, y).0, a.in_app(node, x, y).1))
+            a.outline_asked = true
+            a.outline_at = now
+            a.out.push(ask_outline(node))
+        }
+        a.touch(f, TOUCH_DOWN)
+    }
+}
+
+/// Tells an app what a finger on its screen does.
+priv fn App.touch(mut a: App, f: Finger, kind: u8) {
+    if f.holding is .Screen { node, finger, twin } {
+        let (x, y) = a.in_app(node, f.x, f.y)
+        a.out.push(event(node, Touch { kind, finger, x, y }))
+        if twin {
+            let n = a.tree.get(node) ?? return
+            a.out.push(event(node, Touch { kind, finger: finger + 1, x: n.w - x, y: n.h - y }))
+        }
+    }
+}
+
+priv fn App.finger(a: App, id: i32) -> Option<u64> { a.fingers.find_index({ f => f.id == id }) }
+
+pub fn App.move_to(mut a: App, id: i32, touch: bool, x: f64, y: f64, now: f64) {
+    a.time = now
+    if !touch { a.point_at(x, y) }
+    let i = a.finger(id) ?? return
+    let f = a.fingers[i]
+    let dx = x - f.x
+    let dy = y - f.y
+    if dx == 0.0 && dy == 0.0 { return }
+    let steady = if f.touch { STEADY_FINGER } else { STEADY }
+    let moved = f.moved || std.f64.hypot(x - f.from_x, y - f.from_y) > steady
+    match f.holding {
+        .Screen { .. } => {
+            f.x = x
+            f.y = y
+            a.touch(f, TOUCH_MOVE)
+        }
+        .Button(_) => {
+            // A finger slides the panel under it.
+            if f.touch && moved && a.on_side(x, y) { a.scroll_side(-dy) }
+        }
+        .Canvas(_) | .Pan => {
+            if !moved && f.holding is .Canvas(_) { return }
+            a.dirty = true
+            if a.other_on_canvas(id) is .Some(o) {
+                // Two fingers hold the canvas between them.
+                let far = std.f64.max(std.f64.hypot(f.x - o.x, f.y - o.y), 1.0)
+                a.camera.pan(dx / 2.0, dy / 2.0)
+                a.camera.pinch((x + o.x) / 2.0, (y + o.y) / 2.0, std.f64.hypot(x - o.x, y - o.y) / far)
+            } else {
+                a.camera.pan(dx, dy)
+            }
+        }
+    }
+    let ms = std.f64.max(now - f.at, 1.0)
+    f.vx = f.vx * 0.6 + dx / ms * 0.4
+    f.vy = f.vy * 0.6 + dy / ms * 0.4
+    f.x = x
+    f.y = y
+    f.at = now
+    f.moved = moved
+    a.fingers[i] = f
+}
+
+priv fn App.other_on_canvas(a: App, id: i32) -> Option<Finger> {
+    for f in a.fingers { if f.id != id && f.touch && f.holding is .Canvas(_) | .Pan { return .Some(f) } }
+    .None
+}
+
+/// The mouse is here now, with or without a button down.
+priv fn App.point_at(mut a: App, x: f64, y: f64) {
+    a.mouse = .Some((x, y))
+    let act = a.act_at(x, y)
+    let over = if act.is_some() { NOBODY } else { a.node_at(x, y) }
+    let layer = a.layer_at(act, over, x, y)
+    if act != a.over_act || over != a.over || layer != a.pointed { a.dirty = true }
+    a.over_act = act
+    a.over = over
+    a.pointed = layer
+}
+
+/// The layer to light up, by id: under the pointer on the phone, or the one whose row it is on.
+priv fn App.layer_at(a: App, act: Option<Act>, over: u32, x: f64, y: f64) -> u64 {
+    if !(a.side is .Layers) { return 0 }
+    if act is .Some(.Pick(layer)) { return layer }
+    if over != a.selected || a.outline_node != over { return 0 }
+    let (ax, ay) = a.in_app(over, x, y)
+    let under = a.outline.under(ax, ay)
+    if under.len() == 0 { 0 } else { a.outline.layers[under[0]].id }
+}
+
+pub fn App.leave(mut a: App) {
+    a.mouse = .None
+    if a.over != NOBODY || a.over_act.is_some() || a.pointed != 0 { a.dirty = true }
+    a.over = NOBODY
+    a.over_act = .None
+    a.pointed = 0
+}
+
+/// A finger or button was let go; `cancelled` if the browser took it away.
+pub fn App.release(mut a: App, id: i32, cancelled: bool, x: f64, y: f64, now: f64) {
+    a.time = now
+    let i = a.finger(id) ?? return
+    let f = a.fingers[i]
+    f.x = x
+    f.y = y
+    let _ = try a.fingers.remove(i)
+    a.dirty = true
+    match f.holding {
+        .Screen { .. } => a.touch(f, if cancelled { TOUCH_CANCEL } else { TOUCH_UP })
+        .Button(act) => { if !cancelled && !(f.touch && f.moved) && a.act_at(x, y) == .Some(act) { a.perform(act) } }
+        .Canvas(node) => { if !f.moved && !cancelled { a.click(node, x, y) } else { a.let_go(f, now) } }
+        .Pan => a.let_go(f, now)
+    }
+}
+
+/// The canvas glides on when a finger flicks it. A mouse stops where it stops.
+priv fn App.let_go(mut a: App, f: Finger, now: f64) {
+    if f.touch && now - f.at < 60.0 && std.f64.hypot(f.vx, f.vy) > 0.2 && a.other_on_canvas(f.id).is_none() {
+        a.camera.coast(f.vx, f.vy)
+    }
+}
+
+/// A click on a phone or, with [[NOBODY]], on the bare canvas.
+priv fn App.click(mut a: App, node: u32, x: f64, y: f64) {
+    let again = a.last_click.node == node && a.time - a.last_click.at < DOUBLE_CLICK_MS
+    a.last_click = Click { node, at: a.time }
+    if again && node != NOBODY && !(a.side is .Layers) { a.focus(node) }
+    if a.side is .Layers && node != NOBODY && node == a.selected {
+        a.pick_at(x, y)
+        return
+    }
+    a.select(node)
+}
+
+/// Picks the front layer at a point of the page, or the one behind the picked one, so that
+/// clicking again and again goes through all of them.
+priv fn App.pick_at(mut a: App, x: f64, y: f64) {
+    let (ax, ay) = a.in_app(a.selected, x, y)
+    let under = a.outline.under(ax, ay)
+    if under.len() == 0 { return }
+    let next: u64 = 0
+    for k in 0..under.len() { if a.outline.layers[under[k]].id == a.picked { next = (k + 1) % under.len() } }
+    a.pick(a.outline.layers[under[next]].id)
+}
+
+/// Picks a layer and makes its row visible in the panel.
+priv fn App.pick(mut a: App, layer: u64) {
+    a.picked = layer
+    a.dirty = true
+    let i = a.outline.find(layer) ?? return
+    let p = a.outline.parent(i)
+    while p is .Some(k) {
+        let _ = a.folded.remove(a.outline.layers[k].id)
+        p = a.outline.parent(k)
+    }
+    let row = a.outline.rows(a.folded).index_of(i) ?? return
+    let top = row.to_f64() * ROW_H
+    let view = a.layers_view().h
+    if top < a.layers_scroll { a.layers_scroll = top - ROW_H * 2.0 }
+    if top + ROW_H > a.layers_scroll + view { a.layers_scroll = top + ROW_H * 3.0 - view }
+}
+
+priv fn App.on_side(a: App, x: f64, y: f64) -> bool {
+    a.side != .Closed && x >= a.width - a.side_width() && y < a.height - STATUS_H
+}
+
+/// Whether a wheel event is one or more clicks of a mouse wheel. Trackpads report every pixel;
+/// a wheel moves in steps of 120 units, and only one way.
+pub fn notches(dx: f64, dy: f64, by_line: bool, units: f64) -> f64 {
+    if dx != 0.0 || dy == 0.0 { return 0.0 }
+    if by_line { return dy / 3.0 }
+    if units != 0.0 && units % 120.0 == 0.0 { -units / 120.0 } else { 0.0 }
+}
+
+/// The wheel turned or fingers slid on a trackpad, by (dx, dy) page pixels. `notches` is not 0 if
+/// it was a mouse wheel. A pinch arrives as a wheel with [[CONTROL]] held.
+pub fn App.turn(mut a: App, x: f64, y: f64, dx: f64, dy: f64, notches: f64, mods: u32, now: f64) {
+    a.time = now
+    let same = now - a.wheel.last < WHEEL_PAUSE_MS
+    a.wheel.last = now
+    if a.on_side(x, y) {
+        a.scroll_side(dy)
+        return
+    }
+    if a.act_at(x, y).is_some() { return }
+    if mods & (CONTROL | COMMAND) != 0 {
+        a.zoom_by(x, y, if notches != 0.0 { std.f64.pow(NOTCH, -notches) } else { std.f64.exp(-dy * 0.01) })
+        return
+    }
+    if !same { a.wheel.node = if a.touchable(x, y) { a.selected } else { NOBODY } }
+    if a.wheel.node != NOBODY {
+        let (ax, ay) = a.in_app(a.wheel.node, x, y)
+        a.out.push(event(a.wheel.node, Touch { kind: SCROLL, x: ax, y: ay, dx: dx * a.camera.step, dy: dy * a.camera.step }))
+        return
+    }
+    if notches != 0.0 && mods & SHIFT == 0 {
+        a.zoom_by(x, y, std.f64.pow(NOTCH, -std.f64.clamp(notches, -4.0, 4.0)))
+        return
+    }
+    a.homing = false
+    a.follow = .None
+    a.dirty = true
+    if mods & SHIFT != 0 && dx == 0.0 { a.camera.pan(-dy, 0.0) } else { a.camera.pan(-dx, -dy) }
+}
+
+priv fn App.zoom_by(mut a: App, x: f64, y: f64, factor: f64) {
+    a.homing = false
+    a.follow = .None
+    a.dirty = true
+    a.camera.zoom_at(x, y, factor)
+}
+
+/// Text to give to the selected app, from the clipboard.
+pub fn App.paste(mut a: App, text: str) {
+    if !a.typing { return }
+    for c in text.chars() { a.type_key(if c == '\r' { ENTER } else { c }) }
+}
+
+priv fn App.type_key(mut a: App, code: u32) { a.out.push(event(a.selected, Touch { kind: KEY, code })) }
+
+/// A key went up. Only the space bar cares.
+pub fn App.key_up(mut a: App, code: u32) {
+    if code != ' ' || !a.space { return }
+    a.space = false
+    a.dirty = true
+}
+
+/// A key went down. Returns whether it was for us, and the browser should do nothing with it.
+pub fn App.key_down(mut a: App, code: u32, mods: u32) -> bool {
+    if mods & (CONTROL | COMMAND) != 0 { return false }
+    if a.typing {
+        if code == ESCAPE {
+            a.typing = false
+            a.dirty = true
+            return true
+        }
+        if code >= UP && code <= RIGHT { return true }
+        a.type_key(code)
+        return true
+    }
+    if code == ' ' {
+        a.dirty = a.dirty || !a.space
+        a.space = true
+        return true
+    }
+    let act: Act = match code {
+        'f' => .Fork(1)
+        'F' => .Fork(10)
+        'r' | 'R' => .Restart
+        BACKSPACE | DELETE => .Close
+        'i' | 'I' => .Show(.Layers)
+        'l' | 'L' => .Show(.Log)
+        'k' | 'K' => .Type
+        '0' | '1' => .Fit
+        '+' | '=' => .Zoom(1.25)
+        '-' | '_' => .Zoom(0.8)
+        '?' | '/' => .Help
+        '2' | ENTER => {
+            a.homing = false
+            a.focus(a.selected)
+            a.dirty = true
+            return true
+        }
+        ESCAPE => {
+            a.escape()
+            return true
+        }
+        UP | DOWN | LEFT | RIGHT => {
+            a.walk(code)
+            return true
+        }
+        _ => return false
+    }
+    a.perform(act)
+    true
+}
+
+/// Leaves whatever is open, one thing at a time.
+priv fn App.escape(mut a: App) {
+    a.dirty = true
+    if a.help { a.help = false } else if a.side != .Closed { a.side = .Closed } else { a.select(NOBODY) }
+}
+
+/// Arrow keys: through the rows of the outline if it shows, or else from phone to phone.
+priv fn App.walk(mut a: App, key: u32) {
+    if a.side is .Layers && a.outline.layers.len() > 0 {
+        let rows = a.outline.rows(a.folded)
+        let i = a.outline.find(a.picked) ?? 0
+        let at = rows.index_of(i) ?? 0
+        let id = a.outline.layers[i].id
+        match key {
+            LEFT => {
+                if a.folded.contains(id) || a.outline.layers[i].end == i + 1 {
+                    if a.outline.parent(i) is .Some(p) { a.pick(a.outline.layers[p].id) }
+                } else {
+                    let _ = a.folded.insert(id)
+                    a.dirty = true
+                }
+            }
+            RIGHT => {
+                if !a.folded.remove(id) && i + 1 < a.outline.layers[i].end { a.pick(a.outline.layers[i + 1].id) }
+                a.dirty = true
+            }
+            _ => {
+                let next = if a.picked == 0 { at } else if key == UP { std.u64.saturating_sub(at, 1) } else { std.num.min(at + 1, rows.len() - 1) }
+                a.pick(a.outline.layers[rows[next]].id)
+            }
+        }
+        return
+    }
+    let way: Way = match key {
+        LEFT => .ToParent
+        RIGHT => .ToFork
+        UP => .Before
+        _ => .After
+    }
+    let n = a.tree.neighbor(a.selected, way) ?? return
+    a.select(n)
+    a.homing = false
+    if a.tree.get(n) is .Some(node) {
+        let at = Rect { x: node.x, y: node.y - LABEL, w: node.w, h: node.h + LABEL }
+        a.camera.reveal(at.grow(BEZEL_W), a.frame_room())
+    }
+}
+
+/// Whether a button does anything right now.
+pub fn App.possible(a: App, act: Act) -> bool {
+    match act {
+        .Fork(_) | .Restart | .Close => a.link is .Open && a.tree.get(a.selected).is_some()
+        .Type => a.link is .Open && !(a.side is .Layers) && a.tree.get(a.selected).is_some()
+        _ => true
+    }
+}
+
+pub fn App.perform(mut a: App, act: Act) {
+    if !a.possible(act) { return }
+    a.dirty = true
+    match act {
+        .Block => {}
+        .Fork(count) => {
+            a.out.push(fork_node(a.selected, count))
+            a.homing = false
+            a.follow = .Some((a.selected, a.time + FOLLOW_MS))
+        }
+        .Restart => a.out.push(restart_node(a.selected))
+        .Close => a.out.push(close_node(a.selected))
+        .Show(side) => {
+            a.side = if a.side == side { .Closed } else { side }
+            a.pointed = 0
+            if a.side is .Layers {
+                a.typing = false
+                a.outline_stale = true
+                a.outline_at = 0.0
+            }
+            if a.homing { a.fit() }
+        }
+        .Type => a.typing = !a.typing
+        .Fit => {
+            a.follow = .None
+            a.fit()
+        }
+        .Zoom(factor) => {
+            let r = a.room()
+            a.zoom_by(r.x + r.w / 2.0, r.y + r.h / 2.0, factor)
+        }
+        .Help => a.help = !a.help
+        .Pick(layer) => a.pick(layer)
+        .Fold(layer) => { if !a.folded.remove(layer) { let _ = a.folded.insert(layer) } }
+    }
+}
+
+/// Which mouse cursor to show: 0 the arrow, 1 the pointing hand, 2 an open hand, 3 a closed hand,
+/// 4 a crosshair.
+pub fn App.cursor(a: App) -> u32 {
+    for f in a.fingers {
+        if f.holding is .Pan || f.moved && f.holding is .Canvas(_) { return 3 }
+    }
+    if a.space { return 2 }
+    if a.over_act is .Some(act) { return if act == .Block { 0 } else { 1 } }
+    if a.side is .Layers && a.over != NOBODY && a.over == a.selected { 4 } else { 0 }
+}
