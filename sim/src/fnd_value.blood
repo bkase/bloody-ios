@@ -1,0 +1,961 @@
+/// Objects that wrap a plain value: NSNumber, NSValue, NSData, NSDate, NSNull, NSUUID.
+///
+///     NSNumber   +8 its type, as C text   +16 the value, widened to 64 bits
+///     NSValue    +8 its type              +16 address of the bytes: right after the object
+///     NSData     +8 length                +16 address of the bytes: right after the object,
+///                                             unless it can change
+///     NSDate     +8 seconds since 2001
+///     NSUUID     +8 sixteen bytes
+///
+/// The numbers compilers put into an app's image have the first layout too, except the ones with
+/// a fraction: those hold the bare value at +8.
+namespace foundation
+
+const VALUE_BYTES: u64 = 24
+const DATA_BYTES: u64 = 32
+/// Seconds from 1970 to 2001, where NSDate starts counting.
+const EPOCH: f64 = 978_307_200.0
+
+// ---- numbers ----
+
+@derive(Copy)
+priv enum Num {
+    Int(i64)
+    /// Too large for a signed word.
+    Big(u64)
+    Real(f64)
+}
+
+/// The type "q" as C text, for each letter a number can have.
+priv fn type_text(letter: u8) -> u64 needs { std.Unsafe } { single(TYPE_NAMES) + letter.to_u64() * 2 }
+
+priv fn type_letter(o: u64) -> u8 needs { std.Unsafe } {
+    let c = objc.isa(o)
+    if c == cls(NUMBER_DOUBLE) { 'd' } else if c == cls(NUMBER_FLOAT) { 'f' } else { k.r8(k.r64(o + 8)) }
+}
+
+priv fn num(o: u64) -> Num needs { std.Unsafe } {
+    if o == 0 { return .Int(0) }
+    let c = objc.isa(o)
+    if c == cls(NUMBER_DOUBLE) { return .Real(k.rf64(o + 8)) }
+    if c == cls(NUMBER_FLOAT) { return .Real(k.rf32(o + 8).to_f64()) }
+    match type_letter(o) {
+        'd' | 'f' => .Real(k.rf64(o + 16))
+        'Q' => if k.r64(o + 16) > 0x7fff_ffff_ffff_ffff { .Big(k.r64(o + 16)) } else { .Int(k.r64(o + 16).to_i64()) }
+        _ => .Int(k.r64(o + 16).to_i64())
+    }
+}
+
+/// A new NSNumber. Small whole numbers exist only once. The caller owns it.
+priv fn number_of(letter: u8, bits: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let small = bits.wrapping_add(256)
+    let keep = small < 512 && letter == 'q'
+    if keep && k.r64(single(SMALL_NUMBERS) + small * 8) != 0 { return objc.retain(k.r64(single(SMALL_NUMBERS) + small * 8)) }
+    let o = new(NUMBER_CF)
+    put(o, 1, type_text(letter))
+    put(o, 2, bits)
+    if keep { k.w64(single(SMALL_NUMBERS) + small * 8, objc.retain(o)) }
+    o
+}
+
+pub fn new_int(v: i64) -> u64 needs { std.Unsafe, k.Sys } { number_of('q', v.to_u64()) }
+pub fn new_unsigned(v: u64) -> u64 needs { std.Unsafe, k.Sys } { number_of(if v > 0x7fff_ffff_ffff_ffff { 'Q' } else { 'q' }, v) }
+pub fn new_double(v: f64) -> u64 needs { std.Unsafe, k.Sys } { number_of('d', v.to_bits()) }
+priv fn new_float(v: f32) -> u64 needs { std.Unsafe, k.Sys } { number_of('f', v.to_f64().to_bits()) }
+pub fn boolean(v: bool) -> u64 needs { std.Unsafe } { single(if v { TRUE } else { FALSE }) }
+
+priv fn is_boolean(o: u64) -> bool needs { std.Unsafe } { objc.isa(o) == cls(BOOLEAN) }
+
+/// What `-doubleValue` answers, also for strings.
+pub fn as_double(o: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    if family(o) == STRING { return read_double(units(o), 0).0 }
+    match num(o) {
+        .Int(v) => v.to_f64()
+        .Big(v) => v.to_f64()
+        .Real(v) => v
+    }
+}
+
+/// What `-longLongValue` answers. A fraction is cut off; what does not fit stops at the end.
+pub fn as_int(o: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    if family(o) == STRING { return read_integer(units(o), 0, 0x7fff_ffff_ffff_ffff).0 }
+    match num(o) {
+        .Int(v) => v
+        .Big(v) => v.to_i64()
+        .Real(v) => whole(v)
+    }
+}
+
+priv fn whole(v: f64) -> i64 {
+    if v != v { 0 } else if v >= 9.2e18 { 0x7fff_ffff_ffff_ffff } else if v <= -9.2e18 { -0x7fff_ffff_ffff_ffff - 1 } else { v.to_i64() }
+}
+
+priv fn compare_num(a: Num, b: Num) -> i64 {
+    if a is .Int(x) { if b is .Int(y) { return if x < y { -1 } else if x > y { 1 } else { 0 } } }
+    if a is .Big(x) {
+        if b is .Big(y) { return if x < y { -1 } else if x > y { 1 } else { 0 } }
+        if b is .Int(_) { return 1 }
+    }
+    if b is .Big(_) { if a is .Int(_) { return -1 } }
+    let x = approximate(a)
+    let y = approximate(b)
+    if x < y { -1 } else if x > y { 1 } else { 0 }
+}
+
+priv fn approximate(n: Num) -> f64 {
+    match n {
+        .Int(v) => v.to_f64()
+        .Big(v) => v.to_f64()
+        .Real(v) => v
+    }
+}
+
+/// Equal numbers hash the same, whether they are whole or have a fraction of zero.
+@overflow(wrap)
+priv fn hash_num(n: Num) -> u64 {
+    let part = 0.0f64
+    let base: u64 = 0
+    match n {
+        .Int(v) => { base = if v < 0 { 0 - v.to_u64() } else { v.to_u64() } }
+        .Big(v) => { base = v }
+        .Real(v) => {
+            let size = if v < 0.0 { -v } else { v }
+            if size >= 1.8e19 || size != size { return size.to_bits() }
+            base = size.to_u64()
+            part = size - base.to_f64()
+        }
+    }
+    base * 2_654_435_761 + (part * 1.8e19).to_u64()
+}
+
+priv fn number_text(o: u64) -> str needs { std.Unsafe, k.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    match num(o) {
+        .Int(v) => b.push_i64(v)
+        .Big(v) => printf.number(mut b, v, 10, false)
+        .Real(v) => printf.push_f64(mut b, v, 'g', if type_letter(o) == 'f' { 7 } else { 16 }, false)
+    }
+    b.into_str_lossy()
+}
+
+// ---- NSValue ----
+
+/// How many bytes a value of this C type takes, and the most any part of it is aligned to.
+priv fn type_size(at: u64) -> u64 needs { std.Unsafe } { measure(at).0 }
+
+/// (size, alignment, where the type's text ends).
+priv fn measure(at: u64) -> (u64, u64, u64) needs { std.Unsafe } {
+    let c = k.r8(at)
+    match c {
+        'c' | 'C' | 'B' => (1, 1, at + 1)
+        's' | 'S' => (2, 2, at + 1)
+        'i' | 'I' | 'l' | 'L' | 'f' => (4, 4, at + 1)
+        'r' | 'n' | 'N' | 'o' | 'O' | 'R' | 'V' | 'A' => measure(at + 1)
+        '^' => (8, 8, measure(at + 1).2)
+        '@' => (8, 8, if k.r8(at + 1) == '?' { at + 2 } else if k.r8(at + 1) == '"' { after(at + 2, '"') } else { at + 1 })
+        '[' => {
+            let n: u64 = 0
+            let p = at + 1
+            while k.r8(p) >= '0' && k.r8(p) <= '9' {
+                n = n * 10 + (k.r8(p) - '0').to_u64()
+                p += 1
+            }
+            let (size, align, end) = measure(p)
+            (size * n, align, end + 1)
+        }
+        '{' | '(' => {
+            let p = at + 1
+            let closing: u8 = if c == '{' { '}' } else { ')' }
+            while k.r8(p) != '=' && k.r8(p) != closing { p += 1 }
+            if k.r8(p) == closing { return (0, 1, p + 1) }
+            p += 1
+            let size: u64 = 0
+            let align: u64 = 1
+            while k.r8(p) != closing && k.r8(p) != 0 {
+                if k.r8(p) == '"' { p = after(p + 1, '"') }
+                let (n, a, end) = measure(p)
+                size = if c == '{' { k.round_up(size, a) + n } else { std.num.max(size, n) }
+                align = std.num.max(align, a)
+                p = end
+            }
+            (k.round_up(size, align), align, p + 1)
+        }
+        0 => (0, 1, at)
+        'v' => (0, 1, at + 1)
+        _ => (8, 8, at + 1)
+    }
+}
+
+priv fn after(at: u64, c: u8) -> u64 needs { std.Unsafe } {
+    let p = at
+    while k.r8(p) != c && k.r8(p) != 0 { p += 1 }
+    p + 1
+}
+
+/// A new NSValue of `n` bytes, not filled in. `encoding` must live forever.
+priv fn blank_value(encoding: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(VALUE_BYTES + n)
+    k.w64(o, cls(VALUE_C))
+    k.w64(o + 8, encoding)
+    k.w64(o + 16, o + VALUE_BYTES)
+    o
+}
+
+/// A new NSValue holding some doubles, such as a point or a rectangle. The caller owns it.
+pub fn new_value(encoding: str, v: [f64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = blank_value(objc.sel(encoding), v.len() * 8)
+    for i in 0..v.len() { k.wf64(o + VALUE_BYTES + i * 8, v[i]) }
+    o
+}
+
+const POINT_TYPE: str = "{CGPoint=dd}"
+const SIZE_TYPE: str = "{CGSize=dd}"
+const VECTOR_TYPE: str = "{CGVector=dd}"
+const RECT_TYPE: str = "{CGRect={CGPoint=dd}{CGSize=dd}}"
+const INSETS_TYPE: str = "{UIEdgeInsets=dddd}"
+const OFFSET_TYPE: str = "{UIOffset=dd}"
+const AFFINE_TYPE: str = "{CGAffineTransform=dddddd}"
+const RANGE_TYPE: str = "{_NSRange=QQ}"
+
+/// Where a value's bytes are, numbers included.
+priv fn value_bytes(o: u64) -> u64 needs { std.Unsafe } { if family(o) == NUMBER { o + 16 } else { k.r64(o + 16) } }
+
+/// Coordinate `i` of a value made of doubles; 0 past its end.
+pub fn coordinate(o: u64, i: u64) -> f64 needs { std.Unsafe } {
+    if family(o) != VALUE || type_size(slot(o, 1)) < (i + 1) * 8 { return 0.0 }
+    k.rf64(value_bytes(o) + i * 8)
+}
+
+priv fn push_short(mut b: std.bytes.Bytes, v: f64) needs { std.Unsafe, k.Sys } { printf.push_f64(mut b, v, 'g', 17, false) }
+
+/// A coordinate as `NSStringFromCGRect` writes it: as few digits as say it exactly.
+pub fn push_coordinate(mut b: std.bytes.Bytes, v: f64) needs { std.Unsafe, k.Sys } {
+    let precision: i64 = 6
+    while precision < 17 {
+        let one: std.bytes.Bytes = std.bytes.Bytes.new()
+        printf.push_f64(mut one, v, 'g', precision, false)
+        let s = one.into_str_lossy()
+        if (std.num.parse_f64(s) ?? parse_loose(s)) == v || v != v {
+            b.push_str(s)
+            return
+        }
+        precision += 1
+    }
+    push_short(mut b, v)
+}
+
+/// `{1, 2}` for two numbers, `{{0, 0}, {10, 20}}` for a rectangle.
+pub fn braces(v: [f64], nested: bool) -> str needs { std.Unsafe, k.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('{')
+    for i in 0..v.len() {
+        if i > 0 { b.push_str(", ") }
+        if nested && i % 2 == 0 { b.push_byte('{') }
+        push_coordinate(mut b, v[i])
+        if nested && i % 2 == 1 { b.push_byte('}') }
+    }
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn describe_value(mut out: std.bytes.Bytes, o: u64) needs { std.Unsafe, k.Sys } {
+    let kind = k.cstr(slot(o, 1))
+    let at = value_bytes(o)
+    let doubles = [k.rf64(at + i * 8) for i in 0..(if kind.contains("d") { type_size(slot(o, 1)) / 8 } else { 0 })]
+    match kind {
+        POINT_TYPE => out.push_str("NSPoint: ${braces(doubles, false)}")
+        SIZE_TYPE => out.push_str("NSSize: ${braces(doubles, false)}")
+        RECT_TYPE => out.push_str("NSRect: ${braces(doubles, true)}")
+        INSETS_TYPE => out.push_str("UIEdgeInsets: ${braces(doubles, false)}")
+        OFFSET_TYPE => out.push_str("UIOffset: ${braces(doubles, false)}")
+        VECTOR_TYPE => out.push_str("CGVector: ${braces(doubles, false)}")
+        AFFINE_TYPE => out.push_str("CGAffineTransform: ${braces(doubles, false)}")
+        RANGE_TYPE => out.push_str("NSRange: {${k.r64(at)}, ${k.r64(at + 8)}}")
+        _ => describe_bytes(mut out, at, type_size(slot(o, 1)))
+    }
+}
+
+// ---- NSData ----
+
+/// A new NSData with a copy of these bytes. The caller owns it.
+pub fn new_data(b: [u8]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = blank_data(b.len())
+    k.put_bytes(o + DATA_BYTES, b)
+    o
+}
+
+priv fn blank_data(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(DATA_BYTES + n)
+    k.w64(o, cls(DATA_I))
+    k.w64(o + 8, n)
+    k.w64(o + 16, o + DATA_BYTES)
+    k.w64(o + 24, 0)
+    o
+}
+
+/// Data for a class method or `-init…` of class `c`: one that can change if `c` is mutable.
+priv fn data_for(c: u64, at: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let id = class_id(c)
+    let o = if id == M_DATA || id == DATA_M { new_mutable_data(n) } else { blank_data(n) }
+    if at != 0 { let _ = k.Sys.memcpy(slot(o, 2), at, n) } else { let _ = k.Sys.memset(slot(o, 2), 0, n) }
+    o
+}
+
+priv fn new_mutable_data(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(DATA_BYTES)
+    k.w64(o, cls(DATA_M))
+    k.w64(o + 8, n)
+    k.w64(o + 16, heap.alloc(std.num.max(n, 16)))
+    k.w64(o + 24, 0)
+    o
+}
+
+pub fn data_at(o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if o == 0 { 0 } else if family(o) == DATA { k.r64(o + 16) } else { guest.send(o, objc.sel("bytes"), 0, 0) } }
+pub fn data_length(o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if o == 0 { 0 } else if family(o) == DATA { k.r64(o + 8) } else { guest.send(o, objc.sel("length"), 0, 0) } }
+
+/// The bytes of an NSData, copied out.
+pub fn data_bytes(o: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } { k.bytes(data_at(o), data_length(o)) }
+
+/// Puts `n` bytes from `at` (zeros if that is 0) in the place of `cut` bytes at `from`.
+priv fn splice_data(o: u64, from: u64, cut: u64, at: u64, n: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let have = slot(o, 1)
+    if from > have || cut > have - from { raise("NSRangeException", "*** -[NSConcreteMutableData replaceBytesInRange:withBytes:length:]: range {$from, $cut} exceeds data length $have") }
+    let old = slot(o, 2)
+    let size = have - cut + n
+    let to = old
+    // The new bytes may lie in this very buffer, so it stays until they are copied.
+    let fresh = size > heap.size_of(old) || (at >= old && at < old + have)
+    if fresh {
+        to = heap.alloc(std.num.max(size + size / 2, 32))
+        let _ = k.Sys.memcpy(to, old, from)
+    }
+    let _ = k.Sys.memmove(to + from + n, old + from + cut, have - from - cut)
+    if at != 0 { let _ = k.Sys.memcpy(to + from, at, n) } else { let _ = k.Sys.memset(to + from, 0, n) }
+    if fresh {
+        put(o, 2, to)
+        heap.free(old)
+    }
+    put(o, 1, size)
+}
+
+priv fn append_bytes(o: u64, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = slot(o, 1)
+    splice_data(o, n, 0, 0, b.len())
+    k.put_bytes(slot(o, 2) + n, b)
+}
+
+/// `{length = 5, bytes = 0x68656c6c6f}`; long data shows its first and last bytes.
+priv fn describe_bytes(mut out: std.bytes.Bytes, at: u64, n: u64) needs { std.Unsafe } {
+    out.push_str("{length = $n, bytes = 0x")
+    let ends = n > 24
+    for i in 0..n {
+        if ends && i >= 16 && i < n - 8 {
+            if i == 16 { out.push_str(" ... ") }
+            continue
+        }
+        if i > 0 && i % 4 == 0 && ends && i != n - 8 && (i < 16 || (i + 8 - n) % 4 == 0) { out.push_byte(' ') }
+        out.push_hex(k.r8(at + i).to_u64(), 2, .Lower)
+    }
+    out.push_byte('}')
+}
+
+priv fn hash_bytes(at: u64, n: u64) -> u64 needs { std.Unsafe } { hash_units(Units { at, n: std.num.min(n, 80), wide: false }) }
+
+priv fn same_bytes(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let n = data_length(a)
+    kind(b) == DATA && data_length(b) == n && (n == 0 || k.Sys.memcmp(data_at(a), data_at(b), n) == 0)
+}
+
+priv fn find_bytes(o: u64, want: u64, options: u64, from: u64, n: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    find_units(Units { at: data_at(o), n: data_length(o), wide: false }, Units { at: data_at(want), n: data_length(want), wide: false }, from, from + n, (options & 1) * BACKWARDS + ((options >> 1) & 1) * ANCHORED)
+}
+
+/// `NSDataBase64EncodingOptions`: a line break after 64 or 76 characters, as CR, LF or both.
+priv fn base64(b: [u8], options: u64) -> str {
+    let all = std.enc.base64_str(b)
+    let width: u64 = if (options & 1) != 0 { 64 } else if (options & 2) != 0 { 76 } else { 0 }
+    if width == 0 { return all }
+    let end = match options & 0x30 {
+        0x10 => "\r"
+        0x20 => "\n"
+        _ => "\r\n"
+    }
+    let out: str = ""
+    let at: u64 = 0
+    while at < all.len() {
+        if at > 0 { out.push(end) }
+        let next = std.num.min(at + width, all.len())
+        out.push(all[at..next])
+        at = next
+    }
+    out
+}
+
+/// Option 1 skips characters that do not belong; without it they make the whole text invalid.
+priv fn from_base64(s: str, options: u64) -> Option<Vec<u8>> {
+    let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        let good = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+        if good { kept.push_byte(c) } else if (options & 1) == 0 { return .None }
+    }
+    if kept.len() % 4 != 0 { return .None }
+    .Some(std.enc.base64_decode_vec(kept.into_str_lossy()) catch { _ => return .None })
+}
+
+// ---- NSDate ----
+
+/// Seconds since 2001 at this moment of virtual time.
+priv fn right_now() -> f64 needs { std.Unsafe } { (world.WALL + sched.now()).to_f64() / 1e9 - EPOCH }
+
+pub fn new_date(seconds: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = new(DATE)
+    k.wf64(o + 8, seconds)
+    o
+}
+
+pub fn seconds_of(o: u64) -> f64 needs { std.Unsafe } { if o == 0 { 0.0 } else { k.rf64(o + 8) } }
+
+/// The virtual time a date stands for, for waiting; the past is now.
+priv fn deadline_of(date: u64) -> u64 needs { std.Unsafe } {
+    let wait = seconds_of(date) - right_now()
+    if wait <= 0.0 { sched.now() } else if wait > 1e9 { world.FOREVER } else { sched.now() + (wait * 1e9).to_u64() }
+}
+
+const DISTANT_PAST: f64 = -63_114_076_800.0
+const DISTANT_FUTURE: f64 = 63_113_904_000.0
+
+// ---- NSUUID ----
+
+priv fn uuid_text(at: u64) -> str needs { std.Unsafe } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { b.push_byte('-') }
+        b.push_hex(k.r8(at + i).to_u64(), 2, .Upper)
+    }
+    b.into_str_lossy()
+}
+
+/// A new NSUUID from its text, or 0.
+priv fn uuid_from(s: str) -> u64 needs { std.Unsafe, k.Sys } {
+    if s.len() != 36 { return 0 }
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if s.byte(i) != '-' { return 0 }
+            i += 1
+            continue
+        }
+        let hi = std.enc.hex_nibble(s.byte(i)) ?? return 0
+        let lo = std.enc.hex_nibble(s.byte(i + 1)) ?? return 0
+        v.push((hi << 4) | lo)
+        i += 2
+    }
+    let o = new(UUID)
+    k.put_bytes(o + 8, v)
+    o
+}
+
+/// A new "random" UUID: the next one of the world's fixed sequence, so every run has the same.
+pub fn new_uuid() -> u64 needs { std.Unsafe, k.Sys } {
+    let o = new(UUID)
+    k.w64(o + 8, world.random())
+    k.w64(o + 16, world.random())
+    k.w8(o + 14, (k.r8(o + 14) & 0x0f) | 0x40)
+    k.w8(o + 16, (k.r8(o + 16) & 0x3f) | 0x80)
+    o
+}
+
+@derive(Copy, Eq, Show)
+priv enum ValueFn {
+    None, NChar, NUnsignedChar, NShort, NUnsignedShort, NInt, NUnsigned, NLong, NUnsignedLong, NBool, NFloat, NDouble,
+    IChar, IUnsignedChar, IShort, IUnsignedShort, IInt, IUnsigned, ILong, IUnsignedLong, IBool, IFloat, IDouble,
+    AsChar, AsUnsignedChar, AsShort, AsUnsignedShort, AsInt, AsUnsigned, AsLong, AsUnsignedLong, AsBool, AsFloat, AsDouble,
+    Text, Compare, SameNumber, Hash, Copy, Type, SameValue, Describe,
+    VBytes, VInit, VPointer, VRange, VPoint, VSize, VVector, VRect, VInsets, VOffset, VAffine, Get, GetSize, AsPointer, AsRange,
+    AsTwo, AsFour, AsAffine,
+    Decimal_, DecimalInit, DecimalConst, DecimalFrom, Add, Subtract, Multiply, Divide,
+    DClass, DClassBytes, DClassNoCopy, DClassData, DClassFile, DInit, DInitBytes, DInitNoCopy, DInitData, DInitFile, DClassLength, DInitLength,
+    DClassCapacity, DInitCapacity, DDealloc, DLength, DBytes, DGet, DGetLength, DGetRange, DSub, DSame, DCopy, DMutableCopy, DBase64, DBase64Data,
+    DFromBase64, DFromBase64Data, DWrite, DWriteOptions, DFind, DEach, DSetLength, DGrow, DAppend, DAppendData, DReplace, DReplaceLength, DReset, DSet,
+    TNow, TSinceNow, TSince1970, TSinceReference, TSinceDate, TPast, TFuture, TInit, TInitSinceNow, TInitSince1970, TInitSinceReference, TInitSinceDate,
+    TClassReference, TReference, TNowDiff, T1970, TDiff, TAdding, TCompare, TEarlier, TLater, TSame,
+    ANull, UNew, UInit, UInitText, UInitBytes, UText, UBytes, USame, UCompare
+}
+
+const VALUE_TABLE: [(str, ValueFn); 197] = [
+    ("", .None)
+    ("+[NSNumber numberWithChar:]", .NChar)
+    ("+[NSNumber numberWithUnsignedChar:]", .NUnsignedChar)
+    ("+[NSNumber numberWithShort:]", .NShort)
+    ("+[NSNumber numberWithUnsignedShort:]", .NUnsignedShort)
+    ("+[NSNumber numberWithInt:]", .NInt)
+    ("+[NSNumber numberWithUnsignedInt:]", .NUnsigned)
+    ("+[NSNumber numberWithLong:]", .NLong)
+    ("+[NSNumber numberWithLongLong:]", .NLong)
+    ("+[NSNumber numberWithInteger:]", .NLong)
+    ("+[NSNumber numberWithUnsignedLong:]", .NUnsignedLong)
+    ("+[NSNumber numberWithUnsignedLongLong:]", .NUnsignedLong)
+    ("+[NSNumber numberWithUnsignedInteger:]", .NUnsignedLong)
+    ("+[NSNumber numberWithBool:]", .NBool)
+    ("+[NSNumber numberWithFloat:]", .NFloat)
+    ("+[NSNumber numberWithDouble:]", .NDouble)
+    ("-[NSNumber initWithChar:]", .IChar)
+    ("-[NSNumber initWithUnsignedChar:]", .IUnsignedChar)
+    ("-[NSNumber initWithShort:]", .IShort)
+    ("-[NSNumber initWithUnsignedShort:]", .IUnsignedShort)
+    ("-[NSNumber initWithInt:]", .IInt)
+    ("-[NSNumber initWithUnsignedInt:]", .IUnsigned)
+    ("-[NSNumber initWithLong:]", .ILong)
+    ("-[NSNumber initWithLongLong:]", .ILong)
+    ("-[NSNumber initWithInteger:]", .ILong)
+    ("-[NSNumber initWithUnsignedLong:]", .IUnsignedLong)
+    ("-[NSNumber initWithUnsignedLongLong:]", .IUnsignedLong)
+    ("-[NSNumber initWithUnsignedInteger:]", .IUnsignedLong)
+    ("-[NSNumber initWithBool:]", .IBool)
+    ("-[NSNumber initWithFloat:]", .IFloat)
+    ("-[NSNumber initWithDouble:]", .IDouble)
+    ("-[NSNumber charValue]", .AsChar)
+    ("-[NSNumber unsignedCharValue]", .AsUnsignedChar)
+    ("-[NSNumber shortValue]", .AsShort)
+    ("-[NSNumber unsignedShortValue]", .AsUnsignedShort)
+    ("-[NSNumber intValue]", .AsInt)
+    ("-[NSNumber unsignedIntValue]", .AsUnsigned)
+    ("-[NSNumber longValue]", .AsLong)
+    ("-[NSNumber longLongValue]", .AsLong)
+    ("-[NSNumber integerValue]", .AsLong)
+    ("-[NSNumber unsignedLongValue]", .AsUnsignedLong)
+    ("-[NSNumber unsignedLongLongValue]", .AsUnsignedLong)
+    ("-[NSNumber unsignedIntegerValue]", .AsUnsignedLong)
+    ("-[NSNumber boolValue]", .AsBool)
+    ("-[NSNumber floatValue]", .AsFloat)
+    ("-[NSNumber doubleValue]", .AsDouble)
+    ("-[NSNumber stringValue]", .Text)
+    ("-[NSNumber descriptionWithLocale:]", .Text)
+    ("-[NSNumber compare:]", .Compare)
+    ("-[NSNumber isEqualToNumber:]", .SameNumber)
+    ("-[NSNumber isEqual:]", .SameNumber)
+
+    ("+[NSValue valueWithBytes:objCType:]", .VBytes)
+    ("+[NSValue value:withObjCType:]", .VBytes)
+    ("-[NSValue initWithBytes:objCType:]", .VInit)
+    ("+[NSValue valueWithPointer:]", .VPointer)
+    ("+[NSValue valueWithNonretainedObject:]", .VPointer)
+    ("+[NSValue valueWithRange:]", .VRange)
+    ("+[NSValue valueWithCGPoint:]", .VPoint)
+    ("+[NSValue valueWithCGSize:]", .VSize)
+    ("+[NSValue valueWithCGVector:]", .VVector)
+    ("+[NSValue valueWithCGRect:]", .VRect)
+    ("+[NSValue valueWithUIEdgeInsets:]", .VInsets)
+    ("+[NSValue valueWithUIOffset:]", .VOffset)
+    ("+[NSValue valueWithCGAffineTransform:]", .VAffine)
+    ("-[NSValue objCType]", .Type)
+    ("-[NSValue getValue:]", .Get)
+    ("-[NSValue getValue:size:]", .GetSize)
+    ("-[NSValue pointerValue]", .AsPointer)
+    ("-[NSValue nonretainedObjectValue]", .AsPointer)
+    ("-[NSValue rangeValue]", .AsRange)
+    ("-[NSValue CGPointValue]", .AsTwo)
+    ("-[NSValue CGSizeValue]", .AsTwo)
+    ("-[NSValue CGVectorValue]", .AsTwo)
+    ("-[NSValue UIOffsetValue]", .AsTwo)
+    ("-[NSValue CGRectValue]", .AsFour)
+    ("-[NSValue UIEdgeInsetsValue]", .AsFour)
+    ("-[NSValue CGAffineTransformValue]", .AsAffine)
+    ("-[NSValue isEqualToValue:]", .SameValue)
+    ("-[NSValue isEqual:]", .SameValue)
+    ("-[NSValue hash]", .Hash)
+    ("-[NSValue description]", .Describe)
+    ("-[NSValue copy]", .Copy)
+    ("-[NSValue copyWithZone:]", .Copy)
+
+    ("+[NSDecimalNumber decimalNumberWithString:]", .Decimal_)
+    ("+[NSDecimalNumber decimalNumberWithString:locale:]", .Decimal_)
+    ("-[NSDecimalNumber initWithString:]", .DecimalInit)
+    ("-[NSDecimalNumber initWithString:locale:]", .DecimalInit)
+    ("+[NSDecimalNumber zero]", .DecimalConst)
+    ("+[NSDecimalNumber one]", .DecimalConst)
+    ("+[NSDecimalNumber notANumber]", .DecimalConst)
+    ("-[NSDecimalNumber decimalNumberByAdding:]", .Add)
+    ("-[NSDecimalNumber decimalNumberBySubtracting:]", .Subtract)
+    ("-[NSDecimalNumber decimalNumberByMultiplyingBy:]", .Multiply)
+    ("-[NSDecimalNumber decimalNumberByDividingBy:]", .Divide)
+
+    ("-[NSData dealloc]", .DDealloc)
+    ("+[NSData data]", .DClass)
+    ("+[NSData dataWithBytes:length:]", .DClassBytes)
+    ("+[NSData dataWithBytesNoCopy:length:]", .DClassNoCopy)
+    ("+[NSData dataWithBytesNoCopy:length:freeWhenDone:]", .DClassNoCopy)
+    ("+[NSData dataWithData:]", .DClassData)
+    ("+[NSData dataWithContentsOfFile:]", .DClassFile)
+    ("+[NSData dataWithContentsOfURL:]", .DClassFile)
+    ("+[NSData dataWithContentsOfFile:options:error:]", .DClassFile)
+    ("+[NSData dataWithContentsOfURL:options:error:]", .DClassFile)
+    ("-[NSData init]", .DInit)
+    ("-[NSData initWithBytes:length:]", .DInitBytes)
+    ("-[NSData initWithBytesNoCopy:length:]", .DInitNoCopy)
+    ("-[NSData initWithBytesNoCopy:length:freeWhenDone:]", .DInitNoCopy)
+    ("-[NSData initWithBytesNoCopy:length:deallocator:]", .DInitNoCopy)
+    ("-[NSData initWithData:]", .DInitData)
+    ("-[NSData initWithContentsOfFile:]", .DInitFile)
+    ("-[NSData initWithContentsOfURL:]", .DInitFile)
+    ("-[NSData initWithContentsOfFile:options:error:]", .DInitFile)
+    ("-[NSData initWithContentsOfURL:options:error:]", .DInitFile)
+    ("+[NSMutableData dataWithLength:]", .DClassLength)
+    ("-[NSMutableData initWithLength:]", .DInitLength)
+    ("+[NSMutableData dataWithCapacity:]", .DClassCapacity)
+    ("-[NSMutableData initWithCapacity:]", .DInitCapacity)
+    ("-[NSData length]", .DLength)
+    ("-[NSData bytes]", .DBytes)
+    ("-[NSMutableData mutableBytes]", .DBytes)
+    ("-[NSData getBytes:]", .DGet)
+    ("-[NSData getBytes:length:]", .DGetLength)
+    ("-[NSData getBytes:range:]", .DGetRange)
+    ("-[NSData subdataWithRange:]", .DSub)
+    ("-[NSData isEqual:]", .DSame)
+    ("-[NSData isEqualToData:]", .DSame)
+    ("-[NSData hash]", .Hash)
+    ("-[NSData description]", .Describe)
+    ("-[NSData debugDescription]", .Describe)
+    ("-[NSData copy]", .DCopy)
+    ("-[NSData copyWithZone:]", .DCopy)
+    ("-[NSData mutableCopy]", .DMutableCopy)
+    ("-[NSData mutableCopyWithZone:]", .DMutableCopy)
+    ("-[NSData base64EncodedStringWithOptions:]", .DBase64)
+    ("-[NSData base64EncodedDataWithOptions:]", .DBase64Data)
+    ("-[NSData initWithBase64EncodedString:options:]", .DFromBase64)
+    ("-[NSData initWithBase64EncodedData:options:]", .DFromBase64Data)
+    ("-[NSData writeToFile:atomically:]", .DWrite)
+    ("-[NSData writeToURL:atomically:]", .DWrite)
+    ("-[NSData writeToFile:options:error:]", .DWriteOptions)
+    ("-[NSData writeToURL:options:error:]", .DWriteOptions)
+    ("-[NSData rangeOfData:options:range:]", .DFind)
+    ("-[NSData enumerateByteRangesUsingBlock:]", .DEach)
+    ("-[NSMutableData setLength:]", .DSetLength)
+    ("-[NSMutableData increaseLengthBy:]", .DGrow)
+    ("-[NSMutableData appendBytes:length:]", .DAppend)
+    ("-[NSMutableData appendData:]", .DAppendData)
+    ("-[NSMutableData replaceBytesInRange:withBytes:]", .DReplace)
+    ("-[NSMutableData replaceBytesInRange:withBytes:length:]", .DReplaceLength)
+    ("-[NSMutableData resetBytesInRange:]", .DReset)
+    ("-[NSMutableData setData:]", .DSet)
+
+    ("+[NSDate date]", .TNow)
+    ("+[NSDate now]", .TNow)
+    ("+[NSDate dateWithTimeIntervalSinceNow:]", .TSinceNow)
+    ("+[NSDate dateWithTimeIntervalSince1970:]", .TSince1970)
+    ("+[NSDate dateWithTimeIntervalSinceReferenceDate:]", .TSinceReference)
+    ("+[NSDate dateWithTimeInterval:sinceDate:]", .TSinceDate)
+    ("+[NSDate distantPast]", .TPast)
+    ("+[NSDate distantFuture]", .TFuture)
+    ("-[NSDate init]", .TInit)
+    ("-[NSDate initWithTimeIntervalSinceNow:]", .TInitSinceNow)
+    ("-[NSDate initWithTimeIntervalSince1970:]", .TInitSince1970)
+    ("-[NSDate initWithTimeIntervalSinceReferenceDate:]", .TInitSinceReference)
+    ("-[NSDate initWithTimeInterval:sinceDate:]", .TInitSinceDate)
+    ("+[NSDate timeIntervalSinceReferenceDate]", .TClassReference)
+    ("-[NSDate timeIntervalSinceReferenceDate]", .TReference)
+    ("-[NSDate timeIntervalSinceNow]", .TNowDiff)
+    ("-[NSDate timeIntervalSince1970]", .T1970)
+    ("-[NSDate timeIntervalSinceDate:]", .TDiff)
+    ("-[NSDate dateByAddingTimeInterval:]", .TAdding)
+    ("-[NSDate compare:]", .TCompare)
+    ("-[NSDate earlierDate:]", .TEarlier)
+    ("-[NSDate laterDate:]", .TLater)
+    ("-[NSDate isEqual:]", .TSame)
+    ("-[NSDate isEqualToDate:]", .TSame)
+    ("-[NSDate hash]", .Hash)
+    ("-[NSDate description]", .Describe)
+    ("-[NSDate descriptionWithLocale:]", .Describe)
+    ("-[NSDate copy]", .Copy)
+    ("-[NSDate copyWithZone:]", .Copy)
+
+    ("+[NSNull null]", .ANull)
+    ("-[NSNull description]", .Describe)
+    ("-[NSNull copy]", .Copy)
+    ("-[NSNull copyWithZone:]", .Copy)
+    ("+[NSUUID UUID]", .UNew)
+    ("-[NSUUID init]", .UInit)
+    ("-[NSUUID initWithUUIDString:]", .UInitText)
+    ("-[NSUUID initWithUUIDBytes:]", .UInitBytes)
+    ("-[NSUUID UUIDString]", .UText)
+    ("-[NSUUID description]", .UText)
+    ("-[NSUUID getUUIDBytes:]", .UBytes)
+    ("-[NSUUID isEqual:]", .USame)
+    ("-[NSUUID compare:]", .UCompare)
+    ("-[NSUUID hash]", .Hash)
+    ("-[NSUUID copyWithZone:]", .Copy)
+    ("-[NSUUID copy]", .Copy)
+]
+
+pub fn value_name(i: u64) -> str { if VALUE_TABLE[i].0.is_empty() { "NSValue" } else { VALUE_TABLE[i].0.clone() } }
+
+/// Is this word nonzero as a BOOL argument?
+priv fn yes(v: u64) -> bool { (v & 0xff) != 0 }
+
+/// The low `bits` of a word as a signed number.
+priv fn signed(v: u64, bits: u64) -> u64 { ((v << (64 - bits)).to_i64() >> (64 - bits)).to_u64() }
+priv fn unsigned(v: u64, bits: u64) -> u64 { (v << (64 - bits)) >> (64 - bits) }
+
+/// NSNumbers have the next larger signed type for each unsigned one, as Apple's do.
+priv fn wrap(run: ValueFn, f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys } {
+    let v = f.x(2)
+    match run {
+        .NChar | .IChar => number_of('c', signed(v, 8))
+        .NUnsignedChar | .IUnsignedChar => number_of('s', unsigned(v, 8))
+        .NShort | .IShort => number_of('s', signed(v, 16))
+        .NUnsignedShort | .IUnsignedShort => number_of('i', unsigned(v, 16))
+        .NInt | .IInt => number_of('i', signed(v, 32))
+        .NUnsigned | .IUnsigned => number_of('q', unsigned(v, 32))
+        .NLong | .ILong => number_of('q', v)
+        .NUnsignedLong | .IUnsignedLong => new_unsigned(v)
+        .NBool | .IBool => boolean(yes(v))
+        .NFloat | .IFloat => new_float(f.s(0))
+        _ => new_double(f.d(0))
+    }
+}
+
+priv fn new_decimal(v: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = new(DECIMAL)
+    put(o, 1, type_text('d'))
+    k.wf64(o + 16, v)
+    o
+}
+
+/// Bytes read from a file or URL for `+dataWithContents…`, or 0 with the error filled in.
+priv fn data_from_file(c: u64, from: u64, error: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let path = path_of(from)
+    let .Some(b) = read_file(path) else {
+        put_error(error, "NSCocoaErrorDomain", 260, "The file “${last_component(path)}” couldn’t be opened because there is no such file.", path)
+        return 0
+    }
+    let o = data_for(c, 0, b.len())
+    k.put_bytes(slot(o, 2), b)
+    o
+}
+
+/// The error argument of a method that comes with and without one.
+priv fn error_argument(f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys } { if k.cstr(f.x(1)).ends_with("error:") { f.x(k.cstr(f.x(1)).split(":").len()) } else { 0 } }
+
+pub fn call_value(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = VALUE_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .NChar | .NUnsignedChar | .NShort | .NUnsignedShort | .NInt | .NUnsigned | .NLong | .NUnsignedLong | .NBool | .NFloat | .NDouble => {
+            answer_new(f, if class_id(me) == DECIMAL { new_decimal(approximate(num(objc.autorelease(wrap(run, f))))) } else { wrap(run, f) })
+        }
+        .IChar | .IUnsignedChar | .IShort | .IUnsignedShort | .IInt | .IUnsigned | .ILong | .IUnsignedLong | .IBool | .IFloat | .IDouble => {
+            let o = wrap(run, f)
+            answer_init(f, if class_id(objc.isa(me)) == DECIMAL { new_decimal(approximate(num(objc.autorelease(o)))) } else { o })
+        }
+        .AsChar => f.ret(signed(as_int(me).to_u64(), 8))
+        .AsUnsignedChar => f.ret(unsigned(as_int(me).to_u64(), 8))
+        .AsShort => f.ret(signed(as_int(me).to_u64(), 16))
+        .AsUnsignedShort => f.ret(unsigned(as_int(me).to_u64(), 16))
+        .AsInt => f.ret(signed(as_int(me).to_u64(), 32))
+        .AsUnsigned => f.ret(unsigned(as_int(me).to_u64(), 32))
+        .AsLong | .AsUnsignedLong => f.ret_i(as_int(me))
+        .AsBool => f.ret_bool(approximate(num(me)) != 0.0)
+        .AsFloat => f.set_s(0, as_double(me).to_f32())
+        .AsDouble => f.ret_d(as_double(me))
+        .Text => f.ret(string(number_text(me)))
+        .Compare => {
+            if f.x(2) == 0 { raise("NSInvalidArgumentException", "-[__NSCFNumber compare:]: nil argument") }
+            f.ret_i(compare_num(num(me), num(f.x(2))))
+        }
+        .SameNumber => f.ret_bool(kind(f.x(2)) == NUMBER && compare_num(num(me), num(f.x(2))) == 0)
+        .Hash => f.ret(hash_of(me))
+        .Copy => f.ret(objc.retain(me))
+        .Type => f.ret(if family(me) == NUMBER && objc.isa(me) != cls(NUMBER_DOUBLE) && objc.isa(me) != cls(NUMBER_FLOAT) { slot(me, 1) } else if family(me) == NUMBER { type_text(type_letter(me)) } else { slot(me, 1) })
+        .SameValue => f.ret_bool(equal_values(me, f.x(2)))
+        .Describe => f.ret(string(described(me)))
+
+        .VBytes | .VInit => {
+            let n = type_size(f.x(3))
+            let o = blank_value(objc.intern(f.x(3)), n)
+            let _ = k.Sys.memcpy(o + VALUE_BYTES, f.x(2), n)
+            if run == ValueFn.VBytes { answer_new(f, o) } else { answer_init(f, o) }
+        }
+        .VPointer => {
+            let o = blank_value(objc.sel("^v"), 8)
+            k.w64(o + VALUE_BYTES, f.x(2))
+            answer_new(f, o)
+        }
+        .VRange => {
+            let o = blank_value(objc.sel(RANGE_TYPE), 16)
+            k.w64(o + VALUE_BYTES, f.x(2))
+            k.w64(o + VALUE_BYTES + 8, f.x(3))
+            answer_new(f, o)
+        }
+        .VPoint => answer_new(f, new_value(POINT_TYPE, [f.d(0), f.d(1)]))
+        .VSize => answer_new(f, new_value(SIZE_TYPE, [f.d(0), f.d(1)]))
+        .VVector => answer_new(f, new_value(VECTOR_TYPE, [f.d(0), f.d(1)]))
+        .VOffset => answer_new(f, new_value(OFFSET_TYPE, [f.d(0), f.d(1)]))
+        .VRect => answer_new(f, new_value(RECT_TYPE, [f.d(0), f.d(1), f.d(2), f.d(3)]))
+        .VInsets => answer_new(f, new_value(INSETS_TYPE, [f.d(0), f.d(1), f.d(2), f.d(3)]))
+        .VAffine => answer_new(f, new_value(AFFINE_TYPE, [k.rf64(f.x(2) + i * 8) for i in 0..6u64]))
+        .Get | .GetSize => {
+            let n = if run == ValueFn.GetSize { f.x(3) } else if family(me) == NUMBER { type_size(type_text(type_letter(me))) } else { type_size(slot(me, 1)) }
+            if family(me) == NUMBER && type_letter(me) == 'f' { k.wf32(f.x(2), as_double(me).to_f32()) } else if type_letter(me) == 'd' && family(me) == NUMBER { k.wf64(f.x(2), as_double(me)) } else { let _ = k.Sys.memcpy(f.x(2), value_bytes(me), n) }
+        }
+        .AsPointer => f.ret(k.r64(value_bytes(me)))
+        .AsRange => {
+            f.ret(k.r64(value_bytes(me)))
+            f.set(1, k.r64(value_bytes(me) + 8))
+        }
+        .AsTwo | .AsFour => { for i in 0..(if run == ValueFn.AsTwo { 2u64 } else { 4u64 }) { f.set_d(i, coordinate(me, i)) } }
+        .AsAffine => { for i in 0..6u64 { k.wf64(f.x(8) + i * 8, coordinate(me, i)) } }
+
+        .Decimal_ => answer_new(f, new_decimal(as_double(f.x(2))))
+        .DecimalInit => answer_init(f, new_decimal(as_double(f.x(2))))
+        .DecimalConst => {
+            let which = k.cstr(f.x(1))
+            answer_new(f, new_decimal(if which == "zero" { 0.0 } else if which == "one" { 1.0 } else { 0.0 / 0.0 }))
+        }
+        .DecimalFrom => answer_new(f, new_decimal(as_double(f.x(2))))
+        .Add => answer_new(f, new_decimal(as_double(me) + as_double(f.x(2))))
+        .Subtract => answer_new(f, new_decimal(as_double(me) - as_double(f.x(2))))
+        .Multiply => answer_new(f, new_decimal(as_double(me) * as_double(f.x(2))))
+        .Divide => {
+            if as_double(f.x(2)) == 0.0 { raise("NSDecimalNumberDivideByZeroException", "NSDecimalNumber divide by zero exception") }
+            answer_new(f, new_decimal(as_double(me) / as_double(f.x(2))))
+        }
+
+        .DDealloc => {
+            if slot(me, 2) != me + DATA_BYTES { heap.free(slot(me, 2)) }
+            objc.forget(me)
+        }
+        .DClass | .DClassCapacity => answer_new(f, data_for(me, 0, 0))
+        .DClassLength => answer_new(f, data_for(me, 0, f.x(2)))
+        .DClassBytes => answer_new(f, data_for(me, f.x(2), if f.x(2) == 0 { 0 } else { f.x(3) }))
+        .DClassData => answer_new(f, data_for(me, data_at(f.x(2)), data_length(f.x(2))))
+        .DClassFile => answer_new(f, data_from_file(me, f.x(2), error_argument(f)))
+        .DInit | .DInitCapacity => answer_init(f, data_for(objc.isa(me), 0, 0))
+        .DInitLength => answer_init(f, data_for(objc.isa(me), 0, f.x(2)))
+        .DInitBytes => answer_init(f, data_for(objc.isa(me), f.x(2), if f.x(2) == 0 { 0 } else { f.x(3) }))
+        .DInitData => answer_init(f, data_for(objc.isa(me), data_at(f.x(2)), data_length(f.x(2))))
+        .DInitFile => answer_init(f, data_from_file(objc.isa(me), f.x(2), error_argument(f)))
+        .DClassNoCopy | .DInitNoCopy => {
+            // The caller hands its buffer over, with or without the duty to free it. We copy.
+            let o = data_for(if run == ValueFn.DClassNoCopy { me } else { objc.isa(me) }, f.x(2), f.x(3))
+            let how = k.cstr(f.x(1))
+            if how.ends_with("deallocator:") {
+                if f.x(4) != 0 { let _ = guest.call(k.r64(f.x(4) + 16), f.x(4), f.x(2), f.x(3), 0) }
+            } else if (!how.ends_with("freeWhenDone:") || yes(f.x(4))) && heap.owns(f.x(2)) { heap.free(f.x(2)) }
+            if run == ValueFn.DClassNoCopy { answer_new(f, o) } else { answer_init(f, o) }
+        }
+        .DLength => f.ret(slot(me, 1))
+        .DBytes => f.ret(slot(me, 2))
+        .DGet => { let _ = k.Sys.memcpy(f.x(2), slot(me, 2), slot(me, 1)) }
+        .DGetLength => { let _ = k.Sys.memcpy(f.x(2), slot(me, 2), std.num.min(f.x(3), slot(me, 1))) }
+        .DGetRange | .DSub => {
+            let (from, n) = if run == ValueFn.DSub { (f.x(2), f.x(3)) } else { (f.x(3), f.x(4)) }
+            if from > slot(me, 1) || n > slot(me, 1) - from { raise("NSRangeException", "*** -[NSConcreteData subdataWithRange:]: range {$from, $n} exceeds data length ${slot(me, 1)}") }
+            if run == ValueFn.DSub { answer_new(f, data_for(cls(DATA), slot(me, 2) + from, n)) } else { let _ = k.Sys.memcpy(f.x(2), slot(me, 2) + from, n) }
+        }
+        .DSame => f.ret_bool(me == f.x(2) || same_bytes(me, f.x(2)))
+        .DCopy => f.ret(if class_id(objc.isa(me)) == DATA_I { objc.retain(me) } else { data_for(cls(DATA), slot(me, 2), slot(me, 1)) })
+        .DMutableCopy => f.ret(data_for(cls(M_DATA), slot(me, 2), slot(me, 1)))
+        .DBase64 => f.ret(string(base64(data_bytes(me), f.x(2))))
+        .DBase64Data => answer_new(f, new_data(std.bytes.of_str(base64(data_bytes(me), f.x(2)))))
+        .DFromBase64 | .DFromBase64Data => {
+            let s = if run == ValueFn.DFromBase64 { text(f.x(2)) } else { k.text(data_at(f.x(2)), data_length(f.x(2))) }
+            let o = if from_base64(s, f.x(3)) is .Some(b) {
+                let fresh = data_for(objc.isa(me), 0, b.len())
+                k.put_bytes(slot(fresh, 2), b)
+                fresh
+            } else { 0 }
+            answer_init(f, o)
+        }
+        .DWrite => f.ret_bool(write_file(path_of(f.x(2)), data_bytes(me), 0))
+        .DWriteOptions => f.ret_bool(write_file(path_of(f.x(2)), data_bytes(me), f.x(4)))
+        .DFind => ret_range(f, find_bytes(me, f.x(2), f.x(3), f.x(4), f.x(5)), data_length(f.x(2)))
+        .DEach => {
+            let stop = heap.zalloc(8)
+            let _ = guest.call8(k.r64(f.x(2) + 16), [f.x(2), slot(me, 2), 0, slot(me, 1), stop, 0, 0, 0])
+            heap.free(stop)
+        }
+        .DSetLength => {
+            let n = slot(me, 1)
+            if f.x(2) > n { splice_data(me, n, 0, 0, f.x(2) - n) } else { put(me, 1, f.x(2)) }
+        }
+        .DGrow => splice_data(me, slot(me, 1), 0, 0, f.x(2))
+        .DAppend => splice_data(me, slot(me, 1), 0, f.x(2), f.x(3))
+        .DAppendData => splice_data(me, slot(me, 1), 0, data_at(f.x(2)), data_length(f.x(2)))
+        .DReplace => {
+            // Unlike the others this one may reach past the end and grow the data.
+            let end = f.x(2) + f.x(3)
+            if end > slot(me, 1) { splice_data(me, slot(me, 1), 0, 0, end - slot(me, 1)) }
+            splice_data(me, f.x(2), f.x(3), f.x(4), f.x(3))
+        }
+        .DReplaceLength => splice_data(me, f.x(2), f.x(3), f.x(4), f.x(5))
+        .DReset => {
+            let end = f.x(2) + f.x(3)
+            if end > slot(me, 1) { splice_data(me, slot(me, 1), 0, 0, end - slot(me, 1)) }
+            let _ = k.Sys.memset(slot(me, 2) + f.x(2), 0, f.x(3))
+        }
+        .DSet => splice_data(me, 0, slot(me, 1), data_at(f.x(2)), data_length(f.x(2)))
+
+        .TNow => answer_new(f, new_date(right_now()))
+        .TSinceNow => answer_new(f, new_date(right_now() + f.d(0)))
+        .TSince1970 => answer_new(f, new_date(f.d(0) - EPOCH))
+        .TSinceReference => answer_new(f, new_date(f.d(0)))
+        .TSinceDate => answer_new(f, new_date(seconds_of(f.x(2)) + f.d(0)))
+        .TPast => answer_new(f, new_date(DISTANT_PAST))
+        .TFuture => answer_new(f, new_date(DISTANT_FUTURE))
+        .TInit | .TInitSinceNow | .TInitSince1970 | .TInitSinceReference | .TInitSinceDate => {
+            k.wf64(me + 8, match run {
+                .TInit => right_now()
+                .TInitSinceNow => right_now() + f.d(0)
+                .TInitSince1970 => f.d(0) - EPOCH
+                .TInitSinceDate => seconds_of(f.x(2)) + f.d(0)
+                _ => f.d(0)
+            })
+        }
+        .TClassReference => f.ret_d(right_now())
+        .TReference => f.ret_d(seconds_of(me))
+        .TNowDiff => f.ret_d(seconds_of(me) - right_now())
+        .T1970 => f.ret_d(seconds_of(me) + EPOCH)
+        .TDiff => f.ret_d(seconds_of(me) - seconds_of(f.x(2)))
+        .TAdding => answer_new(f, new_date(seconds_of(me) + f.d(0)))
+        .TCompare => {
+            let (a, b) = (seconds_of(me), seconds_of(f.x(2)))
+            f.ret_i(if a < b { -1 } else if a > b { 1 } else { 0 })
+        }
+        .TEarlier => f.ret(if seconds_of(f.x(2)) < seconds_of(me) { f.x(2) } else { me })
+        .TLater => f.ret(if seconds_of(f.x(2)) > seconds_of(me) { f.x(2) } else { me })
+        .TSame => f.ret_bool(kind(f.x(2)) == DATE && seconds_of(me) == seconds_of(f.x(2)))
+
+        .ANull => f.ret(single(THE_NULL))
+        .UNew => answer_new(f, new_uuid())
+        .UInit => answer_init(f, new_uuid())
+        .UInitText => answer_init(f, uuid_from(text(f.x(2))))
+        .UInitBytes => { let _ = k.Sys.memcpy(me + 8, f.x(2), 16) }
+        .UText => f.ret(string(uuid_text(me + 8)))
+        .UBytes => { let _ = k.Sys.memcpy(f.x(2), me + 8, 16) }
+        .USame => f.ret_bool(equal_values(me, f.x(2)))
+        .UCompare => {
+            let r = k.Sys.memcmp(me + 8, f.x(2) + 8, 16)
+            f.ret_i(if r < 0 { -1 } else if r > 0 { 1 } else { 0 })
+        }
+    }
+}
+
+/// `-isEqual:` of numbers, values, dates, data and UUIDs of ours.
+priv fn equal_values(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if a == b { return true }
+    let f = kind(a)
+    if b == 0 || f != kind(b) { return false }
+    match f {
+        NUMBER => compare_num(num(a), num(b)) == 0
+        VALUE => {
+            let n = type_size(slot(a, 1))
+            k.cstr(slot(a, 1)) == k.cstr(slot(b, 1)) && k.Sys.memcmp(value_bytes(a), value_bytes(b), n) == 0
+        }
+        DATA => same_bytes(a, b)
+        DATE => seconds_of(a) == seconds_of(b)
+        UUID => k.r64(a + 8) == k.r64(b + 8) && k.r64(a + 16) == k.r64(b + 16)
+        _ => false
+    }
+}

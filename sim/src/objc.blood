@@ -68,26 +68,33 @@ pub fn intern(s: u64) -> u64 needs { std.Unsafe, k.Sys } {
     0
 }
 
-/// The selector with this text. Slow: look it up once and keep it.
+/// The selector with this text.
+@overflow(wrap)
 pub fn sel(text: str) -> u64 needs { std.Unsafe, k.Sys } {
-    let tmp = heap.alloc(text.len() + 1)
-    k.put_cstr(tmp, text)
-    let s = intern(tmp)
-    if s == tmp {
-        // First use: the table must not point at memory we are about to free.
-        let keep = world.static_str(text)
-        replace_selector(tmp, keep)
-        heap.free(tmp)
-        return keep
+    let bytes: [u8] = text
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    let i = h % world.SELECTOR_SLOTS
+    while true {
+        let at = world.SELECTORS + i * 8
+        let have = k.r64(at)
+        if have == 0 {
+            let keep = world.static_str(text)
+            k.w64(at, keep)
+            return keep
+        }
+        if reads(have, bytes) { return have }
+        i = (i + 1) % world.SELECTOR_SLOTS
     }
-    heap.free(tmp)
-    s
+    0
 }
 
-priv fn replace_selector(old: u64, new: u64) needs { std.Unsafe } {
-    let i = hash(new) % world.SELECTOR_SLOTS
-    while k.r64(world.SELECTORS + i * 8) != old { i = (i + 1) % world.SELECTOR_SLOTS }
-    k.w64(world.SELECTORS + i * 8, new)
+/// Is this NUL-terminated string exactly these bytes?
+priv fn reads(at: u64, bytes: [u8]) -> bool needs { std.Unsafe } {
+    for i in 0..bytes.len() {
+        if k.r8(at + i) != bytes[i] { return false }
+    }
+    k.r8(at + bytes.len()) == 0
 }
 
 // ---- classes ----
@@ -163,6 +170,25 @@ priv fn add_list(cls: u64, list: u64) needs { std.Unsafe, k.Sys } {
     k.w64(node + 8, k.r64(cls + EXTRA))
     k.w64(cls + EXTRA, node)
 }
+
+/// Adds many (selector, code) pairs to a class as one list: quicker to search than one list each.
+pub fn add_methods(cls: u64, methods: [(u64, u64)]) needs { std.Unsafe, k.Sys } {
+    let list = world.statics(8 + methods.len() * 24)
+    k.w32(list, 24)
+    k.w32(list + 4, methods.len().to_u32())
+    for i in 0..methods.len() {
+        k.w64(list + 8 + i * 24, methods[i].0)
+        k.w64(list + 24 + i * 24, methods[i].1)
+    }
+    add_list(cls, list)
+    flush()
+}
+
+/// A number a framework of ours keeps in its own class, to recognise its objects without walking
+/// up the superclasses. 0 for the app's classes, subclasses of ours included.
+@inline
+pub fn tag(cls: u64) -> u32 needs { std.Unsafe } { k.r32(cls + FLAGS + 4) }
+pub fn set_tag(cls: u64, tag: u32) needs { std.Unsafe } { k.w32(cls + FLAGS + 4, tag) }
 
 /// One method of a class of ours: `-name` for instances, `+name` for the class itself, answered
 /// by the function with this number.
@@ -279,6 +305,51 @@ priv fn in_list(list: u64, selector: u64) -> u64 needs { std.Unsafe } {
         if k.r64(e) == selector { return k.r64(e + 16) }
     }
     0
+}
+
+/// The type encoding next to a selector in a method list, or 0.
+priv fn types_in(list: u64, selector: u64) -> u64 needs { std.Unsafe } {
+    if list == 0 { return 0 }
+    let short = (k.r32(list) & 0x8000_0000) != 0
+    for i in 0..k.r32(list + 4).to_u64() {
+        let e = list + 8 + i * (if short { 12 } else { 24 })
+        if short { if k.r64(k.relative(e)) == selector { return k.relative(e + 4) } } else if k.r64(e) == selector { return k.r64(e + 8) }
+    }
+    0
+}
+
+/// How the compiler describes the arguments and result of the method a class has for a selector:
+/// C text, or 0 for methods of ours, which have none.
+pub fn types_of(cls: u64, selector: u64) -> u64 needs { std.Unsafe } {
+    let c = cls
+    while c != 0 {
+        if own_method(c, selector) != 0 {
+            let node = k.r64(c + EXTRA)
+            while node != 0 {
+                if in_list(k.r64(node), selector) != 0 { return types_in(k.r64(node), selector) }
+                node = k.r64(node + 8)
+            }
+            return types_in(k.r64(ro(c) + RO_METHODS), selector)
+        }
+        c = superclass(c)
+    }
+    0
+}
+
+/// Where an instance variable is, and its type encoding as C text.
+pub fn variable(cls: u64, name: str) -> Option<(u64, u64)> needs { std.Unsafe } {
+    let c = cls
+    while c != 0 {
+        let list = k.r64(ro(c) + RO_IVARS)
+        if list != 0 {
+            for i in 0..k.r32(list + 4).to_u64() {
+                let v = list + 8 + i * k.r32(list).to_u64()
+                if k.r64(v) != 0 && reads(k.r64(v + 8), name) { return .Some((k.r32(k.r64(v)).to_u64(), k.r64(v + 16))) }
+            }
+        }
+        c = superclass(c)
+    }
+    .None
 }
 
 /// The code for a selector in this class alone, not its parents.
@@ -411,10 +482,16 @@ pub fn dispose(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let s = sel(".cxx_destruct")
     let c = isa(o)
     while c != 0 {
-        let imp = own_method(c, s)
+        // Only classes the compiler made have destructors, and those lie in the app's images.
+        let imp = if c >= world.IMAGES { own_method(c, s) } else { 0 }
         if imp != 0 { let _ = guest.call(imp, o, s, 0, 0) }
         c = superclass(c)
     }
+    forget(o)
+}
+
+/// Clears weak references and associated values, then frees the memory.
+pub fn forget(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let cell = heap.count_cell(o)
     if cell != 0 {
         let flags = k.r32(cell)

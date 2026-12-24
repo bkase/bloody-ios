@@ -1,0 +1,794 @@
+/// Files, and what an app keeps in them: NSFileManager, NSBundle, NSUserDefaults, NSProcessInfo.
+///
+/// The app's own folder is read from the host's disk and cannot be written. Everything the app
+/// writes stays in its memory: a dictionary from path to contents, so a fork of a running app
+/// takes its files along and no two copies see each other's.
+///
+///     NSBundle         +8 path   +16 Info.plist   +24 loaded .strings files, by name
+///     NSUserDefaults   +8 values   +16 registered defaults   +24 suite name
+namespace foundation
+
+/// The app's container, as it looks on a phone.
+pub const HOME: str = "/var/mobile/Containers/Data/Application/00000000-0000-4000-8000-000000000001"
+/// The system we say we are.
+pub const SYSTEM_VERSION: str = "18.2"
+
+// ---- the file system ----
+
+const HOME_FOLDERS: [str; 7] = ["", "/Documents", "/Library", "/Library/Caches", "/Library/Preferences", "/SystemData", "/tmp"]
+
+/// Path to NSData, or to NSNull for a folder.
+priv fn disk() -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if single(DISK) != 0 { return single(DISK) }
+    let d = set_single(DISK, new(DICTIONARY_M))
+    for f in HOME_FOLDERS { put_text(d, "$HOME$f", single(THE_NULL)) }
+    d
+}
+
+/// One name for every way to spell a path.
+priv fn real_path(p: str) -> str {
+    let full = standard_path(if p.starts_with("/") { p.clone() } else if p.starts_with("~") { "$HOME${p[1..]}" } else { "/$p" })
+    if full.starts_with("/private/var/") { full[8..].clone() } else { full }
+}
+
+/// Where relative paths start.
+priv fn folder_now() -> str { "/" }
+
+/// The folder the app was loaded from.
+pub fn bundle_folder() -> str needs { std.Unsafe, k.Sys } { without_last(k.cstr(loader.image_path(0))) }
+
+/// Is this one of the app's own files, so that the host has it?
+priv fn on_host(path: str) -> bool needs { std.Unsafe, k.Sys } {
+    let b = bundle_folder()
+    path == b || path.starts_with("$b/")
+}
+
+const O_DIRECTORY: i32 = 0x4000
+
+priv fn open_host(path: str, flags: i32) -> i32 needs { std.Unsafe, k.Sys } {
+    let p = heap.alloc(path.len() + 1)
+    k.put_cstr(p, path)
+    let fd = k.Sys.open(p, flags, 0)
+    heap.free(p)
+    fd
+}
+
+/// Everything in a file, or nothing if there is none.
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if !on_host(p) {
+        let o = get_text(disk(), p)
+        return if family(o) == DATA { .Some(data_bytes(o)) } else { .None }
+    }
+    if host_folder(p) { return .None }
+    let fd = open_host(p, 0)
+    if fd < 0 { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let room: u64 = 0x1_0000
+    let buffer = heap.alloc(room)
+    while true {
+        let n = k.Sys.read(fd, buffer, room)
+        if n <= 0 { break }
+        out.push_bytes(k.bytes(buffer, n.to_u64()))
+    }
+    heap.free(buffer)
+    let _ = k.Sys.close(fd)
+    .Some(out.into_vec())
+}
+
+priv fn host_folder(path: str) -> bool needs { std.Unsafe, k.Sys } {
+    let fd = open_host(path, O_DIRECTORY)
+    if fd < 0 { return false }
+    let _ = k.Sys.close(fd)
+    true
+}
+
+pub fn is_folder(path: str) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if p == "/" { return true }
+    if on_host(p) { host_folder(p) } else { family(get_text(disk(), p)) == NULL }
+}
+
+pub fn exists(path: str) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if p == "/" { return true }
+    if !on_host(p) { return get_text(disk(), p) != 0 }
+    let fd = open_host(p, 0)
+    if fd < 0 { return false }
+    let _ = k.Sys.close(fd)
+    true
+}
+
+/// Writes a file. False, with the error filled in, if its folder does not exist or is the app's.
+pub fn write_file(path: str, bytes: [u8], error: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if !may_write(p, error) { return false }
+    let d = new_data(bytes)
+    put_text(disk(), p, d)
+    objc.release(d)
+    true
+}
+
+priv fn may_write(p: str, error: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if on_host(p) {
+        put_error(error, "NSCocoaErrorDomain", 513, "You don’t have permission to save the file “${last_component(p)}” in the folder “${last_component(without_last(p))}”.", p)
+        return false
+    }
+    if !is_folder(without_last(p)) {
+        put_error(error, "NSCocoaErrorDomain", 4, "The folder “${last_component(p)}” doesn’t exist.", p)
+        return false
+    }
+    true
+}
+
+/// The names in a folder, sorted.
+priv fn list_folder(path: str) -> Vec<str> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    let out: Vec<str> = []
+    if on_host(p) {
+        let fd = open_host(p, O_DIRECTORY)
+        if fd < 0 { return out }
+        let room: u64 = 0x8000
+        let buffer = heap.alloc(room)
+        while true {
+            // getdents64: inode, offset, record length (u16 at +16), kind, name at +19.
+            let n = k.Sys.syscall6(61, fd.to_u64(), buffer, room, 0, 0, 0)
+            if n <= 0 { break }
+            let at: u64 = 0
+            while at < n.to_u64() {
+                let name = k.cstr(buffer + at + 19)
+                if name != "." && name != ".." { out.push(name) }
+                at += k.r16(buffer + at + 16).to_u64()
+            }
+        }
+        heap.free(buffer)
+        let _ = k.Sys.close(fd)
+    } else {
+        let head = if p == "/" { "/" } else { "$p/" }
+        for key in keys_of(disk()) {
+            let s = text(key)
+            if s.starts_with(head) && s.len() > head.len() && !s[head.len()..].contains("/") { out.push(s[head.len()..].clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Everything below a folder, as paths relative to it.
+priv fn list_below(path: str) -> Vec<str> needs { std.Unsafe, k.Sys, k.Call } {
+    let out: Vec<str> = []
+    for name in list_folder(path) {
+        out.push(name)
+        let below = join_path(path, name)
+        if is_folder(below) { for x in list_below(below) { out.push("$name/$x") } }
+    }
+    out
+}
+
+/// Copies or moves a file, or a folder with all it holds.
+priv fn transfer(from: str, to: str, move_it: bool, error: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let a = real_path(from)
+    let b = real_path(to)
+    if !exists(a) {
+        put_error(error, "NSCocoaErrorDomain", if move_it { 4 } else { 260 }, "The file “${last_component(a)}” couldn’t be opened because there is no such file.", a)
+        return false
+    }
+    if exists(b) {
+        put_error(error, "NSCocoaErrorDomain", 516, "“${last_component(a)}” couldn’t be ${if move_it { "moved" } else { "copied" }} to “${last_component(without_last(b))}” because an item with the same name already exists.", a)
+        return false
+    }
+    if !may_write(b, error) || (move_it && !may_write(a, error)) { return false }
+    let names = list_below(a)
+    copy_one(a, b)
+    for n in names { copy_one("$a/$n", "$b/$n") }
+    if move_it { remove_below(a) }
+    true
+}
+
+priv fn copy_one(from: str, to: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if is_folder(from) { put_text(disk(), to, single(THE_NULL)) } else {
+        let d = new_data(read_file(from) ?? [])
+        put_text(disk(), to, d)
+        objc.release(d)
+    }
+}
+
+priv fn remove_below(p: str) needs { std.Unsafe, k.Sys, k.Call } {
+    for key in keys_of(disk()) {
+        let s = text(key)
+        if s == p || s.starts_with("$p/") { table_remove(disk(), key) }
+    }
+}
+
+priv fn make_folder(path: str, with_parents: bool, error: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if exists(p) {
+        if with_parents && is_folder(p) { return true }
+        put_error(error, "NSCocoaErrorDomain", 516, "The file “${last_component(p)}” couldn’t be saved in the folder “${last_component(without_last(p))}” because a file with the same name already exists.", p)
+        return false
+    }
+    if with_parents && !is_folder(without_last(p)) && !make_folder(without_last(p), true, error) { return false }
+    if !may_write(p, error) { return false }
+    put_text(disk(), p, single(THE_NULL))
+    true
+}
+
+/// `NSSearchPathDirectory`, relative to the container.
+priv fn search_folder(n: u64) -> Option<str> {
+    match n {
+        5 => .Some("/Library")
+        7 => .Some("")
+        9 => .Some("/Documents")
+        12 => .Some("/Desktop")
+        13 => .Some("/Library/Caches")
+        14 => .Some("/Library/Application Support")
+        15 => .Some("/Downloads")
+        17 => .Some("/Movies")
+        18 => .Some("/Music")
+        19 => .Some("/Pictures")
+        _ => .None
+    }
+}
+
+priv fn file_attributes(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let folder = is_folder(path)
+    let out = new(DICTIONARY_M)
+    let size = if folder { 0 } else { (read_file(path) ?? []).len() }
+    let entries = [
+        ("NSFileType", string(if folder { "NSFileTypeDirectory" } else { "NSFileTypeRegular" })), ("NSFileSize", objc.autorelease(new_unsigned(size)))
+        ("NSFileModificationDate", objc.autorelease(new_date(start_time()))), ("NSFileCreationDate", objc.autorelease(new_date(start_time())))
+        ("NSFilePosixPermissions", objc.autorelease(new_int(if folder { 0o755 } else { 0o644 }))), ("NSFileReferenceCount", objc.autorelease(new_int(1)))
+    ]
+    for e in entries { put_text(out, e.0, e.1) }
+    out
+}
+
+/// When the app started, which is as old as any file it can see.
+priv fn start_time() -> f64 { (world.WALL + world.BOOT).to_f64() / 1e9 - EPOCH }
+
+/// The value of an NSURLResourceKey, or 0.
+priv fn resource_value(path: str, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if !exists(path) { return 0 }
+    match key {
+        "NSURLIsDirectoryKey" => boolean(is_folder(path))
+        "NSURLIsRegularFileKey" => boolean(!is_folder(path))
+        "NSURLIsHiddenKey" => boolean(last_component(path).starts_with("."))
+        "NSURLIsReadableKey" => boolean(true)
+        "NSURLIsWritableKey" => boolean(!on_host(real_path(path)))
+        "NSURLNameKey" | "NSURLLocalizedNameKey" => string(last_component(path))
+        "NSURLFileSizeKey" | "NSURLTotalFileSizeKey" | "NSURLFileAllocatedSizeKey" | "NSURLTotalFileAllocatedSizeKey" => if is_folder(path) { 0 } else { objc.autorelease(new_unsigned((read_file(path) ?? []).len())) }
+        "NSURLContentModificationDateKey" | "NSURLCreationDateKey" | "NSURLContentAccessDateKey" => objc.autorelease(new_date(start_time()))
+        "NSURLVolumeAvailableCapacityKey" | "NSURLVolumeAvailableCapacityForImportantUsageKey" => objc.autorelease(new_int(64_000_000_000))
+        _ => 0
+    }
+}
+
+// ---- bundles ----
+
+/// A new NSBundle for a folder, or 0 if it is none.
+priv fn new_bundle(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if !is_folder(p) { return 0 }
+    let b = new(BUNDLE)
+    put(b, 1, new_string(p))
+    b
+}
+
+pub fn main_bundle() -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if single(MAIN_BUNDLE) == 0 { let _ = set_single(MAIN_BUNDLE, new_bundle(bundle_folder())) }
+    single(MAIN_BUNDLE)
+}
+
+/// The bundle a class was loaded from: the app, or a framework inside it.
+priv fn bundle_of(c: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if c < world.IMAGES || c >= world.HEAP { return main_bundle() }
+    let best: u64 = 0
+    for i in 0..k.r64(world.NIMAGES) { if loader.image_base(i) <= c && loader.image_base(i) >= loader.image_base(best) { best = i } }
+    let folder = without_last(k.cstr(loader.image_path(best)))
+    if folder == bundle_folder() || !folder.ends_with(".framework") { main_bundle() } else { objc.autorelease(new_bundle(folder)) }
+}
+
+/// Info.plist, read when first asked for.
+pub fn bundle_info(b: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if b == 0 { return 0 }
+    if slot(b, 2) == 0 {
+        let found = if read_file(join_path(text(slot(b, 1)), "Info.plist")) is .Some(bytes) { plist_object(bytes) } else { 0 }
+        put(b, 2, if kind(found) == DICTIONARY { objc.retain(found) } else { new(DICTIONARY_I) })
+    }
+    slot(b, 2)
+}
+
+/// The folders to look in for a resource, best first: the bundle itself, then its languages.
+const LANGUAGE_FOLDERS: [str; 5] = ["", "/en.lproj", "/en-US.lproj", "/English.lproj", "/Base.lproj"]
+
+/// The path of a resource, or nothing. Without an extension given, `name` may carry its own.
+pub fn find_resource(b: u64, name: str, extension: str, folder: str) -> Option<str> needs { std.Unsafe, k.Sys, k.Call } {
+    if b == 0 || (name.is_empty() && extension.is_empty()) { return .None }
+    let root = if folder.is_empty() { text(slot(b, 1)) } else { join_path(text(slot(b, 1)), folder) }
+    let e = if extension.starts_with(".") { extension[1..].clone() } else { extension.clone() }
+    for language in LANGUAGE_FOLDERS {
+        if name.is_empty() {
+            for x in list_folder("$root$language") { if foundation.extension(x) == e { return .Some("$root$language/$x") } }
+            continue
+        }
+        let p = if e.is_empty() { "$root$language/$name" } else { "$root$language/$name.$e" }
+        if exists(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// `-localizedStringForKey:value:table:`. Without a translation, the value; without that, the key.
+pub fn localized(b: u64, key: u64, value: u64, table: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(b, 3) == 0 { put(b, 3, new(DICTIONARY_M)) }
+    let name = if table.is_empty() { "Localizable" } else { table.clone() }
+    let strings = get_text(slot(b, 3), name)
+    if strings == 0 {
+        // A folder of a language wins over the bundle itself.
+        let found: Option<str> = .None
+        for language in LANGUAGE_FOLDERS[1..] { if found is .None && exists("${text(slot(b, 1))}$language/$name.strings") { found = .Some("${text(slot(b, 1))}$language/$name.strings") } }
+        let path = found ?? find_resource(b, name, "strings", "") ?? ""
+        let bytes = if path.is_empty() { .None } else { read_file(path) }
+        strings = if bytes is .Some(x) { plist_object(x) } else { 0 }
+        if kind(strings) != DICTIONARY { strings = objc.autorelease(new(DICTIONARY_I)) }
+        put_text(slot(b, 3), name, strings)
+    }
+    let s = if key == 0 { 0 } else { dictionary_get(strings, key) }
+    if s != 0 && is_string(s) { return s }
+    if value != 0 && units(value).n > 0 { value } else if key == 0 { string("") } else { key }
+}
+
+// ---- defaults ----
+
+/// Defaults of a suite; "" is the app's own. There is one object per suite.
+priv fn defaults_of(suite: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if single(THE_DEFAULTS) == 0 { let _ = set_single(THE_DEFAULTS, new(DICTIONARY_M)) }
+    let have = get_text(single(THE_DEFAULTS), suite)
+    if have != 0 { return have }
+    let d = new(DEFAULTS)
+    put(d, 1, new(DICTIONARY_M))
+    put(d, 2, new(DICTIONARY_M))
+    put(d, 3, new_string(suite))
+    put_text(single(THE_DEFAULTS), suite, d)
+    objc.release(d)
+    d
+}
+
+/// What the phone's settings say, under anything the app sets or registers.
+priv fn system_default(key: str) -> u64 needs { std.Unsafe, k.Sys } {
+    match key {
+        "AppleLanguages" => {
+            let s = string("en-US")
+            array([s])
+        }
+        "AppleLocale" => string("en_US")
+        _ => 0
+    }
+}
+
+priv fn default_for(d: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let v = table_get(slot(d, 1), key)
+    if v != 0 { return v }
+    let registered = table_get(slot(d, 2), key)
+    if registered != 0 { registered } else { system_default(text(key)) }
+}
+
+priv fn set_default(d: u64, key: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if value == 0 { table_remove(slot(d, 1), key) } else {
+        let own = if kind(value) == STRING || kind(value) == ARRAY || kind(value) == DICTIONARY || kind(value) == DATA { copy_of(value) } else { objc.retain(value) }
+        put_copied(slot(d, 1), key, own)
+        objc.release(own)
+    }
+    post(string("NSUserDefaultsDidChangeNotification"), d, 0)
+}
+
+@derive(Copy, Eq, Show)
+priv enum FileFn {
+    None, Default, Exists, ExistsFolder, Contents, Create, MakeFolder, Remove, List, ListUrls, Below, Walk, WalkUrls, CopyFile, MoveFile, Attributes, SetAttributes,
+    Readable, Writable, FolderUrls, FolderUrl, Temporary, Current, SameContents, Name, Bytes, Space, Group, Never,
+    Home, TemporaryPath, Search, UserName,
+    Main, ForClass, WithPath, InitPath, WithIdentifier, All, AllFrameworks, Path, UrlOf, Executable, ExecutableUrl, Identifier, Info, InfoFor, Resource, ResourceIn, ResourceLocalized,
+    ResourceUrl, ResourceUrlIn, Resources, ResourceUrls, Localized, Localizations, Development, Load, Principal, Named, Receipt, Frameworks, PlugIns, BDescribe,
+    Standard, DInit, DSuite, DGet, DSet, DRemove, DString, DArray, DDictionary, DData, DInteger, DFloat, DDouble, DBool, DUrl, DSetInteger, DSetFloat, DSetDouble, DSetBool, DSetUrl,
+    DRegister, DAll, Yes, DDomain, DSetDomain, DRemoveDomain, Nothing,
+    Process, PName, Pid, Arguments, Environment, Unique, Host, VersionText, Version, AtLeast, Uptime, Cores, Memory, Zero, Activity, PerformActivity, PerformExpiring
+}
+
+const FILE_TABLE: [(str, FileFn); 137] = [
+    ("", .None)
+    ("+[NSFileManager defaultManager]", .Default)
+    ("-[NSFileManager fileExistsAtPath:]", .Exists)
+    ("-[NSFileManager fileExistsAtPath:isDirectory:]", .ExistsFolder)
+    ("-[NSFileManager contentsAtPath:]", .Contents)
+    ("-[NSFileManager createFileAtPath:contents:attributes:]", .Create)
+    ("-[NSFileManager createDirectoryAtPath:withIntermediateDirectories:attributes:error:]", .MakeFolder)
+    ("-[NSFileManager createDirectoryAtURL:withIntermediateDirectories:attributes:error:]", .MakeFolder)
+    ("-[NSFileManager removeItemAtPath:error:]", .Remove)
+    ("-[NSFileManager removeItemAtURL:error:]", .Remove)
+    ("-[NSFileManager contentsOfDirectoryAtPath:error:]", .List)
+    ("-[NSFileManager contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:]", .ListUrls)
+    ("-[NSFileManager subpathsAtPath:]", .Below)
+    ("-[NSFileManager subpathsOfDirectoryAtPath:error:]", .Below)
+    ("-[NSFileManager enumeratorAtPath:]", .Walk)
+    ("-[NSFileManager enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:]", .WalkUrls)
+    ("-[NSFileManager copyItemAtPath:toPath:error:]", .CopyFile)
+    ("-[NSFileManager copyItemAtURL:toURL:error:]", .CopyFile)
+    ("-[NSFileManager moveItemAtPath:toPath:error:]", .MoveFile)
+    ("-[NSFileManager moveItemAtURL:toURL:error:]", .MoveFile)
+    ("-[NSFileManager attributesOfItemAtPath:error:]", .Attributes)
+    ("-[NSFileManager setAttributes:ofItemAtPath:error:]", .SetAttributes)
+    ("-[NSFileManager isReadableFileAtPath:]", .Exists)
+    ("-[NSFileManager isExecutableFileAtPath:]", .Never)
+    ("-[NSFileManager isWritableFileAtPath:]", .Writable)
+    ("-[NSFileManager isDeletableFileAtPath:]", .Writable)
+    ("-[NSFileManager URLsForDirectory:inDomains:]", .FolderUrls)
+    ("-[NSFileManager URLForDirectory:inDomain:appropriateForURL:create:error:]", .FolderUrl)
+    ("-[NSFileManager temporaryDirectory]", .Temporary)
+    ("-[NSFileManager currentDirectoryPath]", .Current)
+    ("-[NSFileManager contentsEqualAtPath:andPath:]", .SameContents)
+    ("-[NSFileManager displayNameAtPath:]", .Name)
+    ("-[NSFileManager fileSystemRepresentationWithPath:]", .Bytes)
+    ("-[NSFileManager attributesOfFileSystemForPath:error:]", .Space)
+    ("-[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]", .Group)
+    ("-[NSFileManager ubiquityIdentityToken]", .Never)
+    ("-[NSFileManager URLForUbiquityContainerIdentifier:]", .Never)
+    ("_NSHomeDirectory", .Home)
+    ("_NSTemporaryDirectory", .TemporaryPath)
+    ("_NSSearchPathForDirectoriesInDomains", .Search)
+    ("_NSUserName", .UserName)
+    ("_NSFullUserName", .UserName)
+
+    ("+[NSBundle mainBundle]", .Main)
+    ("+[NSBundle bundleForClass:]", .ForClass)
+    ("+[NSBundle bundleWithPath:]", .WithPath)
+    ("+[NSBundle bundleWithURL:]", .WithPath)
+    ("+[NSBundle bundleWithIdentifier:]", .WithIdentifier)
+    ("+[NSBundle allBundles]", .All)
+    ("+[NSBundle allFrameworks]", .AllFrameworks)
+    ("-[NSBundle initWithPath:]", .InitPath)
+    ("-[NSBundle initWithURL:]", .InitPath)
+    ("-[NSBundle bundlePath]", .Path)
+    ("-[NSBundle resourcePath]", .Path)
+    ("-[NSBundle bundleURL]", .UrlOf)
+    ("-[NSBundle resourceURL]", .UrlOf)
+    ("-[NSBundle executablePath]", .Executable)
+    ("-[NSBundle executableURL]", .ExecutableUrl)
+    ("-[NSBundle bundleIdentifier]", .Identifier)
+    ("-[NSBundle infoDictionary]", .Info)
+    ("-[NSBundle localizedInfoDictionary]", .Info)
+    ("-[NSBundle objectForInfoDictionaryKey:]", .InfoFor)
+    ("-[NSBundle pathForResource:ofType:]", .Resource)
+    ("-[NSBundle pathForResource:ofType:inDirectory:]", .ResourceIn)
+    ("-[NSBundle pathForResource:ofType:inDirectory:forLocalization:]", .ResourceLocalized)
+    ("-[NSBundle URLForResource:withExtension:]", .ResourceUrl)
+    ("-[NSBundle URLForResource:withExtension:subdirectory:]", .ResourceUrlIn)
+    ("-[NSBundle pathsForResourcesOfType:inDirectory:]", .Resources)
+    ("-[NSBundle URLsForResourcesWithExtension:subdirectory:]", .ResourceUrls)
+    ("-[NSBundle localizedStringForKey:value:table:]", .Localized)
+    ("-[NSBundle localizations]", .Localizations)
+    ("-[NSBundle preferredLocalizations]", .Localizations)
+    ("-[NSBundle developmentLocalization]", .Development)
+    ("-[NSBundle load]", .Load)
+    ("-[NSBundle isLoaded]", .Load)
+    ("-[NSBundle loadAndReturnError:]", .Load)
+    ("-[NSBundle principalClass]", .Principal)
+    ("-[NSBundle classNamed:]", .Named)
+    ("-[NSBundle appStoreReceiptURL]", .Receipt)
+    ("-[NSBundle privateFrameworksPath]", .Frameworks)
+    ("-[NSBundle builtInPlugInsPath]", .PlugIns)
+    ("-[NSBundle description]", .BDescribe)
+
+    ("+[NSUserDefaults standardUserDefaults]", .Standard)
+    ("+[NSUserDefaults resetStandardUserDefaults]", .Nothing)
+    ("-[NSUserDefaults init]", .DInit)
+    ("-[NSUserDefaults initWithSuiteName:]", .DSuite)
+    ("-[NSUserDefaults objectForKey:]", .DGet)
+    ("-[NSUserDefaults valueForKey:]", .DGet)
+    ("-[NSUserDefaults objectForKeyedSubscript:]", .DGet)
+    ("-[NSUserDefaults setObject:forKey:]", .DSet)
+    ("-[NSUserDefaults setValue:forKey:]", .DSet)
+    ("-[NSUserDefaults setObject:forKeyedSubscript:]", .DSet)
+    ("-[NSUserDefaults removeObjectForKey:]", .DRemove)
+    ("-[NSUserDefaults stringForKey:]", .DString)
+    ("-[NSUserDefaults arrayForKey:]", .DArray)
+    ("-[NSUserDefaults stringArrayForKey:]", .DArray)
+    ("-[NSUserDefaults dictionaryForKey:]", .DDictionary)
+    ("-[NSUserDefaults dataForKey:]", .DData)
+    ("-[NSUserDefaults integerForKey:]", .DInteger)
+    ("-[NSUserDefaults floatForKey:]", .DFloat)
+    ("-[NSUserDefaults doubleForKey:]", .DDouble)
+    ("-[NSUserDefaults boolForKey:]", .DBool)
+    ("-[NSUserDefaults URLForKey:]", .DUrl)
+    ("-[NSUserDefaults setInteger:forKey:]", .DSetInteger)
+    ("-[NSUserDefaults setFloat:forKey:]", .DSetFloat)
+    ("-[NSUserDefaults setDouble:forKey:]", .DSetDouble)
+    ("-[NSUserDefaults setBool:forKey:]", .DSetBool)
+    ("-[NSUserDefaults setURL:forKey:]", .DSetUrl)
+    ("-[NSUserDefaults registerDefaults:]", .DRegister)
+    ("-[NSUserDefaults dictionaryRepresentation]", .DAll)
+    ("-[NSUserDefaults synchronize]", .Yes)
+    ("-[NSUserDefaults persistentDomainForName:]", .DDomain)
+    ("-[NSUserDefaults setPersistentDomain:forName:]", .DSetDomain)
+    ("-[NSUserDefaults removePersistentDomainForName:]", .DRemoveDomain)
+    ("-[NSUserDefaults addSuiteNamed:]", .Nothing)
+    ("-[NSUserDefaults removeSuiteNamed:]", .Nothing)
+
+    ("+[NSProcessInfo processInfo]", .Process)
+    ("-[NSProcessInfo processName]", .PName)
+    ("-[NSProcessInfo processIdentifier]", .Pid)
+    ("-[NSProcessInfo arguments]", .Arguments)
+    ("-[NSProcessInfo environment]", .Environment)
+    ("-[NSProcessInfo globallyUniqueString]", .Unique)
+    ("-[NSProcessInfo hostName]", .Host)
+    ("-[NSProcessInfo operatingSystemVersionString]", .VersionText)
+    ("-[NSProcessInfo operatingSystemVersion]", .Version)
+    ("-[NSProcessInfo isOperatingSystemAtLeastVersion:]", .AtLeast)
+    ("-[NSProcessInfo systemUptime]", .Uptime)
+    ("-[NSProcessInfo processorCount]", .Cores)
+    ("-[NSProcessInfo activeProcessorCount]", .Cores)
+    ("-[NSProcessInfo physicalMemory]", .Memory)
+    ("-[NSProcessInfo thermalState]", .Zero)
+    ("-[NSProcessInfo isLowPowerModeEnabled]", .Zero)
+    ("-[NSProcessInfo isiOSAppOnMac]", .Zero)
+    ("-[NSProcessInfo isMacCatalystApp]", .Zero)
+    ("-[NSProcessInfo beginActivityWithOptions:reason:]", .Activity)
+    ("-[NSProcessInfo endActivity:]", .Nothing)
+    ("-[NSProcessInfo performActivityWithOptions:reason:usingBlock:]", .PerformActivity)
+    ("-[NSProcessInfo performExpiringActivityWithReason:usingBlock:]", .PerformExpiring)
+]
+
+pub fn file_name(i: u64) -> str { if FILE_TABLE[i].0.is_empty() { "NSFileManager" } else { FILE_TABLE[i].0.clone() } }
+
+/// `[NSURL fileURLWithPath:]` of a path that is there, autoreleased.
+priv fn url_of_path(p: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } { objc.autorelease(new_file_url(p, is_folder(p))) }
+
+priv fn strings_array(list: [str]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = blank_array(list.len())
+    for i in 0..list.len() { k.w64(o + ARRAY_BYTES + i * 8, new_string(list[i])) }
+    objc.autorelease(o)
+}
+
+/// Of the wanted kind, or 0.
+priv fn only(o: u64, want: u64) -> u64 needs { std.Unsafe } { if kind(o) == want { o } else { 0 } }
+
+pub fn call_file(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = FILE_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Default => f.ret(if single(THE_FILES) != 0 { single(THE_FILES) } else { set_single(THE_FILES, new(FILE_MANAGER)) })
+        .Exists | .Readable => f.ret_bool(exists(text(f.x(2))))
+        .ExistsFolder => {
+            let there = exists(text(f.x(2)))
+            if f.x(3) != 0 { k.w8(f.x(3), if there && is_folder(text(f.x(2))) { 1 } else { 0 }) }
+            f.ret_bool(there)
+        }
+        .Contents => f.ret(if read_file(text(f.x(2))) is .Some(b) { objc.autorelease(new_data(b)) } else { 0 })
+        .Create => f.ret_bool(write_file(text(f.x(2)), if f.x(3) == 0 { [] } else { data_bytes(f.x(3)) }, 0))
+        .MakeFolder => f.ret_bool(make_folder(path_of(f.x(2)), yes(f.x(3)), f.x(5)))
+        .Remove => {
+            let p = real_path(path_of(f.x(2)))
+            if !exists(p) { put_error(f.x(3), "NSCocoaErrorDomain", 4, "“${last_component(p)}” couldn’t be removed.", p) }
+            let ok = exists(p) && may_write(p, f.x(3))
+            if ok { remove_below(p) }
+            f.ret_bool(ok)
+        }
+        .List | .Below => {
+            let p = text(f.x(2))
+            if !is_folder(p) {
+                if run == FileFn.List { put_error(f.x(3), "NSCocoaErrorDomain", 260, "The folder “${last_component(p)}” doesn’t exist.", p) }
+                f.ret(0)
+            } else { f.ret(strings_array(if run == FileFn.List { list_folder(p) } else { list_below(p) })) }
+        }
+        .ListUrls => {
+            let p = url_path(f.x(2))
+            if !is_folder(p) {
+                put_error(f.x(5), "NSCocoaErrorDomain", 260, "The folder “${last_component(p)}” doesn’t exist.", p)
+                f.ret(0)
+            } else {
+                let names = list_folder(p)
+                // Option 4 leaves out hidden files.
+                f.ret(array([url_of_path(join_path(p, n)) for n in names if (f.x(4) & 4) == 0 || !n.starts_with(".")]))
+            }
+        }
+        .Walk => f.ret(objc.autorelease(new_enumerator(strings_array(list_below(text(f.x(2)))), false)))
+        .WalkUrls => {
+            let p = url_path(f.x(2))
+            f.ret(objc.autorelease(new_enumerator(array([url_of_path(join_path(p, n)) for n in list_below(p)]), false)))
+        }
+        .CopyFile => f.ret_bool(transfer(path_of(f.x(2)), path_of(f.x(3)), false, f.x(4)))
+        .MoveFile => f.ret_bool(transfer(path_of(f.x(2)), path_of(f.x(3)), true, f.x(4)))
+        .Attributes => {
+            let p = text(f.x(2))
+            if exists(p) { answer_new(f, file_attributes(p)) } else {
+                put_error(f.x(3), "NSCocoaErrorDomain", 260, "The file “${last_component(p)}” couldn’t be opened because there is no such file.", p)
+                f.ret(0)
+            }
+        }
+        .SetAttributes => f.ret_bool(exists(text(f.x(3))))
+        .Writable => f.ret_bool(exists(text(f.x(2))) && !on_host(real_path(text(f.x(2)))))
+        .FolderUrls => f.ret(if (f.x(3) & 1) != 0 && search_folder(f.x(2)) is .Some(p) { array([objc.autorelease(new_file_url("$HOME$p", true))]) } else { array([]) })
+        .FolderUrl => {
+            let .Some(p) = search_folder(f.x(2)) else {
+                put_error(f.x(6), "NSCocoaErrorDomain", 260, "The folder doesn’t exist.", "")
+                f.ret(0)
+                return
+            }
+            if yes(f.x(5)) { let _ = make_folder("$HOME$p", true, f.x(6)) }
+            answer_new(f, new_file_url("$HOME$p", true))
+        }
+        .Temporary => answer_new(f, new_file_url("$HOME/tmp", true))
+        .Current => f.ret(string(folder_now()))
+        .SameContents => {
+            let a = read_file(text(f.x(2)))
+            let b = read_file(text(f.x(3)))
+            f.ret_bool(if a is .Some(x) { if b is .Some(y) { x == y } else { false } } else { false })
+        }
+        .Name => f.ret(string(last_component(text(f.x(2)))))
+        .Bytes => f.ret(autoreleased_bytes(std.bytes.of_str(text(f.x(2)))))
+        .Space => {
+            let out = new(DICTIONARY_M)
+            put_text(out, "NSFileSystemSize", objc.autorelease(new_int(128_000_000_000)))
+            put_text(out, "NSFileSystemFreeSize", objc.autorelease(new_int(64_000_000_000)))
+            answer_new(f, out)
+        }
+        .Group => {
+            let p = "/var/mobile/Containers/Shared/AppGroup/${text(f.x(2))}"
+            put_text(disk(), p, single(THE_NULL))
+            answer_new(f, new_file_url(p, true))
+        }
+        .Never | .Zero => f.ret(0)
+        .Home => f.ret(string(HOME))
+        .TemporaryPath => f.ret(string("$HOME/tmp/"))
+        .Search => f.ret(if (f.x(1) & 1) != 0 && search_folder(f.x(0)) is .Some(p) { strings_array(["$HOME$p"]) } else { array([]) })
+        .UserName => f.ret(string("mobile"))
+
+        .Main => f.ret(main_bundle())
+        .ForClass => f.ret(bundle_of(f.x(2)))
+        .WithPath => answer_new(f, new_bundle(path_of(f.x(2))))
+        .InitPath => answer_init(f, new_bundle(path_of(f.x(2))))
+        .WithIdentifier => f.ret(if equal(get_text(bundle_info(main_bundle()), "CFBundleIdentifier"), f.x(2)) { main_bundle() } else { 0 })
+        .All => f.ret(array([main_bundle()]))
+        .AllFrameworks => f.ret(array([]))
+        .Path => f.ret(slot(me, 1))
+        .UrlOf => answer_new(f, new_file_url(text(slot(me, 1)), true))
+        .Executable | .ExecutableUrl => {
+            let name = text(get_text(bundle_info(me), "CFBundleExecutable"))
+            let p = if name.is_empty() && me == main_bundle() { k.cstr(loader.image_path(0)) } else { join_path(text(slot(me, 1)), name) }
+            f.ret(if run == FileFn.Executable { string(p) } else { objc.autorelease(new_file_url(p, false)) })
+        }
+        .Identifier => f.ret(get_text(bundle_info(me), "CFBundleIdentifier"))
+        .Info => f.ret(bundle_info(me))
+        .InfoFor => f.ret(table_get(bundle_info(me), f.x(2)))
+        .Resource | .ResourceIn | .ResourceLocalized | .ResourceUrl | .ResourceUrlIn => {
+            let folder = if run == FileFn.Resource || run == FileFn.ResourceUrl { "" } else { text(f.x(4)) }
+            let found = find_resource(me, text(f.x(2)), text(f.x(3)), folder)
+            if run == FileFn.ResourceLocalized && f.x(5) != 0 {
+                let there = join_path(join_path(text(slot(me, 1)), folder), "${text(f.x(5))}.lproj/${text(f.x(2))}.${text(f.x(3))}")
+                if exists(there) { found = .Some(there) }
+            }
+            f.ret(if found is .Some(p) { if run == FileFn.ResourceUrl || run == FileFn.ResourceUrlIn { url_of_path(p) } else { string(p) } } else { 0 })
+        }
+        .Resources | .ResourceUrls => {
+            let root = if f.x(3) == 0 { text(slot(me, 1)) } else { join_path(text(slot(me, 1)), text(f.x(3))) }
+            let e = text(f.x(2))
+            let found: Vec<str> = []
+            for language in LANGUAGE_FOLDERS { for n in list_folder("$root$language") { if e.is_empty() || extension(n) == e { found.push("$root$language/$n") } } }
+            f.ret(if run == FileFn.Resources { strings_array(found) } else { array([url_of_path(p) for p in found]) })
+        }
+        .Localized => f.ret(localized(me, f.x(2), f.x(3), text(f.x(4))))
+        .Localizations => f.ret(strings_array(["en"]))
+        .Development => {
+            let d = get_text(bundle_info(me), "CFBundleDevelopmentRegion")
+            f.ret(if d == 0 { string("en") } else { d })
+        }
+        .Load | .Yes => f.ret(1)
+        .Principal => f.ret(objc.find(text(get_text(bundle_info(me), "NSPrincipalClass"))))
+        .Named => f.ret(objc.find(text(f.x(2))))
+        .Receipt => answer_new(f, new_file_url("${bundle_folder()}/_MASReceipt/receipt", false))
+        .Frameworks => f.ret(string("${text(slot(me, 1))}/Frameworks"))
+        .PlugIns => f.ret(string("${text(slot(me, 1))}/PlugIns"))
+        .BDescribe => f.ret(string("NSBundle <${text(slot(me, 1))}> (loaded)"))
+
+        .Standard => f.ret(defaults_of(""))
+        .DInit | .DSuite => {
+            objc.release(me)
+            let suite = if run == FileFn.DInit { "" } else { text(f.x(2)) }
+            f.ret(objc.retain(defaults_of(suite)))
+        }
+        .DGet => f.ret(default_for(me, f.x(2)))
+        .DSet => set_default(me, f.x(3), f.x(2))
+        .DRemove => set_default(me, f.x(2), 0)
+        .DString => {
+            let v = default_for(me, f.x(2))
+            f.ret(if kind(v) == NUMBER { string(number_text(v)) } else { only(v, STRING) })
+        }
+        .DArray => f.ret(only(default_for(me, f.x(2)), ARRAY))
+        .DDictionary => f.ret(only(default_for(me, f.x(2)), DICTIONARY))
+        .DData => f.ret(only(default_for(me, f.x(2)), DATA))
+        .DInteger => {
+            let v = default_for(me, f.x(2))
+            f.ret_i(if kind(v) == NUMBER || kind(v) == STRING { as_int(v) } else { 0 })
+        }
+        .DFloat | .DDouble => {
+            let v = default_for(me, f.x(2))
+            let x = if kind(v) == NUMBER || kind(v) == STRING { as_double(v) } else { 0.0 }
+            if run == FileFn.DFloat { f.set_s(0, x.to_f32()) } else { f.ret_d(x) }
+        }
+        .DBool => {
+            let v = default_for(me, f.x(2))
+            f.ret_bool(if kind(v) == STRING { yes(guest.send(v, objc.sel("boolValue"), 0, 0)) } else { kind(v) == NUMBER && as_double(v) != 0.0 })
+        }
+        .DUrl => {
+            let v = default_for(me, f.x(2))
+            f.ret(if kind(v) == STRING { let s = text(v)
+                if s.starts_with("/") || s.starts_with("~") { url_of_path(real_path(s)) } else { objc.autorelease(new_url(s, 0)) }
+            } else { 0 })
+        }
+        .DSetInteger => set_default(me, f.x(3), objc.autorelease(new_int(f.i(2))))
+        .DSetFloat => set_default(me, f.x(2), objc.autorelease(new_float(f.s(0))))
+        .DSetDouble => set_default(me, f.x(2), objc.autorelease(new_double(f.d(0))))
+        .DSetBool => set_default(me, f.x(3), boolean(yes(f.x(2))))
+        .DSetUrl => set_default(me, f.x(3), if f.x(2) == 0 { 0 } else { string(if is_file_url(f.x(2)) { url_path(f.x(2)) } else { url_text(f.x(2)) }) })
+        .DRegister => { for p in pairs_of(f.x(2)) { put_copied(slot(me, 2), p.0, p.1) } }
+        .DAll => {
+            let out = dictionary_for(cls(M_DICTIONARY), pairs_of(slot(me, 2)))
+            for p in pairs_of(slot(me, 1)) { table_put(out, p.0, p.1) }
+            for name in ["AppleLanguages", "AppleLocale"] { if get_text(out, name) == 0 { put_text(out, name, system_default(name)) } }
+            answer_new(f, out)
+        }
+        .DDomain | .DSetDomain | .DRemoveDomain => {
+            let name = text(f.x(if run == FileFn.DSetDomain { 3 } else { 2 }))
+            let own = name == text(get_text(bundle_info(main_bundle()), "CFBundleIdentifier"))
+            let d = defaults_of(if own { "" } else { name })
+            if run == FileFn.DDomain { f.ret(if table_count(slot(d, 1)) == 0 { 0 } else { objc.autorelease(dictionary_for(cls(DICTIONARY), pairs_of(slot(d, 1)))) }) } else {
+                clear_table(slot(d, 1))
+                if run == FileFn.DSetDomain { for p in pairs_of(f.x(2)) { put_copied(slot(d, 1), p.0, p.1) } }
+            }
+        }
+        .Nothing => {}
+
+        .Process => f.ret(if single(THE_PROCESS) != 0 { single(THE_PROCESS) } else { set_single(THE_PROCESS, new(PROCESS_INFO)) })
+        .PName => f.ret(string(last_component(k.cstr(loader.image_path(0)))))
+        .Pid => f.ret(PID)
+        .Arguments => f.ret(strings_array([k.cstr(k.r64(k.r64(world.ARGV) + i * 8)) for i in 0..k.r64(world.ARGC)]))
+        .Environment => {
+            if single(LAUNCH_ENVIRONMENT) == 0 {
+                let e = set_single(LAUNCH_ENVIRONMENT, new(DICTIONARY_I))
+                put_text(e, "HOME", string(HOME))
+                put_text(e, "TMPDIR", string("$HOME/tmp/"))
+                put_text(e, "PATH", string("/usr/bin:/bin:/usr/sbin:/sbin"))
+            }
+            f.ret(single(LAUNCH_ENVIRONMENT))
+        }
+        .Unique => {
+            let u = objc.autorelease(new_uuid())
+            f.ret(string("${uuid_text(u + 8)}-$PID-${std.text.hex(sched.now())}"))
+        }
+        .Host => f.ret(string("iPhone.local"))
+        .VersionText => f.ret(string("Version $SYSTEM_VERSION (Build 22C150)"))
+        .Version => {
+            let v = version_numbers()
+            for i in 0..3u64 { k.w64(f.x(8) + i * 8, v[i]) }
+        }
+        .AtLeast => {
+            let have = version_numbers()
+            let want = words(f.x(2), 3)
+            f.ret_bool(compare_paths(have, want) >= 0)
+        }
+        .Uptime => f.ret_d(sched.now().to_f64() / 1e9)
+        .Cores => f.ret(6)
+        .Memory => f.ret(8 * 1024 * 1024 * 1024)
+        .Activity => answer_new(f, new_string("activity"))
+        .PerformActivity => { let _ = guest.call(k.r64(f.x(4) + 16), f.x(4), 0, 0, 0) }
+        .PerformExpiring => { let _ = guest.call(k.r64(f.x(3) + 16), f.x(3), 0, 0, 0) }
+    }
+}
+
+/// What `getpid` answers too.
+const PID: u64 = 4242
+
+priv fn version_numbers() -> Vec<u64> {
+    let out = [std.num.parse_u64(p) ?? 0 for p in SYSTEM_VERSION.split(".")]
+    while out.len() < 3 { out.push(0) }
+    out
+}

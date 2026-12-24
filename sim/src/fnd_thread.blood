@@ -1,0 +1,685 @@
+/// Time and threads: NSTimer, NSRunLoop, NSThread, the locks, NSOperation and its queues.
+///
+///     NSTimer      +8 target   +16 user info   +24 block   +32 selector   +40 interval
+///                  +48 when it fires next   +56 number in the run loop   +64 repeats
+///                  +72 valid   +80 tolerance   +88 C function   +96 its argument
+///     NSRunLoop    +8 its thread
+///     NSThread     +8 name   +16 target   +24 argument   +32 block   +40 dictionary
+///                  +48 selector   +56 thread record   +64 state   +72 stack size
+///     locks        +8 name   +16 the mutex, as pthread has it   +80 the condition
+///     NSOperation  +8 blocks   +16 name   +24 dependencies   +32 completion block
+///                  +40 state   +48 its queue   +56 priority
+///     its queue    +8 name   +16 waiting   +24 dispatch queue   +32 how many at once
+///                  +40 running   +48 suspended
+namespace foundation
+
+// ---- timers ----
+
+/// Has a timer fire on the loop of a thread. The loop keeps it alive until it is invalid.
+priv fn schedule(t: u64, thread: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if t == 0 || slot(t, 9) == 0 || slot(t, 7) != 0 { return }
+    let wait = nanoseconds(k.rf64(t + 48) - right_now())
+    let every = if slot(t, 8) != 0 { nanoseconds(k.rf64(t + 40)) } else { 0 }
+    put(t, 7, runloop.after_on(thread, wait, runloop.FUNCTION, stubs.import(thread_number(.FireTimer)), objc.retain(t), every))
+}
+
+priv fn invalidate(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if t == 0 || slot(t, 9) == 0 { return }
+    put(t, 9, 0)
+    let scheduled = slot(t, 7) != 0
+    if scheduled { runloop.cancel(slot(t, 7)) }
+    put(t, 7, 0)
+    for i in 1..4u64 {
+        let old = slot(t, i)
+        put(t, i, 0)
+        objc.release(old)
+    }
+    if scheduled { objc.release(t) }
+}
+
+/// Calls whatever a timer is for.
+priv fn fire_timer(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, 3) != 0 {
+        let b = objc.retain(slot(t, 3))
+        let _ = guest.call(k.r64(b + 16), b, t, 0, 0)
+        objc_api.block_release(b)
+    } else if slot(t, 11) != 0 { let _ = guest.call(slot(t, 11), t, slot(t, 12), 0, 0) } else if slot(t, 1) != 0 {
+        let target = objc.retain(slot(t, 1))
+        let _ = guest.send(target, slot(t, 4), t, 0)
+        objc.release(target)
+    }
+}
+
+/// The run loop says that a timer's time has come.
+priv fn timer_due(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let _ = objc.retain(t)
+    if slot(t, 8) != 0 { k.wf64(t + 48, k.rf64(t + 48) + k.rf64(t + 40)) }
+    fire_timer(t)
+    if slot(t, 8) == 0 { invalidate(t) }
+    objc.release(t)
+}
+
+/// A new timer that fires at `when`, not scheduled yet.
+priv fn new_timer(when: f64, interval: f64, repeats: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = new(TIMER)
+    set_up_timer(t, when, interval, repeats)
+    t
+}
+
+priv fn set_up_timer(t: u64, when: f64, interval: f64, repeats: bool) needs { std.Unsafe } {
+    k.wf64(t + 40, if repeats { if interval > 0.0001 { interval } else { 0.0001 } } else { interval })
+    k.wf64(t + 48, when)
+    put(t, 8, if repeats { 1 } else { 0 })
+    put(t, 9, 1)
+}
+
+// ---- run loops and threads ----
+
+/// Words of our own in what `runloop` remembers for a thread.
+const LOOP_THREAD: u64 = 32
+const LOOP_OPERATIONS: u64 = 40
+
+/// The NSRunLoop of a thread, which is also its CFRunLoop.
+pub fn loop_of(thread: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = runloop.state(thread) + runloop.OBJECT
+    if k.r64(at) == 0 {
+        let o = new(RUN_LOOP)
+        put(o, 1, thread)
+        k.w64(at, o)
+    }
+    k.r64(at)
+}
+
+/// The NSThread for a thread, whoever started it.
+priv fn thread_object(thread: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = runloop.state(thread) + LOOP_THREAD
+    if k.r64(at) == 0 {
+        let o = new(THREAD)
+        put(o, 7, thread)
+        put(o, 8, EXECUTING)
+        if thread == world.THREADS { put(o, 1, new_string("main")) }
+        k.w64(at, o)
+    }
+    k.r64(at)
+}
+
+/// A thread is ending: let go of the objects that stood for it.
+pub fn thread_ended() needs { std.Unsafe, k.Sys, k.Call } {
+    let t = sched.current()
+    let at = k.r64(t + sched.LOOP)
+    if at == 0 { return }
+    let o = k.r64(at + LOOP_THREAD)
+    if o != 0 {
+        put(o, 8, (slot(o, 8) & CANCELLED) | FINISHED)
+        put(o, 7, 0)
+        post(string("NSThreadWillExitNotification"), o, 0)
+        objc.release(o)
+    }
+    objc.release(k.r64(at + runloop.OBJECT))
+    k.w64(t + sched.LOOP, 0)
+    heap.free(at)
+}
+
+// The state of a thread or an operation.
+const EXECUTING: u64 = 1
+const FINISHED: u64 = 2
+const CANCELLED: u64 = 4
+
+priv fn start_thread(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(o, 8) != 0 { raise("NSInvalidArgumentException", "*** -[NSThread start]: attempt to start the thread again") }
+    let t = sched.spawn(stubs.import(thread_number(.ThreadMain)), objc.retain(o), 0, 0, 0, stubs.import(libsystem.number(.ThreadExited)), slot(o, 9))
+    if t == 0 { return }
+    k.w64(t + sched.DETACHED, 1)
+    put(o, 7, t)
+    put(o, 8, EXECUTING)
+    k.w64(runloop.state(t) + LOOP_THREAD, o)
+}
+
+// ---- locks ----
+
+priv fn mutex(o: u64) -> u64 { o + 16 }
+
+/// Locks, or gives up at the deadline.
+priv fn lock_before(m: u64, deadline: u64) -> bool needs { std.Unsafe, k.Call } {
+    while libsystem.try_lock(m) != 0 { if sched.now() >= deadline || !sched.block(m, deadline) { return libsystem.try_lock(m) == 0 } }
+    true
+}
+
+/// `-wait`: lets go of the lock until somebody signals. False if the deadline came first.
+priv fn wait_condition(o: u64, deadline: u64) -> bool needs { std.Unsafe, k.Call } {
+    let _ = libsystem.unlock(mutex(o))
+    let woken = sched.block(o, deadline)
+    let _ = libsystem.lock(mutex(o))
+    woken
+}
+
+// ---- operations ----
+
+const NOT_LIMITED: u64 = 0xffff_ffff_ffff_ffff
+/// The operation left its queue and told everybody.
+const REPORTED: u64 = 8
+/// It is on its way to a thread.
+const SENT: u64 = 16
+
+pub fn main_operations() -> u64 needs { std.Unsafe, k.Sys } {
+    if single(MAIN_OPERATIONS) == 0 {
+        let q = set_single(MAIN_OPERATIONS, new_operation_queue())
+        put(q, 1, new_string("NSOperationQueue Main Queue"))
+        put(q, 3, dispatch.main_queue())
+        put(q, 4, 1)
+    }
+    single(MAIN_OPERATIONS)
+}
+
+priv fn new_operation_queue() -> u64 needs { std.Unsafe, k.Sys } {
+    let q = new(OPERATION_QUEUE)
+    set_up_operation_queue(q)
+    q
+}
+
+priv fn set_up_operation_queue(q: u64) needs { std.Unsafe, k.Sys } {
+    put(q, 2, new_mutable_array(8))
+    put(q, 4, NOT_LIMITED)
+}
+
+/// `[op isFinished]` and the like, which subclasses override.
+priv fn asks(op: u64, what: str) -> bool needs { std.Unsafe, k.Sys, k.Call } { yes(guest.send(op, objc.sel(what), 0, 0)) }
+
+/// May it run as far as its dependencies are concerned?
+priv fn is_ready(op: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    for d in items(slot(op, 3)) { if !asks(d, "isFinished") { return false } }
+    true
+}
+
+pub fn add_operation(q: u64, op: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(op, 6) != 0 || asks(op, "isFinished") { raise("NSInvalidArgumentException", "*** -[NSOperationQueue addOperation:]: operation is ${if slot(op, 6) != 0 { "already enqueued on a queue" } else { "finished and cannot be enqueued" }}") }
+    put(op, 6, q)
+    push(slot(q, 2), op)
+    if single(BUSY_QUEUES) == 0 { let _ = set_single(BUSY_QUEUES, new_mutable_array(4)) }
+    if index_of(single(BUSY_QUEUES), q, true, 0, count_of(single(BUSY_QUEUES))) is .None { push(single(BUSY_QUEUES), q) }
+    start_ready(q)
+}
+
+/// Adds an operation that calls `block(argument)`.
+priv fn add_call(q: u64, block: u64, argument: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let op = new(BLOCK_OPERATION)
+    let b = new(DELAYED)
+    put(b, 1, objc_api.block_copy(block))
+    put(b, 2, objc.retain(argument))
+    put(op, 1, new_mutable_array(1))
+    push_owned(slot(op, 1), b)
+    add_operation(q, op)
+    objc.release(op)
+}
+
+/// Sends off as many operations as may run now, the most urgent first.
+priv fn start_ready(q: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    while slot(q, 6) == 0 && slot(q, 5) < slot(q, 4) {
+        let next: u64 = 0
+        for op in items(slot(q, 2)) {
+            if (slot(op, 5) & SENT) != 0 || !(yes(guest.send(op, objc.sel("isReady"), 0, 0))) { continue }
+            if next == 0 || slot(op, 7).to_i64() > slot(next, 7).to_i64() { next = op }
+        }
+        if next == 0 { return }
+        put(next, 5, slot(next, 5) | SENT)
+        put(q, 5, slot(q, 5) + 1)
+        let on = if slot(q, 3) != 0 { slot(q, 3) } else { dispatch.global(0) }
+        dispatch.async_function(on, stubs.import(thread_number(.RunOperation)), objc.retain(next))
+    }
+}
+
+/// Its thread is here: start it, as work of its queue.
+priv fn run_operation(op: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let at = runloop.state(sched.current()) + LOOP_OPERATIONS
+    let outer = k.r64(at)
+    k.w64(at, slot(op, 6))
+    let _ = guest.send(op, objc.sel("start"), 0, 0)
+    k.w64(at, outer)
+    // One that goes on by itself reports later, through -didChangeValueForKey:.
+    if asks(op, "isFinished") { report_finished(op) }
+    objc.release(op)
+}
+
+/// `-start` as NSOperation has it.
+priv fn start_operation(op: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(op, 5) & (EXECUTING | FINISHED)) != 0 { return }
+    if !asks(op, "isCancelled") {
+        put(op, 5, slot(op, 5) | EXECUTING)
+        let _ = guest.send(op, objc.sel("main"), 0, 0)
+    }
+    put(op, 5, (slot(op, 5) & ~EXECUTING) | FINISHED)
+    report_finished(op)
+}
+
+/// An operation is over: its queue has room again, and others may have waited for it.
+priv fn report_finished(op: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(op, 5) & REPORTED) != 0 { return }
+    put(op, 5, slot(op, 5) | REPORTED)
+    let _ = objc.retain(op)
+    if slot(op, 4) != 0 {
+        let done = slot(op, 4)
+        put(op, 4, 0)
+        dispatch.async_block(dispatch.global(0), done)
+        objc_api.block_release(done)
+    }
+    let q = slot(op, 6)
+    if q != 0 {
+        if index_of(slot(q, 2), op, true, 0, count_of(slot(q, 2))) is .Some(i) {
+            if (slot(op, 5) & SENT) != 0 { put(q, 5, slot(q, 5) - 1) }
+            splice_array(slot(q, 2), i, 1, [])
+        }
+    }
+    let _ = sched.wake(op, world.FOREVER)
+    if single(BUSY_QUEUES) != 0 {
+        let busy = array(items(single(BUSY_QUEUES)))
+        for other in items(busy) {
+            start_ready(other)
+            if count_of(slot(other, 2)) != 0 { continue }
+            let _ = sched.wake(other, world.FOREVER)
+            if index_of(single(BUSY_QUEUES), other, true, 0, count_of(single(BUSY_QUEUES))) is .Some(i) { splice_array(single(BUSY_QUEUES), i, 1, []) }
+        }
+    }
+    objc.release(op)
+}
+
+priv fn wait_operation(op: u64) needs { std.Unsafe, k.Sys, k.Call } { while !asks(op, "isFinished") { let _ = sched.block(op, world.FOREVER) } }
+
+priv fn cancel_operation(op: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    put(op, 5, slot(op, 5) | CANCELLED)
+    // A cancelled operation does not wait for others any more.
+    if slot(op, 6) != 0 { start_ready(slot(op, 6)) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ThreadFn {
+    None, FireTimer, ThreadMain, RunOperation,
+    TNew, TNewBlock, TSchedule, TScheduleBlock, TInit, TInitBlock, TFire, TInvalidate, TValid, TInterval, TDate, TSetDate, TInfo, TTolerance, TSetTolerance,
+    LCurrent, LMain, LAdd, LRun, LRunUntil, LRunMode, LMode, LPerform, LPerformModes, LItself, LAddInput, LRemoveInput, LLimit, LCancel,
+    HCurrent, HMain, HIsMain, HIsMainNow, HMulti, HDetach, HDetachBlock, HInit, HInitBlock, HStart, HMainMethod, HCancel, HCancelled, HExecuting, HFinished, HName, HSetName,
+    HDictionary, HStack, HSetStack, HSleep, HSleepUntil, HExit, HSymbols, HDescribe, HDealloc, Quality, Nothing,
+    Lock, Unlock, TryLock, LockBefore, RInit, KWait, KWaitUntil, KSignal, KBroadcast, Name, SetName, KInit, KLockWhen, KLockWhenBefore, KTryWhen, KUnlockWith, KCondition,
+    OInit, OStart, OMain, OCancel, OCancelled, OExecuting, OFinished, OReady, OAsync, OAddDependency, ORemoveDependency, ODependencies, OPriority, OSetPriority, OCompletion,
+    OSetCompletion, OWait, OChanged, OBlock, OAddBlock, OBlockMain, OBlocks, OName, OSetName, ODealloc,
+    QMain, QCurrent, QInit, QAdd, QAddMany, QAddBlock, QCancel, QWait, QOperations, QCount, QMost, QSetMost, QSuspended, QSetSuspended, QUnderlying, QSetUnderlying
+}
+
+const THREAD_TABLE: [(str, ThreadFn); 143] = [
+    ("", .None)
+    ("", .FireTimer)
+    ("", .ThreadMain)
+    ("", .RunOperation)
+    ("+[NSTimer timerWithTimeInterval:target:selector:userInfo:repeats:]", .TNew)
+    ("+[NSTimer timerWithTimeInterval:repeats:block:]", .TNewBlock)
+    ("+[NSTimer scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:]", .TSchedule)
+    ("+[NSTimer scheduledTimerWithTimeInterval:repeats:block:]", .TScheduleBlock)
+    ("-[NSTimer initWithFireDate:interval:target:selector:userInfo:repeats:]", .TInit)
+    ("-[NSTimer initWithFireDate:interval:repeats:block:]", .TInitBlock)
+    ("-[NSTimer fire]", .TFire)
+    ("-[NSTimer invalidate]", .TInvalidate)
+    ("-[NSTimer isValid]", .TValid)
+    ("-[NSTimer timeInterval]", .TInterval)
+    ("-[NSTimer fireDate]", .TDate)
+    ("-[NSTimer setFireDate:]", .TSetDate)
+    ("-[NSTimer userInfo]", .TInfo)
+    ("-[NSTimer tolerance]", .TTolerance)
+    ("-[NSTimer setTolerance:]", .TSetTolerance)
+
+    ("+[NSRunLoop currentRunLoop]", .LCurrent)
+    ("+[NSRunLoop mainRunLoop]", .LMain)
+    ("-[NSRunLoop getCFRunLoop]", .LItself)
+    ("-[NSRunLoop addTimer:forMode:]", .LAdd)
+    ("-[NSRunLoop run]", .LRun)
+    ("-[NSRunLoop runUntilDate:]", .LRunUntil)
+    ("-[NSRunLoop runMode:beforeDate:]", .LRunMode)
+    ("-[NSRunLoop acceptInputForMode:beforeDate:]", .LRunMode)
+    ("-[NSRunLoop currentMode]", .LMode)
+    ("-[NSRunLoop limitDateForMode:]", .LLimit)
+    ("-[NSRunLoop performBlock:]", .LPerform)
+    ("-[NSRunLoop performInModes:block:]", .LPerformModes)
+    ("-[NSRunLoop cancelPerformSelectorsWithTarget:]", .LCancel)
+    ("-[NSRunLoop addPort:forMode:]", .LAddInput)
+    ("-[NSRunLoop removePort:forMode:]", .LRemoveInput)
+
+    ("+[NSThread currentThread]", .HCurrent)
+    ("+[NSThread mainThread]", .HMain)
+    ("+[NSThread isMainThread]", .HIsMainNow)
+    ("-[NSThread isMainThread]", .HIsMain)
+    ("+[NSThread isMultiThreaded]", .HMulti)
+    ("+[NSThread detachNewThreadSelector:toTarget:withObject:]", .HDetach)
+    ("+[NSThread detachNewThreadWithBlock:]", .HDetachBlock)
+    ("-[NSThread initWithTarget:selector:object:]", .HInit)
+    ("-[NSThread initWithBlock:]", .HInitBlock)
+    ("-[NSThread start]", .HStart)
+    ("-[NSThread main]", .HMainMethod)
+    ("-[NSThread cancel]", .HCancel)
+    ("-[NSThread isCancelled]", .HCancelled)
+    ("-[NSThread isExecuting]", .HExecuting)
+    ("-[NSThread isFinished]", .HFinished)
+    ("-[NSThread name]", .HName)
+    ("-[NSThread setName:]", .HSetName)
+    ("-[NSThread threadDictionary]", .HDictionary)
+    ("-[NSThread stackSize]", .HStack)
+    ("-[NSThread setStackSize:]", .HSetStack)
+    ("+[NSThread sleepForTimeInterval:]", .HSleep)
+    ("+[NSThread sleepUntilDate:]", .HSleepUntil)
+    ("+[NSThread exit]", .HExit)
+    ("+[NSThread callStackSymbols]", .HSymbols)
+    ("+[NSThread callStackReturnAddresses]", .HSymbols)
+    ("-[NSThread description]", .HDescribe)
+    ("-[NSThread qualityOfService]", .Quality)
+    ("-[NSThread setQualityOfService:]", .Nothing)
+    ("-[NSThread setThreadPriority:]", .Nothing)
+
+    ("-[NSLock lock]", .Lock)
+    ("-[NSLock unlock]", .Unlock)
+    ("-[NSLock tryLock]", .TryLock)
+    ("-[NSLock lockBeforeDate:]", .LockBefore)
+    ("-[NSLock name]", .Name)
+    ("-[NSLock setName:]", .SetName)
+    ("-[NSRecursiveLock init]", .RInit)
+    ("-[NSRecursiveLock lock]", .Lock)
+    ("-[NSRecursiveLock unlock]", .Unlock)
+    ("-[NSRecursiveLock tryLock]", .TryLock)
+    ("-[NSRecursiveLock lockBeforeDate:]", .LockBefore)
+    ("-[NSRecursiveLock name]", .Name)
+    ("-[NSRecursiveLock setName:]", .SetName)
+    ("-[NSCondition lock]", .Lock)
+    ("-[NSCondition unlock]", .Unlock)
+    ("-[NSCondition wait]", .KWait)
+    ("-[NSCondition waitUntilDate:]", .KWaitUntil)
+    ("-[NSCondition signal]", .KSignal)
+    ("-[NSCondition broadcast]", .KBroadcast)
+    ("-[NSCondition name]", .Name)
+    ("-[NSCondition setName:]", .SetName)
+    ("-[NSConditionLock initWithCondition:]", .KInit)
+    ("-[NSConditionLock condition]", .KCondition)
+    ("-[NSConditionLock lock]", .Lock)
+    ("-[NSConditionLock tryLock]", .TryLock)
+    ("-[NSConditionLock lockBeforeDate:]", .LockBefore)
+    ("-[NSConditionLock unlock]", .Unlock)
+    ("-[NSConditionLock lockWhenCondition:]", .KLockWhen)
+    ("-[NSConditionLock lockWhenCondition:beforeDate:]", .KLockWhenBefore)
+    ("-[NSConditionLock tryLockWhenCondition:]", .KTryWhen)
+    ("-[NSConditionLock unlockWithCondition:]", .KUnlockWith)
+    ("-[NSConditionLock name]", .Name)
+    ("-[NSConditionLock setName:]", .SetName)
+
+    ("-[NSOperation start]", .OStart)
+    ("-[NSOperation main]", .OMain)
+    ("-[NSOperation cancel]", .OCancel)
+    ("-[NSOperation isCancelled]", .OCancelled)
+    ("-[NSOperation isExecuting]", .OExecuting)
+    ("-[NSOperation isFinished]", .OFinished)
+    ("-[NSOperation isReady]", .OReady)
+    ("-[NSOperation isAsynchronous]", .OAsync)
+    ("-[NSOperation isConcurrent]", .OAsync)
+    ("-[NSOperation addDependency:]", .OAddDependency)
+    ("-[NSOperation removeDependency:]", .ORemoveDependency)
+    ("-[NSOperation dependencies]", .ODependencies)
+    ("-[NSOperation queuePriority]", .OPriority)
+    ("-[NSOperation setQueuePriority:]", .OSetPriority)
+    ("-[NSOperation completionBlock]", .OCompletion)
+    ("-[NSOperation setCompletionBlock:]", .OSetCompletion)
+    ("-[NSOperation waitUntilFinished]", .OWait)
+    ("-[NSOperation didChangeValueForKey:]", .OChanged)
+    ("-[NSOperation name]", .OName)
+    ("-[NSOperation setName:]", .OSetName)
+    ("-[NSOperation qualityOfService]", .Quality)
+    ("-[NSOperation setQualityOfService:]", .Nothing)
+    ("-[NSOperation setThreadPriority:]", .Nothing)
+    ("+[NSBlockOperation blockOperationWithBlock:]", .OBlock)
+    ("-[NSBlockOperation addExecutionBlock:]", .OAddBlock)
+    ("-[NSBlockOperation executionBlocks]", .OBlocks)
+    ("-[NSBlockOperation main]", .OBlockMain)
+
+    ("+[NSOperationQueue mainQueue]", .QMain)
+    ("+[NSOperationQueue currentQueue]", .QCurrent)
+    ("-[NSOperationQueue init]", .QInit)
+    ("-[NSOperationQueue addOperation:]", .QAdd)
+    ("-[NSOperationQueue addOperations:waitUntilFinished:]", .QAddMany)
+    ("-[NSOperationQueue addOperationWithBlock:]", .QAddBlock)
+    ("-[NSOperationQueue cancelAllOperations]", .QCancel)
+    ("-[NSOperationQueue waitUntilAllOperationsAreFinished]", .QWait)
+    ("-[NSOperationQueue operations]", .QOperations)
+    ("-[NSOperationQueue operationCount]", .QCount)
+    ("-[NSOperationQueue maxConcurrentOperationCount]", .QMost)
+    ("-[NSOperationQueue setMaxConcurrentOperationCount:]", .QSetMost)
+    ("-[NSOperationQueue isSuspended]", .QSuspended)
+    ("-[NSOperationQueue setSuspended:]", .QSetSuspended)
+    ("-[NSOperationQueue underlyingQueue]", .QUnderlying)
+    ("-[NSOperationQueue setUnderlyingQueue:]", .QSetUnderlying)
+    ("-[NSOperationQueue name]", .Name)
+    ("-[NSOperationQueue setName:]", .SetName)
+    ("-[NSOperationQueue qualityOfService]", .Quality)
+    ("-[NSOperationQueue setQualityOfService:]", .Nothing)
+]
+
+pub fn thread_name(i: u64) -> str { if THREAD_TABLE[i].0.is_empty() { "NSThread ${THREAD_TABLE[i].1}" } else { THREAD_TABLE[i].0.clone() } }
+
+priv fn thread_number(run: ThreadFn) -> u64 {
+    for i in 0..THREAD_TABLE.len() { if THREAD_TABLE[i].1 == run { return api.number(api.THREADS, i) } }
+    0
+}
+
+pub fn call_thread(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = THREAD_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Nothing | .OMain => {}
+        .FireTimer => timer_due(me)
+        .TNew | .TSchedule | .TNewBlock | .TScheduleBlock => {
+            let block = run == ThreadFn.TNewBlock || run == ThreadFn.TScheduleBlock
+            let every = if f.d(0) > 0.0 { f.d(0) } else { 0.0001 }
+            let t = objc.autorelease(new_timer(right_now() + every, every, yes(f.x(if block { 2 } else { 5 }))))
+            if block { put(t, 3, objc_api.block_copy(f.x(3))) } else {
+                put(t, 1, objc.retain(f.x(2)))
+                put(t, 4, f.x(3))
+                put(t, 2, objc.retain(f.x(4)))
+            }
+            if run == ThreadFn.TSchedule || run == ThreadFn.TScheduleBlock { schedule(t, sched.current()) }
+            f.ret(t)
+        }
+        .TInit => {
+            set_up_timer(me, seconds_of(f.x(2)), f.d(0), yes(f.x(6)))
+            put(me, 1, objc.retain(f.x(3)))
+            put(me, 4, f.x(4))
+            put(me, 2, objc.retain(f.x(5)))
+        }
+        .TInitBlock => {
+            set_up_timer(me, seconds_of(f.x(2)), f.d(0), yes(f.x(3)))
+            put(me, 3, objc_api.block_copy(f.x(4)))
+        }
+        .TFire => {
+            if slot(me, 9) != 0 {
+                let _ = objc.retain(me)
+                fire_timer(me)
+                if slot(me, 8) == 0 { invalidate(me) }
+                objc.release(me)
+            }
+        }
+        .TInvalidate => invalidate(me)
+        .TValid => f.ret(slot(me, 9))
+        .TInterval => f.ret_d(if slot(me, 8) != 0 { k.rf64(me + 40) } else { 0.0 })
+        .TDate => answer_new(f, new_date(k.rf64(me + 48)))
+        .TSetDate => {
+            k.wf64(me + 48, seconds_of(f.x(2)))
+            if slot(me, 7) != 0 {
+                runloop.cancel(slot(me, 7))
+                put(me, 7, 0)
+                schedule(me, sched.current())
+                // The loop's reference moved to the new entry together with it.
+                objc.release(me)
+            }
+        }
+        .TInfo => f.ret(slot(me, 2))
+        .TTolerance => f.ret_d(k.rf64(me + 80))
+        .TSetTolerance => k.wf64(me + 80, f.d(0))
+
+        .LCurrent => f.ret(loop_of(sched.current()))
+        .LMain => f.ret(loop_of(world.THREADS))
+        .LItself => {}
+        .LAdd => schedule(f.x(2), slot(me, 1))
+        .LRun => runloop.run()
+        .LRunUntil => { let _ = runloop.run_until(deadline_of(f.x(2))) }
+        .LRunMode => {
+            // Unlike the others this returns after the first thing that happens.
+            f.ret_bool(runloop.run_once(deadline_of(f.x(3))) != runloop.FINISHED)
+        }
+        .LMode => f.ret(if runloop.is_running(slot(me, 1)) { string("kCFRunLoopDefaultMode") } else { 0 })
+        .LLimit => answer_new(f, new_date(DISTANT_FUTURE))
+        .LPerform => { let _ = runloop.after_on(slot(me, 1), 0, runloop.BLOCK, objc_api.block_copy(f.x(2)), 0, 0) }
+        .LPerformModes => { let _ = runloop.after_on(slot(me, 1), 0, runloop.BLOCK, objc_api.block_copy(f.x(3)), 0, 0) }
+        .LCancel => cancel_later(f.x(2), 0, 0, true)
+        .LAddInput => runloop.add_input(slot(me, 1), 1)
+        .LRemoveInput => runloop.add_input(slot(me, 1), -1)
+
+        .HCurrent => f.ret(thread_object(sched.current()))
+        .HMain => f.ret(thread_object(world.THREADS))
+        .HIsMainNow => f.ret_bool(sched.current() == world.THREADS)
+        .HIsMain => f.ret_bool(slot(me, 7) == world.THREADS)
+        .HMulti => f.ret(1)
+        .HDetach | .HDetachBlock => {
+            let t = new(THREAD)
+            if run == ThreadFn.HDetach {
+                put(t, 6, f.x(2))
+                put(t, 2, objc.retain(f.x(3)))
+                put(t, 3, objc.retain(f.x(4)))
+            } else { put(t, 4, objc_api.block_copy(f.x(2))) }
+            start_thread(t)
+            objc.release(t)
+        }
+        .HInit => {
+            put(me, 2, objc.retain(f.x(2)))
+            put(me, 6, f.x(3))
+            put(me, 3, objc.retain(f.x(4)))
+        }
+        .HInitBlock => put(me, 4, objc_api.block_copy(f.x(2)))
+        .HStart => start_thread(me)
+        .ThreadMain => { let _ = guest.send(me, objc.sel("main"), 0, 0) }
+        .HMainMethod => { if slot(me, 4) != 0 { let _ = guest.call(k.r64(slot(me, 4) + 16), slot(me, 4), 0, 0, 0) } else if slot(me, 2) != 0 { let _ = guest.send(slot(me, 2), slot(me, 6), slot(me, 3), 0) } }
+        .HCancel => put(me, 8, slot(me, 8) | CANCELLED)
+        .HCancelled => f.ret_bool((slot(me, 8) & CANCELLED) != 0)
+        .HExecuting => f.ret_bool((slot(me, 8) & EXECUTING) != 0)
+        .HFinished => f.ret_bool((slot(me, 8) & FINISHED) != 0)
+        .HName | .Name | .OName => f.ret(if run == ThreadFn.OName { slot(me, 2) } else { slot(me, 1) })
+        .HSetName | .SetName => keep_copy(me, 1, f.x(2))
+        .HDictionary => {
+            if slot(me, 5) == 0 { put(me, 5, new(DICTIONARY_M)) }
+            f.ret(slot(me, 5))
+        }
+        .HStack => f.ret(if slot(me, 9) != 0 { slot(me, 9) } else { 0x8_0000 })
+        .HSetStack => put(me, 9, f.x(2))
+        .HSleep => sched.sleep(nanoseconds(f.d(0)))
+        .HSleepUntil => sched.sleep(deadline_of(f.x(2)) - sched.now())
+        .HExit => f.jump(stubs.import(libsystem.number(.ThreadExited)))
+        .HSymbols => f.ret(array([]))
+        .HDescribe => f.ret(string("${describe_plain(me)}{number = ${if slot(me, 7) == 0 { 0 } else { sched.number(slot(me, 7)) + 1 }}, name = ${if slot(me, 1) == 0 { "(null)" } else { text(slot(me, 1)) }}}"))
+        .HDealloc => {}
+        .Quality => f.ret_i(-1)
+
+        .Lock => { let _ = libsystem.lock(mutex(me)) }
+        .Unlock => { let _ = libsystem.unlock(mutex(me)) }
+        .TryLock => f.ret_bool(libsystem.try_lock(mutex(me)) == 0)
+        .LockBefore => f.ret_bool(lock_before(mutex(me), deadline_of(f.x(2))))
+        .RInit => k.w32(mutex(me) + 20, 2)
+        .KWait => { let _ = wait_condition(me, world.FOREVER) }
+        .KWaitUntil => f.ret_bool(wait_condition(me, deadline_of(f.x(2))))
+        .KSignal => { let _ = sched.wake(me, 1) }
+        .KBroadcast => { let _ = sched.wake(me, world.FOREVER) }
+        .KInit => put(me, 10, f.x(2))
+        .KCondition => f.ret(slot(me, 10))
+        .KLockWhen | .KLockWhenBefore | .KTryWhen => {
+            let deadline = match run {
+                .KLockWhen => world.FOREVER
+                .KTryWhen => sched.now()
+                _ => deadline_of(f.x(3))
+            }
+            let have = lock_before(mutex(me), deadline)
+            while have && slot(me, 10) != f.x(2) {
+                if sched.now() >= deadline || !wait_condition(me, deadline) {
+                    if slot(me, 10) == f.x(2) { break }
+                    let _ = libsystem.unlock(mutex(me))
+                    have = false
+                }
+            }
+            f.ret_bool(have)
+        }
+        .KUnlockWith => {
+            put(me, 10, f.x(2))
+            let _ = libsystem.unlock(mutex(me))
+            let _ = sched.wake(me, world.FOREVER)
+        }
+
+        .RunOperation => run_operation(me)
+        .OStart => start_operation(me)
+        .OCancel => cancel_operation(me)
+        .OCancelled => f.ret_bool((slot(me, 5) & CANCELLED) != 0)
+        .OExecuting => f.ret_bool((slot(me, 5) & EXECUTING) != 0)
+        .OFinished => f.ret_bool((slot(me, 5) & FINISHED) != 0)
+        .OReady => f.ret_bool((slot(me, 5) & CANCELLED) != 0 || is_ready(me))
+        .OAsync => f.ret(0)
+        .OAddDependency => {
+            if slot(me, 3) == 0 { put(me, 3, new_mutable_array(2)) }
+            push(slot(me, 3), f.x(2))
+        }
+        .ORemoveDependency => { if index_of(slot(me, 3), f.x(2), true, 0, count_of(slot(me, 3))) is .Some(i) { splice_array(slot(me, 3), i, 1, []) } }
+        .ODependencies => f.ret(array(items(slot(me, 3))))
+        .OPriority => f.ret(slot(me, 7))
+        .OSetPriority => put(me, 7, f.x(2))
+        .OCompletion => f.ret(slot(me, 4))
+        .OSetCompletion => {
+            let old = slot(me, 4)
+            put(me, 4, objc_api.block_copy(f.x(2)))
+            objc.release(old)
+        }
+        .OWait => wait_operation(me)
+        .OChanged => { if (text(f.x(2)) == "isFinished" || text(f.x(2)) == "finished") && asks(me, "isFinished") { report_finished(me) } }
+        .OSetName => keep_copy(me, 2, f.x(2))
+        .OBlock | .OAddBlock => {
+            let op = if run == ThreadFn.OBlock { objc.autorelease(new(BLOCK_OPERATION)) } else { me }
+            if slot(op, 1) == 0 { put(op, 1, new_mutable_array(1)) }
+            push_owned(slot(op, 1), objc_api.block_copy(f.x(2)))
+            if run == ThreadFn.OBlock { f.ret(op) }
+        }
+        .OBlocks => f.ret(array(items(slot(me, 1))))
+        .OBlockMain => {
+            for b in items(slot(me, 1)) {
+                // What -addObserverForName:… adds comes with an argument for its block.
+                let (block, argument) = if objc.isa(b) == cls(DELAYED) { (slot(b, 1), slot(b, 2)) } else { (b, 0) }
+                let _ = guest.call(k.r64(block + 16), block, argument, 0, 0)
+            }
+        }
+
+        .QMain => f.ret(main_operations())
+        .QCurrent => {
+            let q = k.r64(runloop.state(sched.current()) + LOOP_OPERATIONS)
+            f.ret(if q == 0 && sched.current() == world.THREADS { main_operations() } else { q })
+        }
+        .QInit => set_up_operation_queue(me)
+        .QAdd => add_operation(me, f.x(2))
+        .QAddMany => {
+            let list = members(f.x(2))
+            for op in list { add_operation(me, op) }
+            if yes(f.x(3)) { for op in list { wait_operation(op) } }
+        }
+        .QAddBlock => add_call(me, f.x(2), 0)
+        .QCancel => { for op in items(slot(me, 2)) { let _ = guest.send(op, objc.sel("cancel"), 0, 0) } }
+        .QWait => { while count_of(slot(me, 2)) > 0 { let _ = sched.block(me, world.FOREVER) } }
+        .QOperations => f.ret(array(items(slot(me, 2))))
+        .QCount => f.ret(count_of(slot(me, 2)))
+        .QMost => f.ret(slot(me, 4))
+        .QSetMost => {
+            put(me, 4, f.x(2))
+            start_ready(me)
+        }
+        .QSuspended => f.ret(slot(me, 6))
+        .QSetSuspended => {
+            put(me, 6, f.x(2) & 0xff)
+            start_ready(me)
+        }
+        .QUnderlying => f.ret(slot(me, 3))
+        .QSetUnderlying => keep(me, 3, f.x(2))
+        _ => {}
+    }
+}

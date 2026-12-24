@@ -1,0 +1,807 @@
+/// Documents made of dictionaries and lists: JSON and the three kinds of property list, read and
+/// written without touching the app's memory. `fnd_files` turns them into objects and back.
+namespace foundation
+
+pub enum Tree {
+    Null
+    Bool(bool)
+    Int(i64)
+    /// Too large for `Int`.
+    Big(u64)
+    Real(f64)
+    Text(str)
+    Data(Vec<u8>)
+    /// Seconds since 2001.
+    Date(f64)
+    List(Vec<Tree>)
+    Dict(Vec<Entry>)
+}
+
+pub struct Entry {
+    key: str
+    value: Tree
+}
+
+/// What is wrong with a document, and at which byte.
+@derive(Eq, Show)
+pub struct BadDocument {
+    why: str
+    at: u64
+}
+
+/// Deeper nesting than this is an attack or a mistake.
+const DEEPEST: u64 = 512
+
+/// Text being read, and how far.
+priv struct Source {
+    b: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn Source.peek(s: Source) -> u8 { if s.at < s.b.len() { s.b[s.at] } else { 0 } }
+priv fn Source.done(s: Source) -> bool { s.at >= s.b.len() }
+priv fn Source.next(mut s: Source) -> u8 {
+    let c = s.peek()
+    s.at += 1
+    c
+}
+priv fn Source.takes(mut s: Source, want: str) -> bool {
+    if s.at + want.len() > s.b.len() { return false }
+    for i in 0..want.len() { if s.b[s.at + i] != want.byte(i) { return false } }
+    s.at += want.len()
+    true
+}
+priv fn Source.bad(s: Source, why: str) -> BadDocument { BadDocument { why: why.clone(), at: std.num.min(s.at, s.b.len()) } }
+/// The text up to `end`, which is passed too.
+priv fn Source.until(mut s: Source, end: str) -> Option<str> {
+    let from = s.at
+    while !s.done() {
+        let here = s.at
+        if s.takes(end) { return .Some(std.text.from_utf8_lossy(s.b.view_of_range(from, here))) }
+        s.at += 1
+    }
+    .None
+}
+
+/// Text in memory as UTF-8, from whichever Unicode encoding its first bytes show.
+priv fn as_utf8(b: [u8]) -> Vec<u8> {
+    if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return b[3..].to_vec() }
+    if b.len() < 2 { return b.to_vec() }
+    let little = (b[0] == 0xff && b[1] == 0xfe) || (b[1] == 0 && b[0] != 0)
+    let big = (b[0] == 0xfe && b[1] == 0xff) || (b[0] == 0 && b[1] != 0)
+    if !little && !big { return b.to_vec() }
+    let v: Vec<u16> = []
+    for i in 0..(b.len() / 2) {
+        let c = if little { b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8) } else { b[i * 2 + 1].to_u16() | (b[i * 2].to_u16() << 8) }
+        if c != 0xfeff { v.push(c) }
+    }
+    std.bytes.of_str(std.utf16_to_utf8_lossy(v))
+}
+
+// ---- JSON ----
+
+/// Reads a JSON document. `fragments` allows one that is neither an array nor an object.
+pub fn parse_json(b: [u8], fragments: bool) -> Tree fails { BadDocument } {
+    let s = Source { b: as_utf8(b) }
+    json_space(mut s)
+    if s.done() { fail s.bad("Unable to parse empty data.") }
+    if !fragments && s.peek() != '{' && s.peek() != '[' { fail s.bad("JSON text did not start with array or object and option to allow fragments not set.") }
+    let t = try json_value(mut s, 0)
+    json_space(mut s)
+    if !s.done() { fail s.bad("Garbage at end") }
+    t
+}
+
+priv fn json_space(mut s: Source) {
+    while s.peek() == ' ' || s.peek() == '\n' || s.peek() == '\t' || s.peek() == '\r' { s.at += 1 }
+}
+
+priv fn json_value(mut s: Source, depth: u64) -> Tree fails { BadDocument } {
+    if depth > DEEPEST { fail s.bad("Too many nested arrays or dictionaries") }
+    json_space(mut s)
+    match s.peek() {
+        '{' => {
+            s.at += 1
+            let out: Vec<Entry> = []
+            json_space(mut s)
+            if s.takes("}") { return .Dict(out) }
+            while true {
+                json_space(mut s)
+                if s.peek() != '"' { fail s.bad("No string key for value in object") }
+                let key = try json_text(mut s)
+                json_space(mut s)
+                if !s.takes(":") { fail s.bad("No value for key in object") }
+                let value = try json_value(mut s, depth + 1)
+                put_entry(mut out, key, value)
+                json_space(mut s)
+                if s.takes(",") { continue }
+                if s.takes("}") { return .Dict(out) }
+                fail s.bad("Badly formed object")
+            }
+            .Null
+        }
+        '[' => {
+            s.at += 1
+            let out: Vec<Tree> = []
+            json_space(mut s)
+            if s.takes("]") { return .List(out) }
+            while true {
+                out.push(try json_value(mut s, depth + 1))
+                json_space(mut s)
+                if s.takes(",") { continue }
+                if s.takes("]") { return .List(out) }
+                fail s.bad("Badly formed array")
+            }
+            .Null
+        }
+        '"' => .Text(try json_text(mut s))
+        't' => if s.takes("true") { .Bool(true) } else { fail s.bad("Invalid value") }
+        'f' => if s.takes("false") { .Bool(false) } else { fail s.bad("Invalid value") }
+        'n' => if s.takes("null") { .Null } else { fail s.bad("Invalid value") }
+        _ => json_number(mut s)
+    }
+}
+
+/// The last of two entries with the same key counts.
+priv fn put_entry(mut out: Vec<Entry>, key: str, move value: Tree) {
+    // Looking for a double costs time, so only small objects are checked here; the dictionary
+    // made from a large one sorts it out.
+    if out.len() < 16 {
+        for i in 0..out.len() {
+            if out[i].key == key {
+                out[i].value = value
+                return
+            }
+        }
+    }
+    out.push(Entry { key: key.clone(), value })
+}
+
+priv fn json_number(mut s: Source) -> Tree fails { BadDocument } {
+    let from = s.at
+    let whole = true
+    if s.peek() == '-' { s.at += 1 }
+    if s.peek() < '0' || s.peek() > '9' {
+        s.at = from
+        fail s.bad("Invalid value")
+    }
+    if s.peek() == '0' && s.at + 1 < s.b.len() && s.b[s.at + 1] >= '0' && s.b[s.at + 1] <= '9' { fail s.bad("Number with leading zero") }
+    while s.peek() >= '0' && s.peek() <= '9' { s.at += 1 }
+    if s.peek() == '.' {
+        whole = false
+        s.at += 1
+        if s.peek() < '0' || s.peek() > '9' { fail s.bad("Number with decimal point but no additional digits") }
+        while s.peek() >= '0' && s.peek() <= '9' { s.at += 1 }
+    }
+    if s.peek() == 'e' || s.peek() == 'E' {
+        whole = false
+        s.at += 1
+        if s.peek() == '+' || s.peek() == '-' { s.at += 1 }
+        if s.peek() < '0' || s.peek() > '9' { fail s.bad("Exponent without digits") }
+        while s.peek() >= '0' && s.peek() <= '9' { s.at += 1 }
+    }
+    let text = std.text.from_utf8_lossy(s.b.view_of_range(from, s.at))
+    if whole { number_tree(text) } else { .Real(std.num.parse_f64(text) ?? 0.0) }
+}
+
+/// A run of digits as the smallest kind of number that holds it.
+priv fn number_tree(text: str) -> Tree {
+    if std.num.parse_i64(text) is .Some(v) { return .Int(v) }
+    if std.num.parse_u64(text) is .Some(v) { return .Big(v) }
+    .Real(std.num.parse_f64(text) ?? 0.0)
+}
+
+priv fn json_text(mut s: Source) -> str fails { BadDocument } {
+    s.at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        if s.done() { fail s.bad("Unterminated string") }
+        let c = s.next()
+        if c == '"' { break }
+        if c < 0x20 { fail s.bad("Unescaped control character") }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        match s.next() {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let unit = try hex_unit(mut s)
+                if unit >= 0xd800 && unit < 0xdc00 && s.takes("\\u") {
+                    let low = try hex_unit(mut s)
+                    if low < 0xdc00 || low >= 0xe000 { fail s.bad("Missing low code point in surrogate pair") }
+                    unit = 0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                } else if unit >= 0xd800 && unit < 0xe000 { fail s.bad("Unexpected end of file during string parse (expected low-surrogate code point but did not find one).") }
+                printf.push_char(mut out, unit)
+            }
+            _ => fail s.bad("Invalid escape sequence")
+        }
+    }
+    out.into_str() catch { _ => fail s.bad("Unable to convert data to string") }
+}
+
+priv fn hex_unit(mut s: Source) -> u32 fails { BadDocument } {
+    let v: u32 = 0
+    for _ in 0..4u64 {
+        let .Some(d) = std.enc.hex_nibble(s.next()) else { fail s.bad("Invalid hex digit in unicode escape sequence") }
+        v = (v << 4) | d.to_u32()
+    }
+    v
+}
+
+const PRETTY: u64 = 1
+const SORTED: u64 = 2
+const PLAIN_SLASHES: u64 = 8
+
+/// Writes JSON the way Apple lays it out. `options` are NSJSONWritingOptions.
+pub fn write_json(mut out: std.bytes.Bytes, t: Tree, options: u64, depth: u64) needs { std.Unsafe, k.Sys } {
+    let pretty = (options & PRETTY) != 0
+    match t {
+        .Null => out.push_str("null")
+        .Bool(v) => out.push_str(if v { "true" } else { "false" })
+        .Int(v) => out.push_i64(v)
+        .Big(v) => out.push_u64(v)
+        .Real(v) => printf.push_f64(mut out, v, 'g', 17, false)
+        .Text(s) => quote_json(mut out, s, (options & PLAIN_SLASHES) == 0)
+        .Data(_) | .Date(_) => out.push_str("null")
+        .List(list) => {
+            out.push_byte('[')
+            for i in 0..list.len() {
+                if i > 0 { out.push_byte(',') }
+                if pretty { new_line(mut out, depth + 1) }
+                write_json(mut out, list[i], options, depth + 1)
+            }
+            if pretty {
+                if list.is_empty() { out.push_byte('\n') }
+                new_line(mut out, depth)
+            }
+            out.push_byte(']')
+        }
+        .Dict(entries) => {
+            out.push_byte('{')
+            let order = if (options & SORTED) != 0 { sorted_keys(entries) } else { [i for i in 0..entries.len()] }
+            for n in 0..order.len() {
+                if n > 0 { out.push_byte(',') }
+                if pretty { new_line(mut out, depth + 1) }
+                quote_json(mut out, entries[order[n]].key, (options & PLAIN_SLASHES) == 0)
+                out.push_str(if pretty { " : " } else { ":" })
+                write_json(mut out, entries[order[n]].value, options, depth + 1)
+            }
+            if pretty {
+                if entries.is_empty() { out.push_byte('\n') }
+                new_line(mut out, depth)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+priv fn sorted_keys(entries: [Entry]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..entries.len()]
+    order.sort_by { a, b => std.cmp.compare(entries[a].key, entries[b].key) }
+    order
+}
+
+priv fn quote_json(mut out: std.bytes.Bytes, s: str, slashes: bool) {
+    out.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '/' => out.push_str(if slashes { "\\/" } else { "/" })
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => if c < 0x20 {
+                out.push_str("\\u00")
+                out.push_hex(c.to_u64(), 2, .Lower)
+            } else { out.push_byte(c) }
+        }
+    }
+    out.push_byte('"')
+}
+
+// ---- property lists ----
+
+/// Reads a property list of any of the three kinds.
+pub fn parse_plist(b: [u8]) -> Tree fails { BadDocument } {
+    if b.len() >= 8 && b[0] == 'b' && b[1] == 'p' && b[2] == 'l' && b[3] == 'i' && b[4] == 's' && b[5] == 't' { return binary_plist(b) }
+    let s = Source { b: as_utf8(b) }
+    let i: u64 = 0
+    while i < s.b.len() && s.b[i] <= ' ' { i += 1 }
+    if i < s.b.len() && s.b[i] == '<' && i + 1 < s.b.len() && (s.b[i + 1] == '?' || s.b[i + 1] == '!' || s.b[i + 1] == 'p') { return xml_plist(mut s) }
+    old_plist(mut s)
+}
+
+/// The next tag, without its brackets; comments and declarations are passed over.
+priv fn xml_tag(mut s: Source) -> str fails { BadDocument } {
+    while true {
+        while !s.done() && s.peek() != '<' { s.at += 1 }
+        if s.done() { fail s.bad("Unexpected end of file") }
+        if s.takes("<!--") {
+            let _ = s.until("-->")
+            continue
+        }
+        if s.takes("<?") || s.takes("<!") {
+            let _ = s.until(">")
+            continue
+        }
+        s.at += 1
+        let .Some(t) = s.until(">") else { fail s.bad("Unterminated tag") }
+        return t
+    }
+    ""
+}
+
+/// Everything up to the closing tag, with entities resolved.
+priv fn xml_text(mut s: Source, tag: str) -> str fails { BadDocument } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !s.done() {
+        if s.takes("</") {
+            let name = s.until(">") ?? ""
+            if name.trim() != tag { fail s.bad("Mismatched tags") }
+            return out.into_str() catch { _ => fail s.bad("Text is not UTF-8") }
+        }
+        if s.takes("<![CDATA[") {
+            out.push_str(s.until("]]>") ?? "")
+            continue
+        }
+        if s.takes("<!--") {
+            let _ = s.until("-->")
+            continue
+        }
+        if s.takes("&") {
+            let name = s.until(";") ?? ""
+            match name {
+                "lt" => out.push_byte('<')
+                "gt" => out.push_byte('>')
+                "amp" => out.push_byte('&')
+                "quot" => out.push_byte('"')
+                "apos" => out.push_byte('\'')
+                _ => {
+                    let code = if name.starts_with("#x") { std.num.parse_u64_radix(name[2..], 16) } else if name.starts_with("#") { std.num.parse_u64(name[1..]) } else { .None }
+                    let .Some(c) = code else { fail s.bad("Unknown entity") }
+                    printf.push_char(mut out, std.num.min(c, 0x10_ffff).to_u32())
+                }
+            }
+            continue
+        }
+        out.push_byte(s.next())
+    }
+    fail s.bad("Unexpected end of file")
+}
+
+priv fn xml_plist(mut s: Source) -> Tree fails { BadDocument } {
+    let first = try xml_tag(mut s)
+    if !first.starts_with("plist") { return try xml_value(mut s, first, 0) }
+    let tag = try xml_tag(mut s)
+    if tag == "/plist" { fail s.bad("Encountered empty plist tag") }
+    xml_value(mut s, tag, 0)
+}
+
+priv fn xml_value(mut s: Source, tag: str, depth: u64) -> Tree fails { BadDocument } {
+    if depth > DEEPEST { fail s.bad("Too many nested arrays or dictionaries") }
+    let empty = tag.ends_with("/")
+    let name = (if empty { tag[0..(tag.len() - 1)] } else { tag }).trim()
+    match name {
+        "dict" => {
+            let out: Vec<Entry> = []
+            while !empty {
+                let t = try xml_tag(mut s)
+                if t == "/dict" { break }
+                if t != "key" { fail s.bad("Found non-key inside <dict>") }
+                let key = try xml_text(mut s, "key")
+                let next = try xml_tag(mut s)
+                out.push(Entry { key, value: try xml_value(mut s, next, depth + 1) })
+            }
+            .Dict(out)
+        }
+        "array" => {
+            let out: Vec<Tree> = []
+            while !empty {
+                let t = try xml_tag(mut s)
+                if t == "/array" { break }
+                out.push(try xml_value(mut s, t, depth + 1))
+            }
+            .List(out)
+        }
+        "string" => .Text(if empty { "" } else { try xml_text(mut s, "string") })
+        "true" | "false" => {
+            if !empty { let _ = try xml_text(mut s, name) }
+            .Bool(name == "true")
+        }
+        "integer" => number_tree((try xml_text(mut s, "integer")).trim())
+        "real" => .Real(std.num.parse_f64((try xml_text(mut s, "real")).trim()) ?? 0.0)
+        "date" => {
+            let text = try xml_text(mut s, "date")
+            let .Some(t) = iso_seconds(text.trim()) else { fail s.bad("Malformed date") }
+            .Date(t)
+        }
+        "data" => {
+            let text = if empty { "" } else { try xml_text(mut s, "data") }
+            let .Some(b) = from_base64(text, 1) else { fail s.bad("Malformed data") }
+            .Data(b)
+        }
+        _ => fail s.bad("Encountered unknown tag $name")
+    }
+}
+
+const PLIST_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n"
+
+pub fn write_xml_plist(mut out: std.bytes.Bytes, t: Tree) needs { std.Unsafe, k.Sys } {
+    out.push_str(PLIST_HEAD)
+    write_xml(mut out, t, 0)
+    out.push_str("</plist>\n")
+}
+
+priv fn write_xml(mut out: std.bytes.Bytes, t: Tree, depth: u64) needs { std.Unsafe, k.Sys } {
+    for _ in 0..depth { out.push_byte('\t') }
+    match t {
+        .Null => out.push_str("<string>CF$$null</string>")
+        .Bool(v) => out.push_str(if v { "<true/>" } else { "<false/>" })
+        .Int(v) => out.push_str("<integer>$v</integer>")
+        .Big(v) => out.push_str("<integer>$v</integer>")
+        .Real(v) => {
+            out.push_str("<real>")
+            printf.push_f64(mut out, v, 'g', 17, false)
+            out.push_str("</real>")
+        }
+        .Text(s) => {
+            out.push_str("<string>")
+            escape_xml(mut out, s)
+            out.push_str("</string>")
+        }
+        .Date(v) => out.push_str("<date>${iso_text(v)}</date>")
+        .Data(b) => {
+            out.push_str("<data>\n")
+            let all = std.enc.base64_str(b)
+            let at: u64 = 0
+            while at < all.len() {
+                for _ in 0..depth { out.push_byte('\t') }
+                let next = std.num.min(at + 76 - depth * 8 % 76, all.len())
+                out.push_str(all[at..next])
+                out.push_byte('\n')
+                at = next
+            }
+            for _ in 0..depth { out.push_byte('\t') }
+            out.push_str("</data>")
+        }
+        .List(list) => {
+            if list.is_empty() { out.push_str("<array/>") } else {
+                out.push_str("<array>\n")
+                for x in list { write_xml(mut out, x, depth + 1) }
+                for _ in 0..depth { out.push_byte('\t') }
+                out.push_str("</array>")
+            }
+        }
+        .Dict(entries) => {
+            if entries.is_empty() { out.push_str("<dict/>") } else {
+                out.push_str("<dict>\n")
+                for i in sorted_keys(entries) {
+                    for _ in 0..(depth + 1) { out.push_byte('\t') }
+                    out.push_str("<key>")
+                    escape_xml(mut out, entries[i].key)
+                    out.push_str("</key>\n")
+                    write_xml(mut out, entries[i].value, depth + 1)
+                }
+                for _ in 0..depth { out.push_byte('\t') }
+                out.push_str("</dict>")
+            }
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv fn escape_xml(mut out: std.bytes.Bytes, s: str) {
+    for c in std.bytes.of_str(s) {
+        match c {
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '&' => out.push_str("&amp;")
+            _ => out.push_byte(c)
+        }
+    }
+}
+
+// ---- binary property lists ----
+
+/// Where things are in a binary property list: how wide its numbers are, and its offset table.
+priv struct Binary {
+    b: Vec<u8>
+    offset_bytes: u64
+    ref_bytes: u64
+    count: u64
+    table: u64
+}
+
+/// A big-endian number of `n` bytes, or nothing past the end.
+priv fn big_endian(b: [u8], at: u64, n: u64) -> Option<u64> {
+    if n > 8 || at > b.len() || n > b.len() - at { return .None }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[at + i].to_u64() }
+    .Some(v)
+}
+
+priv fn binary_plist(b: [u8]) -> Tree fails { BadDocument } {
+    let n = b.len()
+    if n < 40 { fail BadDocument { why: "Binary property list is cut off", at: n } }
+    let p = Binary {
+        b: b.to_vec()
+        offset_bytes: b[n - 26].to_u64()
+        ref_bytes: b[n - 25].to_u64()
+        count: big_endian(b, n - 24, 8) ?? 0
+        table: big_endian(b, n - 8, 8) ?? 0
+    }
+    if p.count > n || p.table > n || p.offset_bytes == 0 || p.ref_bytes == 0 { fail BadDocument { why: "Binary property list has a bad trailer", at: n - 32 } }
+    binary_object(p, big_endian(b, n - 16, 8) ?? 0, 0)
+}
+
+priv fn binary_object(p: Binary, index: u64, depth: u64) -> Tree fails { BadDocument } {
+    let bad = BadDocument { why: "Binary property list is damaged", at: 0 }
+    if index >= p.count || depth > DEEPEST { fail bad }
+    let .Some(at) = big_endian(p.b, p.table + index * p.offset_bytes, p.offset_bytes) else { fail bad }
+    if at >= p.b.len() { fail bad }
+    let marker = p.b[at]
+    let low = (marker & 0x0f).to_u64()
+    let from = at + 1
+    match marker >> 4 {
+        0 => return match low {
+            8 => .Bool(false)
+            9 => .Bool(true)
+            _ => .Null
+        }
+        1 => {
+            // Sixteen-byte integers hold what does not fit a signed word.
+            let size: u64 = 1 << low
+            let .Some(v) = big_endian(p.b, if size == 16 { from + 8 } else { from }, std.num.min(size, 8)) else { fail bad }
+            return if size == 16 && v > 0x7fff_ffff_ffff_ffff { .Big(v) } else { .Int(v.to_i64()) }
+        }
+        2 | 3 => {
+            let size: u64 = 1 << low
+            let .Some(v) = big_endian(p.b, from, size) else { fail bad }
+            let x = if size == 4 { f32.from_bits(v.to_u32()).to_f64() } else { f64.from_bits(v) }
+            return if marker >> 4 == 2 { .Real(x) } else { .Date(x) }
+        }
+        8 => {
+            let .Some(v) = big_endian(p.b, from, low + 1) else { fail bad }
+            return .Dict([Entry { key: "CF$$UID", value: .Int(v.to_i64()) }])
+        }
+        _ => {}
+    }
+    let n = low
+    if low == 15 {
+        // The length follows as an integer object of its own.
+        if from >= p.b.len() || p.b[from] >> 4 != 1 { fail bad }
+        let size: u64 = 1 << (p.b[from] & 0x0f).to_u64()
+        let .Some(v) = big_endian(p.b, from + 1, size) else { fail bad }
+        n = v
+        from += 1 + size
+    }
+    if n > p.b.len() { fail bad }
+    match marker >> 4 {
+        4 => {
+            if from + n > p.b.len() { fail bad }
+            .Data(p.b.view_of_range(from, from + n).to_vec())
+        }
+        5 => {
+            if from + n > p.b.len() { fail bad }
+            .Text(std.text.from_utf8_lossy(p.b.view_of_range(from, from + n)))
+        }
+        6 => {
+            if from + n * 2 > p.b.len() { fail bad }
+            .Text(std.utf16_to_utf8_lossy([(p.b[from + i * 2].to_u16() << 8) | p.b[from + i * 2 + 1].to_u16() for i in 0..n]))
+        }
+        10 | 12 => {
+            let out: Vec<Tree> = []
+            for i in 0..n {
+                let .Some(r) = big_endian(p.b, from + i * p.ref_bytes, p.ref_bytes) else { fail bad }
+                out.push(try binary_object(p, r, depth + 1))
+            }
+            .List(out)
+        }
+        13 => {
+            let out: Vec<Entry> = []
+            for i in 0..n {
+                let .Some(kr) = big_endian(p.b, from + i * p.ref_bytes, p.ref_bytes) else { fail bad }
+                let .Some(vr) = big_endian(p.b, from + (n + i) * p.ref_bytes, p.ref_bytes) else { fail bad }
+                let .Text(key) = try binary_object(p, kr, depth + 1) else { fail bad }
+                out.push(Entry { key, value: try binary_object(p, vr, depth + 1) })
+            }
+            .Dict(out)
+        }
+        _ => fail bad
+    }
+}
+
+pub fn write_binary_plist(t: Tree) -> Vec<u8> {
+    let objects: Vec<Vec<u8>> = []
+    // References are four bytes wide: simpler than counting first, and always valid.
+    let _ = flatten(t, mut objects)
+    let out: Vec<u8> = std.bytes.of_str("bplist00")
+    let offsets: Vec<u64> = []
+    for o in objects {
+        offsets.push(out.len())
+        for b in o { out.push(b) }
+    }
+    let table = out.len()
+    for o in offsets { push_big(mut out, o, 4) }
+    for _ in 0..6u64 { out.push(0) }
+    out.push(4)
+    out.push(4)
+    push_big(mut out, objects.len(), 8)
+    push_big(mut out, 0, 8)
+    push_big(mut out, table, 8)
+    out
+}
+
+priv fn push_big(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push(((v >> ((n - 1 - i) * 8)) & 0xff).to_u8()) } }
+
+priv fn push_length(mut out: Vec<u8>, kind: u8, n: u64) {
+    if n < 15 { out.push(kind | n.to_u8()) } else {
+        out.push(kind | 15)
+        out.push(0x12)
+        push_big(mut out, n, 4)
+    }
+}
+
+/// Writes a value and everything in it as numbered objects; returns its number.
+priv fn flatten(t: Tree, mut objects: Vec<Vec<u8>>) -> u64 {
+    let me = objects.len()
+    objects.push([])
+    let b: Vec<u8> = []
+    match t {
+        .Null => b.push(0)
+        .Bool(v) => b.push(if v { 9 } else { 8 })
+        .Int(v) => {
+            let u = v.to_u64()
+            let low: u8 = if u < 0x100 { 0 } else if u < 0x1_0000 { 1 } else if u < 0x1_0000_0000 { 2 } else { 3 }
+            b.push(0x10 | low)
+            push_big(mut b, u, 1u64 << low.to_u64())
+        }
+        .Big(v) => {
+            b.push(0x14)
+            push_big(mut b, 0, 8)
+            push_big(mut b, v, 8)
+        }
+        .Real(v) => {
+            b.push(0x23)
+            push_big(mut b, v.to_bits(), 8)
+        }
+        .Date(v) => {
+            b.push(0x33)
+            push_big(mut b, v.to_bits(), 8)
+        }
+        .Data(d) => {
+            push_length(mut b, 0x40, d.len())
+            for x in d { b.push(x) }
+        }
+        .Text(s) => {
+            if std.text.is_ascii(s) {
+                push_length(mut b, 0x50, s.len())
+                for x in std.bytes.of_str(s) { b.push(x) }
+            } else {
+                let units = std.utf8_to_utf16(s)
+                push_length(mut b, 0x60, units.len())
+                for x in units { push_big(mut b, x.to_u64(), 2) }
+            }
+        }
+        .List(list) => {
+            push_length(mut b, 0xa0, list.len())
+            for x in list { push_big(mut b, flatten(x, mut objects), 4) }
+        }
+        .Dict(entries) => {
+            push_length(mut b, 0xd0, entries.len())
+            for e in entries { push_big(mut b, flatten(.Text(e.key.clone()), mut objects), 4) }
+            for e in entries { push_big(mut b, flatten(e.value, mut objects), 4) }
+        }
+    }
+    objects[me] = b
+    me
+}
+
+// ---- the old text form, still used by .strings files ----
+
+priv fn old_space(mut s: Source) {
+    while !s.done() {
+        if s.peek() <= ' ' { s.at += 1 } else if s.takes("//") { while !s.done() && s.peek() != '\n' { s.at += 1 } } else if s.takes("/*") { let _ = s.until("*/") } else { return }
+    }
+}
+
+/// `{ key = value; }`, `( a, b )`, `<68656c>`, `"text"`, or bare entries as in a .strings file.
+priv fn old_plist(mut s: Source) -> Tree fails { BadDocument } {
+    old_space(mut s)
+    if s.done() { return .Dict([]) }
+    if s.peek() == '{' || s.peek() == '(' || s.peek() == '<' { return try old_value(mut s, 0) }
+    let start = s.at
+    let first = try old_text(mut s)
+    old_space(mut s)
+    if s.done() { return .Text(first) }
+    s.at = start
+    .Dict(try old_entries(mut s, 0))
+}
+
+priv fn old_entries(mut s: Source, depth: u64) -> Vec<Entry> fails { BadDocument } {
+    let out: Vec<Entry> = []
+    while true {
+        old_space(mut s)
+        if s.done() || s.peek() == '}' { break }
+        let key = try old_text(mut s)
+        old_space(mut s)
+        // `key;` alone means the key is also the value.
+        let value = if s.takes("=") { try old_value(mut s, depth + 1) } else { .Text(key.clone()) }
+        out.push(Entry { key, value })
+        old_space(mut s)
+        if !s.takes(";") && !s.done() && s.peek() != '}' { fail s.bad("Missing ';'") }
+    }
+    out
+}
+
+priv fn old_value(mut s: Source, depth: u64) -> Tree fails { BadDocument } {
+    if depth > DEEPEST { fail s.bad("Too many nested arrays or dictionaries") }
+    old_space(mut s)
+    if s.takes("{") {
+        let out = try old_entries(mut s, depth)
+        if !s.takes("}") { fail s.bad("Expected terminating '}' for dictionary") }
+        return .Dict(out)
+    }
+    if s.takes("(") {
+        let out: Vec<Tree> = []
+        while true {
+            old_space(mut s)
+            if s.takes(")") { return .List(out) }
+            out.push(try old_value(mut s, depth + 1))
+            old_space(mut s)
+            if !s.takes(",") && s.peek() != ')' { fail s.bad("Expected terminating ')' for array") }
+        }
+    }
+    if s.takes("<") {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let .Some(hex) = s.until(">") else { fail s.bad("Expected terminating '>' for data") }
+        let _ = out.push_hex_decoded(hex.replace(" ", "")) catch { _ => fail s.bad("Malformed data") }
+        return .Data(out.into_vec())
+    }
+    .Text(try old_text(mut s))
+}
+
+priv fn old_text(mut s: Source) -> str fails { BadDocument } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let quote = s.peek()
+    if quote != '"' && quote != '\'' {
+        while !s.done() && (is_letter(s.peek().to_u32()) || is_digit(s.peek().to_u32()) || s.peek() == '_' || s.peek() == '.' || s.peek() == '-' || s.peek() == '/' || s.peek() == '$$' || s.peek() == ':') { out.push_byte(s.next()) }
+        if out.is_empty() { fail s.bad("Unexpected character") }
+        return out.into_str_lossy()
+    }
+    s.at += 1
+    while true {
+        if s.done() { fail s.bad("Unterminated string") }
+        let c = s.next()
+        if c == quote { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let e = s.next()
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            'U' | 'u' => printf.push_char(mut out, try hex_unit(mut s))
+            _ => out.push_byte(e)
+        }
+    }
+    out.into_str_lossy()
+}

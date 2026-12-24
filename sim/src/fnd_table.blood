@@ -1,0 +1,979 @@
+/// Everything that finds an object by another: dictionaries, sets, ordered sets, map and hash
+/// tables, caches. All are one hash table that remembers the order things were added in, so
+/// walking one gives the same order in every run and in every fork.
+///
+///     +8   count
+///     +16  entries: key, value, hash
+///     +24  index: entry numbers by hash, plus one; none for small tables
+///     +32  entries in use, holes left by removed ones included
+///     +40  slots in the index, a power of two
+///     +48  how many times it changed
+///     +56  how it treats its keys and values
+///
+/// All zero is an empty table. A dictionary in the app's image (`NSConstantDictionary`) is
+/// instead: options, count, keys, objects.
+namespace foundation
+
+const TABLE_BYTES: u64 = 64
+const ENTRY: u64 = 24
+/// Tables up to this size are searched from front to back.
+const UNINDEXED: u64 = 8
+const REMOVED: u32 = 0xffff_ffff
+
+const WEAK_KEYS: u64 = 1
+const WEAK_VALUES: u64 = 2
+/// Two keys are the same only if they are the same object.
+const BY_IDENTITY: u64 = 4
+/// Keys, or values, are plain words: never retained, never sent a message.
+const PLAIN_KEYS: u64 = 8
+const PLAIN_VALUES: u64 = 16
+
+priv fn is_constant(t: u64) -> bool needs { std.Unsafe } { objc.isa(t) == cls(DICTIONARY_CONST) }
+
+/// A new, empty table of this class. The caller owns it.
+priv fn new_table(id: u64, room: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = new(id)
+    if room > 0 { resize(t, room) }
+    t
+}
+
+priv fn mix(h: u64) -> u64 { h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20 }
+
+priv fn key_hash(t: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if (slot(t, 7) & BY_IDENTITY) != 0 { key >> 3 } else { hash_of(key) } }
+
+/// Moves the live entries into new memory with room for `room` of them.
+priv fn resize(t: u64, room: u64) needs { std.Unsafe, k.Sys } {
+    let old = slot(t, 2)
+    let used = slot(t, 4)
+    let p = heap.alloc(room * ENTRY)
+    let n: u64 = 0
+    for i in 0..used {
+        let e = old + i * ENTRY
+        if k.r64(e) == 0 { continue }
+        let to = p + n * ENTRY
+        k.w64(to, k.r64(e))
+        k.w64(to + 8, k.r64(e + 8))
+        k.w64(to + 16, k.r64(e + 16))
+        n += 1
+    }
+    heap.free(old)
+    heap.free(slot(t, 3))
+    put(t, 2, p)
+    put(t, 4, n)
+    put(t, 3, 0)
+    put(t, 5, 0)
+    if room <= UNINDEXED { return }
+    let slots: u64 = 32
+    while slots < room * 2 { slots *= 2 }
+    let index = heap.zalloc(slots * 4)
+    put(t, 3, index)
+    put(t, 5, slots)
+    for i in 0..n { link(t, i, k.r64(p + i * ENTRY + 16)) }
+}
+
+/// Enters an entry in the index.
+priv fn link(t: u64, i: u64, hash: u64) needs { std.Unsafe } {
+    let slots = slot(t, 5)
+    if slots == 0 { return }
+    let at = mix(hash) & (slots - 1)
+    while true {
+        let now = k.r32(slot(t, 3) + at * 4)
+        if now == 0 || now == REMOVED { break }
+        at = (at + 1) & (slots - 1)
+    }
+    k.w32(slot(t, 3) + at * 4, (i + 1).to_u32())
+}
+
+/// How many entries to look at when walking, holes included.
+priv fn entries(t: u64) -> u64 needs { std.Unsafe } { if t == 0 { 0 } else if is_constant(t) { slot(t, 2) } else { slot(t, 4) } }
+
+/// The key of an entry; 0 for a hole, and for a weak key whose object is gone.
+priv fn key_at(t: u64, i: u64) -> u64 needs { std.Unsafe } {
+    if is_constant(t) { return k.r64(slot(t, 3) + i * 8) }
+    let key = k.r64(slot(t, 2) + i * ENTRY)
+    if (slot(t, 7) & WEAK_KEYS) != 0 && key != 0 { k.r64(key) } else { key }
+}
+
+priv fn value_at(t: u64, i: u64) -> u64 needs { std.Unsafe } {
+    if is_constant(t) { return k.r64(slot(t, 4) + i * 8) }
+    let v = k.r64(slot(t, 2) + i * ENTRY + 8)
+    if (slot(t, 7) & WEAK_VALUES) != 0 && v != 0 { k.r64(v) } else { v }
+}
+
+pub fn table_count(t: u64) -> u64 needs { std.Unsafe } {
+    if t == 0 { return 0 }
+    if is_constant(t) { return slot(t, 2) }
+    if (slot(t, 7) & (WEAK_KEYS | WEAK_VALUES)) == 0 { return slot(t, 1) }
+    let n: u64 = 0
+    for i in 0..entries(t) { if alive(t, i) { n += 1 } }
+    n
+}
+
+/// False for holes and for entries that lost a weakly held side.
+priv fn alive(t: u64, i: u64) -> bool needs { std.Unsafe } { key_at(t, i) != 0 && ((slot(t, 7) & WEAK_VALUES) == 0 || is_constant(t) || value_at(t, i) != 0) }
+
+/// The entry whose key equals `key`.
+priv fn find_entry(t: u64, key: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    if t == 0 || key == 0 { return .None }
+    if is_constant(t) {
+        for i in 0..slot(t, 2) {
+            if key_at(t, i) == key { return .Some(i) }
+        }
+        for i in 0..slot(t, 2) {
+            if equal(key_at(t, i), key) { return .Some(i) }
+        }
+        return .None
+    }
+    if slot(t, 1) == 0 { return .None }
+    let hash = key_hash(t, key)
+    let slots = slot(t, 5)
+    if slots == 0 {
+        for i in 0..slot(t, 4) { if is_entry(t, i, key, hash) { return .Some(i) } }
+        return .None
+    }
+    let at = mix(hash) & (slots - 1)
+    while true {
+        let i = k.r32(slot(t, 3) + at * 4)
+        if i == 0 { return .None }
+        if i != REMOVED && is_entry(t, i.to_u64() - 1, key, hash) { return .Some(i.to_u64() - 1) }
+        at = (at + 1) & (slots - 1)
+    }
+    .None
+}
+
+priv fn is_entry(t: u64, i: u64, key: u64, hash: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(slot(t, 2) + i * ENTRY + 16) != hash { return false }
+    let have = key_at(t, i)
+    have != 0 && (have == key || ((slot(t, 7) & BY_IDENTITY) == 0 && equal(have, key)))
+}
+
+/// The value for a key, or 0.
+pub fn table_get(t: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let .Some(i) = find_entry(t, key) else { return 0 }
+    value_at(t, i)
+}
+
+/// What a table keeps for an object: the object, or for a weak one a cell that is cleared with it.
+priv fn hold(o: u64, weak: bool, plain: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if weak {
+        let cell = heap.zalloc(8)
+        let _ = objc.store_weak(cell, o)
+        return cell
+    }
+    if plain { o } else { objc.retain(o) }
+}
+
+priv fn let_go(held: u64, weak: bool, plain: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    if held == 0 || plain { return }
+    if weak {
+        let _ = objc.store_weak(held, 0)
+        heap.free(held)
+    } else { objc.release(held) }
+}
+
+/// Sets the value for a key. An equal key already there stays.
+pub fn table_put(t: u64, key: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let flags = slot(t, 7)
+    let held = hold(value, (flags & WEAK_VALUES) != 0, (flags & PLAIN_VALUES) != 0)
+    put(t, 6, slot(t, 6) + 1)
+    if find_entry(t, key) is .Some(i) {
+        let at = slot(t, 2) + i * ENTRY + 8
+        let old = k.r64(at)
+        k.w64(at, held)
+        let_go(old, (flags & WEAK_VALUES) != 0, (flags & PLAIN_VALUES) != 0)
+        return
+    }
+    let kept = hold(key, (flags & WEAK_KEYS) != 0, (flags & PLAIN_KEYS) != 0)
+    add_entry(t, kept, held, key_hash(t, key))
+}
+
+priv fn add_entry(t: u64, kept: u64, held: u64, hash: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let room = if slot(t, 2) == 0 { 0 } else { std.num.min(heap.size_of(slot(t, 2)) / ENTRY, if slot(t, 5) == 0 { UNINDEXED } else { slot(t, 5) / 2 }) }
+    if slot(t, 4) == room {
+        purge(t)
+        let live = slot(t, 1)
+        resize(t, if live * 4 < room * 3 { std.num.max(room, 4) } else { std.num.max(live * 2, 4) })
+    }
+    let i = slot(t, 4)
+    let e = slot(t, 2) + i * ENTRY
+    k.w64(e, kept)
+    k.w64(e + 8, held)
+    k.w64(e + 16, hash)
+    put(t, 4, i + 1)
+    put(t, 1, slot(t, 1) + 1)
+    link(t, i, hash)
+}
+
+/// Drops entries whose weakly held side is gone.
+priv fn purge(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(t, 7) & (WEAK_KEYS | WEAK_VALUES)) == 0 { return }
+    for i in 0..slot(t, 4) { if k.r64(slot(t, 2) + i * ENTRY) != 0 && !alive(t, i) { remove_entry(t, i) } }
+}
+
+priv fn remove_entry(t: u64, i: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let e = slot(t, 2) + i * ENTRY
+    let key = k.r64(e)
+    let value = k.r64(e + 8)
+    let slots = slot(t, 5)
+    if slots != 0 {
+        let at = mix(k.r64(e + 16)) & (slots - 1)
+        while k.r32(slot(t, 3) + at * 4) != (i + 1).to_u32() { at = (at + 1) & (slots - 1) }
+        k.w32(slot(t, 3) + at * 4, REMOVED)
+    }
+    k.w64(e, 0)
+    k.w64(e + 8, 0)
+    put(t, 1, slot(t, 1) - 1)
+    put(t, 6, slot(t, 6) + 1)
+    // Taking off what was added last leaves no hole, so a stack of keys does not grow.
+    if i + 1 == slot(t, 4) { put(t, 4, i) }
+    let flags = slot(t, 7)
+    let_go(key, (flags & WEAK_KEYS) != 0, (flags & PLAIN_KEYS) != 0)
+    let_go(value, (flags & WEAK_VALUES) != 0, (flags & PLAIN_VALUES) != 0)
+}
+
+pub fn table_remove(t: u64, key: u64) needs { std.Unsafe, k.Sys, k.Call } { if find_entry(t, key) is .Some(i) { remove_entry(t, i) } }
+
+/// Empties a table. It is empty already when the first object it let go of is destroyed.
+priv fn clear_table(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let old = slot(t, 2)
+    let used = slot(t, 4)
+    let flags = slot(t, 7)
+    heap.free(slot(t, 3))
+    for i in 1..6u64 { put(t, i, 0) }
+    put(t, 6, slot(t, 6) + 1)
+    for i in 0..used {
+        let e = old + i * ENTRY
+        let_go(k.r64(e), (flags & WEAK_KEYS) != 0, (flags & PLAIN_KEYS) != 0)
+        let_go(k.r64(e + 8), (flags & WEAK_VALUES) != 0, (flags & PLAIN_VALUES) != 0)
+    }
+    heap.free(old)
+}
+
+/// The live keys of a table, or the members of a set, in the order they were added.
+pub fn keys_of(t: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for i in 0..entries(t) { if alive(t, i) { out.push(key_at(t, i)) } }
+    out
+}
+
+pub fn values_of(t: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for i in 0..entries(t) { if alive(t, i) { out.push(value_at(t, i)) } }
+    out
+}
+
+/// A new NSDictionary with these pairs. The caller owns it.
+pub fn new_dictionary(pairs: [(u64, u64)]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = new_table(DICTIONARY_I, pairs.len())
+    for p in pairs { put_copied(t, p.0, p.1) }
+    t
+}
+
+/// `setObject:forKey:`: dictionaries keep a copy of the key.
+priv fn put_copied(t: u64, key: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let own = copy_of(key)
+    table_put(t, own, value)
+    objc.release(own)
+}
+
+/// `[t setObject:value forKey:@"key"]`.
+priv fn put_text(t: u64, key: str, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let name = new_string(key)
+    table_put(t, name, value)
+    objc.release(name)
+}
+
+/// `t[@"key"]`, for keys our own code knows.
+pub fn get_text(t: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if t == 0 { return 0 }
+    let name = new_string(key)
+    let v = dictionary_get(t, name)
+    objc.release(name)
+    v
+}
+
+/// `[d objectForKey:key]`, whoever made the dictionary's class.
+pub fn dictionary_get(d: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if family(d) == DICTIONARY { table_get(d, key) } else { guest.send(d, objc.sel("objectForKey:"), key, 0) } }
+
+/// The pairs of any dictionary.
+pub fn pairs_of(d: u64) -> Vec<(u64, u64)> needs { std.Unsafe, k.Sys, k.Call } {
+    let out: Vec<(u64, u64)> = []
+    if family(d) == DICTIONARY || family(d) == MAP_TABLE {
+        for i in 0..entries(d) { if alive(d, i) { out.push((key_at(d, i), value_at(d, i))) } }
+        return out
+    }
+    for key in members(d) { out.push((key, dictionary_get(d, key))) }
+    out
+}
+
+/// A dictionary for a class method or `-init…` of class `c`.
+priv fn table_for(c: u64, fixed: u64, mutable: u64, changing: u64, room: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let id = class_id(c)
+    new_table(if id == changing || id == mutable { mutable } else if id == COUNTED_SET { COUNTED_SET } else { fixed }, room)
+}
+
+priv fn dictionary_for(c: u64, pairs: [(u64, u64)]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = table_for(c, DICTIONARY_I, DICTIONARY_M, M_DICTIONARY, pairs.len())
+    for i in 0..pairs.len() {
+        if pairs[i].0 == 0 || pairs[i].1 == 0 { raise("NSInvalidArgumentException", "*** -[__NSPlaceholderDictionary initWithObjects:forKeys:count:]: attempt to insert nil object from objects[$i]") }
+        put_copied(t, pairs[i].0, pairs[i].1)
+    }
+    t
+}
+
+priv fn set_for(c: u64, list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = table_for(c, SET_I, SET_M, M_SET, list.len())
+    for x in list { add_member(t, x) }
+    t
+}
+
+/// A new NSSet. The caller owns it.
+pub fn new_set(list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } { set_for(cls(SET), list) }
+
+/// `addObject:`. An equal member stays; a counted set counts instead.
+priv fn add_member(t: u64, x: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if objc.isa(t) == cls(COUNTED_SET) {
+        put(t, 7, PLAIN_VALUES)
+        table_put(t, x, table_get(t, x) + 1)
+    } else if find_entry(t, x) is .None { table_put(t, x, 0) }
+}
+
+priv fn drop_member(t: u64, x: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if objc.isa(t) == cls(COUNTED_SET) && table_get(t, x) > 1 { table_put(t, x, table_get(t, x) - 1) } else { table_remove(t, x) }
+}
+
+/// An ordered set is a table without holes, so an entry's number is its place.
+priv fn refill(t: u64, list: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
+    for x in list { let _ = objc.retain(x) }
+    clear_table(t)
+    for x in list {
+        if find_entry(t, x) is .None { table_put(t, x, 0) }
+        objc.release(x)
+    }
+}
+
+priv fn ordered_for(c: u64, list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = table_for(c, ORDERED_SET_I, ORDERED_SET_M, M_ORDERED_SET, list.len())
+    for x in list { if find_entry(t, x) is .None { table_put(t, x, 0) } }
+    t
+}
+
+/// Fast enumeration: copies the next keys into the caller's buffer.
+priv fn enumerate_keys(t: u64, f: frame.Frame) needs { std.Unsafe } {
+    let state = f.x(2)
+    let i = k.r64(state)
+    let n: u64 = 0
+    while i < entries(t) && n < f.x(4) {
+        if alive(t, i) {
+            k.w64(f.x(3) + n * 8, key_at(t, i))
+            n += 1
+        }
+        i += 1
+    }
+    k.w64(state, i)
+    k.w64(state + 8, f.x(3))
+    k.w64(state + 16, if is_constant(t) { t } else { t + 48 })
+    f.ret(n)
+}
+
+/// `block(key, value, &stop)`.
+priv fn each_pair(t: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let stop = heap.zalloc(8)
+    if family(t) == DICTIONARY {
+        let i: u64 = 0
+        while i < entries(t) && k.r8(stop) == 0 {
+            if alive(t, i) { let _ = guest.call(k.r64(block + 16), block, key_at(t, i), value_at(t, i), stop) }
+            i += 1
+        }
+    } else {
+        for p in pairs_of(t) {
+            let _ = guest.call(k.r64(block + 16), block, p.0, p.1, stop)
+            if k.r8(stop) != 0 { break }
+        }
+    }
+    heap.free(stop)
+}
+
+/// `block(member, &stop)`.
+priv fn each_member(t: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let stop = heap.zalloc(8)
+    for x in members(t) {
+        let _ = guest.call(k.r64(block + 16), block, x, stop, 0)
+        if k.r8(stop) != 0 { break }
+    }
+    heap.free(stop)
+}
+
+priv fn same_dictionaries(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if a == b { return true }
+    if kind(b) != DICTIONARY { return false }
+    let x = pairs_of(a)
+    if x.len() != members(b).len() { return false }
+    for p in x {
+        let other = dictionary_get(b, p.0)
+        if other == 0 || !equal(p.1, other) { return false }
+    }
+    true
+}
+
+priv fn has_member(t: u64, x: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    match family(t) {
+        SET | ORDERED_SET | HASH_TABLE => find_entry(t, x) is .Some(_)
+        ARRAY => index_of(t, x, false, 0, count_of(t)) is .Some(_)
+        0 => t != 0 && (guest.send(t, objc.sel("containsObject:"), x, 0) & 0xff) != 0
+        _ => false
+    }
+}
+
+priv fn is_subset(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    for x in members(a) { if !has_member(b, x) { return false } }
+    true
+}
+
+priv fn same_sets(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { a == b || (kind(b) == SET && members(a).len() == members(b).len() && is_subset(a, b)) }
+
+@derive(Copy, Eq, Show)
+priv enum TableFn {
+    None, Dealloc, DClass, DClassObject, DClassLists, DClassCount, DClassPairs, DClassCopy, DClassFile, DInit, DInitLists,
+    DInitCount, DInitPairs, DInitCopy, DInitFile, Count, Get, Keys, Values, KeysFor, KeyEnumerator, ValueEnumerator, Each, EachOptions,
+    SameDictionary, HashCount, Describe, DCopy, DMutableCopy, GetMany, GetBoth, GetBothCount, ValueFor, KeysPassing, KeysPassingOptions,
+    SortBlock, SortOptions, SortMessage, Enumerate, Write, Put, PutKeyed, SetValueFor, Remove, RemoveAll, RemoveMany, AddFrom, SetTo,
+    SClass, SClassObject, SClassObjects, SClassCount, SClassFrom, SInit, SInitObjects, SInitCount, SInitFrom, SInitCopy, Member, Contains, Any, All,
+    MemberEnumerator, EachMember, EachMemberOptions, Subset, Intersects, SameSet, Adding, AddingAll, Filter, Passing, PassingOptions,
+    SortDescriptors, Perform, SCopy, SMutableCopy, SValueFor, Add, Drop, AddArray, Union, Minus, Intersect, SetSet, FilterIn, CountFor,
+    OClass, OClassObject, OClassObjects, OInit, OInitFrom, OInitObjects, OAt, OIndex, OFirst, OLast, OArray, OSet, OEach, OEachOptions, OReversed, OInsert,
+    ORemoveAt, ODrop, OReplaceAt, OAddAll, ORemoveAll, OCopy, OMutableCopy, OSame, OSort, OEnumerate, MStrongStrong, MWeakStrong, MStrongWeak, MWeakWeak, MOptions,
+    MInitOptions, MDictionary, HWeak, HOptions, HInitOptions, HSet, CachePut, CachePutCost, CacheLimit, CacheSetLimit, CacheCost,
+    CacheSetCost, CacheName, CacheSetName, CacheDealloc
+}
+
+const TABLE_TABLE: [(str, TableFn); 207] = [
+    ("", .None)
+    ("-[NSDictionary dealloc]", .Dealloc)
+    ("+[NSDictionary dictionary]", .DClass)
+    ("+[NSMutableDictionary dictionaryWithCapacity:]", .DClass)
+    ("+[NSDictionary dictionaryWithObject:forKey:]", .DClassObject)
+    ("+[NSDictionary dictionaryWithObjects:forKeys:]", .DClassLists)
+    ("+[NSDictionary dictionaryWithObjects:forKeys:count:]", .DClassCount)
+    ("+[NSDictionary dictionaryWithObjectsAndKeys:]", .DClassPairs)
+    ("+[NSDictionary dictionaryWithDictionary:]", .DClassCopy)
+    ("+[NSDictionary dictionaryWithContentsOfFile:]", .DClassFile)
+    ("+[NSDictionary dictionaryWithContentsOfURL:]", .DClassFile)
+    ("+[NSDictionary dictionaryWithContentsOfURL:error:]", .DClassFile)
+    ("-[NSDictionary init]", .DInit)
+    ("-[NSMutableDictionary initWithCapacity:]", .DInit)
+    ("-[NSDictionary initWithObjects:forKeys:]", .DInitLists)
+    ("-[NSDictionary initWithObjects:forKeys:count:]", .DInitCount)
+    ("-[NSDictionary initWithObjectsAndKeys:]", .DInitPairs)
+    ("-[NSDictionary initWithDictionary:]", .DInitCopy)
+    ("-[NSDictionary initWithDictionary:copyItems:]", .DInitCopy)
+    ("-[NSDictionary initWithContentsOfFile:]", .DInitFile)
+    ("-[NSDictionary initWithContentsOfURL:]", .DInitFile)
+    ("-[NSDictionary initWithContentsOfURL:error:]", .DInitFile)
+    ("-[NSDictionary count]", .Count)
+    ("-[NSDictionary objectForKey:]", .Get)
+    ("-[NSDictionary objectForKeyedSubscript:]", .Get)
+    ("-[NSDictionary allKeys]", .Keys)
+    ("-[NSDictionary allValues]", .Values)
+    ("-[NSDictionary allKeysForObject:]", .KeysFor)
+    ("-[NSDictionary keyEnumerator]", .KeyEnumerator)
+    ("-[NSDictionary objectEnumerator]", .ValueEnumerator)
+    ("-[NSDictionary enumerateKeysAndObjectsUsingBlock:]", .Each)
+    ("-[NSDictionary enumerateKeysAndObjectsWithOptions:usingBlock:]", .EachOptions)
+    ("-[NSDictionary isEqual:]", .SameDictionary)
+    ("-[NSDictionary isEqualToDictionary:]", .SameDictionary)
+    ("-[NSDictionary hash]", .HashCount)
+    ("-[NSDictionary description]", .Describe)
+    ("-[NSDictionary debugDescription]", .Describe)
+    ("-[NSDictionary descriptionWithLocale:]", .Describe)
+    ("-[NSDictionary copy]", .DCopy)
+    ("-[NSDictionary copyWithZone:]", .DCopy)
+    ("-[NSDictionary mutableCopy]", .DMutableCopy)
+    ("-[NSDictionary mutableCopyWithZone:]", .DMutableCopy)
+    ("-[NSDictionary objectsForKeys:notFoundMarker:]", .GetMany)
+    ("-[NSDictionary getObjects:andKeys:]", .GetBoth)
+    ("-[NSDictionary getObjects:andKeys:count:]", .GetBothCount)
+    ("-[NSDictionary valueForKey:]", .ValueFor)
+    ("-[NSDictionary keysOfEntriesPassingTest:]", .KeysPassing)
+    ("-[NSDictionary keysOfEntriesWithOptions:passingTest:]", .KeysPassingOptions)
+    ("-[NSDictionary keysSortedByValueUsingComparator:]", .SortBlock)
+    ("-[NSDictionary keysSortedByValueWithOptions:usingComparator:]", .SortOptions)
+    ("-[NSDictionary keysSortedByValueUsingSelector:]", .SortMessage)
+    ("-[NSDictionary countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSDictionary writeToFile:atomically:]", .Write)
+    ("-[NSDictionary writeToURL:atomically:]", .Write)
+    ("-[NSDictionary writeToURL:error:]", .Write)
+    ("-[NSMutableDictionary setObject:forKey:]", .Put)
+    ("-[NSMutableDictionary setObject:forKeyedSubscript:]", .PutKeyed)
+    ("-[NSMutableDictionary setValue:forKey:]", .SetValueFor)
+    ("-[NSMutableDictionary removeObjectForKey:]", .Remove)
+    ("-[NSMutableDictionary removeAllObjects]", .RemoveAll)
+    ("-[NSMutableDictionary removeObjectsForKeys:]", .RemoveMany)
+    ("-[NSMutableDictionary addEntriesFromDictionary:]", .AddFrom)
+    ("-[NSMutableDictionary setDictionary:]", .SetTo)
+
+    ("-[NSSet dealloc]", .Dealloc)
+    ("+[NSSet set]", .SClass)
+    ("+[NSMutableSet setWithCapacity:]", .SClass)
+    ("+[NSSet setWithObject:]", .SClassObject)
+    ("+[NSSet setWithObjects:]", .SClassObjects)
+    ("+[NSSet setWithObjects:count:]", .SClassCount)
+    ("+[NSSet setWithArray:]", .SClassFrom)
+    ("+[NSSet setWithSet:]", .SClassFrom)
+    ("-[NSSet init]", .SInit)
+    ("-[NSMutableSet initWithCapacity:]", .SInit)
+    ("-[NSSet initWithObjects:]", .SInitObjects)
+    ("-[NSSet initWithObjects:count:]", .SInitCount)
+    ("-[NSSet initWithArray:]", .SInitFrom)
+    ("-[NSSet initWithSet:]", .SInitFrom)
+    ("-[NSSet initWithSet:copyItems:]", .SInitCopy)
+    ("-[NSSet count]", .Count)
+    ("-[NSSet member:]", .Member)
+    ("-[NSSet containsObject:]", .Contains)
+    ("-[NSSet anyObject]", .Any)
+    ("-[NSSet allObjects]", .All)
+    ("-[NSSet objectEnumerator]", .MemberEnumerator)
+    ("-[NSSet enumerateObjectsUsingBlock:]", .EachMember)
+    ("-[NSSet enumerateObjectsWithOptions:usingBlock:]", .EachMemberOptions)
+    ("-[NSSet isSubsetOfSet:]", .Subset)
+    ("-[NSSet intersectsSet:]", .Intersects)
+    ("-[NSSet isEqual:]", .SameSet)
+    ("-[NSSet isEqualToSet:]", .SameSet)
+    ("-[NSSet hash]", .HashCount)
+    ("-[NSSet setByAddingObject:]", .Adding)
+    ("-[NSSet setByAddingObjectsFromSet:]", .AddingAll)
+    ("-[NSSet setByAddingObjectsFromArray:]", .AddingAll)
+    ("-[NSSet filteredSetUsingPredicate:]", .Filter)
+    ("-[NSSet objectsPassingTest:]", .Passing)
+    ("-[NSSet objectsWithOptions:passingTest:]", .PassingOptions)
+    ("-[NSSet sortedArrayUsingDescriptors:]", .SortDescriptors)
+    ("-[NSSet makeObjectsPerformSelector:]", .Perform)
+    ("-[NSSet description]", .Describe)
+    ("-[NSSet debugDescription]", .Describe)
+    ("-[NSSet descriptionWithLocale:]", .Describe)
+    ("-[NSSet copy]", .SCopy)
+    ("-[NSSet copyWithZone:]", .SCopy)
+    ("-[NSSet mutableCopy]", .SMutableCopy)
+    ("-[NSSet mutableCopyWithZone:]", .SMutableCopy)
+    ("-[NSSet valueForKey:]", .SValueFor)
+    ("-[NSSet countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSMutableSet addObject:]", .Add)
+    ("-[NSMutableSet removeObject:]", .Drop)
+    ("-[NSMutableSet addObjectsFromArray:]", .AddArray)
+    ("-[NSMutableSet removeAllObjects]", .RemoveAll)
+    ("-[NSMutableSet unionSet:]", .Union)
+    ("-[NSMutableSet minusSet:]", .Minus)
+    ("-[NSMutableSet intersectSet:]", .Intersect)
+    ("-[NSMutableSet setSet:]", .SetSet)
+    ("-[NSMutableSet filterUsingPredicate:]", .FilterIn)
+    ("-[NSCountedSet countForObject:]", .CountFor)
+
+    ("-[NSOrderedSet dealloc]", .Dealloc)
+    ("+[NSOrderedSet orderedSet]", .OClass)
+    ("+[NSMutableOrderedSet orderedSetWithCapacity:]", .OClass)
+    ("+[NSOrderedSet orderedSetWithObject:]", .OClassObject)
+    ("+[NSOrderedSet orderedSetWithObjects:]", .OClassObjects)
+    ("+[NSOrderedSet orderedSetWithArray:]", .OClassObject)
+    ("+[NSOrderedSet orderedSetWithSet:]", .OClassObject)
+    ("+[NSOrderedSet orderedSetWithOrderedSet:]", .OClassObject)
+    ("-[NSOrderedSet init]", .OInit)
+    ("-[NSMutableOrderedSet initWithCapacity:]", .OInit)
+    ("-[NSOrderedSet initWithArray:]", .OInitFrom)
+    ("-[NSOrderedSet initWithSet:]", .OInitFrom)
+    ("-[NSOrderedSet initWithOrderedSet:]", .OInitFrom)
+    ("-[NSOrderedSet initWithObjects:]", .OInitObjects)
+    ("-[NSOrderedSet count]", .Count)
+    ("-[NSOrderedSet objectAtIndex:]", .OAt)
+    ("-[NSOrderedSet objectAtIndexedSubscript:]", .OAt)
+    ("-[NSOrderedSet indexOfObject:]", .OIndex)
+    ("-[NSOrderedSet firstObject]", .OFirst)
+    ("-[NSOrderedSet lastObject]", .OLast)
+    ("-[NSOrderedSet containsObject:]", .Contains)
+    ("-[NSOrderedSet array]", .OArray)
+    ("-[NSOrderedSet set]", .OSet)
+    ("-[NSOrderedSet objectEnumerator]", .MemberEnumerator)
+    ("-[NSOrderedSet enumerateObjectsUsingBlock:]", .OEach)
+    ("-[NSOrderedSet enumerateObjectsWithOptions:usingBlock:]", .OEachOptions)
+    ("-[NSOrderedSet reversedOrderedSet]", .OReversed)
+    ("-[NSOrderedSet countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSOrderedSet description]", .Describe)
+    ("-[NSOrderedSet isEqual:]", .OSame)
+    ("-[NSOrderedSet isEqualToOrderedSet:]", .OSame)
+    ("-[NSOrderedSet hash]", .HashCount)
+    ("-[NSOrderedSet copyWithZone:]", .OCopy)
+    ("-[NSOrderedSet copy]", .OCopy)
+    ("-[NSOrderedSet mutableCopyWithZone:]", .OMutableCopy)
+    ("-[NSOrderedSet mutableCopy]", .OMutableCopy)
+    ("-[NSMutableOrderedSet addObject:]", .Add)
+    ("-[NSMutableOrderedSet insertObject:atIndex:]", .OInsert)
+    ("-[NSMutableOrderedSet removeObject:]", .ODrop)
+    ("-[NSMutableOrderedSet removeObjectAtIndex:]", .ORemoveAt)
+    ("-[NSMutableOrderedSet replaceObjectAtIndex:withObject:]", .OReplaceAt)
+    ("-[NSMutableOrderedSet addObjectsFromArray:]", .OAddAll)
+    ("-[NSMutableOrderedSet unionOrderedSet:]", .OAddAll)
+    ("-[NSMutableOrderedSet unionSet:]", .OAddAll)
+    ("-[NSMutableOrderedSet removeAllObjects]", .RemoveAll)
+    ("-[NSMutableOrderedSet sortUsingComparator:]", .OSort)
+
+    ("-[NSMapTable dealloc]", .Dealloc)
+    ("+[NSMapTable strongToStrongObjectsMapTable]", .MStrongStrong)
+    ("+[NSMapTable weakToStrongObjectsMapTable]", .MWeakStrong)
+    ("+[NSMapTable strongToWeakObjectsMapTable]", .MStrongWeak)
+    ("+[NSMapTable weakToWeakObjectsMapTable]", .MWeakWeak)
+    ("+[NSMapTable mapTableWithKeyOptions:valueOptions:]", .MOptions)
+    ("-[NSMapTable initWithKeyOptions:valueOptions:capacity:]", .MInitOptions)
+    ("-[NSMapTable objectForKey:]", .Get)
+    ("-[NSMapTable setObject:forKey:]", .CachePut)
+    ("-[NSMapTable removeObjectForKey:]", .Remove)
+    ("-[NSMapTable removeAllObjects]", .RemoveAll)
+    ("-[NSMapTable count]", .Count)
+    ("-[NSMapTable keyEnumerator]", .KeyEnumerator)
+    ("-[NSMapTable objectEnumerator]", .ValueEnumerator)
+    ("-[NSMapTable dictionaryRepresentation]", .MDictionary)
+    ("-[NSMapTable countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSHashTable dealloc]", .Dealloc)
+    ("+[NSHashTable weakObjectsHashTable]", .HWeak)
+    ("+[NSHashTable hashTableWithOptions:]", .HOptions)
+    ("-[NSHashTable initWithOptions:capacity:]", .HInitOptions)
+    ("-[NSHashTable addObject:]", .Add)
+    ("-[NSHashTable removeObject:]", .Remove)
+    ("-[NSHashTable removeAllObjects]", .RemoveAll)
+    ("-[NSHashTable containsObject:]", .Contains)
+    ("-[NSHashTable member:]", .Member)
+    ("-[NSHashTable anyObject]", .Any)
+    ("-[NSHashTable allObjects]", .All)
+    ("-[NSHashTable count]", .Count)
+    ("-[NSHashTable objectEnumerator]", .MemberEnumerator)
+    ("-[NSHashTable setRepresentation]", .HSet)
+    ("-[NSHashTable countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSCache dealloc]", .CacheDealloc)
+    ("-[NSCache objectForKey:]", .Get)
+    ("-[NSCache setObject:forKey:]", .CachePut)
+    ("-[NSCache setObject:forKey:cost:]", .CachePutCost)
+    ("-[NSCache removeObjectForKey:]", .Remove)
+    ("-[NSCache removeAllObjects]", .RemoveAll)
+    ("-[NSCache countLimit]", .CacheLimit)
+    ("-[NSCache setCountLimit:]", .CacheSetLimit)
+    ("-[NSCache totalCostLimit]", .CacheCost)
+    ("-[NSCache setTotalCostLimit:]", .CacheSetCost)
+    ("-[NSCache name]", .CacheName)
+    ("-[NSCache setName:]", .CacheSetName)
+]
+
+pub fn table_name(i: u64) -> str { if TABLE_TABLE[i].0.is_empty() { "NSDictionary" } else { TABLE_TABLE[i].0.clone() } }
+
+/// NSPointerFunctionsOptions as our flags, for keys; values are one bit further.
+priv fn key_options(options: u64) -> u64 {
+    let memory = options & 0xff
+    let personality = (options >> 8) & 0xff
+    let flags = if memory == 1 || memory == 5 { WEAK_KEYS } else if memory != 0 { PLAIN_KEYS } else { 0 }
+    if personality == 0 { flags } else if personality == 2 { flags | BY_IDENTITY } else { flags | BY_IDENTITY | PLAIN_KEYS }
+}
+
+priv fn value_options(options: u64) -> u64 {
+    let flags = key_options(options)
+    (if (flags & WEAK_KEYS) != 0 { WEAK_VALUES } else { 0 }) | (if (flags & PLAIN_KEYS) != 0 { PLAIN_VALUES } else { 0 })
+}
+
+priv fn flagged(id: u64, flags: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = new(id)
+    put(t, 7, flags)
+    objc.autorelease(t)
+}
+
+/// `object, key, object, key, …, nil`.
+priv fn variadic_pairs(first: u64, rest: u64) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let list = variadic(first, rest)
+    [(list[i * 2 + 1], list[i * 2]) for i in 0..(list.len() / 2)]
+}
+
+/// The keys in the order of their values.
+priv fn sorted_by_value(t: u64, how: Order) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let pairs = pairs_of(t)
+    let taken: Vec<bool> = Vec.filled(pairs.len(), false)
+    let out: Vec<u64> = []
+    for v in sorted([p.1 for p in pairs], how) {
+        for i in 0..pairs.len() {
+            if !taken[i] && pairs[i].1 == v {
+                taken[i] = true
+                out.push(pairs[i].0)
+                break
+            }
+        }
+    }
+    array(out)
+}
+
+pub fn call_table(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = TABLE_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Dealloc => {
+            clear_table(me)
+            objc.forget(me)
+        }
+
+        .DClass => answer_new(f, dictionary_for(me, []))
+        .DClassObject => answer_new(f, dictionary_for(me, [(f.x(3), f.x(2))]))
+        .DClassLists | .DInitLists => {
+            let values = members(f.x(2))
+            let keys = members(f.x(3))
+            let pairs = [(keys[i], values[i]) for i in 0..std.num.min(keys.len(), values.len())]
+            if run == TableFn.DClassLists { answer_new(f, dictionary_for(me, pairs)) } else { answer_init(f, dictionary_for(objc.isa(me), pairs)) }
+        }
+        .DClassCount => answer_new(f, dictionary_for(me, [(k.r64(f.x(3) + i * 8), k.r64(f.x(2) + i * 8)) for i in 0..f.x(4)]))
+        .DInitCount => answer_init(f, dictionary_for(objc.isa(me), [(k.r64(f.x(3) + i * 8), k.r64(f.x(2) + i * 8)) for i in 0..f.x(4)]))
+        .DClassPairs => answer_new(f, dictionary_for(me, variadic_pairs(f.x(2), f.stack())))
+        .DInitPairs => answer_init(f, dictionary_for(objc.isa(me), variadic_pairs(f.x(2), f.stack())))
+        .DClassCopy => answer_new(f, dictionary_for(me, pairs_of(f.x(2))))
+        .DInitCopy => answer_init(f, dictionary_for(objc.isa(me), pairs_of(f.x(2))))
+        .DInit => answer_init(f, dictionary_for(objc.isa(me), []))
+        .DClassFile | .DInitFile => {
+            let made = object_from_plist_file(f.x(2))
+            let ok = kind(made) == DICTIONARY
+            if run == TableFn.DClassFile { answer_new(f, if ok { dictionary_for(me, pairs_of(made)) } else { 0 }) } else { answer_init(f, if ok { dictionary_for(objc.isa(me), pairs_of(made)) } else { 0 }) }
+        }
+        .Count => f.ret(table_count(me))
+        .Get => f.ret(table_get(me, f.x(2)))
+        .ValueFor => {
+            let key = text(f.x(2))
+            f.ret(if key.starts_with("@") { value_at_path(me, key) } else { dictionary_get(me, f.x(2)) })
+        }
+        .Keys => f.ret(array(members(me)))
+        .Values => f.ret(array([p.1 for p in pairs_of(me)]))
+        .KeysFor => {
+            let out: Vec<u64> = []
+            for p in pairs_of(me) { if equal(p.1, f.x(2)) { out.push(p.0) } }
+            f.ret(array(out))
+        }
+        .KeyEnumerator | .MemberEnumerator => f.ret(objc.autorelease(new_enumerator(array(keys_of(me)), false)))
+        .ValueEnumerator => f.ret(objc.autorelease(new_enumerator(array(values_of(me)), false)))
+        .Each => each_pair(me, f.x(2))
+        .EachOptions => each_pair(me, f.x(3))
+        .SameDictionary => f.ret_bool(same_dictionaries(me, f.x(2)))
+        .HashCount => f.ret(table_count(me))
+        .Describe => f.ret(string(described(me)))
+        .DCopy => f.ret(if objc.inherits(objc.isa(me), cls(M_DICTIONARY)) || family(me) == 0 { dictionary_for(cls(DICTIONARY), pairs_of(me)) } else { objc.retain(me) })
+        .DMutableCopy => f.ret(dictionary_for(cls(M_DICTIONARY), pairs_of(me)))
+        .GetMany => {
+            let out: Vec<u64> = []
+            for key in members(f.x(2)) {
+                let v = dictionary_get(me, key)
+                out.push(if v == 0 { f.x(3) } else { v })
+            }
+            f.ret(array(out))
+        }
+        .GetBoth | .GetBothCount => {
+            let pairs = pairs_of(me)
+            for i in 0..(if run == TableFn.GetBoth { pairs.len() } else { std.num.min(pairs.len(), f.x(4)) }) {
+                if f.x(2) != 0 { k.w64(f.x(2) + i * 8, pairs[i].1) }
+                if f.x(3) != 0 { k.w64(f.x(3) + i * 8, pairs[i].0) }
+            }
+        }
+        .KeysPassing | .KeysPassingOptions => {
+            let block = if run == TableFn.KeysPassing { f.x(2) } else { f.x(3) }
+            let stop = heap.zalloc(8)
+            let out: Vec<u64> = []
+            for p in pairs_of(me) {
+                if (guest.call(k.r64(block + 16), block, p.0, p.1, stop) & 0xff) != 0 { out.push(p.0) }
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+            f.ret(objc.autorelease(new_set(out)))
+        }
+        .SortBlock => f.ret(sorted_by_value(me, .Block(f.x(2))))
+        .SortOptions => f.ret(sorted_by_value(me, .Block(f.x(3))))
+        .SortMessage => f.ret(sorted_by_value(me, .Message(f.x(2))))
+        .Enumerate => enumerate_keys(me, f)
+        .Write => f.ret_bool(write_plist(me, f.x(2)))
+
+        .Put => {
+            if f.x(2) == 0 { raise("NSInvalidArgumentException", "*** -[__NSDictionaryM setObject:forKey:]: object cannot be nil (key: ${text(guest.send(f.x(3), objc.sel("description"), 0, 0))})") }
+            if f.x(3) == 0 { raise("NSInvalidArgumentException", "*** -[__NSDictionaryM setObject:forKey:]: key cannot be nil") }
+            put_copied(me, f.x(3), f.x(2))
+        }
+        .PutKeyed | .SetValueFor => {
+            if f.x(3) == 0 { raise("NSInvalidArgumentException", "*** -[__NSDictionaryM setObject:forKeyedSubscript:]: key cannot be nil") }
+            if f.x(2) == 0 { table_remove(me, f.x(3)) } else { put_copied(me, f.x(3), f.x(2)) }
+        }
+        .Remove => table_remove(me, f.x(2))
+        .RemoveAll => clear_table(me)
+        .RemoveMany => { for key in members(f.x(2)) { table_remove(me, key) } }
+        .AddFrom => { for p in pairs_of(f.x(2)) { put_copied(me, p.0, p.1) } }
+        .SetTo => {
+            let pairs = pairs_of(f.x(2))
+            clear_table(me)
+            for p in pairs { put_copied(me, p.0, p.1) }
+        }
+
+        .SClass => answer_new(f, set_for(me, []))
+        .SClassObject => answer_new(f, set_for(me, [f.x(2)]))
+        .SClassObjects => answer_new(f, set_for(me, variadic(f.x(2), f.stack())))
+        .SClassCount => answer_new(f, set_for(me, words(f.x(2), f.x(3))))
+        .SClassFrom => answer_new(f, set_for(me, members(f.x(2))))
+        .SInit => answer_init(f, set_for(objc.isa(me), []))
+        .SInitObjects => answer_init(f, set_for(objc.isa(me), variadic(f.x(2), f.stack())))
+        .SInitCount => answer_init(f, set_for(objc.isa(me), words(f.x(2), f.x(3))))
+        .SInitFrom => answer_init(f, set_for(objc.isa(me), members(f.x(2))))
+        .SInitCopy => {
+            let list = members(f.x(2))
+            if (f.x(3) & 0xff) != 0 { for x in mut list { x = objc.autorelease(copy_of(x)) } }
+            answer_init(f, set_for(objc.isa(me), list))
+        }
+        .Member => f.ret(if find_entry(me, f.x(2)) is .Some(i) { key_at(me, i) } else { 0 })
+        .Contains => f.ret_bool(find_entry(me, f.x(2)) is .Some(_))
+        .Any => f.ret(keys_of(me).get_cloned(0) ?? 0)
+        .All | .OArray => f.ret(array(keys_of(me)))
+        .EachMember => each_member(me, f.x(2))
+        .EachMemberOptions => each_member(me, f.x(3))
+        .Subset => f.ret_bool(is_subset(me, f.x(2)))
+        .Intersects => {
+            let any = false
+            for x in members(me) { any = any || has_member(f.x(2), x) }
+            f.ret_bool(any)
+        }
+        .SameSet => f.ret_bool(same_sets(me, f.x(2)))
+        .Adding => {
+            let list = members(me)
+            list.push(f.x(2))
+            answer_new(f, new_set(list))
+        }
+        .AddingAll => {
+            let list = members(me)
+            for x in members(f.x(2)) { list.push(x) }
+            answer_new(f, new_set(list))
+        }
+        .Filter => answer_new(f, new_set(filtered(members(me), f.x(2))))
+        .Passing | .PassingOptions => {
+            let block = if run == TableFn.Passing { f.x(2) } else { f.x(3) }
+            let stop = heap.zalloc(8)
+            let out: Vec<u64> = []
+            for x in members(me) {
+                if (guest.call(k.r64(block + 16), block, x, stop, 0) & 0xff) != 0 { out.push(x) }
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+            answer_new(f, new_set(out))
+        }
+        .SortDescriptors => f.ret(array(sorted(members(me), .Descriptors(f.x(2)))))
+        .Perform => { for x in members(me) { let _ = guest.send(x, f.x(2), 0, 0) } }
+        .SCopy => f.ret(if objc.inherits(objc.isa(me), cls(M_SET)) || family(me) == 0 { set_for(if objc.isa(me) == cls(COUNTED_SET) { objc.isa(me) } else { cls(SET) }, members(me)) } else { objc.retain(me) })
+        .SMutableCopy => f.ret(set_for(cls(M_SET), members(me)))
+        .SValueFor => {
+            let out: Vec<u64> = []
+            for x in members(me) {
+                let v = value_for(x, text(f.x(2)))
+                if v != 0 { out.push(v) }
+            }
+            answer_new(f, new_set(out))
+        }
+        .Add => {
+            check_object("__NSSetM addObject:", f.x(2))
+            add_member(me, f.x(2))
+        }
+        .Drop => drop_member(me, f.x(2))
+        .AddArray | .Union => { for x in members(f.x(2)) { add_member(me, x) } }
+        .Minus => { for x in members(f.x(2)) { drop_member(me, x) } }
+        .Intersect => { for x in members(me) { if !has_member(f.x(2), x) { table_remove(me, x) } } }
+        .SetSet => refill(me, members(f.x(2)))
+        .FilterIn => refill(me, filtered(members(me), f.x(2)))
+        .CountFor => f.ret(table_get(me, f.x(2)))
+
+        .OClass => answer_new(f, ordered_for(me, []))
+        .OClassObject => {
+            let one = k.r64(f.at + 8) == objc.sel("orderedSetWithObject:")
+            answer_new(f, ordered_for(me, if one { [f.x(2)] } else { members(f.x(2)) }))
+        }
+        .OClassObjects => answer_new(f, ordered_for(me, variadic(f.x(2), f.stack())))
+        .OInit => answer_init(f, ordered_for(objc.isa(me), []))
+        .OInitFrom => answer_init(f, ordered_for(objc.isa(me), members(f.x(2))))
+        .OInitObjects => answer_init(f, ordered_for(objc.isa(me), variadic(f.x(2), f.stack())))
+        .OAt => {
+            check_index("objectAtIndex:", f.x(2), table_count(me))
+            f.ret(key_at(me, f.x(2)))
+        }
+        .OIndex => f.ret(find_entry(me, f.x(2)) ?? NOT_FOUND)
+        .OFirst => f.ret(if table_count(me) == 0 { 0 } else { key_at(me, 0) })
+        .OLast => f.ret(if table_count(me) == 0 { 0 } else { key_at(me, table_count(me) - 1) })
+        .OSet | .HSet => answer_new(f, new_set(keys_of(me)))
+        .OEach => each_item(keys_of(me), 0, f.x(2))
+        .OEachOptions => each_item(keys_of(me), f.x(2), f.x(3))
+        .OReversed => {
+            let list = keys_of(me)
+            list.reverse()
+            answer_new(f, ordered_for(cls(ORDERED_SET), list))
+        }
+        .OInsert => {
+            let list = keys_of(me)
+            if find_entry(me, f.x(2)) is .None {
+                check_index("insertObject:atIndex:", f.x(3), list.len() + 1)
+                let _ = try list.insert(f.x(3), f.x(2))
+                refill(me, list)
+            }
+        }
+        .ODrop => {
+            table_remove(me, f.x(2))
+            resize(me, std.num.max(slot(me, 1), 4))
+        }
+        .ORemoveAt => {
+            check_index("removeObjectAtIndex:", f.x(2), table_count(me))
+            remove_entry(me, f.x(2))
+            resize(me, std.num.max(slot(me, 1), 4))
+        }
+        .OReplaceAt => {
+            let list = keys_of(me)
+            check_index("replaceObjectAtIndex:withObject:", f.x(2), list.len())
+            list[f.x(2)] = f.x(3)
+            refill(me, list)
+        }
+        .OAddAll => { for x in members(f.x(2)) { if find_entry(me, x) is .None { table_put(me, x, 0) } } }
+        .ORemoveAll => clear_table(me)
+        .OCopy => f.ret(if objc.inherits(objc.isa(me), cls(M_ORDERED_SET)) { ordered_for(cls(ORDERED_SET), keys_of(me)) } else { objc.retain(me) })
+        .OMutableCopy => f.ret(ordered_for(cls(M_ORDERED_SET), keys_of(me)))
+        .OSame => {
+            let same = family(f.x(2)) == ORDERED_SET && table_count(me) == table_count(f.x(2))
+            let other = if same { keys_of(f.x(2)) } else { [] }
+            let mine = keys_of(me)
+            for i in 0..other.len() { same = same && equal(mine[i], other[i]) }
+            f.ret_bool(same)
+        }
+        .OSort => refill(me, sorted(keys_of(me), .Block(f.x(2))))
+        .OEnumerate => enumerate_keys(me, f)
+
+        .MStrongStrong => f.ret(flagged(MAP_TABLE, 0))
+        .MWeakStrong => f.ret(flagged(MAP_TABLE, WEAK_KEYS | BY_IDENTITY))
+        .MStrongWeak => f.ret(flagged(MAP_TABLE, WEAK_VALUES))
+        .MWeakWeak => f.ret(flagged(MAP_TABLE, WEAK_KEYS | WEAK_VALUES | BY_IDENTITY))
+        .MOptions => f.ret(flagged(MAP_TABLE, key_options(f.x(2)) | value_options(f.x(3))))
+        .MInitOptions => put(me, 7, key_options(f.x(2)) | value_options(f.x(3)))
+        .MDictionary => answer_new(f, dictionary_for(cls(DICTIONARY), pairs_of(me)))
+        .HWeak => f.ret(flagged(HASH_TABLE, WEAK_KEYS | BY_IDENTITY))
+        .HOptions => f.ret(flagged(HASH_TABLE, key_options(f.x(2))))
+        .HInitOptions => put(me, 7, key_options(f.x(2)))
+
+        .CachePut | .CachePutCost => {
+            if f.x(2) == 0 { table_remove(me, f.x(3)) } else {
+                table_put(me, f.x(3), f.x(2))
+                // Over its limit, a cache forgets what it has had longest.
+                let limit = if class_id(objc.isa(me)) == CACHE { slot(me, 8) } else { 0 }
+                let i: u64 = 0
+                while limit > 0 && slot(me, 1) > limit && i < entries(me) {
+                    if key_at(me, i) != 0 { remove_entry(me, i) }
+                    i += 1
+                }
+            }
+        }
+        .CacheLimit => f.ret(slot(me, 8))
+        .CacheSetLimit => put(me, 8, f.x(2))
+        .CacheCost => f.ret(slot(me, 9))
+        .CacheSetCost => put(me, 9, f.x(2))
+        .CacheName => f.ret(slot(me, 10))
+        .CacheSetName => keep_copy(me, 10, f.x(2))
+        .CacheDealloc => {
+            objc.release(slot(me, 10))
+            clear_table(me)
+            objc.dispose(me)
+        }
+    }
+}

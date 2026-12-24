@@ -1,0 +1,681 @@
+/// Sets of characters and of numbers, and what is built on them: NSCharacterSet, NSScanner,
+/// NSIndexSet, NSIndexPath.
+///
+/// Both kinds of set are a sorted list of ranges that neither touch nor overlap. A character set
+/// also has whole classes of characters ("letters") and may mean everything but those.
+///
+///     NSCharacterSet   +8 classes (bits)   +16 ranges, pairs of u64   +24 how many   +32 inverted
+///     NSIndexSet       +8 classes: none    +16 ranges                 +24 how many
+///     NSIndexPath      +8 length           +16 address of the numbers, right after the object
+///     NSScanner        +8 string           +16 set to skip            +24 position   +32 exact case
+namespace foundation
+
+// ---- lists of ranges ----
+
+/// One more than the last character there is.
+const EVERY: u64 = 0x11_0000
+
+/// Adds [from, to), melting it into what it touches.
+priv fn add_range(list: [(u64, u64)], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if from >= to { return list.to_vec() }
+    let (lo, hi) = (from, to)
+    let placed = false
+    for r in list {
+        if r.1 < lo { out.push(r) } else if r.0 > hi {
+            if !placed { out.push((lo, hi)) }
+            placed = true
+            out.push(r)
+        } else {
+            lo = std.num.min(lo, r.0)
+            hi = std.num.max(hi, r.1)
+        }
+    }
+    if !placed { out.push((lo, hi)) }
+    out
+}
+
+/// Takes [from, to) out.
+priv fn cut_range(list: [(u64, u64)], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in list {
+        if r.1 <= from || r.0 >= to {
+            out.push(r)
+            continue
+        }
+        if r.0 < from { out.push((r.0, from)) }
+        if r.1 > to { out.push((to, r.1)) }
+    }
+    out
+}
+
+/// What both have.
+priv fn shared_ranges(a: [(u64, u64)], b: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for x in a {
+        for y in b {
+            let from = std.num.max(x.0, y.0)
+            let to = std.num.min(x.1, y.1)
+            if from < to { out.push((from, to)) }
+        }
+    }
+    out
+}
+
+priv fn ranges_of(o: u64) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    if o == 0 { return [] }
+    [(k.r64(slot(o, 2) + i * 16), k.r64(slot(o, 2) + i * 16 + 8)) for i in 0..slot(o, 3)]
+}
+
+priv fn put_ranges(o: u64, list: [(u64, u64)]) needs { std.Unsafe, k.Sys } {
+    if slot(o, 2) != 0 { heap.free(slot(o, 2)) }
+    let p = if list.is_empty() { 0 } else { heap.alloc(list.len() * 16) }
+    for i in 0..list.len() {
+        k.w64(p + i * 16, list[i].0)
+        k.w64(p + i * 16 + 8, list[i].1)
+    }
+    put(o, 2, p)
+    put(o, 3, list.len())
+}
+
+/// Is `v` in one of the ranges?
+priv fn in_ranges(o: u64, v: u64) -> bool needs { std.Unsafe } {
+    let lo: u64 = 0
+    let hi = slot(o, 3)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v < k.r64(slot(o, 2) + mid * 16) { hi = mid } else if v >= k.r64(slot(o, 2) + mid * 16 + 8) { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+// ---- character sets ----
+
+priv fn in_set(set: u64, c: u32) -> bool needs { std.Unsafe } {
+    if set == 0 { return false }
+    (in_classes(slot(set, 1), c) || in_ranges(set, c.to_u64())) != (slot(set, 4) != 0)
+}
+
+const ALNUM: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// The sets that come ready made: the method that answers them, the classes they consist of, and
+/// single characters besides.
+const READY_SETS: [(str, u64, str); 20] = [
+    ("alphanumericCharacterSet", LETTERS | DIGITS, "")
+    ("letterCharacterSet", LETTERS, "")
+    ("decimalDigitCharacterSet", DIGITS, "")
+    ("whitespaceCharacterSet", WHITESPACE, "")
+    ("newlineCharacterSet", NEWLINE, "")
+    ("whitespaceAndNewlineCharacterSet", WHITESPACE | NEWLINE, "")
+    ("lowercaseLetterCharacterSet", LOWERCASE, "")
+    ("uppercaseLetterCharacterSet", UPPERCASE, "")
+    ("capitalizedLetterCharacterSet", 0, "ǅǈǋǲ")
+    ("punctuationCharacterSet", PUNCTUATION, "")
+    ("symbolCharacterSet", SYMBOLS, "")
+    ("controlCharacterSet", CONTROL, "")
+    ("nonBaseCharacterSet", MARKS, "")
+    ("illegalCharacterSet", 0, "\u{ffff}")
+    ("URLQueryAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,;=:@/?")
+    ("URLFragmentAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,;=:@/?")
+    ("URLPathAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,=:@/")
+    ("URLHostAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,;=:[]")
+    ("URLUserAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,;=")
+    ("URLPasswordAllowedCharacterSet", 0, "${ALNUM}-._~!$$&'()*+,;=")
+]
+
+/// The ready-made set a method of this name answers. There is one of each, made when first asked.
+pub fn ready_set(method: str) -> u64 needs { std.Unsafe, k.Sys } {
+    for i in 0..READY_SETS.len() {
+        let (name, classes, more) = READY_SETS[i]
+        if name != method { continue }
+        let at = single(READY_SETS_AT) + i * 8
+        if k.r64(at) == 0 {
+            let o = new(CHARACTER_SET)
+            put(o, 1, classes)
+            put_ranges(o, ranges_in(more))
+            k.w64(at, o)
+        }
+        return k.r64(at)
+    }
+    0
+}
+
+priv fn ranges_in(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for c in s.chars() { out = add_range(out, c.to_u64(), c.to_u64() + 1) }
+    out
+}
+
+/// Every range of the set, classes spelled out. Goes through all letters there are, so only for
+/// the few operations that cannot do without.
+priv fn spelled_out(o: u64) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let out: Vec<(u64, u64)> = []
+    let from: Option<u64> = .None
+    // Nothing past the ideographs belongs to a class.
+    for c in 0..0x3_2000u64 {
+        let here = in_classes(slot(o, 1), c.to_u32()) || in_ranges(o, c)
+        match from {
+            .Some(start) => if !here {
+                out.push((start, c))
+                from = .None
+            }
+            .None => if here { from = .Some(c) }
+        }
+    }
+    if from is .Some(start) { out.push((start, 0x3_2000)) }
+    for r in ranges_of(o) { if r.1 > 0x3_2000 { out = add_range(out, std.num.max(r.0, 0x3_2000), r.1) } }
+    if slot(o, 4) == 0 { return out }
+    let rest: Vec<(u64, u64)> = [(0, EVERY)]
+    for r in out { rest = cut_range(rest, r.0, r.1) }
+    rest
+}
+
+/// Makes a set mean exactly these ranges.
+priv fn become(o: u64, list: [(u64, u64)]) needs { std.Unsafe, k.Sys } {
+    put(o, 1, 0)
+    put(o, 4, 0)
+    put_ranges(o, list)
+}
+
+priv fn copy_set(o: u64, id: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = new(id)
+    put(c, 1, slot(o, 1))
+    put(c, 4, slot(o, 4))
+    put_ranges(c, ranges_of(o))
+    c
+}
+
+// ---- sets of indexes ----
+
+/// The numbers in an NSIndexSet, smallest first.
+pub fn indexes(o: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for r in ranges_of(o) { for i in r.0..r.1 { out.push(i) } }
+    out
+}
+
+/// A new NSIndexSet, or NSMutableIndexSet. The caller owns it.
+pub fn new_index_set(list: [u64], mutable: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let ranges: Vec<(u64, u64)> = []
+    for i in list {
+        // Numbers mostly come in order: no need to look at the whole list then.
+        let last = ranges.len()
+        if last > 0 && ranges[last - 1].1 == i { ranges[last - 1].1 = i + 1 } else { ranges = add_range(ranges, i, i + 1) }
+    }
+    ranged(if mutable { M_INDEX_SET } else { INDEX_SET }, ranges)
+}
+
+priv fn ranged(id: u64, list: [(u64, u64)]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = new(id)
+    put_ranges(o, list)
+    o
+}
+
+priv fn count_in(list: [(u64, u64)]) -> u64 {
+    let n: u64 = 0
+    for r in list { n += r.1 - r.0 }
+    n
+}
+
+/// Moves every number from `at` on up or down; what would fall below `at` going down is dropped.
+priv fn shifted(list: [(u64, u64)], at: u64, by: i64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if by < 0 {
+        let n = (-by).to_u64()
+        for r in cut_range(list, if at > n { at - n } else { 0 }, at) { out = if r.0 >= at { add_range(out, r.0 - n, r.1 - n) } else { add_range(out, r.0, r.1) } }
+        return out
+    }
+    for r in list {
+        if r.1 <= at { out = add_range(out, r.0, r.1) } else {
+            if r.0 < at { out = add_range(out, r.0, at) }
+            out = add_range(out, std.num.max(r.0, at) + by.to_u64(), r.1 + by.to_u64())
+        }
+    }
+    out
+}
+
+priv fn describe_index_set(mut out: std.bytes.Bytes, o: u64) needs { std.Unsafe, k.Sys } {
+    out.push_str(describe_plain(o))
+    let list = ranges_of(o)
+    if list.is_empty() {
+        out.push_str("(no indexes)")
+        return
+    }
+    out.push_str("[number of indexes: ${count_in(list)} (in ${list.len()} ranges), indexes: (")
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(if list[i].1 == list[i].0 + 1 { "${list[i].0}" } else { "${list[i].0}-${list[i].1 - 1}" })
+    }
+    out.push_str(")]")
+}
+
+// ---- index paths ----
+
+/// A new NSIndexPath. The caller owns it.
+pub fn new_index_path(list: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(24 + list.len() * 8)
+    k.w64(o, cls(INDEX_PATH))
+    k.w64(o + 8, list.len())
+    k.w64(o + 16, o + 24)
+    for i in 0..list.len() { k.w64(o + 24 + i * 8, list[i]) }
+    o
+}
+
+/// Number `i` of an index path; NSNotFound past its end.
+pub fn index_at(o: u64, i: u64) -> u64 needs { std.Unsafe } { if o == 0 || i >= slot(o, 1) { NOT_FOUND } else { k.r64(slot(o, 2) + i * 8) } }
+
+priv fn path_indexes(o: u64) -> Vec<u64> needs { std.Unsafe } { if o == 0 { [] } else { [k.r64(slot(o, 2) + i * 8) for i in 0..slot(o, 1)] } }
+
+priv fn compare_paths(a: [u64], b: [u64]) -> i64 {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+// ---- scanning ----
+
+/// Where the next thing to read starts: past the characters the scanner skips.
+priv fn scan_from(s: u64) -> u64 needs { std.Unsafe } {
+    let u = units(slot(s, 1))
+    let i = slot(s, 3)
+    while i < u.n {
+        let (c, n) = scalar(u, i)
+        if !in_set(slot(s, 2), c) { break }
+        i += n
+    }
+    i
+}
+
+/// Moves on to `end` and hands out the text passed. False if there was none.
+priv fn scanned(s: u64, from: u64, end: u64, out: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if end <= from { return false }
+    if out != 0 { k.w64(out, autoreleased_part(units(slot(s, 1)), from, end - from)) }
+    put(s, 3, end)
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum SetFn {
+    None, Ready, OfString, OfRange, Inverted, Member, Superset, Copy, MutableCopy, Dealloc, Same, AddString, AddRange, RemoveString, RemoveRange,
+    Union, Intersect, Invert,
+    New, NewIndex, NewRange, Init, InitIndex, InitRange, InitSet, Count, First, Last, Has, HasAll, HasRange, Greater, Less, GreaterEqual, LessEqual,
+    CountIn, Each, EachOptions, EachRange, GetIndexes, Passing, Hash, Describe, AddIndex, AddIndexes, AddIndexRange, RemoveIndex, RemoveIndexes,
+    RemoveIndexRange, RemoveAll, Shift, IndexCopy, IndexMutableCopy,
+    PathOne, PathMany, PathPair, PathInitOne, PathInitMany, PathSection, PathRow, PathAt, PathLength, PathAdding, PathRemoving, PathGet, PathGetRange, PathCompare, PathSame,
+    PathCopy, Scan, ScanInit, ScanString_, ScanLocation, ScanSetLocation, ScanSkip, ScanSetSkip, ScanCase, ScanSetCase, ScanInt, ScanInteger, ScanHex, ScanHexLong,
+    ScanFloat, ScanDouble, ScanText, ScanUpToText, ScanSet, ScanUpToSet, ScanAtEnd
+}
+
+const SET_TABLE: [(str, SetFn); 123] = [
+    ("", .None)
+    ("+[NSCharacterSet alphanumericCharacterSet]", .Ready)
+    ("+[NSCharacterSet letterCharacterSet]", .Ready)
+    ("+[NSCharacterSet decimalDigitCharacterSet]", .Ready)
+    ("+[NSCharacterSet whitespaceCharacterSet]", .Ready)
+    ("+[NSCharacterSet newlineCharacterSet]", .Ready)
+    ("+[NSCharacterSet whitespaceAndNewlineCharacterSet]", .Ready)
+    ("+[NSCharacterSet lowercaseLetterCharacterSet]", .Ready)
+    ("+[NSCharacterSet uppercaseLetterCharacterSet]", .Ready)
+    ("+[NSCharacterSet capitalizedLetterCharacterSet]", .Ready)
+    ("+[NSCharacterSet punctuationCharacterSet]", .Ready)
+    ("+[NSCharacterSet symbolCharacterSet]", .Ready)
+    ("+[NSCharacterSet controlCharacterSet]", .Ready)
+    ("+[NSCharacterSet nonBaseCharacterSet]", .Ready)
+    ("+[NSCharacterSet illegalCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLQueryAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLFragmentAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLPathAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLHostAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLUserAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet URLPasswordAllowedCharacterSet]", .Ready)
+    ("+[NSCharacterSet characterSetWithCharactersInString:]", .OfString)
+    ("+[NSCharacterSet characterSetWithRange:]", .OfRange)
+    ("-[NSCharacterSet invertedSet]", .Inverted)
+    ("-[NSCharacterSet characterIsMember:]", .Member)
+    ("-[NSCharacterSet longCharacterIsMember:]", .Member)
+    ("-[NSCharacterSet isSupersetOfSet:]", .Superset)
+    ("-[NSCharacterSet isEqual:]", .Same)
+    ("-[NSCharacterSet copy]", .Copy)
+    ("-[NSCharacterSet copyWithZone:]", .Copy)
+    ("-[NSCharacterSet mutableCopy]", .MutableCopy)
+    ("-[NSCharacterSet mutableCopyWithZone:]", .MutableCopy)
+    ("-[NSCharacterSet dealloc]", .Dealloc)
+    ("-[NSMutableCharacterSet addCharactersInString:]", .AddString)
+    ("-[NSMutableCharacterSet addCharactersInRange:]", .AddRange)
+    ("-[NSMutableCharacterSet removeCharactersInString:]", .RemoveString)
+    ("-[NSMutableCharacterSet removeCharactersInRange:]", .RemoveRange)
+    ("-[NSMutableCharacterSet formUnionWithCharacterSet:]", .Union)
+    ("-[NSMutableCharacterSet formIntersectionWithCharacterSet:]", .Intersect)
+    ("-[NSMutableCharacterSet invert]", .Invert)
+
+    ("+[NSIndexSet indexSet]", .New)
+    ("+[NSIndexSet indexSetWithIndex:]", .NewIndex)
+    ("+[NSIndexSet indexSetWithIndexesInRange:]", .NewRange)
+    ("-[NSIndexSet initWithIndex:]", .InitIndex)
+    ("-[NSIndexSet initWithIndexesInRange:]", .InitRange)
+    ("-[NSIndexSet initWithIndexSet:]", .InitSet)
+    ("-[NSIndexSet dealloc]", .Dealloc)
+    ("-[NSIndexSet count]", .Count)
+    ("-[NSIndexSet firstIndex]", .First)
+    ("-[NSIndexSet lastIndex]", .Last)
+    ("-[NSIndexSet containsIndex:]", .Has)
+    ("-[NSIndexSet containsIndexes:]", .HasAll)
+    ("-[NSIndexSet containsIndexesInRange:]", .HasRange)
+    ("-[NSIndexSet indexGreaterThanIndex:]", .Greater)
+    ("-[NSIndexSet indexLessThanIndex:]", .Less)
+    ("-[NSIndexSet indexGreaterThanOrEqualToIndex:]", .GreaterEqual)
+    ("-[NSIndexSet indexLessThanOrEqualToIndex:]", .LessEqual)
+    ("-[NSIndexSet countOfIndexesInRange:]", .CountIn)
+    ("-[NSIndexSet enumerateIndexesUsingBlock:]", .Each)
+    ("-[NSIndexSet enumerateIndexesWithOptions:usingBlock:]", .EachOptions)
+    ("-[NSIndexSet enumerateRangesUsingBlock:]", .EachRange)
+    ("-[NSIndexSet getIndexes:maxCount:inIndexRange:]", .GetIndexes)
+    ("-[NSIndexSet indexesPassingTest:]", .Passing)
+    ("-[NSIndexSet isEqual:]", .Same)
+    ("-[NSIndexSet isEqualToIndexSet:]", .Same)
+    ("-[NSIndexSet hash]", .Hash)
+    ("-[NSIndexSet description]", .Describe)
+    ("-[NSIndexSet copy]", .IndexCopy)
+    ("-[NSIndexSet copyWithZone:]", .IndexCopy)
+    ("-[NSIndexSet mutableCopy]", .IndexMutableCopy)
+    ("-[NSIndexSet mutableCopyWithZone:]", .IndexMutableCopy)
+    ("-[NSMutableIndexSet addIndex:]", .AddIndex)
+    ("-[NSMutableIndexSet addIndexes:]", .AddIndexes)
+    ("-[NSMutableIndexSet addIndexesInRange:]", .AddIndexRange)
+    ("-[NSMutableIndexSet removeIndex:]", .RemoveIndex)
+    ("-[NSMutableIndexSet removeIndexes:]", .RemoveIndexes)
+    ("-[NSMutableIndexSet removeIndexesInRange:]", .RemoveIndexRange)
+    ("-[NSMutableIndexSet removeAllIndexes]", .RemoveAll)
+    ("-[NSMutableIndexSet shiftIndexesStartingAtIndex:by:]", .Shift)
+
+    ("+[NSIndexPath indexPathWithIndex:]", .PathOne)
+    ("+[NSIndexPath indexPathWithIndexes:length:]", .PathMany)
+    ("+[NSIndexPath indexPathForRow:inSection:]", .PathPair)
+    ("+[NSIndexPath indexPathForItem:inSection:]", .PathPair)
+    ("-[NSIndexPath initWithIndex:]", .PathInitOne)
+    ("-[NSIndexPath initWithIndexes:length:]", .PathInitMany)
+    ("-[NSIndexPath section]", .PathSection)
+    ("-[NSIndexPath row]", .PathRow)
+    ("-[NSIndexPath item]", .PathRow)
+    ("-[NSIndexPath indexAtPosition:]", .PathAt)
+    ("-[NSIndexPath length]", .PathLength)
+    ("-[NSIndexPath indexPathByAddingIndex:]", .PathAdding)
+    ("-[NSIndexPath indexPathByRemovingLastIndex]", .PathRemoving)
+    ("-[NSIndexPath getIndexes:]", .PathGet)
+    ("-[NSIndexPath getIndexes:range:]", .PathGetRange)
+    ("-[NSIndexPath compare:]", .PathCompare)
+    ("-[NSIndexPath isEqual:]", .PathSame)
+    ("-[NSIndexPath hash]", .Hash)
+    ("-[NSIndexPath description]", .Describe)
+    ("-[NSIndexPath copy]", .PathCopy)
+    ("-[NSIndexPath copyWithZone:]", .PathCopy)
+
+    ("+[NSScanner scannerWithString:]", .Scan)
+    ("+[NSScanner localizedScannerWithString:]", .Scan)
+    ("-[NSScanner initWithString:]", .ScanInit)
+    ("-[NSScanner string]", .ScanString_)
+    ("-[NSScanner scanLocation]", .ScanLocation)
+    ("-[NSScanner setScanLocation:]", .ScanSetLocation)
+    ("-[NSScanner charactersToBeSkipped]", .ScanSkip)
+    ("-[NSScanner setCharactersToBeSkipped:]", .ScanSetSkip)
+    ("-[NSScanner caseSensitive]", .ScanCase)
+    ("-[NSScanner setCaseSensitive:]", .ScanSetCase)
+    ("-[NSScanner scanInt:]", .ScanInt)
+    ("-[NSScanner scanInteger:]", .ScanInteger)
+    ("-[NSScanner scanLongLong:]", .ScanInteger)
+    ("-[NSScanner scanUnsignedLongLong:]", .ScanInteger)
+    ("-[NSScanner scanHexInt:]", .ScanHex)
+    ("-[NSScanner scanHexLongLong:]", .ScanHexLong)
+    ("-[NSScanner scanFloat:]", .ScanFloat)
+    ("-[NSScanner scanDouble:]", .ScanDouble)
+    ("-[NSScanner scanString:intoString:]", .ScanText)
+    ("-[NSScanner scanUpToString:intoString:]", .ScanUpToText)
+    ("-[NSScanner scanCharactersFromSet:intoString:]", .ScanSet)
+    ("-[NSScanner scanUpToCharactersFromSet:intoString:]", .ScanUpToSet)
+    ("-[NSScanner isAtEnd]", .ScanAtEnd)
+]
+
+pub fn set_name(i: u64) -> str { if SET_TABLE[i].0.is_empty() { "NSCharacterSet" } else { SET_TABLE[i].0.clone() } }
+
+pub fn call_set(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = SET_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Ready => {
+            let set = ready_set(k.cstr(f.x(1)))
+            f.ret(if class_id(me) == M_CHARACTER_SET { objc.autorelease(copy_set(set, M_CHARACTER_SET)) } else { set })
+        }
+        .OfString => answer_new(f, ranged(class_id(me), ranges_in(text(f.x(2)))))
+        .OfRange => answer_new(f, ranged(class_id(me), [(f.x(2), f.x(2) + f.x(3))]))
+        .Inverted | .Copy | .MutableCopy => {
+            let c = copy_set(me, if run == SetFn.MutableCopy { M_CHARACTER_SET } else { CHARACTER_SET })
+            if run == SetFn.Inverted {
+                put(c, 4, slot(c, 4) ^ 1)
+                let _ = objc.autorelease(c)
+            }
+            f.ret(c)
+        }
+        .Member => f.ret_bool(in_set(me, f.x(2).to_u32()))
+        .Superset => {
+            let list = spelled_out(f.x(2))
+            f.ret_bool(count_in(shared_ranges(spelled_out(me), list)) == count_in(list))
+        }
+        .Same => f.ret_bool(me == f.x(2) || (family(me) == kind(f.x(2)) && slot(me, 1) == slot(f.x(2), 1) && (family(me) == INDEX_SET || slot(me, 4) == slot(f.x(2), 4)) && same_ranges(me, f.x(2))))
+        .Dealloc => {
+            heap.free(slot(me, 2))
+            objc.dispose(me)
+        }
+        .AddString | .AddRange | .Union => {
+            let more = match run {
+                .AddString => ranges_in(text(f.x(2)))
+                .AddRange => [(f.x(2), f.x(2) + f.x(3))]
+                _ => if slot(f.x(2), 4) != 0 { spelled_out(f.x(2)) } else { ranges_of(f.x(2)) }
+            }
+            if slot(me, 4) != 0 { become(me, spelled_out(me)) }
+            if run == SetFn.Union && slot(f.x(2), 4) == 0 { put(me, 1, slot(me, 1) | slot(f.x(2), 1)) }
+            let list = ranges_of(me)
+            for r in more { list = add_range(list, r.0, r.1) }
+            put_ranges(me, list)
+        }
+        .RemoveString | .RemoveRange => {
+            let list = spelled_out(me)
+            for r in (if run == SetFn.RemoveString { ranges_in(text(f.x(2))) } else { [(f.x(2), f.x(2) + f.x(3))] }) { list = cut_range(list, r.0, r.1) }
+            become(me, list)
+        }
+        .Intersect => become(me, shared_ranges(spelled_out(me), spelled_out(f.x(2))))
+        .Invert => put(me, 4, slot(me, 4) ^ 1)
+
+        .New => answer_new(f, new(class_id(me)))
+        .NewIndex => answer_new(f, ranged(class_id(me), [(f.x(2), f.x(2) + 1)]))
+        .NewRange => answer_new(f, ranged(class_id(me), if f.x(3) == 0 { [] } else { [(f.x(2), f.x(2) + f.x(3))] }))
+        .Init => {}
+        .InitIndex => put_ranges(me, [(f.x(2), f.x(2) + 1)])
+        .InitRange => { if f.x(3) > 0 { put_ranges(me, [(f.x(2), f.x(2) + f.x(3))]) } }
+        .InitSet => put_ranges(me, ranges_of(f.x(2)))
+        .IndexCopy | .IndexMutableCopy => f.ret(ranged(if run == SetFn.IndexCopy { INDEX_SET } else { M_INDEX_SET }, ranges_of(me)))
+        .Count => f.ret(count_in(ranges_of(me)))
+        .First => f.ret(if slot(me, 3) == 0 { NOT_FOUND } else { k.r64(slot(me, 2)) })
+        .Last => f.ret(if slot(me, 3) == 0 { NOT_FOUND } else { k.r64(slot(me, 2) + slot(me, 3) * 16 - 8) - 1 })
+        .Has => f.ret_bool(in_ranges(me, f.x(2)))
+        .HasAll => f.ret_bool(count_in(shared_ranges(ranges_of(me), ranges_of(f.x(2)))) == count_in(ranges_of(f.x(2))))
+        .HasRange => f.ret_bool(count_in(shared_ranges(ranges_of(me), [(f.x(2), f.x(2) + f.x(3))])) == f.x(3))
+        .Greater | .GreaterEqual => {
+            let at = if run == SetFn.Greater { f.x(2).wrapping_add(1) } else { f.x(2) }
+            f.ret(NOT_FOUND)
+            for r in ranges_of(me) {
+                if r.1 > at {
+                    f.ret(std.num.max(r.0, at))
+                    break
+                }
+            }
+        }
+        .Less | .LessEqual => {
+            let end = if run == SetFn.Less { f.x(2) } else { f.x(2) + 1 }
+            f.ret(NOT_FOUND)
+            for r in ranges_of(me) { if r.0 < end { f.ret(std.num.min(r.1, end) - 1) } }
+        }
+        .CountIn => f.ret(count_in(shared_ranges(ranges_of(me), [(f.x(2), f.x(2) + f.x(3))])))
+        .Each | .EachOptions => {
+            let block = if run == SetFn.Each { f.x(2) } else { f.x(3) }
+            let list = indexes(me)
+            if run == SetFn.EachOptions && (f.x(2) & REVERSE) != 0 { list.reverse() }
+            let stop = heap.zalloc(8)
+            for i in list {
+                let _ = guest.call(k.r64(block + 16), block, i, stop, 0)
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+        }
+        .EachRange => {
+            let stop = heap.zalloc(8)
+            for r in ranges_of(me) {
+                let _ = guest.call(k.r64(f.x(2) + 16), f.x(2), r.0, r.1 - r.0, stop)
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+        }
+        .GetIndexes => {
+            // Fills the buffer and moves the range on, so the next call continues.
+            let range = f.x(4)
+            let from = if range == 0 { 0 } else { k.r64(range) }
+            let end = if range == 0 { NOT_FOUND } else { from + k.r64(range + 8) }
+            let n: u64 = 0
+            for i in indexes(me) {
+                if i < from || i >= end { continue }
+                if n == f.x(3) { break }
+                k.w64(f.x(2) + n * 8, i)
+                n += 1
+                if range != 0 {
+                    k.w64(range, i + 1)
+                    k.w64(range + 8, end - i - 1)
+                }
+            }
+            f.ret(n)
+        }
+        .Passing => {
+            let stop = heap.zalloc(8)
+            let out: Vec<u64> = []
+            for i in indexes(me) {
+                if yes(guest.call(k.r64(f.x(2) + 16), f.x(2), i, stop, 0)) { out.push(i) }
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+            answer_new(f, new_index_set(out, false))
+        }
+        .Hash => f.ret(hash_of(me))
+        .Describe => f.ret(string(described(me)))
+        .AddIndex => put_ranges(me, add_range(ranges_of(me), f.x(2), f.x(2) + 1))
+        .AddIndexRange => put_ranges(me, add_range(ranges_of(me), f.x(2), f.x(2) + f.x(3)))
+        .AddIndexes => {
+            let list = ranges_of(me)
+            for r in ranges_of(f.x(2)) { list = add_range(list, r.0, r.1) }
+            put_ranges(me, list)
+        }
+        .RemoveIndex => put_ranges(me, cut_range(ranges_of(me), f.x(2), f.x(2) + 1))
+        .RemoveIndexRange => put_ranges(me, cut_range(ranges_of(me), f.x(2), f.x(2) + f.x(3)))
+        .RemoveIndexes => {
+            let list = ranges_of(me)
+            for r in ranges_of(f.x(2)) { list = cut_range(list, r.0, r.1) }
+            put_ranges(me, list)
+        }
+        .RemoveAll => put_ranges(me, [])
+        .Shift => put_ranges(me, shifted(ranges_of(me), f.x(2), f.i(3)))
+
+        .PathOne => answer_new(f, new_index_path([f.x(2)]))
+        .PathMany => answer_new(f, new_index_path(words(f.x(2), f.x(3))))
+        .PathPair => answer_new(f, new_index_path([f.x(3), f.x(2)]))
+        .PathInitOne => answer_init(f, new_index_path([f.x(2)]))
+        .PathInitMany => answer_init(f, new_index_path(words(f.x(2), f.x(3))))
+        .PathSection => f.ret(index_at(me, 0))
+        .PathRow => f.ret(index_at(me, 1))
+        .PathAt => f.ret(index_at(me, f.x(2)))
+        .PathLength => f.ret(slot(me, 1))
+        .PathAdding => {
+            let list = path_indexes(me)
+            list.push(f.x(2))
+            answer_new(f, new_index_path(list))
+        }
+        .PathRemoving => {
+            let list = path_indexes(me)
+            let _ = try list.pop()
+            answer_new(f, new_index_path(list))
+        }
+        .PathGet => { for i in 0..slot(me, 1) { k.w64(f.x(2) + i * 8, index_at(me, i)) } }
+        .PathGetRange => { for i in 0..f.x(4) { k.w64(f.x(2) + i * 8, index_at(me, f.x(3) + i)) } }
+        .PathCompare => f.ret_i(compare_paths(path_indexes(me), path_indexes(f.x(2))))
+        .PathSame => f.ret_bool(kind(f.x(2)) == INDEX_PATH && compare_paths(path_indexes(me), path_indexes(f.x(2))) == 0)
+        .PathCopy => f.ret(objc.retain(me))
+
+        .Scan | .ScanInit => {
+            let s = if run == SetFn.Scan { new(SCANNER) } else { me }
+            put(s, 1, copy_of(f.x(2)))
+            put(s, 2, objc.retain(ready_set("whitespaceAndNewlineCharacterSet")))
+            f.ret(if run == SetFn.Scan { objc.autorelease(s) } else { s })
+        }
+        .ScanString_ => f.ret(slot(me, 1))
+        .ScanLocation => f.ret(slot(me, 3))
+        .ScanSetLocation => {
+            if f.x(2) > units(slot(me, 1)).n { raise("NSRangeException", "*** -[NSConcreteScanner setScanLocation:]: Range or index out of bounds") }
+            put(me, 3, f.x(2))
+        }
+        .ScanSkip => f.ret(slot(me, 2))
+        .ScanSetSkip => keep(me, 2, f.x(2))
+        .ScanCase => f.ret(slot(me, 4))
+        .ScanSetCase => put(me, 4, f.x(2) & 0xff)
+        .ScanInt | .ScanInteger => {
+            let (v, end) = read_integer(units(slot(me, 1)), scan_from(me), if run == SetFn.ScanInt { 0x7fff_ffff } else { 0x7fff_ffff_ffff_ffff })
+            let ok = scanned(me, scan_from(me), end, 0)
+            if ok && f.x(2) != 0 { if run == SetFn.ScanInt { k.w32(f.x(2), v.to_u32()) } else { k.w64(f.x(2), v.to_u64()) } }
+            f.ret_bool(ok)
+        }
+        .ScanHex | .ScanHexLong => {
+            let u = units(slot(me, 1))
+            let from = scan_from(me)
+            let i = if from + 2 < u.n && u.get(from) == '0' && lower(u.get(from + 1)) == 'x' { from + 2 } else { from }
+            let v: u64 = 0
+            while i < u.n && u.get(i) < 0x80 {
+                let digit = std.enc.hex_nibble(u.get(i).to_u8()) ?? break
+                v = (v << 4) | digit.to_u64()
+                i += 1
+            }
+            let ok = scanned(me, from, i, 0)
+            if ok && f.x(2) != 0 { if run == SetFn.ScanHex { k.w32(f.x(2), v.to_u32()) } else { k.w64(f.x(2), v) } }
+            f.ret_bool(ok)
+        }
+        .ScanFloat | .ScanDouble => {
+            let (v, end) = read_double(units(slot(me, 1)), scan_from(me))
+            let ok = scanned(me, scan_from(me), end, 0)
+            if ok && f.x(2) != 0 { if run == SetFn.ScanFloat { k.wf32(f.x(2), v.to_f32()) } else { k.wf64(f.x(2), v) } }
+            f.ret_bool(ok)
+        }
+        .ScanText => {
+            let u = units(slot(me, 1))
+            let want = units(f.x(2))
+            let from = scan_from(me)
+            let here = from + want.n <= u.n && matches(u, want, from, if slot(me, 4) != 0 { 0 } else { CASE_INSENSITIVE })
+            f.ret_bool(here && scanned(me, from, from + want.n, f.x(3)))
+        }
+        .ScanUpToText => {
+            let u = units(slot(me, 1))
+            let from = scan_from(me)
+            let end = find_units(u, units(f.x(2)), from, u.n, if slot(me, 4) != 0 { 0 } else { CASE_INSENSITIVE }) ?? u.n
+            f.ret_bool(scanned(me, from, end, f.x(3)))
+        }
+        .ScanSet | .ScanUpToSet => {
+            let u = units(slot(me, 1))
+            let from = scan_from(me)
+            let i = from
+            while i < u.n {
+                let (c, n) = scalar(u, i)
+                if in_set(f.x(2), c) != (run == SetFn.ScanSet) { break }
+                i += n
+            }
+            f.ret_bool(scanned(me, from, i, f.x(3)))
+        }
+        .ScanAtEnd => f.ret_bool(scan_from(me) >= units(slot(me, 1)).n)
+    }
+}
+
+priv fn same_ranges(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } { slot(a, 3) == slot(b, 3) && (slot(a, 3) == 0 || k.Sys.memcmp(slot(a, 2), slot(b, 2), slot(a, 3) * 16) == 0) }

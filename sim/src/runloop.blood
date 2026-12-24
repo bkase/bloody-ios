@@ -1,8 +1,11 @@
-/// The main thread's loop: work sent to the main queue, timers, touches, then layout and drawing.
-/// Sleeps in between, so an app with nothing to do uses nothing.
+/// Run loops. Each thread may have one; the main thread's also runs the main queue, takes touches,
+/// and lays out and draws. They sleep in between, so an app with nothing to do uses nothing.
+///
+/// All loops share one list of scheduled work, sorted by time, in which every piece names its
+/// thread: timers, delayed messages, and blocks sent to the main queue.
 namespace runloop
 
-// Work waiting for its time, sorted by it: due, kind, function, argument, repeat, id, next.
+// A piece of work.
 const DUE: u64 = 0
 const KIND: u64 = 8
 const RUN: u64 = 16
@@ -10,68 +13,141 @@ const ARG: u64 = 24
 const EVERY: u64 = 32
 const ID: u64 = 40
 const LINK: u64 = 48
-const BYTES: u64 = 56
+const THREAD: u64 = 56
+const BYTES: u64 = 64
 
 /// `run(arg)`.
 pub const FUNCTION: u64 = 0
 /// A copied block: run it, then let it go.
 pub const BLOCK: u64 = 1
-/// `[arg run:arg2]` style work belongs to frameworks: `[arg performSelector: run]` with the
-/// timer or nil in `EVERY`'s place is their business; here `run` is a selector sent to `arg`.
+/// The selector `run`, sent to `arg`.
 pub const MESSAGE: u64 = 2
+
+/// The last piece of work in the list. Most work is due now and goes behind it.
+const LAST: u64 = world.ROOTS + 3 * 128
+
+// What a loop remembers, found through its thread's record.
+const STOPPED: u64 = 0
+/// Ports and sources: a loop on another thread ends when it has neither those nor work.
+const INPUTS: u64 = 8
+const OBSERVERS: u64 = 16
+/// The NSRunLoop for this loop, if anybody asked for it. The words after it are Foundation's too.
+pub const OBJECT: u64 = 24
+/// How many `run`s deep the thread is.
+const DEPTH: u64 = 48
+/// How many pieces of work it has done.
+const DONE: u64 = 56
+const LOOP_BYTES: u64 = 64
+
+// CFRunLoopActivity.
+const ENTRY: u64 = 1
+const BEFORE_TIMERS: u64 = 2
+const BEFORE_SOURCES: u64 = 4
+const BEFORE_WAITING: u64 = 32
+const AFTER_WAITING: u64 = 64
+const EXIT: u64 = 128
+
+pub const FINISHED: u64 = 1
+pub const WAS_STOPPED: u64 = 2
+pub const TIMED_OUT: u64 = 3
+pub const DID_SOMETHING: u64 = 4
+
+priv fn is_main(thread: u64) -> bool { thread == world.THREADS }
+
+/// What the loop of this thread remembers.
+pub fn state(thread: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(thread + sched.LOOP) == 0 { k.w64(thread + sched.LOOP, heap.zalloc(LOOP_BYTES)) }
+    k.r64(thread + sched.LOOP)
+}
 
 /// Schedules work on the main thread `delay` nanoseconds from now, and again every `every` if
 /// that is not zero. Returns a number for [[cancel]].
-pub fn after(delay: u64, kind: u64, run: u64, arg: u64, every: u64) -> u64 needs { std.Unsafe, k.Sys } {
+pub fn after(delay: u64, kind: u64, run: u64, arg: u64, every: u64) -> u64 needs { std.Unsafe, k.Sys } { after_on(world.THREADS, delay, kind, run, arg, every) }
+
+/// The same on any thread that runs its loop.
+pub fn after_on(thread: u64, delay: u64, kind: u64, run: u64, arg: u64, every: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let id = k.r64(world.WORK_IDS) + 1
     k.w64(world.WORK_IDS, id)
     let n = heap.alloc(BYTES)
-    k.w64(n + DUE, sched.now() + delay)
+    let now = sched.now()
+    k.w64(n + DUE, if delay > world.FOREVER - now { world.FOREVER } else { now + delay })
     k.w64(n + KIND, kind)
     k.w64(n + RUN, run)
     k.w64(n + ARG, arg)
     k.w64(n + EVERY, every)
     k.w64(n + ID, id)
+    k.w64(n + THREAD, thread)
     insert(n)
-    events.wake()
+    wake(thread)
     id
 }
 
+/// Makes a sleeping loop look again.
+pub fn wake(thread: u64) needs { std.Unsafe } { let _ = sched.wake(wait_key(thread), world.FOREVER) }
+
+/// What a thread waits on while its loop sleeps. The record itself is the key for joining it.
+priv fn wait_key(thread: u64) -> u64 { if is_main(thread) { events.WAIT } else { thread + 1 } }
+
 /// Work due at the same time keeps the order it was sent in.
 priv fn insert(n: u64) needs { std.Unsafe } {
+    let last = k.r64(LAST)
     let at = world.WORK
-    while k.r64(at) != 0 && k.r64(k.r64(at) + DUE) <= k.r64(n + DUE) { at = k.r64(at) + LINK }
+    if last != 0 && k.r64(last + DUE) <= k.r64(n + DUE) { at = last + LINK } else { while k.r64(at) != 0 && k.r64(k.r64(at) + DUE) <= k.r64(n + DUE) { at = k.r64(at) + LINK } }
     k.w64(n + LINK, k.r64(at))
     k.w64(at, n)
+    if k.r64(n + LINK) == 0 { k.w64(LAST, n) }
+}
+
+/// Takes the work out of the list that the word at `at` points to.
+priv fn unlink(at: u64) -> u64 needs { std.Unsafe } {
+    let n = k.r64(at)
+    k.w64(at, k.r64(n + LINK))
+    if k.r64(LAST) == n { k.w64(LAST, if at == world.WORK { 0 } else { at - LINK }) }
+    n
 }
 
 pub fn cancel(id: u64) needs { std.Unsafe, k.Sys } {
     let at = world.WORK
     while k.r64(at) != 0 {
-        let n = k.r64(at)
-        if k.r64(n + ID) == id {
-            k.w64(at, k.r64(n + LINK))
-            heap.free(n)
+        if k.r64(k.r64(at) + ID) == id {
+            heap.free(unlink(at))
             return
         }
-        at = n + LINK
+        at = k.r64(at) + LINK
     }
 }
 
-/// Runs one piece of work whose time has come. False if there is none.
-priv fn work(before: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+/// The work waiting to call `run`: its numbers and arguments.
+pub fn pending(run: u64) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let out: Vec<(u64, u64)> = []
     let n = k.r64(world.WORK)
+    while n != 0 {
+        if k.r64(n + RUN) == run { out.push((k.r64(n + ID), k.r64(n + ARG))) }
+        n = k.r64(n + LINK)
+    }
+    out
+}
+
+/// Runs one piece of this thread's work whose time has come. False if there is none.
+priv fn work(before: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let me = sched.current()
+    let now = sched.now()
+    let at = world.WORK
     // Work added by this turn's work waits for the next turn, so touches get their chance.
-    if n == 0 || k.r64(n + DUE) > sched.now() || k.r64(n + ID) > before { return false }
-    k.w64(world.WORK, k.r64(n + LINK))
+    while k.r64(at) != 0 && k.r64(k.r64(at) + DUE) <= now && (k.r64(k.r64(at) + THREAD) != me || k.r64(k.r64(at) + ID) > before) { at = k.r64(at) + LINK }
+    if k.r64(at) == 0 || k.r64(k.r64(at) + DUE) > now { return false }
+    let n = unlink(at)
     let run = k.r64(n + RUN)
     let arg = k.r64(n + ARG)
     let every = k.r64(n + EVERY)
     let kind = k.r64(n + KIND)
     if every != 0 {
-        k.w64(n + DUE, sched.now() + every)
+        // Counted from when it was due, so a timer does not drift; turns it missed are skipped.
+        let due = k.r64(n + DUE)
+        k.w64(n + DUE, due + every * ((now - due) / every + 1))
         insert(n)
     } else { heap.free(n) }
+    k.w64(state(me) + DONE, k.r64(state(me) + DONE) + 1)
     match kind {
         FUNCTION => { let _ = guest.call(run, arg, 0, 0, 0) }
         BLOCK => {
@@ -83,32 +159,122 @@ priv fn work(before: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
     true
 }
 
+/// When this thread next has something scheduled.
+priv fn next_due(me: u64) -> u64 needs { std.Unsafe } {
+    let n = k.r64(world.WORK)
+    while n != 0 {
+        if k.r64(n + THREAD) == me { return k.r64(n + DUE) }
+        n = k.r64(n + LINK)
+    }
+    world.FOREVER
+}
+
 /// One turn: everything that is due now, then the picture. Returns when to turn again.
-priv fn turn() -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+priv fn turn(me: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     let pool = objc.pool_push()
     let before = k.r64(world.WORK_IDS)
+    notify(me, BEFORE_TIMERS)
+    notify(me, BEFORE_SOURCES)
     while work(before) {}
-    while events.take() is .Some(e) { ui.handle(e) }
-    let _ = layer.tick()
-    ui.update()
+    if is_main(me) {
+        while events.take() is .Some(e) { ui.handle(e) }
+    }
+    notify(me, BEFORE_WAITING)
+    if is_main(me) {
+        let _ = layer.tick()
+        ui.update()
+    }
     objc.pool_pop(pool)
-    let next = k.r64(world.WORK)
-    let due = if next == 0 { world.FOREVER } else { k.r64(next + DUE) }
-    if ui.wants_frame() { std.num.min(due, sched.now() + ui.FRAME) } else { due }
+    let due = next_due(me)
+    if is_main(me) && ui.wants_frame() { std.num.min(due, sched.now() + ui.FRAME) } else { due }
 }
 
-/// Runs until the app exits. Called on the main thread by `UIApplicationMain` and friends.
-pub fn run() needs { std.Unsafe, k.Sys, k.Call } {
-    while true {
-        let due = turn()
-        if due > sched.now() && k.r64(world.EVENT_HEAD) == k.r64(world.EVENT_TAIL) { let _ = sched.block(events.WAIT, due) }
+/// Runs this thread's loop until virtual time `until`, until it is stopped, or, away from the main
+/// thread, until it has nothing left to wait for.
+pub fn run_until(until: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { go(until, false) }
+
+/// The same, but returns as soon as something was done.
+pub fn run_once(until: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { go(until, true) }
+
+pub fn is_running(thread: u64) -> bool needs { std.Unsafe, k.Sys } { k.r64(state(thread) + DEPTH) != 0 }
+
+priv fn go(until: u64, once: bool) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let me = sched.current()
+    let loop_ = state(me)
+    let done = k.r64(loop_ + DONE)
+    k.w64(loop_ + DEPTH, k.r64(loop_ + DEPTH) + 1)
+    k.w64(loop_ + STOPPED, 0)
+    notify(me, ENTRY)
+    let why: u64 = 0
+    while why == 0 {
+        if !is_main(me) && next_due(me) == world.FOREVER && k.r64(loop_ + INPUTS) == 0 {
+            why = FINISHED
+            break
+        }
+        let due = std.num.min(turn(me), until)
+        if k.r64(loop_ + STOPPED) != 0 { why = WAS_STOPPED } else if once && k.r64(loop_ + DONE) != done { why = DID_SOMETHING } else if sched.now() >= until { why = TIMED_OUT } else if due > sched.now() && !(is_main(me) && k.r64(world.EVENT_HEAD) != k.r64(world.EVENT_TAIL)) {
+            let _ = sched.block(wait_key(me), due)
+            notify(me, AFTER_WAITING)
+        }
     }
+    k.w64(loop_ + STOPPED, 0)
+    k.w64(loop_ + DEPTH, k.r64(loop_ + DEPTH) - 1)
+    notify(me, EXIT)
+    why
 }
 
-/// Runs the loop until virtual time `until`, for `-[NSRunLoop runUntilDate:]`.
-pub fn run_until(until: u64) needs { std.Unsafe, k.Sys, k.Call } {
-    while sched.now() < until {
-        let due = std.num.min(turn(), until)
-        if due > sched.now() { let _ = sched.block(events.WAIT, due) }
+/// Runs until somebody stops the loop. Called on the main thread by `UIApplicationMain` and
+/// friends.
+pub fn run() needs { std.Unsafe, k.Sys, k.Call } { let _ = run_until(world.FOREVER) }
+
+/// Makes the innermost `run` of a thread return.
+pub fn stop(thread: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(state(thread) + STOPPED, 1)
+    wake(thread)
+}
+
+/// Counts something that may give a loop work later, or stops counting it.
+pub fn add_input(thread: u64, by: i64) needs { std.Unsafe, k.Sys } {
+    let at = state(thread) + INPUTS
+    let n = k.r64(at).to_i64() + by
+    k.w64(at, std.num.max(n, 0).to_u64())
+}
+
+// Observers: next, activities, function, argument.
+
+/// Calls `run(arg, activity)` whenever a loop reaches one of these points.
+pub fn observe(thread: u64, activities: u64, run: u64, arg: u64) needs { std.Unsafe, k.Sys } {
+    let n = heap.alloc(32)
+    let at = state(thread) + OBSERVERS
+    while k.r64(at) != 0 { at = k.r64(at) }
+    k.w64(n, 0)
+    k.w64(n + 8, activities)
+    k.w64(n + 16, run)
+    k.w64(n + 24, arg)
+    k.w64(at, n)
+}
+
+/// True if there was such an observer.
+pub fn stop_observing(thread: u64, arg: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let at = state(thread) + OBSERVERS
+    while k.r64(at) != 0 {
+        let n = k.r64(at)
+        if k.r64(n + 24) == arg {
+            k.w64(at, k.r64(n))
+            heap.free(n)
+            return true
+        }
+        at = n
     }
+    false
+}
+
+priv fn notify(thread: u64, activity: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let due: Vec<(u64, u64)> = []
+    let n = k.r64(state(thread) + OBSERVERS)
+    while n != 0 {
+        if (k.r64(n + 8) & activity) != 0 { due.push((k.r64(n + 16), k.r64(n + 24))) }
+        n = k.r64(n)
+    }
+    for d in due { let _ = guest.call(d.0, d.1, activity, 0, 0) }
 }

@@ -1,0 +1,736 @@
+/// NSArray, NSMutableArray, NSEnumerator, sorting.
+///
+///     +8   count
+///     +16  address of the objects: right after the array, unless it is mutable
+///     +24  how many times it changed (mutable ones only)
+///
+/// An array in the app's image (`NSConstantArray`) has the first two words and no more.
+namespace foundation
+
+const ARRAY_BYTES: u64 = 32
+
+/// Room for `n` objects, not filled in yet.
+priv fn blank_array(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(ARRAY_BYTES + n * 8)
+    k.w64(o, cls(ARRAY_I))
+    k.w64(o + 8, n)
+    k.w64(o + 16, o + ARRAY_BYTES)
+    k.w64(o + 24, 0)
+    o
+}
+
+/// A new NSArray holding a reference to each item. The caller owns it.
+pub fn new_array(list: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = blank_array(list.len())
+    for i in 0..list.len() { k.w64(o + ARRAY_BYTES + i * 8, objc.retain(list[i])) }
+    o
+}
+
+pub fn array(list: [u64]) -> u64 needs { std.Unsafe, k.Sys } { objc.autorelease(new_array(list)) }
+
+/// A new, empty NSMutableArray. The caller owns it.
+pub fn new_mutable_array(room: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(ARRAY_BYTES)
+    k.w64(o, cls(ARRAY_M))
+    k.w64(o + 8, 0)
+    k.w64(o + 16, heap.alloc(std.num.max(room, 4) * 8))
+    k.w64(o + 24, 0)
+    o
+}
+
+@inline
+pub fn count_of(o: u64) -> u64 needs { std.Unsafe } { if o == 0 { 0 } else { k.r64(o + 8) } }
+@inline
+pub fn item(o: u64, i: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(o + 16) + i * 8) }
+
+/// The objects in an NSArray, borrowed.
+pub fn items(o: u64) -> Vec<u64> needs { std.Unsafe } {
+    let n = count_of(o)
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(item(o, i)) }
+    out
+}
+
+/// The objects in any collection, borrowed: an array's or set's members, a dictionary's keys.
+/// Collections made by the app's own classes are asked for them.
+pub fn members(o: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    match family(o) {
+        ARRAY => return items(o)
+        SET | DICTIONARY | ORDERED_SET | MAP_TABLE | HASH_TABLE => return keys_of(o)
+        _ => {}
+    }
+    let out: Vec<u64> = []
+    if o == 0 { return out }
+    if kind(o) == ARRAY {
+        let at = objc.sel("objectAtIndex:")
+        for i in 0..guest.send(o, objc.sel("count"), 0, 0) { out.push(guest.send(o, at, i, 0)) }
+        return out
+    }
+    if objc.responds(o, objc.sel("nextObject")) {
+        while true {
+            let next = guest.send(o, objc.sel("nextObject"), 0, 0)
+            if next == 0 { return out }
+            out.push(next)
+        }
+    }
+    if objc.responds(o, objc.sel("keyEnumerator")) { return members(guest.send(o, objc.sel("keyEnumerator"), 0, 0)) }
+    if objc.responds(o, objc.sel("objectEnumerator")) { return members(guest.send(o, objc.sel("objectEnumerator"), 0, 0)) }
+    out
+}
+
+/// Puts `with` in the place of `n` objects at `from`: every change of a mutable array is this.
+pub fn splice_array(o: u64, from: u64, n: u64, with: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
+    let count = k.r64(o + 8)
+    let p = k.r64(o + 16)
+    let size = count - n + with.len()
+    let old: Vec<u64> = []
+    for i in 0..n { old.push(k.r64(p + (from + i) * 8)) }
+    if size * 8 > heap.size_of(p) {
+        p = heap.realloc(p, std.num.max(size * 2, 8) * 8)
+        k.w64(o + 16, p)
+    }
+    if with.len() != n && from + n < count { let _ = k.Sys.memmove(p + (from + with.len()) * 8, p + (from + n) * 8, (count - from - n) * 8) }
+    for i in 0..with.len() { k.w64(p + (from + i) * 8, objc.retain(with[i])) }
+    k.w64(o + 8, size)
+    k.w64(o + 24, k.r64(o + 24) + 1)
+    // Last, because a destructor may look at this array.
+    for x in old { objc.release(x) }
+}
+
+/// Adds an object at the end.
+pub fn push(o: u64, x: u64) needs { std.Unsafe, k.Sys } { push_owned(o, objc.retain(x)) }
+
+/// Adds an object at the end and takes over the caller's reference.
+priv fn push_owned(o: u64, x: u64) needs { std.Unsafe, k.Sys } {
+    let n = k.r64(o + 8)
+    let p = k.r64(o + 16)
+    if (n + 1) * 8 > heap.size_of(p) {
+        p = heap.realloc(p, (n + 1) * 16)
+        k.w64(o + 16, p)
+    }
+    k.w64(p + n * 8, x)
+    k.w64(o + 8, n + 1)
+    k.w64(o + 24, k.r64(o + 24) + 1)
+}
+
+/// The first place in [from, to) holding an equal object; `same` asks for the very same one.
+priv fn index_of(o: u64, x: u64, same: bool, from: u64, to: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    for i in from..to {
+        if i >= count_of(o) { break }
+        let y = item(o, i)
+        if x == y || (!same && equal(x, y)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_index(what: str, i: u64, n: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if i < n { return }
+    raise("NSRangeException", if n == 0 { "*** -[__NSArray0 $what]: index $i beyond bounds for empty array" } else { "*** -[__NSArrayM $what]: index $i beyond bounds [0 .. ${n - 1}]" })
+}
+
+priv fn check_object(what: str, o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { raise("NSInvalidArgumentException", "*** -[$what]: object cannot be nil") }
+}
+
+// ---- sorting ----
+
+/// Ways to say which of two objects comes first.
+@derive(Copy)
+priv enum Order {
+    /// A block taking both.
+    Block(u64)
+    /// A selector sent to the first with the second.
+    Message(u64)
+    /// A C function taking both and a context.
+    Function { code: u64, context: u64 }
+    /// An array of NSSortDescriptor.
+    Descriptors(u64)
+}
+
+priv fn order(how: Order, a: u64, b: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
+    match how {
+        .Block(b_) => guest.call(k.r64(b_ + 16), b_, a, b, 0).to_i64()
+        .Message(s) => guest.send(a, s, b, 0).to_i64()
+        .Function { code, context } => guest.call(code, a, b, context, 0).to_i64()
+        .Descriptors(list) => {
+            for i in 0..count_of(list) {
+                let r = order_by(item(list, i), a, b)
+                if r != 0 { return r }
+            }
+            0
+        }
+    }
+}
+
+/// NSSortDescriptor: key +8, comparator +16, ascending +24, selector +32.
+priv fn order_by(d: u64, a: u64, b: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
+    let key = slot(d, 1)
+    let x = if key == 0 { a } else { value_at_path(a, text(key)) }
+    let y = if key == 0 { b } else { value_at_path(b, text(key)) }
+    let r = if x == 0 || y == 0 {
+        if x == y { 0i64 } else if x == 0 { -1i64 } else { 1i64 }
+    } else if slot(d, 2) != 0 { guest.call(k.r64(slot(d, 2) + 16), slot(d, 2), x, y, 0).to_i64() } else { guest.send(x, slot(d, 4), y, 0).to_i64() }
+    if slot(d, 3) != 0 { r } else { -r }
+}
+
+/// Merge sort: objects that compare the same keep their order, and a comparator that contradicts
+/// itself does no harm.
+priv fn sorted(move list: Vec<u64>, how: Order) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let n = list.len()
+    let a = list
+    let b: Vec<u64> = Vec.filled(n, 0)
+    let run: u64 = 1
+    while run < n {
+        let start: u64 = 0
+        while start < n {
+            let middle = std.num.min(start + run, n)
+            let end = std.num.min(start + run * 2, n)
+            let i = start
+            let j = middle
+            for out in start..end {
+                if i < middle && (j >= end || order(how, a[i], a[j]) <= 0) {
+                    b[out] = a[i]
+                    i += 1
+                } else {
+                    b[out] = a[j]
+                    j += 1
+                }
+            }
+            start = end
+        }
+        std.mem.swap(mut a, mut b)
+        run *= 2
+    }
+    a
+}
+
+/// Puts the same objects back in a new order. Counts stay as they are.
+priv fn reorder(o: u64, list: [u64]) needs { std.Unsafe } {
+    for i in 0..list.len() { k.w64(k.r64(o + 16) + i * 8, list[i]) }
+    k.w64(o + 24, k.r64(o + 24) + 1)
+}
+
+// ---- walking ----
+
+const REVERSE: u64 = 2
+
+/// `block(object, index, &stop)`.
+priv fn each_item(list: [u64], options: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let stop = heap.zalloc(8)
+    let n = list.len()
+    for i in 0..n {
+        let at = if (options & REVERSE) != 0 { n - 1 - i } else { i }
+        let _ = guest.call(k.r64(block + 16), block, list[at], at, stop)
+        if k.r8(stop) != 0 { break }
+    }
+    heap.free(stop)
+}
+
+/// The places whose objects pass `BOOL block(object, index, &stop)`; only the first if `one`.
+priv fn passing(list: [u64], options: u64, block: u64, one: bool) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let stop = heap.zalloc(8)
+    let out: Vec<u64> = []
+    let n = list.len()
+    for i in 0..n {
+        let at = if (options & REVERSE) != 0 { n - 1 - i } else { i }
+        if (guest.call(k.r64(block + 16), block, list[at], at, stop) & 0xff) != 0 {
+            out.push(at)
+            if one { break }
+        }
+        if k.r8(stop) != 0 { break }
+    }
+    heap.free(stop)
+    out
+}
+
+/// `countByEnumeratingWithState:objects:count:` for objects that lie side by side: all in one go.
+/// `mutations` is a word that changes when the collection does.
+priv fn enumerate(f: frame.Frame, at: u64, n: u64, mutations: u64) needs { std.Unsafe } {
+    let state = f.x(2)
+    if k.r64(state) != 0 {
+        f.ret(0)
+        return
+    }
+    k.w64(state, 1)
+    k.w64(state + 8, at)
+    k.w64(state + 16, mutations)
+    f.ret(n)
+}
+
+/// Goes through a list of objects one `nextObject` at a time.
+priv fn new_enumerator(list: u64, reverse: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = new(ENUMERATOR)
+    put(e, 1, objc.retain(list))
+    put(e, 3, if reverse { 1 } else { 0 })
+    e
+}
+
+/// The objects after the first of a variadic method, up to the nil that ends them.
+priv fn variadic(first: u64, rest: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    let x = first
+    let at = rest
+    while x != 0 {
+        out.push(x)
+        x = k.r64(at)
+        at += 8
+    }
+    out
+}
+
+priv fn words(at: u64, n: u64) -> Vec<u64> needs { std.Unsafe } { [k.r64(at + i * 8) for i in 0..n] }
+
+/// An array for a class method or `-init…` of class `c`.
+priv fn array_for(c: u64, list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if class_id(c) != M_ARRAY && class_id(c) != ARRAY_M { return new_array(list) }
+    let o = new_mutable_array(list.len())
+    for x in list { push(o, x) }
+    o
+}
+
+priv fn join(list: [u64], by: str) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { b.push_str(by) }
+        describe(mut b, list[i])
+    }
+    b.into_str_lossy()
+}
+
+@derive(Copy, Eq, Show)
+priv enum ArrayFn {
+    None, Dealloc, ClassArray, ClassObject, ClassObjects, ClassCount, ClassCopy, ClassFile, Init, InitObjects, InitCount,
+    InitArray, InitCopyItems, InitFile, Count, At, First, Last, Contains, IndexOf, IndexOfRange, IndexSame, IndexSameRange,
+    IsEqual, Hash, Adding, AddingAll, Sub, AtIndexes, Join, Enumerator, Reverse, Each, EachOptions, EachAt, Perform,
+    PerformWith, SortBlock, SortOptions, SortMessage, SortFunction, SortHint, SortDescriptors, Filter, Passing, PassingOptions, PassingAll,
+    PassingAllOptions, Search, Common, GetRange, GetAll, Enumerate, Describe, Copy, MutableCopy, ValueForKey, SetValueForKey, Write, Matching,
+    Add, Insert, RemoveAt, RemoveLast, Remove, RemoveSame, RemoveIn, RemoveRange, RemoveAll, ReplaceAt, SetAt, Exchange,
+    AddAll, SetAll, SortInBlock, SortInOptions, SortInMessage, SortInFunction, SortInDescriptors, FilterIn, InsertAt,
+    RemoveAtIndexes, ReplaceRange, ReplaceAtIndexes, Next, AllObjects, EnumerateNext, DescriptorKey, DescriptorSelector,
+    DescriptorBlock, DescriptorCompare, DescriptorReversed, DescriptorKeyOf, DescriptorAscending
+}
+
+const ARRAY_TABLE: [(str, ArrayFn); 108] = [
+    ("", .None)
+    ("-[NSArray dealloc]", .Dealloc)
+    ("+[NSArray array]", .ClassArray)
+    ("+[NSMutableArray arrayWithCapacity:]", .ClassArray)
+    ("+[NSArray arrayWithObject:]", .ClassObject)
+    ("+[NSArray arrayWithObjects:]", .ClassObjects)
+    ("+[NSArray arrayWithObjects:count:]", .ClassCount)
+    ("+[NSArray arrayWithArray:]", .ClassCopy)
+    ("+[NSArray arrayWithContentsOfFile:]", .ClassFile)
+    ("+[NSArray arrayWithContentsOfURL:]", .ClassFile)
+    ("-[NSArray init]", .Init)
+    ("-[NSMutableArray initWithCapacity:]", .Init)
+    ("-[NSArray initWithObjects:]", .InitObjects)
+    ("-[NSArray initWithObjects:count:]", .InitCount)
+    ("-[NSArray initWithArray:]", .InitArray)
+    ("-[NSArray initWithArray:copyItems:]", .InitCopyItems)
+    ("-[NSArray initWithContentsOfFile:]", .InitFile)
+    ("-[NSArray initWithContentsOfURL:]", .InitFile)
+    ("-[NSArray count]", .Count)
+    ("-[NSArray objectAtIndex:]", .At)
+    ("-[NSArray objectAtIndexedSubscript:]", .At)
+    ("-[NSArray firstObject]", .First)
+    ("-[NSArray lastObject]", .Last)
+    ("-[NSArray containsObject:]", .Contains)
+    ("-[NSArray indexOfObject:]", .IndexOf)
+    ("-[NSArray indexOfObject:inRange:]", .IndexOfRange)
+    ("-[NSArray indexOfObjectIdenticalTo:]", .IndexSame)
+    ("-[NSArray indexOfObjectIdenticalTo:inRange:]", .IndexSameRange)
+    ("-[NSArray isEqual:]", .IsEqual)
+    ("-[NSArray isEqualToArray:]", .IsEqual)
+    ("-[NSArray hash]", .Hash)
+    ("-[NSArray arrayByAddingObject:]", .Adding)
+    ("-[NSArray arrayByAddingObjectsFromArray:]", .AddingAll)
+    ("-[NSArray subarrayWithRange:]", .Sub)
+    ("-[NSArray objectsAtIndexes:]", .AtIndexes)
+    ("-[NSArray componentsJoinedByString:]", .Join)
+    ("-[NSArray objectEnumerator]", .Enumerator)
+    ("-[NSArray reverseObjectEnumerator]", .Reverse)
+    ("-[NSArray enumerateObjectsUsingBlock:]", .Each)
+    ("-[NSArray enumerateObjectsWithOptions:usingBlock:]", .EachOptions)
+    ("-[NSArray enumerateObjectsAtIndexes:options:usingBlock:]", .EachAt)
+    ("-[NSArray makeObjectsPerformSelector:]", .Perform)
+    ("-[NSArray makeObjectsPerformSelector:withObject:]", .PerformWith)
+    ("-[NSArray sortedArrayUsingComparator:]", .SortBlock)
+    ("-[NSArray sortedArrayWithOptions:usingComparator:]", .SortOptions)
+    ("-[NSArray sortedArrayUsingSelector:]", .SortMessage)
+    ("-[NSArray sortedArrayUsingFunction:context:]", .SortFunction)
+    ("-[NSArray sortedArrayUsingFunction:context:hint:]", .SortHint)
+    ("-[NSArray sortedArrayUsingDescriptors:]", .SortDescriptors)
+    ("-[NSArray filteredArrayUsingPredicate:]", .Filter)
+    ("-[NSArray indexOfObjectPassingTest:]", .Passing)
+    ("-[NSArray indexOfObjectWithOptions:passingTest:]", .PassingOptions)
+    ("-[NSArray indexesOfObjectsPassingTest:]", .PassingAll)
+    ("-[NSArray indexesOfObjectsWithOptions:passingTest:]", .PassingAllOptions)
+    ("-[NSArray indexOfObject:inSortedRange:options:usingComparator:]", .Search)
+    ("-[NSArray firstObjectCommonWithArray:]", .Common)
+    ("-[NSArray getObjects:range:]", .GetRange)
+    ("-[NSArray getObjects:]", .GetAll)
+    ("-[NSArray countByEnumeratingWithState:objects:count:]", .Enumerate)
+    ("-[NSArray description]", .Describe)
+    ("-[NSArray debugDescription]", .Describe)
+    ("-[NSArray descriptionWithLocale:]", .Describe)
+    ("-[NSArray copy]", .Copy)
+    ("-[NSArray copyWithZone:]", .Copy)
+    ("-[NSArray mutableCopy]", .MutableCopy)
+    ("-[NSArray mutableCopyWithZone:]", .MutableCopy)
+    ("-[NSArray valueForKey:]", .ValueForKey)
+    ("-[NSArray setValue:forKey:]", .SetValueForKey)
+    ("-[NSArray writeToFile:atomically:]", .Write)
+    ("-[NSArray writeToURL:atomically:]", .Write)
+    ("-[NSArray pathsMatchingExtensions:]", .Matching)
+    ("-[NSMutableArray addObject:]", .Add)
+    ("-[NSMutableArray insertObject:atIndex:]", .Insert)
+    ("-[NSMutableArray removeObjectAtIndex:]", .RemoveAt)
+    ("-[NSMutableArray removeLastObject]", .RemoveLast)
+    ("-[NSMutableArray removeObject:]", .Remove)
+    ("-[NSMutableArray removeObjectIdenticalTo:]", .RemoveSame)
+    ("-[NSMutableArray removeObjectsInArray:]", .RemoveIn)
+    ("-[NSMutableArray removeObjectsInRange:]", .RemoveRange)
+    ("-[NSMutableArray removeAllObjects]", .RemoveAll)
+    ("-[NSMutableArray replaceObjectAtIndex:withObject:]", .ReplaceAt)
+    ("-[NSMutableArray setObject:atIndexedSubscript:]", .SetAt)
+    ("-[NSMutableArray exchangeObjectAtIndex:withObjectAtIndex:]", .Exchange)
+    ("-[NSMutableArray addObjectsFromArray:]", .AddAll)
+    ("-[NSMutableArray setArray:]", .SetAll)
+    ("-[NSMutableArray sortUsingComparator:]", .SortInBlock)
+    ("-[NSMutableArray sortWithOptions:usingComparator:]", .SortInOptions)
+    ("-[NSMutableArray sortUsingSelector:]", .SortInMessage)
+    ("-[NSMutableArray sortUsingFunction:context:]", .SortInFunction)
+    ("-[NSMutableArray sortUsingDescriptors:]", .SortInDescriptors)
+    ("-[NSMutableArray filterUsingPredicate:]", .FilterIn)
+    ("-[NSMutableArray insertObjects:atIndexes:]", .InsertAt)
+    ("-[NSMutableArray removeObjectsAtIndexes:]", .RemoveAtIndexes)
+    ("-[NSMutableArray replaceObjectsInRange:withObjectsFromArray:]", .ReplaceRange)
+    ("-[NSMutableArray replaceObjectsAtIndexes:withObjects:]", .ReplaceAtIndexes)
+    ("-[NSEnumerator nextObject]", .Next)
+    ("-[NSEnumerator allObjects]", .AllObjects)
+    ("-[NSEnumerator countByEnumeratingWithState:objects:count:]", .EnumerateNext)
+    ("+[NSSortDescriptor sortDescriptorWithKey:ascending:]", .DescriptorKey)
+    ("-[NSSortDescriptor initWithKey:ascending:]", .DescriptorKey)
+    ("+[NSSortDescriptor sortDescriptorWithKey:ascending:selector:]", .DescriptorSelector)
+    ("-[NSSortDescriptor initWithKey:ascending:selector:]", .DescriptorSelector)
+    ("+[NSSortDescriptor sortDescriptorWithKey:ascending:comparator:]", .DescriptorBlock)
+    ("-[NSSortDescriptor initWithKey:ascending:comparator:]", .DescriptorBlock)
+    ("-[NSSortDescriptor compareObject:toObject:]", .DescriptorCompare)
+    ("-[NSSortDescriptor reversedSortDescriptor]", .DescriptorReversed)
+    ("-[NSSortDescriptor key]", .DescriptorKeyOf)
+    ("-[NSSortDescriptor ascending]", .DescriptorAscending)
+]
+
+pub fn array_name(i: u64) -> str { if ARRAY_TABLE[i].0.is_empty() { "NSArray" } else { ARRAY_TABLE[i].0.clone() } }
+
+pub fn call_array(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = ARRAY_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Dealloc => {
+            for x in items(me) { objc.release(x) }
+            if slot(me, 2) != me + ARRAY_BYTES { heap.free(slot(me, 2)) }
+            objc.forget(me)
+        }
+
+        .ClassArray => answer_new(f, array_for(me, []))
+        .ClassObject => {
+            check_object("__NSPlaceholderArray initWithObjects:count:", f.x(2))
+            answer_new(f, array_for(me, [f.x(2)]))
+        }
+        .ClassObjects => answer_new(f, array_for(me, variadic(f.x(2), f.stack())))
+        .ClassCount => {
+            let list = words(f.x(2), f.x(3))
+            for i in 0..list.len() { if list[i] == 0 { raise("NSInvalidArgumentException", "*** -[__NSPlaceholderArray initWithObjects:count:]: attempt to insert nil object from objects[$i]") } }
+            answer_new(f, array_for(me, list))
+        }
+        .ClassCopy => answer_new(f, array_for(me, members(f.x(2))))
+        .ClassFile | .InitFile => {
+            let made = object_from_plist_file(f.x(2))
+            let list = if kind(made) == ARRAY { array_for(if run == ArrayFn.ClassFile { me } else { objc.isa(me) }, items(made)) } else { 0 }
+            if run == ArrayFn.ClassFile { answer_new(f, list) } else { answer_init(f, list) }
+        }
+        .Init => answer_init(f, array_for(objc.isa(me), []))
+        .InitObjects => answer_init(f, array_for(objc.isa(me), variadic(f.x(2), f.stack())))
+        .InitCount => answer_init(f, array_for(objc.isa(me), words(f.x(2), f.x(3))))
+        .InitArray => answer_init(f, array_for(objc.isa(me), members(f.x(2))))
+        .InitCopyItems => {
+            let copy = (f.x(3) & 0xff) != 0
+            let list = members(f.x(2))
+            if copy { for x in mut list { x = objc.autorelease(copy_of(x)) } }
+            answer_init(f, array_for(objc.isa(me), list))
+        }
+
+        .Count => f.ret(k.r64(me + 8))
+        .At => {
+            check_index("objectAtIndex:", f.x(2), k.r64(me + 8))
+            f.ret(item(me, f.x(2)))
+        }
+        .First => f.ret(if count_of(me) == 0 { 0 } else { item(me, 0) })
+        .Last => f.ret(if count_of(me) == 0 { 0 } else { item(me, count_of(me) - 1) })
+        .Contains => f.ret_bool(index_of(me, f.x(2), false, 0, count_of(me)) is .Some(_))
+        .IndexOf | .IndexSame => f.ret(index_of(me, f.x(2), run == ArrayFn.IndexSame, 0, count_of(me)) ?? NOT_FOUND)
+        .IndexOfRange | .IndexSameRange => f.ret(index_of(me, f.x(2), run == ArrayFn.IndexSameRange, f.x(3), f.x(3) + f.x(4)) ?? NOT_FOUND)
+        .IsEqual => f.ret_bool(same_arrays(me, f.x(2)))
+        .Hash => f.ret(count_of(me))
+        .Adding => {
+            check_object("__NSArrayI arrayByAddingObject:", f.x(2))
+            let list = members(me)
+            list.push(f.x(2))
+            f.ret(array(list))
+        }
+        .AddingAll => {
+            let list = members(me)
+            for x in members(f.x(2)) { list.push(x) }
+            f.ret(array(list))
+        }
+        .Sub => {
+            let n = count_of(me)
+            if f.x(2) > n || f.x(3) > n - f.x(2) { raise("NSRangeException", "*** -[NSArray subarrayWithRange:]: range {${f.x(2)}, ${f.x(3)}} extends beyond bounds ${if n == 0 { "for empty array" } else { "[0 .. ${n - 1}]" }}") }
+            f.ret(array(items(me).view_of()[f.x(2)..(f.x(2) + f.x(3))]))
+        }
+        .AtIndexes => f.ret(array([item(me, i) for i in indexes(f.x(2))]))
+        .Join => f.ret(string(join(members(me), text(f.x(2)))))
+        .Enumerator | .Reverse => {
+            // A mutable array may change while it is walked: walk a copy.
+            let list = if objc.isa(me) == cls(ARRAY_M) || family(me) == 0 { array(members(me)) } else { me }
+            f.ret(objc.autorelease(new_enumerator(list, run == ArrayFn.Reverse)))
+        }
+        .Each => each_item(members(me), 0, f.x(2))
+        .EachOptions => each_item(members(me), f.x(2), f.x(3))
+        .EachAt => {
+            let stop = heap.zalloc(8)
+            let list = indexes(f.x(2))
+            if (f.x(3) & REVERSE) != 0 { list.reverse() }
+            for i in list {
+                let _ = guest.call(k.r64(f.x(4) + 16), f.x(4), item(me, i), i, stop)
+                if k.r8(stop) != 0 { break }
+            }
+            heap.free(stop)
+        }
+        .Perform | .PerformWith => { for x in members(me) { let _ = guest.send(x, f.x(2), if run == ArrayFn.PerformWith { f.x(3) } else { 0 }, 0) } }
+
+        .SortBlock => f.ret(array(sorted(members(me), .Block(f.x(2)))))
+        .SortOptions => f.ret(array(sorted(members(me), .Block(f.x(3)))))
+        .SortMessage => f.ret(array(sorted(members(me), .Message(f.x(2)))))
+        .SortFunction | .SortHint => f.ret(array(sorted(members(me), .Function { code: f.x(2), context: f.x(3) })))
+        .SortDescriptors => f.ret(array(sorted(members(me), .Descriptors(f.x(2)))))
+        .Filter => f.ret(array(filtered(members(me), f.x(2))))
+        .Passing => f.ret(passing(members(me), 0, f.x(2), true).get_cloned(0) ?? NOT_FOUND)
+        .PassingOptions => f.ret(passing(members(me), f.x(2), f.x(3), true).get_cloned(0) ?? NOT_FOUND)
+        .PassingAll => f.ret(objc.autorelease(new_index_set(passing(members(me), 0, f.x(2), false), false)))
+        .PassingAllOptions => f.ret(objc.autorelease(new_index_set(passing(members(me), f.x(2), f.x(3), false), false)))
+        .Search => f.ret(search(me, f.x(2), f.x(3), f.x(4), f.x(5), f.x(6)))
+        .Common => {
+            let other = f.x(2)
+            f.ret(0)
+            for x in members(me) {
+                if index_of(other, x, false, 0, count_of(other)) is .Some(_) {
+                    f.ret(x)
+                    break
+                }
+            }
+        }
+        .GetRange => { for i in 0..f.x(4) { k.w64(f.x(2) + i * 8, item(me, f.x(3) + i)) } }
+        .GetAll => { for i in 0..count_of(me) { k.w64(f.x(2) + i * 8, item(me, i)) } }
+        .Enumerate => enumerate(f, k.r64(me + 16), k.r64(me + 8), if objc.isa(me) == cls(ARRAY_CONST) { me } else { me + 24 })
+        .Describe => f.ret(string(described(me)))
+        .Copy => f.ret(if objc.inherits(objc.isa(me), cls(M_ARRAY)) || family(me) == 0 { new_array(members(me)) } else { objc.retain(me) })
+        .MutableCopy => f.ret(array_for(cls(M_ARRAY), members(me)))
+        .ValueForKey => {
+            let out = new_mutable_array(count_of(me))
+            let key = text(f.x(2))
+            if key.starts_with("@") {
+                objc.release(out)
+                f.ret(value_at_path(me, key))
+            } else {
+                for x in members(me) {
+                    let v = value_for(x, key)
+                    push(out, if v == 0 { single(THE_NULL) } else { v })
+                }
+                f.ret(objc.autorelease(out))
+            }
+        }
+        .SetValueForKey => { for x in members(me) { set_value(x, text(f.x(3)), f.x(2)) } }
+        .Write => f.ret_bool(write_plist(me, f.x(2)))
+        .Matching => {
+            let out = new_mutable_array(4)
+            for p in items(me) {
+                for e in items(f.x(2)) { if extension(text(p)) == text(e) { push(out, p) } }
+            }
+            f.ret(objc.autorelease(out))
+        }
+
+        .Add => {
+            check_object("__NSArrayM insertObject:atIndex:", f.x(2))
+            push(me, f.x(2))
+        }
+        .Insert => {
+            check_object("__NSArrayM insertObject:atIndex:", f.x(2))
+            check_index("insertObject:atIndex:", f.x(3), count_of(me) + 1)
+            splice_array(me, f.x(3), 0, [f.x(2)])
+        }
+        .RemoveAt => {
+            check_index("removeObjectAtIndex:", f.x(2), count_of(me))
+            splice_array(me, f.x(2), 1, [])
+        }
+        .RemoveLast => { if count_of(me) > 0 { splice_array(me, count_of(me) - 1, 1, []) } }
+        .Remove | .RemoveSame => {
+            let x = objc.retain(f.x(2))
+            let from: u64 = 0
+            while index_of(me, x, run == ArrayFn.RemoveSame, from, count_of(me)) is .Some(i) {
+                splice_array(me, i, 1, [])
+                from = i
+            }
+            objc.release(x)
+        }
+        .RemoveIn => {
+            for x in members(f.x(2)) {
+                while index_of(me, x, false, 0, count_of(me)) is .Some(i) { splice_array(me, i, 1, []) }
+            }
+        }
+        .RemoveRange => {
+            if f.x(3) > 0 { check_index("removeObjectsInRange:", f.x(2) + f.x(3) - 1, count_of(me)) }
+            splice_array(me, f.x(2), f.x(3), [])
+        }
+        .RemoveAll => splice_array(me, 0, count_of(me), [])
+        .ReplaceAt => {
+            check_object("__NSArrayM replaceObjectAtIndex:withObject:", f.x(3))
+            check_index("replaceObjectAtIndex:withObject:", f.x(2), count_of(me))
+            splice_array(me, f.x(2), 1, [f.x(3)])
+        }
+        .SetAt => {
+            check_object("__NSArrayM setObject:atIndexedSubscript:", f.x(2))
+            check_index("setObject:atIndexedSubscript:", f.x(3), count_of(me) + 1)
+            splice_array(me, f.x(3), if f.x(3) < count_of(me) { 1 } else { 0 }, [f.x(2)])
+        }
+        .Exchange => {
+            check_index("exchangeObjectAtIndex:withObjectAtIndex:", std.num.max(f.x(2), f.x(3)), count_of(me))
+            let p = k.r64(me + 16)
+            let x = item(me, f.x(2))
+            k.w64(p + f.x(2) * 8, item(me, f.x(3)))
+            k.w64(p + f.x(3) * 8, x)
+            k.w64(me + 24, k.r64(me + 24) + 1)
+        }
+        .AddAll => { for x in members(f.x(2)) { push(me, x) } }
+        .SetAll => splice_array(me, 0, count_of(me), members(f.x(2)))
+        .SortInBlock => reorder(me, sorted(items(me), .Block(f.x(2))))
+        .SortInOptions => reorder(me, sorted(items(me), .Block(f.x(3))))
+        .SortInMessage => reorder(me, sorted(items(me), .Message(f.x(2))))
+        .SortInFunction => reorder(me, sorted(items(me), .Function { code: f.x(2), context: f.x(3) }))
+        .SortInDescriptors => reorder(me, sorted(items(me), .Descriptors(f.x(2))))
+        .FilterIn => splice_array(me, 0, count_of(me), filtered(items(me), f.x(2)))
+        .InsertAt => {
+            let list = members(f.x(2))
+            let at = indexes(f.x(3))
+            for i in 0..std.num.min(list.len(), at.len()) { splice_array(me, at[i], 0, [list[i]]) }
+        }
+        .RemoveAtIndexes => {
+            let list = indexes(f.x(2))
+            list.reverse()
+            for i in list { if i < count_of(me) { splice_array(me, i, 1, []) } }
+        }
+        .ReplaceRange => splice_array(me, f.x(2), f.x(3), members(f.x(4)))
+        .ReplaceAtIndexes => {
+            let at = indexes(f.x(2))
+            let list = members(f.x(3))
+            for i in 0..std.num.min(list.len(), at.len()) { splice_array(me, at[i], 1, [list[i]]) }
+        }
+
+        .Next => f.ret(advance(me))
+        .AllObjects => {
+            let out = new_mutable_array(8)
+            while true {
+                let x = advance(me)
+                if x == 0 { break }
+                push(out, x)
+            }
+            f.ret(objc.autorelease(out))
+        }
+        .EnumerateNext => {
+            let n: u64 = 0
+            while n < f.x(4) {
+                let x = guest.send(me, objc.sel("nextObject"), 0, 0)
+                if x == 0 { break }
+                k.w64(f.x(3) + n * 8, x)
+                n += 1
+            }
+            k.w64(f.x(2), 1)
+            k.w64(f.x(2) + 8, f.x(3))
+            k.w64(f.x(2) + 16, me)
+            f.ret(n)
+        }
+
+        .DescriptorKey | .DescriptorSelector | .DescriptorBlock => {
+            let from_class = objc.is_meta(objc.isa(me))
+            let d = if from_class { new(SORT_DESCRIPTOR) } else { me }
+            put(d, 1, copy_of(f.x(2)))
+            put(d, 3, f.x(3) & 0xff)
+            put(d, 4, if run == ArrayFn.DescriptorSelector { f.x(4) } else { objc.sel("compare:") })
+            if run == ArrayFn.DescriptorBlock { put(d, 2, objc_api.block_copy(f.x(4))) }
+            f.ret(if from_class { objc.autorelease(d) } else { d })
+        }
+        .DescriptorCompare => f.ret_i(order_by(me, f.x(2), f.x(3)))
+        .DescriptorReversed => {
+            let d = new(SORT_DESCRIPTOR)
+            put(d, 1, objc.retain(slot(me, 1)))
+            put(d, 2, objc.retain(slot(me, 2)))
+            put(d, 3, if slot(me, 3) == 0 { 1 } else { 0 })
+            put(d, 4, slot(me, 4))
+            f.ret(objc.autorelease(d))
+        }
+        .DescriptorKeyOf => f.ret(slot(me, 1))
+        .DescriptorAscending => f.ret(slot(me, 3))
+    }
+}
+
+/// The next object of an NSEnumerator of ours: list +8, position +16, reversed +24.
+priv fn advance(e: u64) -> u64 needs { std.Unsafe } {
+    let list = slot(e, 1)
+    let i = slot(e, 2)
+    if i >= count_of(list) { return 0 }
+    put(e, 2, i + 1)
+    item(list, if slot(e, 3) != 0 { count_of(list) - 1 - i } else { i })
+}
+
+priv fn same_arrays(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if a == b { return true }
+    if kind(b) != ARRAY { return false }
+    let x = members(a)
+    let y = members(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if !equal(x[i], y[i]) { return false }
+    }
+    true
+}
+
+/// The objects a predicate lets through.
+priv fn filtered(list: [u64], predicate: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let test = objc.sel("evaluateWithObject:")
+    let out: Vec<u64> = []
+    for x in list { if (guest.send(predicate, test, x, 0) & 0xff) != 0 { out.push(x) } }
+    out
+}
+
+const FIRST_EQUAL: u64 = 256
+const LAST_EQUAL: u64 = 512
+const INSERTION: u64 = 1024
+
+/// Binary search in [from, from + n).
+priv fn search(o: u64, x: u64, from: u64, n: u64, options: u64, block: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let lo = from
+    let hi = from + n
+    let hit = NOT_FOUND
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = order(.Block(block), item(o, mid), x)
+        if r == 0 {
+            hit = mid
+            if (options & (FIRST_EQUAL | LAST_EQUAL)) == 0 { return mid }
+        }
+        if r < 0 || (r == 0 && (options & LAST_EQUAL) != 0) { lo = mid + 1 } else { hi = mid }
+    }
+    if (options & INSERTION) != 0 { lo } else { hit }
+}

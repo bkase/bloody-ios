@@ -1,0 +1,218 @@
+/// NSJSONSerialization and NSPropertyListSerialization: documents as objects. The formats
+/// themselves are in `fnd_tree`.
+namespace foundation
+
+// NSJSONReadingOptions and NSPropertyListMutabilityOptions agree on these two.
+const MUTABLE_CONTAINERS: u64 = 1
+const MUTABLE_LEAVES: u64 = 2
+const FRAGMENTS: u64 = 4
+
+const XML_FORMAT: u64 = 100
+const BINARY_FORMAT: u64 = 200
+
+/// Builds the objects a document describes. The caller owns the result.
+pub fn object_of(t: Tree, options: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match t {
+        .Null => single(THE_NULL)
+        .Bool(v) => boolean(v)
+        .Int(v) => new_int(v)
+        .Big(v) => new_unsigned(v)
+        .Real(v) => new_double(v)
+        .Date(v) => new_date(v)
+        .Data(b) => new_data(b)
+        .Text(s) => {
+            let o = new_string(s)
+            if (options & MUTABLE_LEAVES) == 0 { return o }
+            let m = new_mutable_string(units(o))
+            objc.release(o)
+            m
+        }
+        .List(list) => {
+            if (options & MUTABLE_CONTAINERS) != 0 {
+                let o = new_mutable_array(list.len())
+                for x in list { push_owned(o, object_of(x, options)) }
+                return o
+            }
+            let o = blank_array(list.len())
+            for i in 0..list.len() { k.w64(o + ARRAY_BYTES + i * 8, object_of(list[i], options)) }
+            o
+        }
+        .Dict(entries) => {
+            let o = new_table(if (options & MUTABLE_CONTAINERS) != 0 { DICTIONARY_M } else { DICTIONARY_I }, entries.len())
+            for e in entries {
+                let key = new_string(e.key)
+                let value = object_of(e.value, options)
+                table_put(o, key, value)
+                objc.release(key)
+                objc.release(value)
+            }
+            o
+        }
+    }
+}
+
+/// Why an object cannot be written as a document.
+priv struct NotWritable { why: str }
+
+/// The document an object stands for. JSON has no dates and no raw data.
+priv fn tree_of(o: u64, json: bool) -> Tree needs { std.Unsafe, k.Sys, k.Call } fails { NotWritable } {
+    let what = if json { "JSON write" } else { "property list" }
+    match kind(o) {
+        STRING => return .Text(text(o))
+        NUMBER => {
+            if is_boolean(o) { return .Bool(o == single(TRUE)) }
+            return match num(o) {
+                .Int(v) => .Int(v)
+                .Big(v) => .Big(v)
+                .Real(v) => {
+                    if json && (v != v || v - v != 0.0) { fail NotWritable { why: "Invalid number value (${if v != v { "NaN" } else { "infinite" }}) in JSON write" } }
+                    .Real(v)
+                }
+            }
+        }
+        NULL => if json { return .Null }
+        DATE => if !json { return .Date(seconds_of(o)) }
+        DATA => if !json { return .Data(data_bytes(o)) }
+        ARRAY => {
+            let out: Vec<Tree> = []
+            for x in members(o) { out.push(try tree_of(x, json)) }
+            return .List(out)
+        }
+        DICTIONARY => {
+            let out: Vec<Entry> = []
+            for p in pairs_of(o) {
+                if !is_string(p.0) { fail NotWritable { why: "Invalid (non-string) key in $what dictionary" } }
+                out.push(Entry { key: text(p.0), value: try tree_of(p.1, json) })
+            }
+            return .Dict(out)
+        }
+        _ => {}
+    }
+    fail NotWritable { why: "Invalid type in $what (${if o == 0 { "nil" } else { objc.name(objc.isa(o)) }})" }
+}
+
+/// A document from a file or URL, autoreleased; 0 if there is none or it makes no sense.
+priv fn object_from_plist_file(from: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { plist_object(read_file(path_of(from)) ?? return 0) }
+
+priv fn plist_object(b: [u8]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = parse_plist(b) catch { _ => return 0 }
+    objc.autorelease(object_of(t, 0))
+}
+
+/// `-writeToFile:atomically:` of arrays and dictionaries.
+priv fn write_plist(o: u64, to: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let t = tree_of(o, false) catch { _ => return false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_xml_plist(mut out, t)
+    write_file(path_of(to), out.into_vec(), 0)
+}
+
+/// The error for a document that cannot be read.
+priv fn bad_document(error: u64, message: str, detail: str, at: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if error == 0 { return }
+    let info = new(DICTIONARY_M)
+    let debug = string(detail)
+    put_text(info, "NSDebugDescription", debug)
+    if message.contains("format") && at != NOT_FOUND { put_text(info, "NSJSONSerializationErrorIndex", objc.autorelease(new_unsigned(at))) }
+    k.w64(error, objc.autorelease(new_error("NSCocoaErrorDomain", 3840, info, message)))
+    objc.release(info)
+}
+
+const BAD_FORMAT: str = "The data couldn’t be read because it isn’t in the correct format."
+
+/// Line and column, from 1, of a byte in a document.
+priv fn line_and_column(b: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, b.len()) {
+        if b[i] == '\n' {
+            line += 1
+            column = 1
+        } else { column += 1 }
+    }
+    (line, column)
+}
+
+priv fn is_valid_json(o: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if kind(o) != ARRAY && kind(o) != DICTIONARY { return false }
+    let _ = tree_of(o, true) catch { _ => return false }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum DocumentFn { None, JsonValid, JsonWrite, JsonRead, PlistWrite, PlistWriteOld, PlistRead, PlistReadOld, PlistValid }
+
+const DOCUMENT_TABLE: [(str, DocumentFn); 9] = [
+    ("", .None)
+    ("+[NSJSONSerialization isValidJSONObject:]", .JsonValid)
+    ("+[NSJSONSerialization dataWithJSONObject:options:error:]", .JsonWrite)
+    ("+[NSJSONSerialization JSONObjectWithData:options:error:]", .JsonRead)
+    ("+[NSPropertyListSerialization dataWithPropertyList:format:options:error:]", .PlistWrite)
+    ("+[NSPropertyListSerialization dataFromPropertyList:format:errorDescription:]", .PlistWriteOld)
+    ("+[NSPropertyListSerialization propertyListWithData:options:format:error:]", .PlistRead)
+    ("+[NSPropertyListSerialization propertyListFromData:mutabilityOption:format:errorDescription:]", .PlistReadOld)
+    ("+[NSPropertyListSerialization propertyList:isValidForFormat:]", .PlistValid)
+]
+
+pub fn document_name(i: u64) -> str { if DOCUMENT_TABLE[i].0.is_empty() { "NSJSONSerialization" } else { DOCUMENT_TABLE[i].0.clone() } }
+
+pub fn call_document(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let run = DOCUMENT_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .JsonValid => f.ret_bool(is_valid_json(f.x(2)))
+        .JsonWrite => {
+            let o = f.x(2)
+            if o == 0 { raise("NSInvalidArgumentException", "*** +[NSJSONSerialization dataWithJSONObject:options:error:]: value parameter is nil") }
+            if (f.x(3) & FRAGMENTS) == 0 && kind(o) != ARRAY && kind(o) != DICTIONARY { raise("NSInvalidArgumentException", "*** +[NSJSONSerialization dataWithJSONObject:options:error:]: Invalid top-level type in JSON write") }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let t = tree_of(o, true) catch { NotWritable { why } => {
+                raise("NSInvalidArgumentException", why)
+                return
+            } }
+            write_json(mut out, t, f.x(3), 0)
+            answer_new(f, new_data(out.into_vec()))
+        }
+        .JsonRead => {
+            if f.x(2) == 0 { raise("NSInvalidArgumentException", "data parameter is nil") }
+            let b = data_bytes(f.x(2))
+            let t = parse_json(b, (f.x(3) & FRAGMENTS) != 0) catch { BadDocument { why, at } => {
+                let (line, column) = line_and_column(b, at)
+                bad_document(f.x(4), BAD_FORMAT, if b.is_empty() { why.clone() } else { "$why around line $line, column $column." }, at)
+                f.ret(0)
+                return
+            } }
+            answer_new(f, object_of(t, f.x(3) & (MUTABLE_CONTAINERS | MUTABLE_LEAVES)))
+        }
+        .PlistWrite | .PlistWriteOld => {
+            let error = if run == DocumentFn.PlistWrite { f.x(5) } else { 0 }
+            let t = tree_of(f.x(2), false) catch { NotWritable { why } => {
+                bad_document(error, "The data couldn’t be written because it isn’t in the correct format.", why, NOT_FOUND)
+                f.ret(0)
+                return
+            } }
+            if f.x(3) == BINARY_FORMAT { answer_new(f, new_data(write_binary_plist(t))) } else {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                write_xml_plist(mut out, t)
+                answer_new(f, new_data(out.into_vec()))
+            }
+        }
+        .PlistRead | .PlistReadOld => {
+            let b = data_bytes(f.x(2))
+            let t = parse_plist(b) catch { BadDocument { why, .. } => {
+                if run == DocumentFn.PlistRead { bad_document(f.x(5), BAD_FORMAT, why, NOT_FOUND) }
+                f.ret(0)
+                return
+            } }
+            if f.x(4) != 0 { k.w64(f.x(4), if b.len() > 6 && b[0] == 'b' && b[1] == 'p' { BINARY_FORMAT } else { XML_FORMAT }) }
+            answer_new(f, object_of(t, f.x(3) & (MUTABLE_CONTAINERS | MUTABLE_LEAVES)))
+        }
+        .PlistValid => {
+            let _ = tree_of(f.x(2), false) catch { _ => {
+                f.ret(0)
+                return
+            } }
+            f.ret(1)
+        }
+    }
+}

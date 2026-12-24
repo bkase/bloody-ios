@@ -1,44 +1,991 @@
 /// Grand Central Dispatch: queues, groups, timers. The main queue is the run loop; every other
-/// queue runs its work on app threads of our own.
+/// queue runs its work on app threads of our own, which wait for more when they are done.
+///
+/// Threads take turns, so more of them make nothing faster. There are only as many as it takes
+/// for none to wait for another: before a worker starts on something that may block, it sees to it
+/// that somebody else can take what is left.
 namespace dispatch
+
+// This library's words in `world.ROOTS`. The first belongs to the run loop.
+const WORDS: u64 = world.ROOTS + 3 * 128
+/// Queues that have work a worker could start on now, first to last.
+const READY: u64 = WORDS + 8
+const READY_LAST: u64 = WORDS + 16
+/// Workers waiting for work, workers on their way to look for some, and all there are.
+const IDLE: u64 = WORDS + 24
+const COMING: u64 = WORDS + 32
+const WORKERS: u64 = WORDS + 40
+/// The main queue, the global ones, and the kinds of `dispatch_queue_attr_t`.
+const MAIN: u64 = WORDS + 48
+const GLOBALS: u64 = WORDS + 56
+const ATTRIBUTES: u64 = WORDS + 64
+/// Classes of ours, by the numbers below.
+const CLASSES: u64 = WORDS + 72
+/// The thread that waits for the time of delayed work.
+const CLOCK: u64 = WORDS + 80
+/// The descriptor of blocks made by `dispatch_block_create`.
+const DESCRIPTOR: u64 = WORDS + 88
+
+const MOST_WORKERS: u64 = 64
+/// The wait key of idle workers.
+const NEWS: u64 = 5
+
+// Every dispatch object.
+const FINALIZER: u64 = 48
+const CONTEXT: u64 = 56
+
+// A queue.
+const KIND: u64 = 8
+const HEAD: u64 = 16
+const TAIL: u64 = 24
+/// Pieces of its work under way.
+const RUNNING: u64 = 32
+/// The one under way must be alone.
+const ALONE: u64 = 40
+const SUSPENDED: u64 = 64
+/// Work on this queue is itself work on that one, or 0 for one that uses workers directly.
+const TARGET: u64 = 72
+const LABEL: u64 = 80
+const SPECIFICS: u64 = 88
+/// The next in the list of ready queues, and whether it is in there.
+const NEXT: u64 = 96
+const LISTED: u64 = 104
+const QOS: u64 = 112
+/// The thread whose turn it is on a serial queue.
+const HOLDER: u64 = 120
+const QUEUE_BYTES: u64 = 128
+
+const IS_MAIN: u64 = 1
+const IS_GLOBAL: u64 = 2
+const IS_SERIAL: u64 = 3
+const IS_CONCURRENT: u64 = 4
+
+// A piece of work.
+const LINK: u64 = 0
+const HOW: u64 = 8
+const RUN: u64 = 16
+const ARG: u64 = 24
+const GROUP: u64 = 32
+const BARRIER: u64 = 40
+const WORK_BYTES: u64 = 48
+
+/// `run` is a copied block.
+const BLOCK: u64 = 0
+/// `run(arg)`.
+const FUNCTION: u64 = 1
+/// The thread `arg` waits for its turn on this queue.
+const TURN: u64 = 2
+/// Do one piece of the queue `arg`, whose target this is.
+const PASS_ON: u64 = 3
+
+// A group: how many are inside, and what to do when all are out (queue, work, next).
+const INSIDE: u64 = 8
+const NOTIFY: u64 = 16
+
+// A source.
+const TYPE: u64 = 8
+const HANDLE: u64 = 16
+const MASK: u64 = 24
+const QUEUE: u64 = 32
+/// Pairs of kind and block or function: what to do on an event and when cancelled.
+const ON_EVENT: u64 = 64
+const ON_CANCEL: u64 = 80
+const PAUSED: u64 = 96
+const CANCELLED: u64 = 104
+/// The number of its timer in the run loop.
+const TIMER: u64 = 112
+const START: u64 = 120
+const EVERY: u64 = 128
+const DATA: u64 = 136
+/// An event is on its way to the queue already.
+const SENT: u64 = 144
+/// What the handler now running was called for.
+const HANDLED: u64 = 152
+
+const TIMER_TYPE: u64 = 0
+const ADD_TYPE: u64 = 1
+const OR_TYPE: u64 = 2
+const REPLACE_TYPE: u64 = 3
+
+// Classes.
+const QUEUE_CLASS: u64 = 0
+const MAIN_CLASS: u64 = 1
+const GLOBAL_CLASS: u64 = 2
+const SERIAL_CLASS: u64 = 3
+const CONCURRENT_CLASS: u64 = 4
+const GROUP_CLASS: u64 = 5
+const SOURCE_CLASS: u64 = 6
+const ATTRIBUTE_CLASS: u64 = 7
+
+const CLASS_TABLE: [(str, str, u64); 8] = [
+    ("OS_dispatch_queue", "OS_dispatch_object", 128)
+    ("OS_dispatch_queue_main", "OS_dispatch_queue", 128)
+    ("OS_dispatch_queue_global", "OS_dispatch_queue", 128)
+    ("OS_dispatch_queue_serial", "OS_dispatch_queue", 128)
+    ("OS_dispatch_queue_concurrent", "OS_dispatch_queue", 128)
+    ("OS_dispatch_group", "OS_dispatch_object", 64)
+    ("OS_dispatch_source", "OS_dispatch_object", 160)
+    ("OS_dispatch_queue_attr", "OS_dispatch_object", 64)
+]
+
+/// Quality-of-service classes with a global queue each, best last.
+const LEVELS: [(u64, str); 6] = [
+    (0x05, "com.apple.root.maintenance-qos"), (0x09, "com.apple.root.background-qos"), (0x11, "com.apple.root.utility-qos")
+    (0x15, "com.apple.root.default-qos"), (0x19, "com.apple.root.user-initiated-qos"), (0x21, "com.apple.root.user-interactive-qos")
+]
+
+/// Data symbols that only have to be distinct.
+const SOURCE_TYPES: [(str, u64); 13] = [
+    ("__dispatch_source_type_timer", 0), ("__dispatch_source_type_data_add", 1), ("__dispatch_source_type_data_or", 2), ("__dispatch_source_type_data_replace", 3)
+    ("__dispatch_source_type_read", 4), ("__dispatch_source_type_write", 5), ("__dispatch_source_type_signal", 6), ("__dispatch_source_type_vnode", 7)
+    ("__dispatch_source_type_memorypressure", 8), ("__dispatch_source_type_proc", 9), ("__dispatch_source_type_mach_send", 10), ("__dispatch_source_type_mach_recv", 11)
+    ("__dispatch_source_type_interval", 12)
+]
 
 @derive(Copy, Eq, Show)
 pub enum Fn {
-    None
+    None, Worker, WorkerDone, RunWork, Send, Clock, Tick, Dealloc,
+    Async, AsyncF, BarrierAsync, BarrierAsyncF, Sync, SyncF, BarrierSync, BarrierSyncF, After, AfterF, Apply, ApplyF, MainLoop,
+    Create, CreateTarget, GetGlobal, GetMain, GetCurrent, GetLabel, GetQos, SetTarget, AttrQos, AttrRelease, AttrInactive, Assert, AssertNot, AssertBarrier,
+    SetSpecific, QueueSpecific, Specific, Suspend, Resume, Activate, SetContext, GetContext, SetFinalizer,
+    GroupCreate, GroupEnter, GroupLeave, GroupWait, GroupNotify, GroupNotifyF, GroupAsync, GroupAsyncF,
+    SourceCreate, SourceEvent, SourceEventF, SourceCancelled, SourceCancelledF, SourceTimer, SourceCancel, SourceIsCancelled, SourceMerge, SourceData, SourceHandle, SourceMask,
+    BlockCreate, BlockCreateQos, BlockInvoke, BlockCopyHelper, BlockDisposeHelper, BlockCancel, BlockIsCancelled, BlockWait, BlockNotify, BlockPerform,
+    Walltime, DataCreate, DataSize, DataMap, DataConcat, DataPart, DataApply, QosSelf, QosMain
 }
 
-priv struct Entry {
-    name: str
-    run: Fn
-}
-
-/// Names as the linker spells them, or `-[Class method:]` / `+[Class method:]`.
-const TABLE: [Entry; 1] = [
-    Entry { name: "", run: .None }
+/// Names as the linker spells them; an empty one is only reached by number.
+const TABLE: [(str, Fn); 90] = [
+    ("", .None)
+    ("", .Worker)
+    ("", .WorkerDone)
+    ("", .RunWork)
+    ("", .Send)
+    ("", .Clock)
+    ("", .Tick)
+    ("-[OS_dispatch_object dealloc]", .Dealloc)
+    ("_dispatch_async", .Async)
+    ("_dispatch_async_f", .AsyncF)
+    ("_dispatch_barrier_async", .BarrierAsync)
+    ("_dispatch_barrier_async_f", .BarrierAsyncF)
+    ("_dispatch_sync", .Sync)
+    ("_dispatch_sync_f", .SyncF)
+    ("_dispatch_async_and_wait", .Sync)
+    ("_dispatch_async_and_wait_f", .SyncF)
+    ("_dispatch_barrier_sync", .BarrierSync)
+    ("_dispatch_barrier_sync_f", .BarrierSyncF)
+    ("_dispatch_barrier_async_and_wait", .BarrierSync)
+    ("_dispatch_after", .After)
+    ("_dispatch_after_f", .AfterF)
+    ("_dispatch_apply", .Apply)
+    ("_dispatch_apply_f", .ApplyF)
+    ("_dispatch_main", .MainLoop)
+    ("_dispatch_queue_create", .Create)
+    ("_dispatch_workloop_create", .Create)
+    ("_dispatch_queue_create_with_target$$V2", .CreateTarget)
+    ("_dispatch_get_global_queue", .GetGlobal)
+    ("_dispatch_get_main_queue", .GetMain)
+    ("_dispatch_get_current_queue", .GetCurrent)
+    ("_dispatch_queue_get_label", .GetLabel)
+    ("_dispatch_queue_get_qos_class", .GetQos)
+    ("_dispatch_set_target_queue", .SetTarget)
+    ("_dispatch_queue_attr_make_with_qos_class", .AttrQos)
+    ("_dispatch_queue_attr_make_with_autorelease_frequency", .AttrRelease)
+    ("_dispatch_queue_attr_make_initially_inactive", .AttrInactive)
+    ("_dispatch_assert_queue$$V2", .Assert)
+    ("_dispatch_assert_queue", .Assert)
+    ("_dispatch_assert_queue_not$$V2", .AssertNot)
+    ("_dispatch_assert_queue_not", .AssertNot)
+    ("_dispatch_assert_queue_barrier", .AssertBarrier)
+    ("_dispatch_queue_set_specific", .SetSpecific)
+    ("_dispatch_queue_get_specific", .QueueSpecific)
+    ("_dispatch_get_specific", .Specific)
+    ("_dispatch_suspend", .Suspend)
+    ("_dispatch_resume", .Resume)
+    ("_dispatch_activate", .Activate)
+    ("_dispatch_set_context", .SetContext)
+    ("_dispatch_get_context", .GetContext)
+    ("_dispatch_set_finalizer_f", .SetFinalizer)
+    ("_dispatch_group_create", .GroupCreate)
+    ("_dispatch_group_enter", .GroupEnter)
+    ("_dispatch_group_leave", .GroupLeave)
+    ("_dispatch_group_wait", .GroupWait)
+    ("_dispatch_group_notify", .GroupNotify)
+    ("_dispatch_group_notify_f", .GroupNotifyF)
+    ("_dispatch_group_async", .GroupAsync)
+    ("_dispatch_group_async_f", .GroupAsyncF)
+    ("_dispatch_source_create", .SourceCreate)
+    ("_dispatch_source_set_event_handler", .SourceEvent)
+    ("_dispatch_source_set_event_handler_f", .SourceEventF)
+    ("_dispatch_source_set_registration_handler", .SourceEvent)
+    ("_dispatch_source_set_cancel_handler", .SourceCancelled)
+    ("_dispatch_source_set_cancel_handler_f", .SourceCancelledF)
+    ("_dispatch_source_set_timer", .SourceTimer)
+    ("_dispatch_source_cancel", .SourceCancel)
+    ("_dispatch_source_testcancel", .SourceIsCancelled)
+    ("_dispatch_source_merge_data", .SourceMerge)
+    ("_dispatch_source_get_data", .SourceData)
+    ("_dispatch_source_get_handle", .SourceHandle)
+    ("_dispatch_source_get_mask", .SourceMask)
+    ("_dispatch_block_create", .BlockCreate)
+    ("_dispatch_block_create_with_qos_class", .BlockCreateQos)
+    ("", .BlockInvoke)
+    ("", .BlockCopyHelper)
+    ("", .BlockDisposeHelper)
+    ("_dispatch_block_cancel", .BlockCancel)
+    ("_dispatch_block_testcancel", .BlockIsCancelled)
+    ("_dispatch_block_wait", .BlockWait)
+    ("_dispatch_block_notify", .BlockNotify)
+    ("_dispatch_block_perform", .BlockPerform)
+    ("_dispatch_walltime", .Walltime)
+    ("_dispatch_data_create", .DataCreate)
+    ("_dispatch_data_get_size", .DataSize)
+    ("_dispatch_data_create_map", .DataMap)
+    ("_dispatch_data_create_concat", .DataConcat)
+    ("_dispatch_data_create_subrange", .DataPart)
+    ("_dispatch_data_apply", .DataApply)
+    ("_qos_class_self", .QosSelf)
+    ("_qos_class_main", .QosMain)
 ]
 
-pub fn name(i: u64) -> str { if TABLE[i].name.is_empty() { "${TABLE[i].run}" } else { TABLE[i].name.clone() } }
+pub fn name(i: u64) -> str { if TABLE[i].0.is_empty() { "dispatch ${TABLE[i].1}" } else { TABLE[i].0.clone() } }
 
 pub fn number(f: Fn) -> u64 {
     for i in 0..TABLE.len() {
-        if TABLE[i].run == f { return api.number(api.DISPATCH, i) }
+        if TABLE[i].1 == f { return api.number(api.DISPATCH, i) }
     }
     0
 }
 
+priv fn class(i: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(CLASSES) + i * 8) }
+
 /// Defines this library's classes. Runs once, before the app is loaded.
-pub fn create() needs { std.Unsafe, k.Sys } {}
+pub fn create() needs { std.Unsafe, k.Sys } {
+    k.w64(CLASSES, world.statics(CLASS_TABLE.len() * 8))
+    for i in 0..CLASS_TABLE.len() { k.w64(k.r64(CLASSES) + i * 8, objc.define(CLASS_TABLE[i].0, objc.find(CLASS_TABLE[i].1), CLASS_TABLE[i].2)) }
+    foundation.bind_all(api.DISPATCH, TABLE.len())
+    let main = world.statics(QUEUE_BYTES)
+    set_up(main, class(MAIN_CLASS), IS_MAIN, "com.apple.main-thread")
+    k.w64(main + QOS, 0x21)
+    k.w64(MAIN, main)
+    k.w64(GLOBALS, world.statics(QUEUE_BYTES * LEVELS.len()))
+    for i in 0..LEVELS.len() {
+        let q = k.r64(GLOBALS) + i * QUEUE_BYTES
+        set_up(q, class(GLOBAL_CLASS), IS_GLOBAL, LEVELS[i].1)
+        k.w64(q + QOS, LEVELS[i].0)
+    }
+    // Serial, concurrent, and both again for queues that start out inactive.
+    k.w64(ATTRIBUTES, world.statics(64 * 4))
+    for i in 0..4u64 { k.w64(k.r64(ATTRIBUTES) + i * 64, class(ATTRIBUTE_CLASS)) }
+    let d = world.statics(32)
+    k.w64(d + 8, WRAPPED_BYTES)
+    k.w64(d + 16, stubs.import(number(.BlockCopyHelper)))
+    k.w64(d + 24, stubs.import(number(.BlockDisposeHelper)))
+    k.w64(DESCRIPTOR, d)
+}
+
+priv fn set_up(q: u64, isa: u64, kind: u64, label: str) needs { std.Unsafe, k.Sys } {
+    k.w64(q, isa)
+    k.w64(q + KIND, kind)
+    k.w64(q + LABEL, world.static_str(label))
+}
 
 /// Adds the functions and data the app can link against.
 pub fn symbols(mut out: Map<str, u64>) needs { std.Unsafe, k.Sys } {
     for i in 0..TABLE.len() {
-        let name = TABLE[i].name.clone()
+        let name = TABLE[i].0.clone()
         if !name.is_empty() && !name.contains("[") { out.insert(name, stubs.import(api.number(api.DISPATCH, i))) }
+    }
+    out.insert("__dispatch_main_q", k.r64(MAIN))
+    out.insert("__dispatch_queue_attr_concurrent", k.r64(ATTRIBUTES) + 64)
+    out.insert("__dispatch_data_empty", foundation.new_data([]))
+    for name in ["__dispatch_data_destructor_free", "__dispatch_data_destructor_munmap"] { out.insert(name.clone(), world.statics(16)) }
+    let types = world.statics(SOURCE_TYPES.len() * 16)
+    for t in SOURCE_TYPES {
+        k.w64(types + t.1 * 16, t.1)
+        out.insert(t.0.clone(), types + t.1 * 16)
     }
 }
 
+pub fn main_queue() -> u64 needs { std.Unsafe } { k.r64(MAIN) }
+
+/// The queue whose work this thread is doing, or 0.
+pub fn current_queue() -> u64 needs { std.Unsafe } {
+    let q = k.r64(sched.current() + sched.QUEUE)
+    if q == 0 && sched.current() == world.THREADS { k.r64(MAIN) } else { q }
+}
+
+// ---- work ----
+
+priv fn new_work(how: u64, run: u64, arg: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let w = heap.alloc(WORK_BYTES)
+    k.w64(w + LINK, 0)
+    k.w64(w + HOW, how)
+    k.w64(w + RUN, run)
+    k.w64(w + ARG, arg)
+    k.w64(w + GROUP, 0)
+    k.w64(w + BARRIER, 0)
+    w
+}
+
+/// Work that runs a block, which is copied.
+priv fn block_work(block: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { new_work(BLOCK, objc_api.block_copy(block), 0) }
+
+/// Sends a block to a queue, for our own libraries.
+pub fn async_block(q: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } { send(q, block_work(block)) }
+
+/// Has `run(arg)` called on a queue.
+pub fn async_function(q: u64, run: u64, arg: u64) needs { std.Unsafe, k.Sys, k.Call } { send(q, new_work(FUNCTION, run, arg)) }
+
+/// Adds work to a queue and sees to it that somebody does it.
+priv fn send(q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(q + KIND) == IS_MAIN {
+        let _ = runloop.after(0, runloop.FUNCTION, stubs.import(number(.RunWork)), w, 0)
+        return
+    }
+    let last = k.r64(q + TAIL)
+    k.w64(if last == 0 { q + HEAD } else { last + LINK }, w)
+    k.w64(q + TAIL, w)
+    // The queue lives at least as long as its work.
+    if last == 0 { let _ = objc.retain(q) }
+    offer(q)
+}
+
+/// Can the first piece of work of this queue start now?
+priv fn can_start(q: u64) -> bool needs { std.Unsafe } {
+    let w = k.r64(q + HEAD)
+    if w == 0 || k.r64(q + SUSPENDED) != 0 { return false }
+    match k.r64(q + KIND) {
+        IS_SERIAL => k.r64(q + RUNNING) == 0
+        IS_CONCURRENT => k.r64(q + ALONE) == 0 && (k.r64(w + BARRIER) == 0 || k.r64(q + RUNNING) == 0)
+        _ => true
+    }
+}
+
+/// If this queue has work that can start, lets the workers know, or the queue it targets.
+priv fn offer(q: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(q + LISTED) != 0 || !can_start(q) { return }
+    k.w64(q + LISTED, 1)
+    if k.r64(q + TARGET) != 0 {
+        send(k.r64(q + TARGET), new_work(PASS_ON, 0, objc.retain(q)))
+        return
+    }
+    k.w64(q + NEXT, 0)
+    k.w64(if k.r64(READY) == 0 { READY } else { k.r64(READY_LAST) + NEXT }, q)
+    k.w64(READY_LAST, q)
+    call_worker()
+}
+
+/// Makes sure somebody is on the way to look at the ready queues.
+priv fn call_worker() needs { std.Unsafe, k.Sys } {
+    if k.r64(READY) == 0 || k.r64(COMING) != 0 { return }
+    if k.r64(IDLE) > 0 {
+        k.w64(IDLE, k.r64(IDLE) - 1)
+        k.w64(COMING, 1)
+        let _ = sched.wake(NEWS, 1)
+        return
+    }
+    if k.r64(WORKERS) == MOST_WORKERS { return }
+    let t = sched.spawn(stubs.import(number(.Worker)), 0, 0, 0, 0, stubs.import(number(.WorkerDone)), 0)
+    if t == 0 { return }
+    k.w64(t + sched.DETACHED, 1)
+    k.w64(WORKERS, k.r64(WORKERS) + 1)
+    k.w64(COMING, 1)
+}
+
+/// What each worker thread does, forever.
+priv fn work() needs { std.Unsafe, k.Sys, k.Call } {
+    while true {
+        k.w64(COMING, 0)
+        while k.r64(READY) != 0 {
+            let q = k.r64(READY)
+            k.w64(READY, k.r64(q + NEXT))
+            k.w64(q + LISTED, 0)
+            if !can_start(q) { continue }
+            let w = take(q)
+            // Whatever else there is must not wait for this piece to end.
+            offer(q)
+            call_worker()
+            do_work(q, w)
+        }
+        k.w64(IDLE, k.r64(IDLE) + 1)
+        let _ = sched.block(NEWS, world.FOREVER)
+    }
+}
+
+/// Takes the first piece of work off a queue and counts it as under way.
+priv fn take(q: u64) -> u64 needs { std.Unsafe } {
+    let w = k.r64(q + HEAD)
+    k.w64(q + HEAD, k.r64(w + LINK))
+    if k.r64(q + HEAD) == 0 { k.w64(q + TAIL, 0) }
+    k.w64(q + RUNNING, k.r64(q + RUNNING) + 1)
+    k.w64(q + ALONE, k.r64(w + BARRIER))
+    w
+}
+
+/// Does one piece of work of a queue, all the way to telling the queue that it is done.
+priv fn do_work(q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let emptied = k.r64(q + HEAD) == 0
+    if k.r64(w + HOW) == TURN {
+        // The waiting thread does the rest, and ends its turn itself.
+        let waiter = k.r64(w + ARG)
+        heap.free(w)
+        k.w64(waiter, 1)
+        let _ = sched.wake(waiter, 1)
+    } else {
+        run_work(q, w)
+        end_turn(q)
+    }
+    if emptied { objc.release(q) }
+}
+
+/// Runs a piece of work on this thread, as work of `q`.
+priv fn run_work(q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = sched.current()
+    let outer = k.r64(me + sched.QUEUE)
+    k.w64(me + sched.QUEUE, q)
+    if k.r64(q + KIND) == IS_SERIAL { k.w64(q + HOLDER, me) }
+    let pool = objc.pool_push()
+    let run = k.r64(w + RUN)
+    let arg = k.r64(w + ARG)
+    match k.r64(w + HOW) {
+        BLOCK => {
+            let _ = guest.call(k.r64(run + 16), run, 0, 0, 0)
+            objc_api.block_release(run)
+        }
+        FUNCTION => { let _ = guest.call(run, arg, 0, 0, 0) }
+        _ => {
+            k.w64(arg + LISTED, 0)
+            if can_start(arg) {
+                let inner = take(arg)
+                offer(arg)
+                do_work(arg, inner)
+            }
+            objc.release(arg)
+        }
+    }
+    objc.pool_pop(pool)
+    k.w64(me + sched.QUEUE, outer)
+    if k.r64(q + KIND) == IS_SERIAL { k.w64(q + HOLDER, 0) }
+    if k.r64(w + GROUP) != 0 { leave(k.r64(w + GROUP)) }
+    heap.free(w)
+}
+
+/// A piece of work is over: the next may start.
+priv fn end_turn(q: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    k.w64(q + RUNNING, k.r64(q + RUNNING) - 1)
+    if k.r64(q + RUNNING) == 0 { k.w64(q + ALONE, 0) }
+    offer(q)
+}
+
+// ---- waiting for work to be done ----
+
+/// Waits until this thread may do work of a queue itself, instead of a worker.
+priv fn begin_turn(q: u64, barrier: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    // The target first: whoever has its turn is the only one who can start work of `q`.
+    if k.r64(q + TARGET) != 0 { begin_turn(k.r64(q + TARGET), false) }
+    let me = sched.current()
+    if k.r64(q + KIND) == IS_GLOBAL { return }
+    if k.r64(q + KIND) == IS_SERIAL && k.r64(q + HOLDER) == me { misuse("dispatch_sync called on queue already owned by current thread") }
+    let free = k.r64(q + SUSPENDED) == 0 && k.r64(q + HEAD) == 0 && if k.r64(q + KIND) == IS_SERIAL || barrier { k.r64(q + RUNNING) == 0 } else { k.r64(q + ALONE) == 0 }
+    if free {
+        k.w64(q + RUNNING, k.r64(q + RUNNING) + 1)
+        if barrier { k.w64(q + ALONE, 1) }
+    } else {
+        let ticket = heap.zalloc(8)
+        let w = new_work(TURN, 0, ticket)
+        k.w64(w + BARRIER, if barrier { 1 } else { 0 })
+        send(q, w)
+        while k.r64(ticket) == 0 { let _ = sched.block(ticket, world.FOREVER) }
+        heap.free(ticket)
+    }
+    if k.r64(q + KIND) == IS_SERIAL { k.w64(q + HOLDER, me) }
+}
+
+priv fn give_turn_back(q: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(q + KIND) != IS_GLOBAL {
+        k.w64(q + HOLDER, 0)
+        end_turn(q)
+    }
+    if k.r64(q + TARGET) != 0 { give_turn_back(k.r64(q + TARGET)) }
+}
+
+/// `dispatch_sync`: calls `run(arg)` in its turn, on this thread if possible.
+priv fn sync(q: u64, run: u64, arg: u64, barrier: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = sched.current()
+    if q == 0 { misuse("NULL queue passed to dispatch_sync") }
+    if k.r64(bottom(q) + KIND) == IS_MAIN {
+        if me == world.THREADS { misuse("dispatch_sync called on queue already owned by current thread") }
+        let g = new_group()
+        k.w64(g + INSIDE, 1)
+        let w = new_work(FUNCTION, run, arg)
+        k.w64(w + GROUP, objc.retain(g))
+        send(q, w)
+        let _ = wait(g, world.FOREVER)
+        objc.release(g)
+        return
+    }
+    begin_turn(q, barrier)
+    let outer = k.r64(me + sched.QUEUE)
+    k.w64(me + sched.QUEUE, q)
+    let _ = guest.call(run, arg, 0, 0, 0)
+    k.w64(me + sched.QUEUE, outer)
+    give_turn_back(q)
+}
+
+/// The queue at the end of the chain of targets.
+priv fn bottom(q: u64) -> u64 needs { std.Unsafe } {
+    let at = q
+    while k.r64(at + TARGET) != 0 { at = k.r64(at + TARGET) }
+    at
+}
+
+/// Ends the app the way libdispatch does when it is misused.
+priv fn misuse(why: str) needs { std.Unsafe, k.Sys, k.Call } {
+    libsystem.emit_bytes(2, "BUG IN CLIENT OF LIBDISPATCH: $why\n")
+    sched.exit(133)
+}
+
+// ---- later ----
+
+/// Does work on a queue at a time. The main queue's own loop waits for it; for the others one
+/// thread keeps all their times.
+priv fn send_after(due: u64, q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if due == world.FOREVER { return }
+    let delay = if due > sched.now() { due - sched.now() } else { 0 }
+    if k.r64(q + KIND) == IS_MAIN {
+        let _ = runloop.after(delay, runloop.FUNCTION, stubs.import(number(.RunWork)), w, 0)
+        return
+    }
+    // The queue, in the place of the link nobody uses yet.
+    k.w64(w + LINK, objc.retain(q))
+    let _ = runloop.after_on(clock_thread(), delay, runloop.FUNCTION, stubs.import(number(.Send)), w, 0)
+}
+
+priv fn clock_thread() -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(CLOCK) == 0 {
+        let t = sched.spawn(stubs.import(number(.Clock)), 0, 0, 0, 0, stubs.import(number(.WorkerDone)), 0)
+        if t == 0 { k.die("no thread left for dispatch timers") }
+        k.w64(CLOCK, t)
+        runloop.add_input(t, 1)
+    }
+    k.r64(CLOCK)
+}
+
+/// A `dispatch_time_t` as virtual time: zero means now, negative ones count wall-clock time.
+priv fn moment(t: u64) -> u64 needs { std.Unsafe } {
+    if t == world.FOREVER { return t }
+    if (t >> 63) == 0 { return std.num.max(t, sched.now()) }
+    let wall = t.wrapping_neg()
+    if wall <= world.WALL + sched.now() { sched.now() } else { wall - world.WALL }
+}
+
+// ---- groups ----
+
+priv fn new_group() -> u64 needs { std.Unsafe, k.Sys } { objc.create(class(GROUP_CLASS), 0) }
+
+priv fn enter(g: u64) needs { std.Unsafe } { k.w64(objc.retain(g) + INSIDE, k.r64(g + INSIDE) + 1) }
+
+priv fn leave(g: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(g + INSIDE) == 0 { misuse("Unbalanced call to dispatch_group_leave()") }
+    k.w64(g + INSIDE, k.r64(g + INSIDE) - 1)
+    if k.r64(g + INSIDE) == 0 {
+        let _ = sched.wake(g, world.FOREVER)
+        send_notices(g)
+    }
+    objc.release(g)
+}
+
+priv fn send_notices(g: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = k.r64(g + NOTIFY)
+    k.w64(g + NOTIFY, 0)
+    while n != 0 {
+        let next = k.r64(n + 16)
+        send(k.r64(n), k.r64(n + 8))
+        objc.release(k.r64(n))
+        heap.free(n)
+        n = next
+    }
+}
+
+priv fn notify(g: u64, q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = heap.alloc(24)
+    k.w64(n, objc.retain(q))
+    k.w64(n + 8, w)
+    k.w64(n + 16, 0)
+    let at = g + NOTIFY
+    while k.r64(at) != 0 { at = k.r64(at) + 16 }
+    k.w64(at, n)
+    if k.r64(g + INSIDE) == 0 { send_notices(g) }
+}
+
+/// 0 when everybody left, 49 (KERN_OPERATION_TIMED_OUT) when it took too long.
+priv fn wait(g: u64, deadline: u64) -> u64 needs { std.Unsafe, k.Call } {
+    while k.r64(g + INSIDE) != 0 { if !sched.block(g, deadline) { return 49 } }
+    0
+}
+
+priv fn send_in_group(g: u64, q: u64, w: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    enter(g)
+    k.w64(w + GROUP, g)
+    send(q, w)
+}
+
+// ---- sources ----
+
+/// Schedules a timer source, if it is running and has a time.
+priv fn arm(s: u64) needs { std.Unsafe, k.Sys } {
+    disarm(s)
+    if k.r64(s + TYPE) != TIMER_TYPE || k.r64(s + PAUSED) != 0 || k.r64(s + CANCELLED) != 0 || k.r64(s + START) == world.FOREVER || k.r64(s + START) == 0 { return }
+    let due = k.r64(s + START)
+    let now = sched.now()
+    let thread = if k.r64(k.r64(s + QUEUE) + KIND) == IS_MAIN { world.THREADS } else { clock_thread() }
+    k.w64(s + TIMER, runloop.after_on(thread, if due > now { due - now } else { 0 }, runloop.FUNCTION, stubs.import(number(.Tick)), s, k.r64(s + EVERY)))
+}
+
+priv fn disarm(s: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(s + TIMER) != 0 { runloop.cancel(k.r64(s + TIMER)) }
+    k.w64(s + TIMER, 0)
+}
+
+/// An event happened: its handler runs on the source's queue, once for all events until then.
+priv fn fire(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(s + SENT) != 0 || k.r64(s + PAUSED) != 0 || k.r64(s + CANCELLED) != 0 { return }
+    k.w64(s + SENT, 1)
+    send(k.r64(s + QUEUE), new_work(FUNCTION, stubs.import(number(.RunWork)), objc.retain(s)))
+}
+
+/// Runs a source's handler. Called on its queue.
+priv fn handle(s: u64, which: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let run = k.r64(s + which + 8)
+    if run == 0 { return }
+    if k.r64(s + which) == BLOCK {
+        let _ = objc.retain(run)
+        let _ = guest.call(k.r64(run + 16), run, 0, 0, 0)
+        objc_api.block_release(run)
+    } else { let _ = guest.call(run, k.r64(s + CONTEXT), 0, 0, 0) }
+}
+
+priv fn set_handler(s: u64, which: u64, how: u64, run: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let old = k.r64(s + which + 8)
+    let was = k.r64(s + which)
+    k.w64(s + which, how)
+    k.w64(s + which + 8, if how == BLOCK { objc_api.block_copy(run) } else { run })
+    if was == BLOCK { objc_api.block_release(old) }
+}
+
+priv fn cancel(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(s + CANCELLED) != 0 { return }
+    k.w64(s + CANCELLED, 1)
+    disarm(s)
+    send(k.r64(s + QUEUE), new_work(FUNCTION, stubs.import(number(.RunWork)), objc.retain(s)))
+}
+
+// ---- dispatch blocks ----
+
+// A block of ours around the app's: the inner block, whether it was cancelled, and a group that
+// it leaves when it has run.
+const INNER: u64 = 32
+const STOPPED: u64 = 40
+const DONE: u64 = 48
+const WRAPPED_BYTES: u64 = 56
+
+priv fn wrap(block: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let b = heap.zalloc(WRAPPED_BYTES)
+    k.w64(b, foundation.cls(foundation.MALLOC_BLOCK))
+    // Has helpers, and belongs on the heap.
+    k.w32(b + 8, (1u32 << 24) | (1 << 25))
+    k.w64(b + 16, stubs.import(number(.BlockInvoke)))
+    k.w64(b + 24, k.r64(DESCRIPTOR))
+    k.w64(b + INNER, objc_api.block_copy(block))
+    k.w64(b + DONE, new_group())
+    enter(k.r64(b + DONE))
+    b
+}
+
+// ---- queues ----
+
+/// The global queue for a quality of service or an old priority.
+pub fn global(level: u64) -> u64 needs { std.Unsafe } {
+    // Old priorities: high 2, default 0, low -2, background -32768.
+    let qos = match level {
+        0 => 0x15u64
+        2 => 0x19
+        0xffff_ffff_ffff_fffe => 0x11
+        0xffff_ffff_ffff_8000 => 0x09
+        _ => level
+    }
+    for i in 0..LEVELS.len() { if LEVELS[i].0 == qos { return k.r64(GLOBALS) + i * QUEUE_BYTES } }
+    0
+}
+
+/// `label` may be 0. `attributes` is one of ours or 0, which means serial.
+pub fn new_queue(label: u64, attributes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let which = if attributes == 0 { 0 } else { (attributes - k.r64(ATTRIBUTES)) / 64 }
+    let concurrent = (which & 1) != 0
+    let q = objc.create(class(if concurrent { CONCURRENT_CLASS } else { SERIAL_CLASS }), 0)
+    k.w64(q + KIND, if concurrent { IS_CONCURRENT } else { IS_SERIAL })
+    k.w64(q + SUSPENDED, which >> 1)
+    if label != 0 {
+        let n = k.cstr_len(label) + 1
+        k.w64(q + LABEL, heap.alloc(n))
+        let _ = k.Sys.memcpy(k.r64(q + LABEL), label, n)
+    }
+    q
+}
+
+priv fn set_target(q: u64, target: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let t = if target == 0 || k.r64(target + KIND) == IS_GLOBAL { 0 } else { target }
+    let old = k.r64(q + TARGET)
+    k.w64(q + TARGET, objc.retain(t))
+    objc.release(old)
+}
+
+priv fn is_queue(o: u64) -> bool needs { std.Unsafe } { objc.is_kind(o, class(QUEUE_CLASS)) }
+
+/// The value stored under a key in a queue or one it targets: a chain of key, value, destructor,
+/// next.
+priv fn specific(q: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let at = q
+    while at != 0 {
+        let n = k.r64(at + SPECIFICS)
+        while n != 0 {
+            if k.r64(n) == key { return k.r64(n + 8) }
+            n = k.r64(n + 24)
+        }
+        at = k.r64(at + TARGET)
+    }
+    0
+}
+
+priv fn set_specific(q: u64, key: u64, value: u64, destructor: u64) needs { std.Unsafe, k.Sys } {
+    let at = q + SPECIFICS
+    while k.r64(at) != 0 && k.r64(k.r64(at)) != key { at = k.r64(at) + 24 }
+    if k.r64(at) == 0 { k.w64(at, heap.zalloc(32)) }
+    let n = k.r64(at)
+    k.w64(n, key)
+    k.w64(n + 8, value)
+    k.w64(n + 16, destructor)
+}
+
+/// Is this thread doing work of `q`, directly or through a queue that targets it?
+priv fn is_on(q: u64) -> bool needs { std.Unsafe } {
+    let at = current_queue()
+    while at != 0 {
+        if at == q { return true }
+        at = k.r64(at + TARGET)
+    }
+    false
+}
+
+/// The app let go of an object of ours.
+priv fn destroy(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(o + FINALIZER) != 0 && k.r64(o + CONTEXT) != 0 { let _ = guest.call(k.r64(o + FINALIZER), k.r64(o + CONTEXT), 0, 0, 0) }
+    if is_queue(o) {
+        let n = k.r64(o + SPECIFICS)
+        while n != 0 {
+            let next = k.r64(n + 24)
+            if k.r64(n + 16) != 0 && k.r64(n + 8) != 0 { let _ = guest.call(k.r64(n + 16), k.r64(n + 8), 0, 0, 0) }
+            heap.free(n)
+            n = next
+        }
+        objc.release(k.r64(o + TARGET))
+        heap.free(k.r64(o + LABEL))
+    } else if objc.isa(o) == class(SOURCE_CLASS) {
+        disarm(o)
+        if k.r64(o + ON_EVENT) == BLOCK { objc_api.block_release(k.r64(o + ON_EVENT + 8)) }
+        if k.r64(o + ON_CANCEL) == BLOCK { objc_api.block_release(k.r64(o + ON_CANCEL + 8)) }
+        objc.release(k.r64(o + QUEUE))
+    }
+    objc.dispose(o)
+}
+
 pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
-    match TABLE[index].run {
+    let q = f.x(0)
+    match TABLE[index].1 {
         .None => f.ret(0)
+        .Worker => work()
+        .WorkerDone => sched.finish(0)
+        .Clock => runloop.run()
+        // Work for the main queue, on the main thread; or a source, on its queue.
+        .RunWork => {
+            if objc.isa(q) == class(SOURCE_CLASS) {
+                k.w64(q + SENT, 0)
+                k.w64(q + HANDLED, k.r64(q + DATA))
+                k.w64(q + DATA, 0)
+                if k.r64(q + CANCELLED) == 0 { handle(q, ON_EVENT) } else if k.r64(q + CANCELLED) == 1 {
+                    k.w64(q + CANCELLED, 2)
+                    handle(q, ON_CANCEL)
+                }
+                objc.release(q)
+            } else { run_work(k.r64(MAIN), q) }
+        }
+        .Send => {
+            let queue = k.r64(q + LINK)
+            k.w64(q + LINK, 0)
+            send(queue, q)
+            objc.release(queue)
+        }
+        .Tick => {
+            k.w64(q + DATA, k.r64(q + DATA) + 1)
+            fire(q)
+            if k.r64(q + EVERY) == 0 { k.w64(q + TIMER, 0) }
+        }
+        .Dealloc => destroy(q)
+
+        .Async => send(q, block_work(f.x(1)))
+        .AsyncF => send(q, new_work(FUNCTION, f.x(2), f.x(1)))
+        .BarrierAsync | .BarrierAsyncF => {
+            let w = if TABLE[index].1 == Fn.BarrierAsync { block_work(f.x(1)) } else { new_work(FUNCTION, f.x(2), f.x(1)) }
+            k.w64(w + BARRIER, 1)
+            send(q, w)
+        }
+        .Sync => sync(q, k.r64(f.x(1) + 16), f.x(1), false)
+        .SyncF => sync(q, f.x(2), f.x(1), false)
+        .BarrierSync => sync(q, k.r64(f.x(1) + 16), f.x(1), true)
+        .BarrierSyncF => sync(q, f.x(2), f.x(1), true)
+        .After => send_after(moment(f.x(0)), f.x(1), block_work(f.x(2)))
+        .AfterF => send_after(moment(f.x(0)), f.x(1), new_work(FUNCTION, f.x(3), f.x(2)))
+        // With threads that take turns, one after the other is as fast as it gets.
+        .Apply => { for i in 0..f.x(0) { let _ = guest.call(k.r64(f.x(2) + 16), f.x(2), i, 0, 0) } }
+        .ApplyF => { for i in 0..f.x(0) { let _ = guest.call(f.x(3), f.x(2), i, 0, 0) } }
+        .MainLoop => { while true { runloop.run() } }
+
+        .Create => f.ret(new_queue(f.x(0), f.x(1)))
+        .CreateTarget => {
+            let made = new_queue(f.x(0), f.x(1))
+            set_target(made, f.x(2))
+            f.ret(made)
+        }
+        .GetGlobal => f.ret(global(f.x(0)))
+        .GetMain => f.ret(k.r64(MAIN))
+        .GetCurrent => f.ret(if current_queue() == 0 { global(0) } else { current_queue() })
+        .GetLabel => {
+            let of = if q == 0 { current_queue() } else { q }
+            let label = if of == 0 { k.r64(global(0) + LABEL) } else { k.r64(of + LABEL) }
+            f.ret(if label == 0 { objc.sel("") } else { label })
+        }
+        .GetQos => {
+            if f.x(1) != 0 { k.w32(f.x(1), 0) }
+            f.ret(k.r64(q + QOS))
+        }
+        .SetTarget => { if is_queue(q) { set_target(q, f.x(1)) } else if objc.isa(q) == class(SOURCE_CLASS) {
+            let old = k.r64(q + QUEUE)
+            k.w64(q + QUEUE, objc.retain(if f.x(1) == 0 { global(0) } else { f.x(1) }))
+            objc.release(old)
+        } }
+        .AttrQos | .AttrRelease => f.ret(if q == 0 { k.r64(ATTRIBUTES) } else { q })
+        .AttrInactive => f.ret(k.r64(ATTRIBUTES) + ((if q == 0 { 0 } else { (q - k.r64(ATTRIBUTES)) / 64 }) | 2) * 64)
+        .Assert | .AssertBarrier => { if !is_on(q) { misuse("Block was expected to execute on queue [${k.cstr(k.r64(q + LABEL))}]") } }
+        .AssertNot => { if is_on(q) { misuse("Block was not expected to execute on queue [${k.cstr(k.r64(q + LABEL))}]") } }
+        .SetSpecific => set_specific(q, f.x(1), f.x(2), f.x(3))
+        .QueueSpecific => f.ret(specific(q, f.x(1)))
+        .Specific => f.ret(specific(current_queue(), f.x(0)))
+        .Suspend => {
+            let at = q + (if is_queue(q) { SUSPENDED } else { PAUSED })
+            k.w64(at, k.r64(at) + 1)
+            if !is_queue(q) { disarm(q) }
+        }
+        .Resume | .Activate => {
+            let at = q + (if is_queue(q) { SUSPENDED } else { PAUSED })
+            if k.r64(at) > 0 {
+                k.w64(at, k.r64(at) - 1)
+                if k.r64(at) == 0 { if is_queue(q) { offer(q) } else {
+                    arm(q)
+                    if k.r64(q + TYPE) != TIMER_TYPE && k.r64(q + DATA) != 0 { fire(q) }
+                } }
+            } else if TABLE[index].1 == Fn.Resume { misuse("Over-resume of an object") }
+        }
+        .SetContext => k.w64(q + CONTEXT, f.x(1))
+        .GetContext => f.ret(k.r64(q + CONTEXT))
+        .SetFinalizer => k.w64(q + FINALIZER, f.x(1))
+
+        .GroupCreate => f.ret(new_group())
+        .GroupEnter => enter(q)
+        .GroupLeave => leave(q)
+        .GroupWait => f.ret(wait(q, moment(f.x(1))))
+        .GroupNotify => notify(q, f.x(1), block_work(f.x(2)))
+        .GroupNotifyF => notify(q, f.x(1), new_work(FUNCTION, f.x(3), f.x(2)))
+        .GroupAsync => send_in_group(q, f.x(1), block_work(f.x(2)))
+        .GroupAsyncF => send_in_group(q, f.x(1), new_work(FUNCTION, f.x(3), f.x(2)))
+
+        .SourceCreate => {
+            let s = objc.create(class(SOURCE_CLASS), 0)
+            k.w64(s + TYPE, k.r64(f.x(0)))
+            k.w64(s + HANDLE, f.x(1))
+            k.w64(s + MASK, f.x(2))
+            k.w64(s + QUEUE, objc.retain(if f.x(3) == 0 { global(0) } else { f.x(3) }))
+            k.w64(s + PAUSED, 1)
+            f.ret(s)
+        }
+        .SourceEvent => set_handler(q, ON_EVENT, BLOCK, f.x(1))
+        .SourceEventF => set_handler(q, ON_EVENT, FUNCTION, f.x(1))
+        .SourceCancelled => set_handler(q, ON_CANCEL, BLOCK, f.x(1))
+        .SourceCancelledF => set_handler(q, ON_CANCEL, FUNCTION, f.x(1))
+        .SourceTimer => {
+            k.w64(q + START, moment(f.x(1)))
+            k.w64(q + EVERY, if f.x(2) == world.FOREVER { 0 } else { f.x(2) })
+            arm(q)
+        }
+        .SourceCancel => cancel(q)
+        .SourceIsCancelled => f.ret_bool(k.r64(q + CANCELLED) != 0)
+        .SourceMerge => {
+            let have = k.r64(q + DATA)
+            k.w64(q + DATA, if k.r64(q + TYPE) == ADD_TYPE { have.wrapping_add(f.x(1)) } else if k.r64(q + TYPE) == OR_TYPE { have | f.x(1) } else { f.x(1) })
+            fire(q)
+        }
+        .SourceData => f.ret(k.r64(q + HANDLED))
+        .SourceHandle => f.ret(k.r64(q + HANDLE))
+        .SourceMask => f.ret(k.r64(q + MASK))
+
+        .BlockCreate => f.ret(wrap(f.x(1)))
+        .BlockCreateQos => f.ret(wrap(f.x(3)))
+        .BlockInvoke => {
+            if k.r64(q + STOPPED) == 0 { let _ = guest.call(k.r64(k.r64(q + INNER) + 16), k.r64(q + INNER), 0, 0, 0) }
+            if k.r64(k.r64(q + DONE) + INSIDE) != 0 { leave(k.r64(q + DONE)) }
+        }
+        .BlockCopyHelper => {}
+        .BlockDisposeHelper => {
+            objc_api.block_release(k.r64(q + INNER))
+            objc.release(k.r64(q + DONE))
+        }
+        .BlockCancel => k.w64(q + STOPPED, 1)
+        .BlockIsCancelled => f.ret(k.r64(q + STOPPED))
+        .BlockWait => f.ret(wait(k.r64(q + DONE), moment(f.x(1))))
+        .BlockNotify => notify(k.r64(q + DONE), f.x(1), block_work(f.x(2)))
+        .BlockPerform => { let _ = guest.call(k.r64(f.x(1) + 16), f.x(1), 0, 0, 0) }
+
+        .Walltime => {
+            let from = if q == 0 { world.WALL + sched.now() } else { k.r64(q) * 1_000_000_000 + k.r64(q + 8) }
+            f.ret(from.wrapping_add(f.x(1)).wrapping_neg())
+        }
+        .DataCreate => {
+            let d = foundation.new_data(k.bytes(f.x(0), f.x(1)))
+            // The destructor frees the caller's buffer; ours is a copy, so it may run at once.
+            if f.x(3) != 0 && heap.owns(f.x(3)) == false && f.x(3) >= world.IMAGES { let _ = guest.call(k.r64(f.x(3) + 16), f.x(3), 0, 0, 0) }
+            f.ret(d)
+        }
+        .DataSize => f.ret(foundation.data_length(q))
+        .DataMap => {
+            if f.x(1) != 0 { k.w64(f.x(1), foundation.data_at(q)) }
+            if f.x(2) != 0 { k.w64(f.x(2), foundation.data_length(q)) }
+            f.ret(objc.retain(q))
+        }
+        .DataConcat => {
+            let b = foundation.data_bytes(q)
+            for x in foundation.data_bytes(f.x(1)) { b.push(x) }
+            f.ret(foundation.new_data(b))
+        }
+        .DataPart => {
+            let n = foundation.data_length(q)
+            let from = std.num.min(f.x(1), n)
+            f.ret(foundation.new_data(k.bytes(foundation.data_at(q) + from, std.num.min(f.x(2), n - from))))
+        }
+        .DataApply => f.ret(guest.call8(k.r64(f.x(1) + 16), [f.x(1), q, 0, foundation.data_at(q), foundation.data_length(q), 0, 0, 0]) & 0xff)
+        .QosSelf => {
+            let own = if current_queue() == 0 { 0 } else { k.r64(current_queue() + QOS) }
+            f.ret(if own != 0 { own } else { 0x15 })
+        }
+        .QosMain => f.ret(0x21)
     }
 }
