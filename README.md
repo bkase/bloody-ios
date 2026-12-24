@@ -2,4 +2,19 @@
 
 # bloody-ios
 
-Created in [T3 Code](https://t3.codes).
+Runs compiled iOS apps on Linux. No Mac, no Xcode, no Apple code: the app's own arm64 machine
+code runs natively, and everything it calls (libSystem, the Objective-C runtime, Foundation,
+UIKit, the Swift runtime, SwiftUI) is written here, in [Blood](https://github.com/anomalyco/blood).
+
+A running app can be frozen and forked in well under a millisecond, so one box holds thousands of
+live copies.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood build bloody.main -o build/bloody
+sh fixtures/guests/build.sh
+./build/bloody stress build/guests/workers 3000
+```
+
+The input is a simulator build (`xcodebuild -sdk iphonesimulator`, or any toolchain that targets
+`arm64-apple-ios-simulator`). How it works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
