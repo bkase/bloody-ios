@@ -16,13 +16,14 @@ def find():
 
 
 class Browser:
-    def __init__(self, url, width=1600, height=1000, density=1, flags=()):
+    def __init__(self, url, width=1600, height=1000, density=1, early=None):
+        """`early` is JavaScript to run before the page's own. $CHROMIUM_FLAGS go to the browser."""
         self.home = tempfile.mkdtemp(prefix="canvas-test-")
         self.process = subprocess.Popen(
             [find(), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.home}", "--no-first-run",
              # Without the first of these it may wait forever for a desktop keyring.
              "--password-store=basic", "--disable-background-networking", "--disable-component-update",
-             "--no-sandbox", "--hide-scrollbars", f"--window-size={width},{height}", *flags, "about:blank"],
+             "--no-sandbox", "--hide-scrollbars", f"--window-size={width},{height}", *os.environ.get("CHROMIUM_FLAGS", "").split(), "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         for line in self.process.stderr:
             if m := re.search(r"ws://([^:/]+):(\d+)/", line):
@@ -41,6 +42,8 @@ class Browser:
         self.do("Runtime.enable")
         self.do("Log.enable")
         self.do("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=density, mobile=False)
+        if early:
+            self.do("Page.addScriptToEvaluateOnNewDocument", source=early)
         self.do("Page.navigate", url=url)
 
     def _listen(self):
