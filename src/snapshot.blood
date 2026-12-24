@@ -1,0 +1,85 @@
+/// Freezing and forking.
+///
+/// A plain `fork()` must copy the page tables of everything the app has touched, and later copies
+/// every page either side writes. Freezing first writes the app's memory into one in-memory file
+/// and maps that file back at the same addresses. Then `fork()` has nothing to copy, all forks
+/// share the file's pages, and each pays only for the pages it changes.
+namespace snapshot
+
+priv struct Region {
+    from: u64
+    to: u64
+}
+
+pub struct Frozen {
+    pub fd: i32
+    pub pages: u64
+}
+
+priv fn zero_page(at: u64) -> bool needs { std.Unsafe } {
+    for i in 0..512u64 {
+        if k.r64(at + i * 8) != 0 { return false }
+    }
+    true
+}
+
+/// The parts of guest memory in use. Everything else is untouched zero pages.
+priv fn regions() -> Vec<Region> needs { std.Unsafe } {
+    let slabs = k.r64(world.HEAP_TOP)
+    let out: Vec<Region> = [
+        Region { from: world.BASE, to: k.round_up(k.r64(world.STATIC_TOP), k.PAGE) }
+        Region { from: world.HEAP, to: world.HEAP + slabs * 65536 }
+        Region { from: world.META, to: world.META + k.round_up(slabs * 32, k.PAGE) }
+        Region { from: world.COUNTS, to: world.COUNTS + k.round_up(k.r64(world.COUNTS_TOP) * 4, k.PAGE) }
+    ]
+    for r in loader.writable_segments() { out.push(Region { from: r.0, to: r.1 }) }
+    for i in 0..k.r64(world.NTHREADS) {
+        let t = sched.thread(i)
+        if k.r64(t + sched.STATE) == sched.UNUSED { continue }
+        // Below the stack pointer is only garbage from calls that have returned.
+        let sp = k.r64(t + sched.SP_AT) / k.PAGE * k.PAGE
+        out.push(Region { from: sp, to: k.r64(t + sched.STACK_HI) })
+    }
+    out
+}
+
+/// Freezes a parked app. Call it from the host, never from inside an app thread.
+pub fn freeze() -> Frozen needs { std.Unsafe, k.Sys } {
+    heap.seal()
+    let fd = k.Sys.memfd_create(c"bloody-frozen", 1)
+    if fd < 0 { k.die("cannot create the frozen image") }
+    let off: u64 = 0
+    let pages: u64 = 0
+    for r in regions() {
+        let bytes = r.to - r.from
+        if bytes == 0 { continue }
+        let _ = k.Sys.ftruncate(fd, off + bytes)
+        // Untouched pages stay holes in the file: no memory for them either.
+        let at = r.from
+        while at < r.to {
+            if zero_page(at) {
+                at += k.PAGE
+                continue
+            }
+            let end = at + k.PAGE
+            while end < r.to && !zero_page(end) { end += k.PAGE }
+            if k.Sys.pwrite(fd, at, end - at, off + at - r.from) != (end - at).to_i64() { k.die("cannot write the frozen image") }
+            pages += (end - at) / k.PAGE
+            at = end
+        }
+        if k.Sys.mmap(r.from, bytes, k.PROT_RW, k.MAP_FILE_AT, fd, off) != r.from { k.die("cannot map the frozen image") }
+        off += bytes
+    }
+    // Drop what the threads left below their stack pointers.
+    for i in 0..k.r64(world.NTHREADS) {
+        let t = sched.thread(i)
+        if k.r64(t + sched.STATE) == sched.UNUSED { continue }
+        let lo = k.r64(t + sched.STACK_LO)
+        let sp = k.r64(t + sched.SP_AT) / k.PAGE * k.PAGE
+        if sp > lo { let _ = k.Sys.madvise(lo, sp - lo, 4) }
+    }
+    Frozen { fd, pages }
+}
+
+/// Splits the running app in two. Returns 0 in the new copy, its process id in the old one.
+pub fn split() -> i32 needs { k.Sys } { k.Sys.fork() }

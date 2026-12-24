@@ -1,0 +1,242 @@
+/// The app's threads. They are ours, not Linux's: one Linux thread runs them all, taking turns.
+/// So `fork()` copies every thread, a run is repeatable, and an idle app uses no CPU at all.
+///
+/// Time is virtual. It moves only when every thread is waiting, straight to the next deadline.
+namespace sched
+
+// Fields of a thread record.
+pub const SP_AT: u64 = 0
+pub const STATE: u64 = 8
+pub const WAKE_AT: u64 = 16
+pub const WAIT_KEY: u64 = 24
+pub const SEQ: u64 = 32
+pub const TIMED_OUT: u64 = 40
+pub const STACK_LO: u64 = 48
+pub const STACK_HI: u64 = 56
+pub const RESULT: u64 = 64
+pub const DETACHED: u64 = 72
+pub const TLV: u64 = 80
+pub const TSD: u64 = 88
+pub const ERRNO: u64 = 96
+pub const POOL: u64 = 104
+pub const POOL_LEN: u64 = 112
+pub const POOL_CAP: u64 = 120
+/// Free for whoever blocked the thread, to hand something over on wake-up.
+pub const HANDOFF: u64 = 128
+/// Chain of thread-local destructors: function, object, next.
+pub const DTORS: u64 = 136
+pub const NAME: u64 = 192
+
+pub const UNUSED: u64 = 0
+pub const READY: u64 = 1
+pub const BLOCKED: u64 = 2
+pub const DONE: u64 = 3
+
+/// Wait key for a thread that only waits for time to pass.
+pub const SLEEP: u64 = 1
+/// Wait key for a thread that waits for input.
+pub const STDIN: u64 = 2
+
+pub const TSD_KEYS: u64 = 512
+
+pub fn thread(i: u64) -> u64 { world.THREADS + i * world.THREAD_BYTES }
+@inline
+pub fn current() -> u64 needs { std.Unsafe } { k.r64(world.CUR) }
+pub fn number(t: u64) -> u64 { (t - world.THREADS) / world.THREAD_BYTES }
+
+pub fn now() -> u64 needs { std.Unsafe } { k.r64(world.CLOCK) }
+
+/// Reading the clock takes a moment, so a loop that waits by watching the clock still ends.
+pub fn read_clock() -> u64 needs { std.Unsafe } {
+    let t = k.r64(world.CLOCK) + 100
+    k.w64(world.CLOCK, t)
+    t
+}
+
+/// Creates a thread that will call `entry(a, b, c, d)` and then the gate function `after`.
+/// Returns its record, or 0 when there are too many.
+pub fn spawn(entry: u64, a: u64, b: u64, c: u64, d: u64, after: u64, stack: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = k.r64(world.NTHREADS)
+    let size = k.round_up(std.num.max(stack, 0x8_0000), 0x1_0000)
+    let t: u64 = 0
+    for i in 0..n {
+        let o = thread(i)
+        if k.r64(o + STATE) == UNUSED && k.r64(o + STACK_HI) - k.r64(o + STACK_LO) >= size {
+            t = o
+            break
+        }
+    }
+    if t == 0 {
+        if n == world.MAX_THREADS { return 0 }
+        t = thread(n)
+        k.w64(world.NTHREADS, n + 1)
+        // One untouchable 64 KB guard below each stack.
+        let lo = k.r64(world.STACK_TOP) + 0x1_0000
+        if lo + size > world.STACKS + world.STACKS_BYTES { k.die("out of stack space") }
+        k.w64(world.STACK_TOP, lo + size)
+        let _ = k.Sys.mprotect(lo - 0x1_0000, 0x1_0000, 0)
+        k.w64(t + STACK_LO, lo)
+        k.w64(t + STACK_HI, lo + size)
+    }
+    let lo = k.r64(t + STACK_LO)
+    let hi = k.r64(t + STACK_HI)
+    let _ = k.Sys.memset(t, 0, world.THREAD_BYTES)
+    k.w64(t + STACK_LO, lo)
+    k.w64(t + STACK_HI, hi)
+    let tlv = k.r64(world.TLV_BYTES)
+    if tlv > 0 {
+        let p = heap.zalloc(tlv)
+        let _ = k.Sys.memcpy(p, k.r64(world.TLV_INIT), tlv)
+        k.w64(t + TLV, p)
+    }
+    // What the context switch will pop: x19… hold the call to make.
+    let sp = hi - 64 - 160
+    k.w64(sp, entry)
+    k.w64(sp + 8, a)
+    k.w64(sp + 16, b)
+    k.w64(sp + 24, c)
+    k.w64(sp + 32, d)
+    k.w64(sp + 40, after)
+    k.w64(sp + 80, 0)
+    k.w64(sp + 88, stubs.THREAD_START)
+    k.w64(t + SP_AT, sp)
+    k.w64(t + STATE, READY)
+    t
+}
+
+/// The thread to run next: the next ready one in turn, or the earliest sleeper if its time falls
+/// before the host's limit. 0 means the app is idle.
+priv fn pick() -> u64 needs { std.Unsafe } {
+    let n = k.r64(world.NTHREADS)
+    let cur = k.r64(world.CUR)
+    let from = if cur == 0 { 0 } else { number(cur) + 1 }
+    for i in 0..n {
+        let t = thread((from + i) % n)
+        if k.r64(t + STATE) == READY { return t }
+    }
+    let best: u64 = 0
+    let when = world.FOREVER
+    let seq = world.FOREVER
+    for i in 0..n {
+        let t = thread(i)
+        if k.r64(t + STATE) != BLOCKED { continue }
+        let at = k.r64(t + WAKE_AT)
+        if at < when || (at == when && at != world.FOREVER && k.r64(t + SEQ) < seq) {
+            best = t
+            when = at
+            seq = k.r64(t + SEQ)
+        }
+    }
+    if best == 0 || when > k.r64(world.UNTIL) { return 0 }
+    k.w64(world.CLOCK, std.num.max(k.r64(world.CLOCK), when))
+    k.w64(best + STATE, READY)
+    k.w64(best + TIMED_OUT, 1)
+    best
+}
+
+/// Gives the CPU to whoever is next. Returns when this thread is picked again.
+pub fn reschedule() needs { std.Unsafe, k.Call } {
+    let me = k.r64(world.CUR)
+    let next = if k.r64(world.EXITED) != 0 { 0 } else { pick() }
+    if next == me { return }
+    k.w64(world.CUR, next)
+    k.w64(world.SWITCHES, k.r64(world.SWITCHES) + 1)
+    let sp = if next == 0 { k.r64(world.HOST_SP) } else { k.r64(next + SP_AT) }
+    k.Call.switch_to(stubs.SWITCH, me + SP_AT, sp)
+}
+
+/// Parks the running thread until `wake(key)` or the deadline. False means it timed out.
+pub fn block(key: u64, deadline: u64) -> bool needs { std.Unsafe, k.Call } {
+    let t = current()
+    let seq = k.r64(world.WAIT_SEQ) + 1
+    k.w64(world.WAIT_SEQ, seq)
+    k.w64(t + SEQ, seq)
+    k.w64(t + WAIT_KEY, key)
+    k.w64(t + WAKE_AT, deadline)
+    k.w64(t + TIMED_OUT, 0)
+    k.w64(t + STATE, BLOCKED)
+    reschedule()
+    k.r64(t + TIMED_OUT) == 0
+}
+
+/// Wakes up to `most` threads waiting on `key`, longest wait first.
+pub fn wake(key: u64, most: u64) -> u64 needs { std.Unsafe } {
+    let woken: u64 = 0
+    while woken < most {
+        let best: u64 = 0
+        let seq = world.FOREVER
+        for i in 0..k.r64(world.NTHREADS) {
+            let t = thread(i)
+            if k.r64(t + STATE) == BLOCKED && k.r64(t + WAIT_KEY) == key && k.r64(t + SEQ) < seq {
+                best = t
+                seq = k.r64(t + SEQ)
+            }
+        }
+        if best == 0 { break }
+        k.w64(best + STATE, READY)
+        woken += 1
+    }
+    woken
+}
+
+pub fn sleep(ns: u64) needs { std.Unsafe, k.Call } {
+    let t = now()
+    let _ = block(SLEEP, if ns > world.FOREVER - t { world.FOREVER } else { t + ns })
+}
+
+/// Ends the running thread. Its record stays until someone joins it.
+pub fn finish(result: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let t = current()
+    heap.free(k.r64(t + TLV))
+    heap.free(k.r64(t + TSD))
+    heap.free(k.r64(t + POOL))
+    k.w64(t + TLV, 0)
+    k.w64(t + TSD, 0)
+    k.w64(t + POOL, 0)
+    k.w64(t + RESULT, result)
+    k.w64(t + STATE, if k.r64(t + DETACHED) != 0 { UNUSED } else { DONE })
+    let _ = wake(t, world.FOREVER)
+    reschedule()
+}
+
+/// Called by the host. Runs the app until virtual time `until`, or until it exits.
+/// Afterwards every thread is parked, so the process can be forked or frozen.
+pub fn run(until: u64) needs { std.Unsafe, k.Call } {
+    k.w64(world.UNTIL, until)
+    while k.r64(world.EXITED) == 0 {
+        let next = pick()
+        if next == 0 { break }
+        k.w64(world.CUR, next)
+        k.Call.switch_to(stubs.SWITCH, world.HOST_SP, k.r64(next + SP_AT))
+    }
+    k.w64(world.CUR, 0)
+    if until != world.FOREVER { k.w64(world.CLOCK, std.num.max(k.r64(world.CLOCK), until)) }
+}
+
+/// Ends the app; the host's `run` returns.
+pub fn exit(code: u64) needs { std.Unsafe, k.Call } {
+    k.w64(world.EXIT_CODE, code)
+    k.w64(world.EXITED, 1)
+    reschedule()
+}
+
+/// True when some thread is waiting for input.
+pub fn wants_input() -> bool needs { std.Unsafe } {
+    for i in 0..k.r64(world.NTHREADS) {
+        let t = thread(i)
+        if k.r64(t + STATE) == BLOCKED && k.r64(t + WAIT_KEY) == STDIN { return true }
+    }
+    false
+}
+
+/// The next moment a thread wants to wake by itself.
+pub fn next_deadline() -> u64 needs { std.Unsafe } {
+    let when = world.FOREVER
+    for i in 0..k.r64(world.NTHREADS) {
+        let t = thread(i)
+        let s = k.r64(t + STATE)
+        if s == READY { return now() }
+        if s == BLOCKED { when = std.num.min(when, k.r64(t + WAKE_AT)) }
+    }
+    when
+}

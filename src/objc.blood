@@ -1,0 +1,567 @@
+/// The Objective-C runtime: classes as the compiler lays them out, message lookup, reference
+/// counting, weak references and autorelease pools.
+///
+/// A class is Apple's `class_t`: isa, superclass, two words the runtime owns, and a pointer to
+/// read-only data. We use the two words for extra method lists and for flags.
+namespace objc
+
+const ISA: u64 = 0
+const SUPER: u64 = 8
+const EXTRA: u64 = 16
+const FLAGS: u64 = 24
+const DATA: u64 = 32
+const DATA_MASK: u64 = 0x0000_7fff_ffff_fff8
+
+const RO_FLAGS: u64 = 0
+const RO_START: u64 = 4
+const RO_SIZE: u64 = 8
+const RO_NAME: u64 = 24
+const RO_METHODS: u64 = 32
+const RO_PROTOCOLS: u64 = 40
+const RO_IVARS: u64 = 48
+const RO_BYTES: u64 = 72
+
+const IS_META: u32 = 1
+
+const REALIZED: u64 = 1
+const INITIALIZED: u64 = 2
+/// Made up because the app names a class we do not have.
+const PLACEHOLDER: u64 = 4
+
+pub fn ro(cls: u64) -> u64 needs { std.Unsafe } { k.r64(cls + DATA) & DATA_MASK }
+@inline
+pub fn isa(o: u64) -> u64 needs { std.Unsafe } { k.r64(o) }
+pub fn superclass(cls: u64) -> u64 needs { std.Unsafe } { k.r64(cls + SUPER) }
+pub fn name_at(cls: u64) -> u64 needs { std.Unsafe } { k.r64(ro(cls) + RO_NAME) }
+pub fn name(cls: u64) -> str needs { std.Unsafe, k.Sys } { if cls == 0 { "nil" } else { k.cstr(name_at(cls)) } }
+pub fn is_meta(cls: u64) -> bool needs { std.Unsafe } { (k.r32(ro(cls)) & IS_META) != 0 }
+/// Bytes one instance needs.
+pub fn instance_size(cls: u64) -> u64 needs { std.Unsafe } { k.r32(ro(cls) + RO_SIZE).to_u64() }
+
+// ---- selectors ----
+
+@overflow(wrap)
+priv fn hash(s: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let i = s
+    while k.r8(i) != 0 {
+        h = (h ^ k.r8(i).to_u64()) * 0x100_0000_01b3
+        i += 1
+    }
+    h
+}
+
+/// The one address that stands for this selector's text.
+pub fn intern(s: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let i = hash(s) % world.SELECTOR_SLOTS
+    for _ in 0..world.SELECTOR_SLOTS {
+        let at = world.SELECTORS + i * 8
+        let have = k.r64(at)
+        if have == 0 {
+            k.w64(at, s)
+            return s
+        }
+        if have == s || k.cstr_eq(have, s) { return have }
+        i = (i + 1) % world.SELECTOR_SLOTS
+    }
+    k.die("too many selectors")
+    0
+}
+
+/// The selector with this text. Slow: look it up once and keep it.
+pub fn sel(text: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let tmp = heap.alloc(text.len() + 1)
+    k.put_cstr(tmp, text)
+    let s = intern(tmp)
+    if s == tmp {
+        // First use: the table must not point at memory we are about to free.
+        let keep = world.static_str(text)
+        replace_selector(tmp, keep)
+        heap.free(tmp)
+        return keep
+    }
+    heap.free(tmp)
+    s
+}
+
+priv fn replace_selector(old: u64, new: u64) needs { std.Unsafe } {
+    let i = hash(new) % world.SELECTOR_SLOTS
+    while k.r64(world.SELECTORS + i * 8) != old { i = (i + 1) % world.SELECTOR_SLOTS }
+    k.w64(world.SELECTORS + i * 8, new)
+}
+
+// ---- classes ----
+
+priv fn register(cls: u64) needs { std.Unsafe } {
+    let n = k.r64(world.NCLASSES)
+    k.w64(world.CLASSES + n * 8, cls)
+    k.w64(world.NCLASSES, n + 1)
+}
+
+pub fn count() -> u64 needs { std.Unsafe } { k.r64(world.NCLASSES) }
+pub fn nth(i: u64) -> u64 needs { std.Unsafe } { k.r64(world.CLASSES + i * 8) }
+
+/// The class with this name, or 0. The newest wins, so a reloaded library replaces its classes.
+pub fn find(want: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = count()
+    for i in 0..n {
+        let c = nth(n - 1 - i)
+        if k.cstr_len(name_at(c)) == want.len() && k.cstr(name_at(c)) == want { return c }
+    }
+    0
+}
+
+/// Makes a class of our own. `size` counts the whole instance, isa included.
+pub fn define(name: str, parent: u64, size: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let cls = world.statics(40 * 2 + RO_BYTES * 2)
+    let meta = cls + 40
+    let text = world.static_str(name)
+    let root = if parent == 0 { meta } else { k.r64(k.r64(parent)) }
+    k.w64(cls, meta)
+    k.w64(cls + SUPER, parent)
+    k.w64(cls + FLAGS, REALIZED)
+    k.w64(cls + DATA, cls + 80)
+    k.w64(meta, root)
+    k.w64(meta + SUPER, if parent == 0 { cls } else { k.r64(parent) })
+    k.w64(meta + FLAGS, REALIZED)
+    k.w64(meta + DATA, cls + 80 + RO_BYTES)
+    for i in 0..2u64 {
+        let r = cls + 80 + i * RO_BYTES
+        k.w32(r, if i == 1 { IS_META } else { 0 })
+        k.w32(r + RO_START, 8)
+        k.w32(r + RO_SIZE, if i == 1 { 40 } else { std.num.max(size, 8).to_u32() })
+        k.w64(r + RO_NAME, text)
+    }
+    register(cls)
+    cls
+}
+
+/// A class the app asked for that we do not have. It behaves like NSObject and says so.
+pub fn placeholder(name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let have = find(name)
+    if have != 0 { return have }
+    let c = define(name, k.r64(world.NSOBJECT), 8)
+    k.w64(c + FLAGS, REALIZED | PLACEHOLDER)
+    c
+}
+
+/// Adds a method made of machine code at `imp`. Later additions win over earlier ones.
+pub fn add_method(cls: u64, selector: u64, imp: u64, types: u64) needs { std.Unsafe, k.Sys } {
+    let list = world.statics(48)
+    k.w32(list, 24)
+    k.w32(list + 4, 1)
+    k.w64(list + 8, selector)
+    k.w64(list + 16, types)
+    k.w64(list + 24, imp)
+    add_list(cls, list)
+    flush()
+}
+
+priv fn add_list(cls: u64, list: u64) needs { std.Unsafe, k.Sys } {
+    let node = world.statics(16)
+    k.w64(node, list)
+    k.w64(node + 8, k.r64(cls + EXTRA))
+    k.w64(cls + EXTRA, node)
+}
+
+/// One method of a class of ours: `-name` for instances, `+name` for the class itself, answered
+/// by the function with this number.
+pub fn bind(cls: u64, name: str, number: u64) needs { std.Unsafe, k.Sys } {
+    let on = if name.starts_with("+") { k.r64(cls) } else { cls }
+    add_method(on, sel(name[1..]), stubs.import(number), 0)
+}
+
+/// Forgets every cached lookup.
+pub fn flush() needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.memset(world.METHODS, 0, world.METHOD_SLOTS * 32)
+}
+
+/// Fits a class under its superclass: if ours is larger than the app was compiled against, move
+/// the app's instance variables up.
+priv fn realize(cls: u64) needs { std.Unsafe, k.Sys } {
+    if cls == 0 || (k.r64(cls + FLAGS) & REALIZED) != 0 { return }
+    k.w64(cls + FLAGS, k.r64(cls + FLAGS) | REALIZED)
+    k.w64(cls + EXTRA, 0)
+    let parent = superclass(cls)
+    realize(parent)
+    if parent == 0 { return }
+    let r = ro(cls)
+    let start = k.r32(r + RO_START).to_u64()
+    let need = instance_size(parent)
+    if start >= need || is_meta(cls) { return }
+    let by = k.round_up(need - start, 16)
+    let ivars = k.r64(r + RO_IVARS)
+    if ivars != 0 {
+        let entry = k.r32(ivars).to_u64()
+        for i in 0..k.r32(ivars + 4).to_u64() {
+            let offset = k.r64(ivars + 8 + i * entry)
+            if offset != 0 { k.w32(offset, k.r32(offset) + by.to_u32()) }
+        }
+    }
+    k.w32(r + RO_START, (start + by).to_u32())
+    k.w32(r + RO_SIZE, k.r32(r + RO_SIZE) + by.to_u32())
+}
+
+/// Method names in the long format are plain strings; make them comparable by address.
+priv fn intern_list(list: u64) needs { std.Unsafe, k.Sys } {
+    if list == 0 || (k.r32(list) & 0x8000_0000) != 0 { return }
+    for i in 0..k.r32(list + 4).to_u64() {
+        let e = list + 8 + i * 24
+        k.w64(e, intern(k.r64(e)))
+    }
+}
+
+/// Registers an image's selectors, classes and categories.
+pub fn add_image(base: u64) needs { std.Unsafe, k.Sys } {
+    let (refs, bytes) = loader.section(base, "", "__objc_selrefs")
+    for i in 0..(bytes / 8) { k.w64(refs + i * 8, intern(k.r64(refs + i * 8))) }
+    let (list, size) = loader.section(base, "", "__objc_classlist")
+    for i in 0..(size / 8) {
+        let c = k.r64(list + i * 8)
+        k.w64(c + FLAGS, 0)
+        k.w64(k.r64(c) + FLAGS, 0)
+        register(c)
+    }
+    for i in 0..(size / 8) {
+        let c = k.r64(list + i * 8)
+        realize(c)
+        realize(k.r64(c))
+        intern_list(k.r64(ro(c) + RO_METHODS))
+        intern_list(k.r64(ro(k.r64(c)) + RO_METHODS))
+    }
+    let (cats, n) = loader.section(base, "", "__objc_catlist")
+    for i in 0..(n / 8) {
+        let cat = k.r64(cats + i * 8)
+        let cls = k.r64(cat + 8)
+        if cls == 0 { continue }
+        for side in 0..2u64 {
+            let methods = k.r64(cat + 16 + side * 8)
+            if methods == 0 { continue }
+            intern_list(methods)
+            add_list(if side == 0 { cls } else { k.r64(cls) }, methods)
+        }
+    }
+    flush()
+}
+
+/// Runs `+load` for an image's classes and categories.
+pub fn run_load(base: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let load = sel("load")
+    let (list, bytes) = loader.section(base, "", "__objc_nlclslist")
+    for i in 0..(bytes / 8) {
+        let c = k.r64(list + i * 8)
+        let imp = in_list(k.r64(ro(k.r64(c)) + RO_METHODS), load)
+        if imp != 0 { let _ = guest.call(imp, c, load, 0, 0) }
+    }
+    let (cats, n) = loader.section(base, "", "__objc_nlcatlist")
+    for i in 0..(n / 8) {
+        let cat = k.r64(cats + i * 8)
+        let imp = in_list(k.r64(cat + 24), load)
+        if imp != 0 { let _ = guest.call(imp, k.r64(cat + 8), load, 0, 0) }
+    }
+}
+
+// ---- finding methods ----
+
+priv fn in_list(list: u64, selector: u64) -> u64 needs { std.Unsafe } {
+    if list == 0 { return 0 }
+    let n = k.r32(list + 4).to_u64()
+    if (k.r32(list) & 0x8000_0000) != 0 {
+        // Short format: three relative pointers; the name goes through a selector reference.
+        for i in 0..n {
+            let e = list + 8 + i * 12
+            if k.r64(k.relative(e)) == selector { return k.relative(e + 8) }
+        }
+        return 0
+    }
+    for i in 0..n {
+        let e = list + 8 + i * 24
+        if k.r64(e) == selector { return k.r64(e + 16) }
+    }
+    0
+}
+
+/// The code for a selector in this class alone, not its parents.
+pub fn own_method(cls: u64, selector: u64) -> u64 needs { std.Unsafe } {
+    let node = k.r64(cls + EXTRA)
+    while node != 0 {
+        let imp = in_list(k.r64(node), selector)
+        if imp != 0 { return imp }
+        node = k.r64(node + 8)
+    }
+    in_list(k.r64(ro(cls) + RO_METHODS), selector)
+}
+
+/// The code that answers a selector, or 0.
+pub fn method(cls: u64, selector: u64) -> u64 needs { std.Unsafe } {
+    let c = cls
+    while c != 0 {
+        let imp = own_method(c, selector)
+        if imp != 0 { return imp }
+        c = superclass(c)
+    }
+    0
+}
+
+pub fn responds(o: u64, selector: u64) -> bool needs { std.Unsafe } { o != 0 && method(isa(o), selector) != 0 }
+
+/// Runs `+initialize` for a class the first time it is used, parents first.
+priv fn initialize(cls: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let meta = if is_meta(cls) { cls } else { k.r64(cls) }
+    if (k.r64(meta + FLAGS) & INITIALIZED) != 0 { return }
+    k.w64(meta + FLAGS, k.r64(meta + FLAGS) | INITIALIZED)
+    let parent = superclass(meta)
+    if parent != 0 && is_meta(parent) { initialize(parent) }
+    let target = class_of_meta(meta)
+    let s = sel("initialize")
+    let imp = method(meta, s)
+    if imp != 0 && target != 0 { let _ = guest.call(imp, target, s, 0, 0) }
+}
+
+/// The class a metaclass belongs to.
+priv fn class_of_meta(meta: u64) -> u64 needs { std.Unsafe } {
+    let n = count()
+    for i in 0..n {
+        let c = nth(n - 1 - i)
+        if k.r64(c) == meta { return c }
+    }
+    0
+}
+
+/// A message found nothing in the cache. Find the method, remember it, continue there.
+pub fn send_miss(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let cls = k.r64(world.SEND_CLASS)
+    let selector = f.x(1)
+    initialize(cls)
+    let imp = method(cls, selector)
+    if imp == 0 {
+        unknown(cls, selector)
+        f.ret(0)
+        f.set_d(0, 0.0)
+        return
+    }
+    let row = world.METHODS + ((selector ^ (cls >> 3)) & (world.METHOD_SLOTS - 1)) * 32
+    k.w64(row, cls)
+    k.w64(row + 8, selector)
+    k.w64(row + 16, imp)
+    f.jump(imp)
+}
+
+/// Says once per method that we have no answer, then the message returns zero.
+priv fn unknown(cls: u64, selector: u64) needs { std.Unsafe, k.Sys } {
+    let sign = if is_meta(cls) { "+" } else { "-" }
+    api.report("$sign[${name(cls)} ${k.cstr(selector)}]")
+}
+
+// ---- reference counting ----
+
+pub fn retain(o: u64) -> u64 needs { std.Unsafe } {
+    let cell = if o == 0 { 0 } else { heap.count_cell(o) }
+    if cell != 0 { k.w32(cell, k.r32(cell) + 1) }
+    o
+}
+
+pub fn release(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let cell = if o == 0 { 0 } else { heap.count_cell(o) }
+    if cell == 0 { return }
+    let c = k.r32(cell)
+    if (c & heap.COUNT_MASK) != 0 {
+        k.w32(cell, c - 1)
+        return
+    }
+    if (c & heap.DYING) != 0 { return }
+    k.w32(cell, c | heap.DYING)
+    let _ = guest.send(o, sel_dealloc(), 0, 0)
+}
+
+pub fn references(o: u64) -> u64 needs { std.Unsafe } {
+    let cell = heap.count_cell(o)
+    if cell == 0 { 0x7fff_ffff } else { (k.r32(cell) & heap.COUNT_MASK).to_u64() + 1 }
+}
+
+/// Used on every last release, so its selector is kept in the world.
+pub fn sel_dealloc() -> u64 needs { std.Unsafe, k.Sys } {
+    let s = k.r64(world.SEL_DEALLOC)
+    if s != 0 { return s }
+    let made = sel("dealloc")
+    k.w64(world.SEL_DEALLOC, made)
+    made
+}
+
+/// The app dropped the last reference to x0: turn the call into `[x0 dealloc]`.
+pub fn release_last(f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    let o = f.x(0)
+    let cell = heap.count_cell(o)
+    let c = k.r32(cell)
+    if (c & heap.DYING) != 0 { return }
+    k.w32(cell, c | heap.DYING)
+    f.set(1, sel_dealloc())
+    f.jump(stubs.MSG_SEND)
+}
+
+pub fn create(cls: u64, extra: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.zalloc(instance_size(cls) + extra)
+    k.w64(o, cls)
+    o
+}
+
+/// What `-[NSObject dealloc]` does: compiler-made destructors, weak references, the memory.
+pub fn dispose(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { return }
+    let s = sel(".cxx_destruct")
+    let c = isa(o)
+    while c != 0 {
+        let imp = own_method(c, s)
+        if imp != 0 { let _ = guest.call(imp, o, s, 0, 0) }
+        c = superclass(c)
+    }
+    let cell = heap.count_cell(o)
+    if cell != 0 {
+        let flags = k.r32(cell)
+        if (flags & heap.HAS_WEAK) != 0 { clear_weak(o) }
+        if (flags & heap.HAS_EXTRAS) != 0 { clear_associated(o) }
+    }
+    heap.free(o)
+}
+
+pub fn autorelease(o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if o == 0 || !heap.owns(o) { return o }
+    let t = sched.current()
+    let n = k.r64(t + sched.POOL_LEN)
+    let cap = k.r64(t + sched.POOL_CAP)
+    if n == cap {
+        let more = std.num.max(cap * 2, 128)
+        k.w64(t + sched.POOL, heap.realloc(k.r64(t + sched.POOL), more * 8))
+        k.w64(t + sched.POOL_CAP, more)
+    }
+    k.w64(k.r64(t + sched.POOL) + n * 8, o)
+    k.w64(t + sched.POOL_LEN, n + 1)
+    o
+}
+
+/// Returns the token to give to [[pool_pop]].
+pub fn pool_push() -> u64 needs { std.Unsafe } { k.r64(sched.current() + sched.POOL_LEN) + 1 }
+
+pub fn pool_pop(token: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if token == 0 { return }
+    let t = sched.current()
+    while k.r64(t + sched.POOL_LEN) >= token {
+        let n = k.r64(t + sched.POOL_LEN) - 1
+        k.w64(t + sched.POOL_LEN, n)
+        release(k.r64(k.r64(t + sched.POOL) + n * 8))
+    }
+}
+
+// ---- weak references and associated values ----
+//
+// Both are chains hanging off a table indexed by the object: object, key, value, next, kind.
+
+const WEAK: u64 = 0
+const NODE_BYTES: u64 = 40
+
+priv fn chain(o: u64) -> u64 { world.SIDE + ((o >> 4) % world.SIDE_SLOTS) * 8 }
+
+priv fn link(o: u64, key: u64, value: u64, kind: u64, flag: u32) needs { std.Unsafe, k.Sys } {
+    let n = heap.alloc(NODE_BYTES)
+    let head = chain(o)
+    k.w64(n, o)
+    k.w64(n + 8, key)
+    k.w64(n + 16, value)
+    k.w64(n + 24, k.r64(head))
+    k.w64(n + 32, kind)
+    k.w64(head, n)
+    let cell = heap.count_cell(o)
+    if cell != 0 { k.w32(cell, k.r32(cell) | flag) }
+}
+
+/// Removes a chain entry and returns its (value, kind). `weak` picks which sort to look for;
+/// a zero key matches any.
+priv fn unlink(o: u64, key: u64, weak: bool) -> Option<(u64, u64, u64)> needs { std.Unsafe, k.Sys } {
+    let at = chain(o)
+    while k.r64(at) != 0 {
+        let n = k.r64(at)
+        if k.r64(n) == o && (k.r64(n + 32) == WEAK) == weak && (key == 0 || k.r64(n + 8) == key) {
+            let found = (k.r64(n + 8), k.r64(n + 16), k.r64(n + 32))
+            k.w64(at, k.r64(n + 24))
+            heap.free(n)
+            return .Some(found)
+        }
+        at = n + 24
+    }
+    .None
+}
+
+pub fn store_weak(at: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let old = k.r64(at)
+    if old != 0 && heap.owns(old) { let _ = unlink(old, at, true) }
+    let cell = if o == 0 { 0 } else { heap.count_cell(o) }
+    if cell != 0 && (k.r32(cell) & heap.DYING) != 0 {
+        k.w64(at, 0)
+        return 0
+    }
+    k.w64(at, o)
+    if cell != 0 { link(o, at, 0, WEAK, heap.HAS_WEAK) }
+    o
+}
+
+pub fn load_weak(at: u64) -> u64 needs { std.Unsafe } { retain(k.r64(at)) }
+
+pub fn clear_weak(o: u64) needs { std.Unsafe, k.Sys } {
+    while unlink(o, 0, true) is .Some(e) { k.w64(e.0, 0) }
+}
+
+/// `policy` is Apple's: 0 assign, 1 or 0x301 retain, 3 or 0x303 copy.
+pub fn set_associated(o: u64, key: u64, value: u64, policy: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { return }
+    let kept = if value == 0 || policy == 0 { value } else if (policy & 3) == 3 { guest.send(value, sel("copy"), 0, 0) } else { retain(value) }
+    if unlink(o, key, false) is .Some(e) && e.2 != 1 { release(e.1) }
+    if value != 0 { link(o, key, kept, if policy == 0 { 1 } else { 2 }, heap.HAS_EXTRAS) }
+}
+
+pub fn associated(o: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let n = k.r64(chain(o))
+    while n != 0 {
+        if k.r64(n) == o && k.r64(n + 8) == key && k.r64(n + 32) != WEAK { return k.r64(n + 16) }
+        n = k.r64(n + 24)
+    }
+    0
+}
+
+priv fn clear_associated(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    while unlink(o, 0, false) is .Some(e) {
+        if e.2 != 1 { release(e.1) }
+    }
+}
+
+pub fn is_kind(o: u64, cls: u64) -> bool needs { std.Unsafe } { o != 0 && inherits(isa(o), cls) }
+
+pub fn inherits(cls: u64, from: u64) -> bool needs { std.Unsafe } {
+    let c = cls
+    while c != 0 {
+        if c == from { return true }
+        c = superclass(c)
+    }
+    false
+}
+
+/// Does the class, a parent, or a protocol they adopt, name this protocol? Protocols are compared
+/// by name: every image brings its own copy.
+pub fn conforms(cls: u64, protocol: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if protocol == 0 { return false }
+    let c = cls
+    while c != 0 {
+        if protocol_in(k.r64(ro(c) + RO_PROTOCOLS), k.r64(protocol + 8)) { return true }
+        c = superclass(c)
+    }
+    false
+}
+
+/// `protocol_t`: isa, name at +8, adopted protocols at +16.
+priv fn protocol_in(list: u64, want: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if list == 0 { return false }
+    for i in 0..k.r64(list) {
+        let p = k.r64(list + 8 + i * 8)
+        if k.cstr_eq(k.r64(p + 8), want) || protocol_in(k.r64(p + 16), want) { return true }
+    }
+    false
+}

@@ -1,0 +1,529 @@
+/// Loads compiled iOS binaries: maps their segments straight from the file, applies the linker's
+/// fixups, and points every import either at another image of the app or at our own code.
+namespace loader
+
+pub struct LoadError {
+    pub path: str
+    pub why: str
+}
+
+/// Every name an import can bind to.
+pub struct Linker {
+    pub names: Map<str, u64>
+    pub missing: Vec<str>
+    /// Folder the app lives in, for `@rpath`, `@executable_path` and `@loader_path`.
+    pub bundle: str
+}
+
+const BASE_AT: u64 = 0
+const SLIDE: u64 = 8
+const PATH: u64 = 16
+const TLV_START: u64 = 24
+const INITED: u64 = 32
+const ROW: u64 = 64
+
+const PLATFORM_IOS_SIMULATOR: u32 = 7
+const CPU_ARM64: u32 = 0x0100_000c
+
+pub fn image(i: u64) -> u64 { world.IMAGE_TABLE + i * ROW }
+pub fn image_base(i: u64) -> u64 needs { std.Unsafe } { k.r64(image(i)) }
+pub fn image_path(i: u64) -> u64 needs { std.Unsafe } { k.r64(image(i) + PATH) }
+pub fn image_slide(i: u64) -> u64 needs { std.Unsafe } { k.r64(image(i) + SLIDE) }
+
+pub fn writable_segments() -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..k.r64(world.NWRITABLE) {
+        let at = world.WRITABLE + i * 16
+        out.push((k.r64(at), k.r64(at + 8)))
+    }
+    out
+}
+
+/// A section of a loaded image as (address, bytes), read from its own header. (0, 0) if absent.
+pub fn section(base: u64, segment: str, name: str) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let ncmds = k.r32(base + 16)
+    let at = base + 32
+    let text: u64 = 0
+    for _ in 0..ncmds {
+        if k.r32(at) == 0x19 {
+            let vm = k.r64(at + 24)
+            if name_is(at + 8, "__TEXT") { text = vm }
+            for s in 0..k.r32(at + 64) {
+                let sec = at + 72 + s.to_u64() * 80
+                if name_is(sec, name) && (segment.is_empty() || name_is(sec + 16, segment)) {
+                    return (k.r64(sec + 32) - text + base, k.r64(sec + 40))
+                }
+            }
+        }
+        at += k.r32(at + 4).to_u64()
+    }
+    (0, 0)
+}
+
+priv fn name_is(at: u64, want: str) -> bool needs { std.Unsafe } {
+    let w: [u8] = want
+    if w.len() > 16 { return false }
+    for i in 0..w.len() {
+        if k.r8(at + i) != w[i] { return false }
+    }
+    w.len() == 16 || k.r8(at + w.len()) == 0
+}
+
+priv fn bad(path: str, why: str) -> LoadError { LoadError { path: path.clone(), why: why.clone() } }
+
+/// Loads the app's main binary and every library it brings along. Returns the number of images.
+pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+    map_image(mut l, path)?
+    for i in 0..k.r64(world.NIMAGES) { fix(mut l, i)? }
+    layout_tlv()
+    for i in 0..k.r64(world.NIMAGES) { objc.add_image(image_base(i)) }
+}
+
+/// Loads one more library into a running app. Returns its image number.
+pub fn load_more(mut l: Linker, path: str) -> u64 needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+    let first = k.r64(world.NIMAGES)
+    map_image(mut l, path)?
+    for i in first..k.r64(world.NIMAGES) {
+        fix(mut l, i)?
+        objc.add_image(image_base(i))
+    }
+    first
+}
+
+priv fn already(path: str) -> bool needs { std.Unsafe, k.Sys } {
+    for i in 0..k.r64(world.NIMAGES) {
+        if k.cstr(image_path(i)) == path { return true }
+    }
+    false
+}
+
+priv fn map_image(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+    if already(path) { return }
+    let map = std.os.mmap_ro(path) catch { e => fail bad(path, "cannot open: $e") }
+    defer close(move map)
+    let file: [u8] = map.view_of()
+    let (off, size) = binfmt.pick_slice(file, CPU_ARM64) ?? (0, file.len())
+    let .Some(m) = binfmt.parse_macho64_at(file, off, size) else { fail bad(path, "not a 64-bit Mach-O file") }
+    if m.header.cputype != CPU_ARM64 { fail bad(path, "not an arm64 binary") }
+    if m.build is .Some(b) && b.platform != PLATFORM_IOS_SIMULATOR {
+        fail bad(path, "built for platform ${b.platform}, not the iOS simulator; build with -sdk iphonesimulator")
+    }
+
+    let text: u64 = 0
+    let end: u64 = 0
+    for s in m.segments {
+        if s.name() == "__TEXT" { text = s.vmaddr }
+        if s.name() != "__PAGEZERO" { end = std.num.max(end, s.vmaddr + s.vmsize) }
+    }
+    let base = k.r64(world.IMAGE_TOP)
+    k.w64(world.IMAGE_TOP, base + k.round_up(end - text, 0x1_0000) + 0x1_0000)
+    if k.r64(world.IMAGE_TOP) > world.IMAGES + 0x1_0000_0000 { fail bad(path, "the app is larger than 4 GB") }
+
+    let index = k.r64(world.NIMAGES)
+    if index == world.MAX_IMAGES { fail bad(path, "too many libraries") }
+    k.w64(world.NIMAGES, index + 1)
+    let row = image(index)
+    k.w64(row + BASE_AT, base)
+    k.w64(row + SLIDE, base.wrapping_sub(text))
+    let cpath = world.static_str(path)
+    k.w64(row + PATH, cpath)
+
+    let fd = k.Sys.open(cpath, 0, 0)
+    if fd < 0 { fail bad(path, "cannot open") }
+    for s in m.segments {
+        if s.name() == "__PAGEZERO" || s.vmsize == 0 { continue }
+        let at = base + (s.vmaddr - text)
+        let from = off + s.fileoff
+        k.reserve(at, s.vmsize)
+        let have = std.num.min(s.filesize, s.vmsize)
+        if have > 0 {
+            if from % k.PAGE != 0 { fail bad(path, "a segment is not aligned to a page in the file") }
+            let _ = k.Sys.mmap(at, have, k.PROT_RW, k.MAP_FILE_AT, fd, from)
+            // The rest of the last page belongs to whatever follows in the file.
+            let tail = at + have
+            let stop = std.num.min(k.round_up(tail, k.PAGE), at + k.round_up(s.vmsize, k.PAGE))
+            if stop > tail && s.vmsize > have { let _ = k.Sys.memset(tail, 0, stop - tail) }
+        }
+        if (s.initprot & 2) != 0 {
+            let n = k.r64(world.NWRITABLE)
+            k.w64(world.WRITABLE + n * 16, at)
+            k.w64(world.WRITABLE + n * 16 + 8, at + k.round_up(s.vmsize, k.PAGE))
+            k.w64(world.NWRITABLE, n + 1)
+        }
+    }
+    let _ = k.Sys.close(fd)
+    if index > 0 || m.export_trie is .Some(_) { add_exports(mut l, m, base, text) }
+    if index == 0 { k.w64(world.ENTRY, base + (m.entryoff ?? 0)) }
+
+    for name in binfmt.linked_dylibs(m) {
+        if find_library(l, path, name) is .Some(p) { map_image(mut l, p)? }
+    }
+}
+
+priv fn close(move m: std.ReadMap) needs { std.os.Libc } { m.close() catch { _ => () } }
+
+/// Where a library reference points inside the app, or nothing if iOS itself provides it.
+priv fn find_library(l: Linker, from: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let tail: str = ""
+    for prefix in ["@rpath/", "@executable_path/", "@loader_path/"] {
+        if name.starts_with(prefix) { tail = name[prefix.len()..].clone() }
+    }
+    if tail.is_empty() { return .None }
+    let here = std.path.parent(from) ?? "."
+    for dir in ["${l.bundle}/Frameworks", l.bundle.clone(), here, "${l.bundle}/PlugIns"] {
+        let p = std.path.normalize(std.path.join(dir, tail))
+        if (std.sys.Fs.exists(p) ?? false) { return .Some(p) }
+    }
+    .None
+}
+
+priv struct Reader { at: u64 }
+
+@overflow(wrap)
+priv fn uleb(mut r: Reader) -> u64 needs { std.Unsafe } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = k.r8(r.at).to_u64()
+        r.at += 1
+        if shift < 64 { v |= (b & 0x7f) << shift }
+        shift += 7
+        if (b & 0x80) == 0 { break }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn sleb(mut r: Reader) -> i64 needs { std.Unsafe } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = k.r8(r.at).to_u64()
+        r.at += 1
+        if shift < 64 { v |= (b & 0x7f) << shift }
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 { v |= ~0u64 << shift }
+            break
+        }
+    }
+    v.to_i64()
+}
+
+/// The address a file offset (relative to the image) ended up at. Works for `__LINKEDIT`.
+priv fn at_offset(m: binfmt.Mach64File, base: u64, text: u64, off: u64) -> u64 {
+    for s in m.segments {
+        if off >= s.fileoff && off < s.fileoff + s.filesize { return base + (s.vmaddr - text) + (off - s.fileoff) }
+    }
+    0
+}
+
+priv struct Node {
+    at: u64
+    name: str
+}
+
+/// Walks the export trie: a tree of name pieces with an address at the end of each name.
+priv fn add_exports(mut l: Linker, m: binfmt.Mach64File, base: u64, text: u64) needs { std.Unsafe, k.Sys } {
+    let .Some((off, size)) = m.export_trie else { return }
+    if size == 0 { return }
+    let trie = at_offset(m, base, text, off.to_u64())
+    let todo: Vec<Node> = [Node { at: trie, name: "" }]
+    while (try todo.pop()).ok() is .Some(n) {
+        let r = Reader { at: n.at }
+        let bytes = uleb(mut r)
+        let kids = r.at + bytes
+        if bytes > 0 {
+            let flags = uleb(mut r)
+            if (flags & 0x8) == 0 {
+                let v = uleb(mut r)
+                l.names.insert(n.name.clone(), if (flags & 3) == 2 { v } else { base + v })
+            }
+        }
+        let c = Reader { at: kids + 1 }
+        for _ in 0..k.r8(kids) {
+            let len = k.cstr_len(c.at)
+            let name = n.name.clone()
+            name.push(k.text(c.at, len))
+            c.at += len + 1
+            let child = uleb(mut c)
+            todo.push(Node { at: trie + child, name })
+        }
+    }
+}
+
+/// What an import binds to. A function nobody has gets a stub that names it when called.
+priv fn resolve(mut l: Linker, name: str, weak: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if l.names.get_view_str(name) is .Some(a) { return a.to_owned() }
+    if weak { return 0 }
+    let at: u64 = 0
+    if name.starts_with("_OBJC_CLASS_$$_") {
+        at = objc.placeholder(name[14..])
+    } else if name.starts_with("_OBJC_METACLASS_$$_") {
+        at = k.r64(objc.placeholder(name[18..]))
+    } else {
+        let n = k.r64(world.NMISSING)
+        k.w64(world.NMISSING, n + 1)
+        k.w64(world.MISSING + n * 8, world.static_str(name))
+        at = stubs.import(0x8000 + n)
+    }
+    l.missing.push(name.clone())
+    l.names.insert(name.clone(), at)
+    at
+}
+
+/// The load command with this number, in a loaded image's own header. 0 if absent.
+priv fn command(base: u64, cmd: u32) -> u64 needs { std.Unsafe } {
+    let at = base + 32
+    for _ in 0..k.r32(base + 16) {
+        if (k.r32(at) & 0x7fff_ffff) == cmd { return at }
+        at += k.r32(at + 4).to_u64()
+    }
+    0
+}
+
+/// (load address, bytes, protection) of each segment, in file order, plus what to add to a file
+/// offset to find it in `__LINKEDIT`.
+priv struct Layout {
+    segments: Vec<(u64, u64, i32)>
+    linkedit: u64
+}
+
+priv fn layout(base: u64) -> Layout needs { std.Unsafe } {
+    let out = Layout { segments: [], linkedit: 0 }
+    let text: u64 = 0
+    for pass in 0..2 {
+        let at = base + 32
+        for _ in 0..k.r32(base + 16) {
+            if k.r32(at) == 0x19 {
+                let vm = k.r64(at + 24)
+                if pass == 0 {
+                    if name_is(at + 8, "__TEXT") { text = vm }
+                } else {
+                    out.segments.push((base.wrapping_add(vm).wrapping_sub(text), k.r64(at + 32), k.r32(at + 60).to_i32()))
+                    if name_is(at + 8, "__LINKEDIT") { out.linkedit = base + (vm - text) - k.r64(at + 40) }
+                }
+            }
+            at += k.r32(at + 4).to_u64()
+        }
+    }
+    out
+}
+
+priv fn fix(mut l: Linker, index: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+    let base = image_base(index)
+    let map = layout(base)
+    let chains = command(base, 0x34)
+    if chains != 0 && k.r32(chains + 12) > 0 {
+        chained(mut l, base, map.linkedit + k.r32(chains + 8).to_u64(), index)?
+    }
+    let info = command(base, 0x22)
+    if info != 0 {
+        let part = map.linkedit
+        rebase(map, part + k.r32(info + 8).to_u64(), k.r32(info + 12).to_u64(), image_slide(index))
+        // Ordinary, weak and lazy binds all bind now: there is no lazy binding here.
+        for i in 0..3u64 {
+            let at = info + 16 + i * 8
+            bind(mut l, map, part + k.r32(at).to_u64(), k.r32(at + 4).to_u64(), i == 1)
+        }
+    }
+    for i in 0..map.segments.len() {
+        let (at, bytes, prot) = map.segments[i]
+        // The page before the image is unmapped on purpose; its "segment" has no protection bits.
+        if (prot & 2) == 0 && prot != 0 && bytes > 0 { let _ = k.Sys.mprotect(at, k.round_up(bytes, k.PAGE), prot) }
+    }
+}
+
+const PTR_64: u16 = 2
+const PTR_64_OFFSET: u16 = 6
+
+/// Modern fixups: each page's pointers form a linked list, every link says bind or rebase.
+priv fn chained(mut l: Linker, base: u64, at: u64, index: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+    let starts = at + k.r32(at + 4).to_u64()
+    let imports = at + k.r32(at + 8).to_u64()
+    let names = at + k.r32(at + 12).to_u64()
+    let count = k.r32(at + 16).to_u64()
+    let format = k.r32(at + 20)
+    let slide = image_slide(index)
+    let targets: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let name: u64 = 0
+        let weak = false
+        let addend: u64 = 0
+        if format == 3 {
+            let e = imports + i * 16
+            let v = k.r64(e)
+            name = v >> 32
+            weak = (v & 0x1_0000) != 0
+            addend = k.r64(e + 8)
+        } else {
+            let e = imports + i * (if format == 2 { 8 } else { 4 })
+            let v = k.r32(e)
+            name = (v >> 9).to_u64()
+            weak = (v & 0x100) != 0
+            if format == 2 { addend = k.r32(e + 4).to_i32().to_i64().to_u64() }
+        }
+        let to = resolve(mut l, k.cstr(names + name), weak)
+        targets.push(if to == 0 { 0 } else { to.wrapping_add(addend) })
+    }
+    for s in 0..k.r32(starts).to_u64() {
+        let off = k.r32(starts + 4 + s * 4).to_u64()
+        if off == 0 { continue }
+        let seg = starts + off
+        let page = k.r16(seg + 4).to_u64()
+        let kind = k.r16(seg + 6)
+        if kind != PTR_64 && kind != PTR_64_OFFSET { fail bad(k.cstr(image_path(index)), "pointer format $kind is for real devices, not the simulator") }
+        let from = base + k.r64(seg + 8)
+        for p in 0..k.r16(seg + 20).to_u64() {
+            let start = k.r16(seg + 22 + p * 2).to_u64()
+            if start == 0xffff { continue }
+            let ptr = from + p * page + start
+            while true {
+                let v = k.r64(ptr)
+                if (v >> 63) == 1 {
+                    let to = targets[v & 0xff_ffff]
+                    let addend = (v >> 24) & 0xff
+                    k.w64(ptr, if to == 0 { 0 } else { to + addend })
+                } else {
+                    let target = v & 0xf_ffff_ffff
+                    let high = ((v >> 36) & 0xff) << 56
+                    k.w64(ptr, high | (if kind == PTR_64 { target.wrapping_add(slide) } else { base + target }))
+                }
+                let next = (v >> 51) & 0xfff
+                if next == 0 { break }
+                ptr += next * 4
+            }
+        }
+    }
+}
+
+/// Older fixups: a byte program that adds the slide to a series of pointers.
+@overflow(wrap)
+priv fn rebase(map: Layout, from: u64, size: u64, slide: u64) needs { std.Unsafe } {
+    let r = Reader { at: from }
+    let at: u64 = 0
+    while r.at < from + size {
+        let op = k.r8(r.at)
+        r.at += 1
+        let imm = (op & 0xf).to_u64()
+        let count: u64 = 0
+        let skip: u64 = 0
+        match op >> 4 {
+            0 => return
+            1 => {}
+            2 => { at = map.segments[imm].0 + uleb(mut r) }
+            3 => { at += uleb(mut r) }
+            4 => { at += imm * 8 }
+            5 => { count = imm }
+            6 => { count = uleb(mut r) }
+            7 => {
+                count = 1
+                skip = uleb(mut r)
+            }
+            8 => {
+                count = uleb(mut r)
+                skip = uleb(mut r)
+            }
+            _ => return
+        }
+        for _ in 0..count {
+            k.w64(at, k.r64(at) + slide)
+            at += 8 + skip
+        }
+    }
+}
+
+/// The matching byte program for imports.
+@overflow(wrap)
+priv fn bind(mut l: Linker, map: Layout, from: u64, size: u64, weak_table: bool) needs { std.Unsafe, k.Sys } {
+    let r = Reader { at: from }
+    let at: u64 = 0
+    let to: u64 = 0
+    let addend: i64 = 0
+    while r.at < from + size {
+        let op = k.r8(r.at)
+        r.at += 1
+        let imm = (op & 0xf).to_u64()
+        let count: u64 = 0
+        let skip: u64 = 0
+        match op >> 4 {
+            // In the lazy table this ends one entry, not the program.
+            0 => {}
+            1 | 3 => {}
+            2 => { let _ = uleb(mut r) }
+            4 => {
+                let name = k.cstr(r.at)
+                r.at += name.len() + 1
+                // The weak table only matters when an image exports the name; ours never do.
+                to = if weak_table && !l.names.contains_str(name) { 0 } else { resolve(mut l, name, (imm & 1) != 0) }
+            }
+            5 => {}
+            6 => { addend = sleb(mut r) }
+            7 => { at = map.segments[imm].0 + uleb(mut r) }
+            8 => { at += uleb(mut r) }
+            9 => { count = 1 }
+            10 => {
+                count = 1
+                skip = uleb(mut r)
+            }
+            11 => {
+                count = 1
+                skip = imm * 8
+            }
+            12 => {
+                count = uleb(mut r)
+                skip = uleb(mut r)
+            }
+            _ => return
+        }
+        for _ in 0..count {
+            if to != 0 || !weak_table { k.w64(at, if to == 0 { 0 } else { to + addend.to_u64() }) }
+            at += 8 + skip
+        }
+    }
+}
+
+/// Gives every image's thread-local variables their place in each thread's block, and points
+/// their accessors at ours.
+priv fn layout_tlv() needs { std.Unsafe, k.Sys } {
+    let total: u64 = 0
+    for i in 0..k.r64(world.NIMAGES) {
+        let base = image_base(i)
+        let (_, data) = section(base, "", "__thread_data")
+        let (_, zero) = section(base, "", "__thread_bss")
+        let (vars, bytes) = section(base, "", "__thread_vars")
+        k.w64(image(i) + TLV_START, total)
+        for v in 0..(bytes / 24) {
+            let d = vars + v * 24
+            k.w64(d, stubs.TLV_GET)
+            k.w64(d + 16, k.r64(d + 16) + total)
+        }
+        total = k.round_up(total + data + zero + 64, 64)
+    }
+    let init = world.statics(total)
+    for i in 0..k.r64(world.NIMAGES) {
+        let (at, bytes) = section(image_base(i), "", "__thread_data")
+        if bytes > 0 { let _ = k.Sys.memcpy(init + k.r64(image(i) + TLV_START), at, bytes) }
+    }
+    k.w64(world.TLV_INIT, init)
+    k.w64(world.TLV_BYTES, total)
+}
+
+/// Runs each image's start-up functions, libraries before the app. Call it on an app thread.
+pub fn run_initializers() needs { std.Unsafe, k.Sys, k.Call } {
+    let n = k.r64(world.NIMAGES)
+    for back in 0..n {
+        let i = n - 1 - back
+        if k.r64(image(i) + INITED) != 0 { continue }
+        k.w64(image(i) + INITED, 1)
+        let base = image_base(i)
+        objc.run_load(base)
+        let argc = k.r64(world.ARGC)
+        let argv = k.r64(world.ARGV)
+        let env = argv + (argc + 1) * 8
+        let (at, bytes) = section(base, "", "__init_offsets")
+        for j in 0..(bytes / 4) { let _ = guest.call(base + k.r32(at + j * 4).to_u64(), argc, argv, env, 0) }
+        let (ptrs, size) = section(base, "", "__mod_init_func")
+        for j in 0..(size / 8) { let _ = guest.call(k.r64(ptrs + j * 8), argc, argv, env, 0) }
+    }
+}

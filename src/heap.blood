@@ -1,0 +1,216 @@
+/// The app's `malloc`. Reference counts and free lists live in their own memory, packed together,
+/// so retaining, releasing or freeing an object never writes to the page the object is on. That
+/// is what keeps a fork small.
+///
+/// A slab is 64 KB of equal slots. Its 32-byte record in `META` is
+/// `slot bytes, slots, first count cell, free list, untouched, live, next, kind`, all `u32`.
+namespace heap
+
+const SLAB: u64 = 65536
+const SMALL_MAX: u64 = 32768
+const NCLASS: u64 = 40
+
+const LISTED: u32 = 1
+const FULL: u32 = 2
+const RUN: u32 = 3
+const FREE_RUN: u32 = 4
+
+/// Bits kept beside the count of extra references.
+pub const HAS_WEAK: u32 = 0x8000_0000
+pub const HAS_EXTRAS: u32 = 0x4000_0000
+pub const DYING: u32 = 0x2000_0000
+pub const COUNT_MASK: u32 = 0x0fff_ffff
+
+@inline
+priv fn meta(slab: u64) -> u64 { world.META + slab * 32 }
+@inline
+priv fn slab_of(p: u64) -> u64 { (p - world.HEAP) >> 16 }
+priv fn at_slab(slab: u64) -> u64 { world.HEAP + slab * SLAB }
+
+@inline
+pub fn owns(p: u64) -> bool { (p >> 34) == (world.HEAP >> 34) }
+
+/// Sizes go 16, 32, … 128, then four steps per doubling up to 32 KB.
+pub fn class_of(n: u64) -> u64 {
+    if n <= 128 { return if n == 0 { 0 } else { (n - 1) / 16 } }
+    let m = n - 1
+    let e = 63 - m.leading_zeros()
+    8 + (e - 7) * 4 + ((m >> (e - 2)) & 3)
+}
+
+pub fn class_bytes(c: u64) -> u64 {
+    if c < 8 { return (c + 1) * 16 }
+    let e = 7 + (c - 8) / 4
+    (1u64 << e) + ((c - 8) % 4 + 1) * (1u64 << (e - 2))
+}
+
+priv fn new_cells(n: u64) -> u32 needs { std.Unsafe } {
+    let at = k.r64(world.COUNTS_TOP)
+    k.w64(world.COUNTS_TOP, at + n)
+    at.to_u32()
+}
+
+priv fn bump_slabs(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = k.r64(world.HEAP_TOP)
+    if (s + n) * SLAB > world.HEAP_BYTES { k.die("the app used more than 16 GB of heap") }
+    k.w64(world.HEAP_TOP, s + n)
+    s
+}
+
+/// A slot of at least `n` bytes, and whether it held something before (so it is not zero).
+priv fn take(n: u64) -> (u64, bool) needs { std.Unsafe, k.Sys } {
+    if n > SMALL_MAX { return take_run(n) }
+    let c = class_of(n)
+    let head = world.CLASS_HEADS + c * 8
+    let s = k.r64(head)
+    if s == 0 {
+        s = bump_slabs(1)
+        let size = class_bytes(c)
+        let m = meta(s)
+        k.w32(m, size.to_u32())
+        k.w32(m + 4, (SLAB / size).to_u32())
+        k.w32(m + 8, new_cells(SLAB / size))
+        k.w32(m + 28, LISTED)
+        k.w64(head, s)
+    }
+    let m = meta(s)
+    let size = k.r32(m).to_u64()
+    let free = k.r32(m + 12)
+    let live = k.r32(m + 20) + 1
+    k.w32(m + 20, live)
+    if live == k.r32(m + 4) {
+        k.w64(head, k.r32(m + 24).to_u64())
+        k.w32(m + 24, 0)
+        k.w32(m + 28, FULL)
+    }
+    if free != 0 {
+        let cell = world.COUNTS + (k.r32(m + 8) + free - 1).to_u64() * 4
+        k.w32(m + 12, k.r32(cell))
+        k.w32(cell, 0)
+        return (at_slab(s) + (free - 1).to_u64() * size, true)
+    }
+    let i = k.r32(m + 16)
+    k.w32(m + 16, i + 1)
+    (at_slab(s) + i.to_u64() * size, false)
+}
+
+priv fn take_run(n: u64) -> (u64, bool) needs { std.Unsafe, k.Sys } {
+    let want = (n + SLAB - 1) / SLAB
+    let prev: u64 = 0
+    let s = k.r64(world.FREE_RUNS)
+    while s != 0 {
+        let m = meta(s)
+        let have = k.r32(m + 4).to_u64()
+        let next = k.r32(m + 24)
+        if have >= want {
+            let after = next
+            if have > want {
+                let rest = s + want
+                k.w32(meta(rest) + 4, (have - want).to_u32())
+                k.w32(meta(rest) + 24, next)
+                k.w32(meta(rest) + 28, FREE_RUN)
+                after = rest.to_u32()
+            }
+            if prev == 0 { k.w64(world.FREE_RUNS, after.to_u64()) } else { k.w32(meta(prev) + 24, after) }
+            return (start_run(s, want), false)
+        }
+        prev = s
+        s = next.to_u64()
+    }
+    (start_run(bump_slabs(want), want), false)
+}
+
+priv fn start_run(s: u64, slabs: u64) -> u64 needs { std.Unsafe } {
+    let m = meta(s)
+    // One "slot" as large as a slab, so the retain fast path finds cell 0 without a special case.
+    k.w32(m, SLAB.to_u32())
+    k.w32(m + 4, slabs.to_u32())
+    let cell = k.r32(m + 8)
+    if cell == 0 { k.w32(m + 8, new_cells(1)) } else { k.w32(world.COUNTS + cell.to_u64() * 4, 0) }
+    k.w32(m + 20, 1)
+    k.w32(m + 24, 0)
+    k.w32(m + 28, RUN)
+    at_slab(s)
+}
+
+pub fn alloc(n: u64) -> u64 needs { std.Unsafe, k.Sys } { take(n).0 }
+
+pub fn zalloc(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let (p, used) = take(n)
+    if used { let _ = k.Sys.memset(p, 0, n) }
+    p
+}
+
+/// `align` is a power of two. Slabs start on 64 KB, so a slot whose size is a multiple of the
+/// alignment is aligned.
+pub fn alloc_aligned(align: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if align <= 16 { return alloc(n) }
+    if align > SLAB { return 0 }
+    let size: u64 = align
+    while size < n { size *= 2 }
+    alloc(size)
+}
+
+pub fn free(p: u64) needs { std.Unsafe, k.Sys } {
+    if p == 0 || !owns(p) { return }
+    let s = slab_of(p)
+    let m = meta(s)
+    let kind = k.r32(m + 28)
+    // Memory from before the freeze is shared with every other fork; reusing it would copy it.
+    let frozen = s < k.r64(world.FROZEN)
+    if kind == RUN {
+        if frozen { return }
+        let slabs = k.r32(m + 4).to_u64()
+        let _ = k.Sys.madvise(p, slabs * SLAB, 4)
+        k.w32(m + 24, k.r64(world.FREE_RUNS).to_u32())
+        k.w32(m + 28, FREE_RUN)
+        k.w64(world.FREE_RUNS, s)
+        return
+    }
+    if frozen { return }
+    let size = k.r32(m).to_u64()
+    let i = (p & (SLAB - 1)) / size
+    let cell = world.COUNTS + (k.r32(m + 8).to_u64() + i) * 4
+    k.w32(cell, k.r32(m + 12))
+    k.w32(m + 12, (i + 1).to_u32())
+    k.w32(m + 20, k.r32(m + 20) - 1)
+    if kind == FULL {
+        let head = world.CLASS_HEADS + class_of(size) * 8
+        k.w32(m + 24, k.r64(head).to_u32())
+        k.w32(m + 28, LISTED)
+        k.w64(head, s)
+    }
+}
+
+/// How many bytes the block at `p` can hold.
+pub fn size_of(p: u64) -> u64 needs { std.Unsafe } {
+    if !owns(p) { return 0 }
+    let m = meta(slab_of(p))
+    if k.r32(m + 28) == RUN { k.r32(m + 4).to_u64() * SLAB } else { k.r32(m).to_u64() }
+}
+
+pub fn realloc(p: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if p == 0 { return alloc(n) }
+    let have = size_of(p)
+    if n <= have && (n >= have / 2 || have <= 64) { return p }
+    let q = alloc(n)
+    let _ = k.Sys.memcpy(q, p, std.num.min(have, n))
+    free(p)
+    q
+}
+
+/// The reference-count cell of a heap block, or 0 for anything that lives forever.
+@inline
+pub fn count_cell(p: u64) -> u64 needs { std.Unsafe } {
+    if !owns(p) { return 0 }
+    let m = meta(slab_of(p))
+    world.COUNTS + (k.r32(m + 8).to_u64() + (p & (SLAB - 1)) / k.r32(m).to_u64()) * 4
+}
+
+/// After a freeze, new blocks go to new slabs, packed together, instead of filling holes in
+/// memory the other forks share.
+pub fn seal() needs { std.Unsafe } {
+    for c in 0..NCLASS { k.w64(world.CLASS_HEADS + c * 8, 0) }
+    k.w64(world.FREE_RUNS, 0)
+    k.w64(world.FROZEN, k.r64(world.HEAP_TOP))
+}
