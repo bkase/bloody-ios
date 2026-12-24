@@ -114,26 +114,31 @@ pub fn find(want: str) -> u64 needs { std.Unsafe, k.Sys } {
 /// Makes a class of our own. `size` counts the whole instance, isa included.
 pub fn define(name: str, parent: u64, size: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let cls = world.statics(40 * 2 + RO_BYTES * 2)
-    let meta = cls + 40
+    define_at(cls, cls + 40, cls + 80, name, parent, size)
+    cls
+}
+
+/// The same with the class, its metaclass and their read-only data (two times 72 bytes) at given
+/// places in memory that lives forever: a Swift class has more in front of and behind it.
+pub fn define_at(cls: u64, meta: u64, data: u64, name: str, parent: u64, size: u64) needs { std.Unsafe, k.Sys } {
     let text = world.static_str(name)
     let root = if parent == 0 { meta } else { k.r64(k.r64(parent)) }
     k.w64(cls, meta)
     k.w64(cls + SUPER, parent)
     k.w64(cls + FLAGS, REALIZED)
-    k.w64(cls + DATA, cls + 80)
+    k.w64(cls + DATA, data)
     k.w64(meta, root)
     k.w64(meta + SUPER, if parent == 0 { cls } else { k.r64(parent) })
     k.w64(meta + FLAGS, REALIZED)
-    k.w64(meta + DATA, cls + 80 + RO_BYTES)
+    k.w64(meta + DATA, data + RO_BYTES)
     for i in 0..2u64 {
-        let r = cls + 80 + i * RO_BYTES
+        let r = data + i * RO_BYTES
         k.w32(r, if i == 1 { IS_META } else { 0 })
         k.w32(r + RO_START, 8)
         k.w32(r + RO_SIZE, if i == 1 { 40 } else { std.num.max(size, 8).to_u32() })
         k.w64(r + RO_NAME, text)
     }
     register(cls)
-    cls
 }
 
 /// A class the app asked for that we do not have. It behaves like NSObject and says so.
@@ -242,6 +247,32 @@ pub fn add_image(base: u64) needs { std.Unsafe, k.Sys } {
         }
     }
     flush()
+}
+
+/// Registers a class the app put together while running, such as a generic Swift class.
+pub fn adopt(cls: u64) needs { std.Unsafe, k.Sys } {
+    if (k.r64(cls + FLAGS) & REALIZED) != 0 { return }
+    register(cls)
+    for c in [cls, k.r64(cls)] {
+        k.w64(c + EXTRA, 0)
+        k.w64(c + FLAGS, REALIZED)
+        intern_list(k.r64(ro(c) + RO_METHODS))
+    }
+    flush()
+}
+
+/// Tells a class where its instance variables went and how large an instance is, once its layout
+/// is known. `offsets` has a 64-bit offset for each.
+pub fn set_layout(cls: u64, start: u64, size: u64, offsets: u64) needs { std.Unsafe } {
+    let r = ro(cls)
+    k.w32(r + RO_START, start.to_u32())
+    k.w32(r + RO_SIZE, size.to_u32())
+    let ivars = k.r64(r + RO_IVARS)
+    if ivars == 0 { return }
+    for i in 0..k.r32(ivars + 4).to_u64() {
+        let offset = k.r64(ivars + 8 + i * k.r32(ivars).to_u64())
+        if offset != 0 { k.w32(offset, k.r64(offsets + i * 8).to_u32()) }
+    }
 }
 
 /// Runs `+load` for an image's classes and categories.
@@ -371,7 +402,8 @@ pub fn release(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
     }
     if (c & heap.DYING) != 0 { return }
     k.w32(cell, c | heap.DYING)
-    let _ = guest.send(o, sel_dealloc(), 0, 0)
+    let destroy = swift.classes.destroyer(o)
+    let _ = if destroy != 0 { guest.call(swift.code.DESTROY, o, destroy, 0, 0) } else { guest.send(o, sel_dealloc(), 0, 0) }
 }
 
 pub fn references(o: u64) -> u64 needs { std.Unsafe } {
@@ -388,15 +420,17 @@ pub fn sel_dealloc() -> u64 needs { std.Unsafe, k.Sys } {
     made
 }
 
-/// The app dropped the last reference to x0: turn the call into `[x0 dealloc]`.
+/// The app dropped the last reference to x0: turn the call into `[x0 dealloc]`, or into the Swift
+/// destructor if it is not an Objective-C object.
 pub fn release_last(f: frame.Frame) needs { std.Unsafe, k.Sys } {
     let o = f.x(0)
     let cell = heap.count_cell(o)
     let c = k.r32(cell)
     if (c & heap.DYING) != 0 { return }
     k.w32(cell, c | heap.DYING)
-    f.set(1, sel_dealloc())
-    f.jump(stubs.MSG_SEND)
+    let destroy = swift.classes.destroyer(o)
+    f.set(1, if destroy != 0 { destroy } else { sel_dealloc() })
+    f.jump(if destroy != 0 { swift.code.DESTROY } else { stubs.MSG_SEND })
 }
 
 pub fn create(cls: u64, extra: u64) -> u64 needs { std.Unsafe, k.Sys } {
@@ -415,6 +449,11 @@ pub fn dispose(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
         if imp != 0 { let _ = guest.call(imp, o, s, 0, 0) }
         c = superclass(c)
     }
+    free(o)
+}
+
+/// Ends an object whose own contents are gone: weak references to it, associated values, memory.
+pub fn free(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let cell = heap.count_cell(o)
     if cell != 0 {
         let flags = k.r32(cell)

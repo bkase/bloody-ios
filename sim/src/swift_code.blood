@@ -1,0 +1,157 @@
+/// Machine code the Swift runtime needs beside the common gate: calling Swift functions, whose
+/// `self`, error and large-result registers no C call can set, and reference counting of values
+/// that keep flags in the unused bits of a pointer.
+///
+/// It has a page of its own behind the import stubs, written once when the world is made.
+namespace swift.code
+
+const PAGE: u64 = world.STUBS + 0x9_0000
+/// Calls a Swift function described by a record; see [[Call]].
+pub const CALL: u64 = PAGE
+/// Runs the destructor in x1 on the object in x0. Swift wants the object in x20, which our caller
+/// expects back unchanged.
+pub const DESTROY: u64 = PAGE + 0x100
+/// Returns at once, for functions that only check what a correct app never does wrong.
+pub const NOTHING: u64 = PAGE + 0x140
+const BRIDGE: u64 = PAGE + 0x180
+const BRIDGE_BYTES: u64 = 48
+const THUNKS: u64 = BRIDGE + 2 * 29 * BRIDGE_BYTES
+const THUNK_BYTES: u64 = 8
+
+/// `retain`/`release` for the bridge object in register `n`: a pointer with flags in its top and
+/// bottom bits. They change only x16 and x17, like the plain ones.
+pub fn bridge_retain(n: u64) -> u64 { BRIDGE + n * BRIDGE_BYTES }
+pub fn bridge_release(n: u64) -> u64 { BRIDGE + (29 + n) * BRIDGE_BYTES }
+
+// The record: x0–x7, x8, x20, d0–d7, the function, and room for x21 coming back.
+const X8: u64 = 64
+const X20: u64 = 72
+const D0: u64 = 80
+const TARGET: u64 = 144
+const X21: u64 = 152
+const STACK: u64 = 160
+const BYTES: u64 = 224
+
+/// The bits of a bridge object that are the address of a counted object.
+const POINTER: u64 = 0x0fff_ffff_ffff_fff8
+
+priv fn caller() -> a64.Code {
+    let c = a64.Code.at(CALL)
+    c.put(a64.stp_down(a64.FP, a64.LR, 48))
+    c.put(a64.stp(19, 20, a64.SP, 16))
+    c.put(a64.stp(21, 22, a64.SP, 32))
+    c.put(a64.mov(19, 0))
+    // Eight words of stack arguments, whether the callee looks at them or not.
+    c.put(a64.sub_imm(a64.SP, a64.SP, 64))
+    for i in 0..4u32 {
+        c.put(a64.ldp(9, 10, 19, STACK.to_i64() + i.to_i64() * 16))
+        c.put(a64.stp(9, 10, a64.SP, i.to_i64() * 16))
+    }
+    for i in 0..4u32 { c.put(a64.ldp_d(i * 2, i * 2 + 1, 19, D0.to_i64() + i.to_i64() * 16)) }
+    for i in 0..4u32 { c.put(a64.ldp(i * 2, i * 2 + 1, 19, i.to_i64() * 16)) }
+    c.put(a64.ldp(8, 20, 19, X8.to_i64()))
+    c.put(a64.ldr(16, 19, TARGET.to_u32()))
+    c.load(21, 0)
+    c.put(a64.blr(16))
+    for i in 0..4u32 { c.put(a64.stp(i * 2, i * 2 + 1, 19, i.to_i64() * 16)) }
+    for i in 0..2u32 { c.put(a64.stp_d(i * 2, i * 2 + 1, 19, D0.to_i64() + i.to_i64() * 16)) }
+    c.put(a64.str_(21, 19, X21.to_u32()))
+    c.put(a64.add_imm(a64.SP, a64.SP, 64))
+    c.put(a64.ldp(19, 20, a64.SP, 16))
+    c.put(a64.ldp(21, 22, a64.SP, 32))
+    c.put(a64.ldp_up(a64.FP, a64.LR, 48))
+    c.put(a64.ret())
+    c
+}
+
+/// Bit 63 says there is nothing to count: a small string, a literal, a tagged pointer.
+priv fn bridge(at: u64, n: u32, to: u64) -> a64.Code {
+    let c = a64.Code.at(at)
+    c.put(a64.lsr(16, n, 63))
+    c.put(a64.cbz(16, 8))
+    c.put(a64.ret())
+    c.put(a64.stp_down(0, a64.LR, 16))
+    c.load(16, POINTER)
+    c.put(a64.and_reg(0, n, 16))
+    c.put(a64.bl(to.to_i64() - c.here().to_i64()))
+    c.put(a64.ldp_up(0, a64.LR, 16))
+    c.put(a64.ret())
+    c
+}
+
+priv fn destroy() -> a64.Code {
+    let c = a64.Code.at(DESTROY)
+    c.put(a64.stp_down(20, a64.LR, 16))
+    c.put(a64.mov(20, 0))
+    c.put(a64.blr(1))
+    c.put(a64.ldp_up(20, a64.LR, 16))
+    c.put(a64.ret())
+    c
+}
+
+/// Address of a thunk that jumps through entry `slot` of the witness table in register `in`:
+/// what Apple calls a dispatch thunk, one per method of each protocol we export.
+pub fn thunk(n: u64) -> u64 { THUNKS + n * THUNK_BYTES }
+
+@derive(Copy)
+pub struct Thunk {
+    pub table: u32
+    pub slot: u32
+}
+
+priv fn write(c: a64.Code, limit: u64) needs { std.Unsafe, k.Sys } {
+    if c.here() > limit { k.die("generated Swift code is too long for its place") }
+    for i in 0..c.words.len() { k.w32(c.base + i * 4, c.words[i]) }
+}
+
+pub fn create(thunks: [Thunk]) needs { std.Unsafe, k.Sys } {
+    let bytes = k.round_up(THUNKS - PAGE + thunks.len() * THUNK_BYTES, k.PAGE)
+    let _ = k.Sys.mprotect(PAGE, bytes, k.PROT_RW)
+    write(caller(), DESTROY)
+    write(destroy(), NOTHING)
+    k.w32(NOTHING, a64.ret())
+    for n in 0..29u64 {
+        write(bridge(bridge_retain(n), n.to_u32(), stubs.RETAIN), bridge_retain(n + 1))
+        write(bridge(bridge_release(n), n.to_u32(), stubs.RELEASE_KEEP), bridge_release(n + 1))
+    }
+    for i in 0..thunks.len() {
+        k.w32(thunk(i), a64.ldr(16, thunks[i].table, thunks[i].slot * 8))
+        k.w32(thunk(i) + 4, a64.br(16))
+    }
+    let _ = k.Sys.mprotect(PAGE, bytes, k.PROT_RX)
+}
+
+/// One call of a Swift function: make it, set registers, [[Call.run]], read results, [[Call.done]].
+@derive(Copy)
+pub struct Call { at: u64 }
+
+pub fn Call.to(target: u64) -> Call needs { std.Unsafe, k.Sys } {
+    let at = heap.zalloc(BYTES)
+    k.w64(at + TARGET, target)
+    Call { at }
+}
+
+/// Integer argument `i`. Past the eighth they go on the stack.
+pub fn Call.x(c: Call, i: u64, v: u64) needs { std.Unsafe } { k.w64(c.at + (if i < 8 { i * 8 } else { STACK + (i - 8) * 8 }), v) }
+pub fn Call.d(c: Call, i: u64, v: f64) needs { std.Unsafe } { k.wf64(c.at + D0 + i * 8, v) }
+/// Where a result too large for registers goes.
+pub fn Call.result_at(c: Call, to: u64) needs { std.Unsafe } { k.w64(c.at + X8, to) }
+/// Swift's `self`, or a closure's context.
+pub fn Call.self_(c: Call, v: u64) needs { std.Unsafe } { k.w64(c.at + X20, v) }
+
+pub fn Call.run(c: Call) needs { std.Unsafe, k.Sys, k.Call } { let _ = guest.call(CALL, c.at, 0, 0, 0) }
+
+pub fn Call.got(c: Call, i: u64) -> u64 needs { std.Unsafe } { k.r64(c.at + i * 8) }
+pub fn Call.got_d(c: Call, i: u64) -> f64 needs { std.Unsafe } { k.rf64(c.at + D0 + i * 8) }
+/// The error the function threw, or 0.
+pub fn Call.thrown(c: Call) -> u64 needs { std.Unsafe } { k.r64(c.at + X21) }
+pub fn Call.done(c: Call) needs { std.Unsafe, k.Sys } { heap.free(c.at) }
+
+/// Calls a closure without arguments or result.
+pub fn run_closure(function: u64, context: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if function == 0 { return }
+    let c = Call.to(function)
+    c.self_(context)
+    c.run()
+    c.done()
+}
