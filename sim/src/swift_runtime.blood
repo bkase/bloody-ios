@@ -1,0 +1,326 @@
+/// The functions of the Swift runtime, one per case: arguments out of registers, work done by the
+/// other `swift_*` files, results back into registers. What each takes is in the Swift
+/// repository's RuntimeFunctions.def.
+namespace swift.runtime
+
+/// Copies `n` values one after the other. `how` says what happens to each.
+enum Bulk { Copy, Take, Assign, AssignTake }
+
+priv fn bulk(to: u64, from: u64, n: u64, t: u64, how: Bulk, backwards: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let step = swift.abi.stride(t)
+    if how is .Take && (swift.abi.flags(t) & swift.abi.NON_TAKABLE) == 0 {
+        // Overlap is fine whichever way the app asks for: the bytes go through a copy of ours.
+        if n > 0 { k.put_bytes(to, k.bytes(from, n * step)) }
+        return
+    }
+    for j in 0..n {
+        let i = if backwards { n - 1 - j } else { j }
+        match how {
+            .Copy => swift.values.copy(to + i * step, from + i * step, t)
+            .Take => swift.values.take(to + i * step, from + i * step, t)
+            .Assign => swift.values.assign(to + i * step, from + i * step, t)
+            .AssignTake => swift.values.assign_take(to + i * step, from + i * step, t)
+        }
+    }
+}
+
+priv fn env(f: frame.Frame, first: u64) -> swift.names.Env needs { std.Unsafe } { swift.names.Env { context: f.x(first), arguments: f.x(first + 1) } }
+
+/// A type and the state it is in, in x0 and x1.
+priv fn ret_type(f: frame.Frame, t: u64) needs { std.Unsafe } {
+    f.set(0, t)
+    f.set(1, if t == 0 { 0 } else { swift.meta.state(t) })
+}
+
+priv fn words(at: u64, n: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(k.r64(at + i * 8)) }
+    out
+}
+
+priv fn tuple(f: frame.Frame, parts: [u64], labels: u64) needs { std.Unsafe, k.Sys } {
+    // Apple ends every label with a space; we put one between them.
+    let text = if labels == 0 { "" } else { k.cstr(labels) }
+    ret_type(f, swift.meta.tuple(parts, if text.ends_with(" ") { text[0..(text.len() - 1)].clone() } else { text.clone() }))
+}
+
+/// Size, stride, flags and unused patterns of parts in a row, for a tuple the app never names.
+priv fn tuple_layout(to: u64, parts: [u64]) -> Vec<u64> needs { std.Unsafe } {
+    let size: u64 = 0
+    let mask: u64 = 0
+    let bits: u32 = 0
+    let extra: u32 = 0
+    let offsets: Vec<u64> = []
+    for l in parts {
+        let f = k.r32(l + 16)
+        size = swift.abi.align_up(size, (f & 0xff).to_u64())
+        offsets.push(size)
+        size += k.r64(l)
+        mask |= (f & 0xff).to_u64()
+        bits |= f & (swift.abi.NON_POD | swift.abi.NON_TAKABLE)
+        extra = std.num.max(extra, k.r32(l + 20))
+    }
+    swift.values.resize(to - swift.abi.SIZE, size, mask + 1, bits, extra)
+    offsets
+}
+
+/// Is an object of the class `cls` one of `want`?
+priv fn as_class(o: u64, want: u64) -> bool needs { std.Unsafe } { o != 0 && objc.inherits(k.r64(o), want) }
+
+priv fn must(o: u64, good: bool, want: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if !good { k.die("the app stopped: Could not cast value of type '${objc.name(k.r64(o))}' to '${objc.name(want)}'") }
+    o
+}
+
+priv fn print(f: frame.Frame, quoted: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    // Any: three words of value, then its type.
+    let any = swift.meta.existential([], false, 0)
+    let list = f.x(0)
+    let separator = swift.text.read(f.x(1), f.x(2))
+    let out: str = ""
+    for i in 0..swift.arrays.count(list) {
+        if i > 0 { out.push(separator) }
+        out.push(swift.show.describe(swift.arrays.element(list, any, i), any, quoted))
+    }
+    out.push(swift.text.read(f.x(3), f.x(4)))
+    libsystem.emit_bytes(1, out)
+}
+
+pub fn call(what: swift.Fn, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    match what {
+        // ---- objects ----
+        .AllocObject => f.ret(swift.classes.alloc(f.x(0), f.x(1), f.x(2)))
+        .FreeObject => objc.free(f.x(0))
+        .InitStackObject => {
+            k.w64(f.x(1), f.x(0))
+            k.w64(f.x(1) + 8, 3)
+            f.ret(f.x(1))
+        }
+        .SlowAlloc => f.ret(if f.x(1) > 15 && f.x(1) != world.FOREVER { heap.alloc_aligned(f.x(1) + 1, f.x(0)) } else { heap.alloc(f.x(0)) })
+        .SlowFree => heap.free(f.x(0))
+        .Once => {
+            // The compiler checks for -1 itself before it calls.
+            if k.r64(f.x(0)) == world.FOREVER { return }
+            let done = f.x(0)
+            let _ = guest.call(f.x(1), f.x(2), 0, 0, 0)
+            k.w64(done, world.FOREVER)
+        }
+        .RetainN => {
+            for _ in 0..(f.x(1) & 0xffff_ffff) { let _ = objc.retain(f.x(0)) }
+        }
+        .ReleaseN => {
+            let o = f.x(0)
+            for _ in 0..(f.x(1) & 0xffff_ffff) { objc.release(o) }
+        }
+        .BridgeRetainN => {
+            for _ in 0..(f.x(1) & 0xffff_ffff) { swift.values.retain_bridge(f.x(0)) }
+        }
+        .BridgeReleaseN => {
+            let o = f.x(0)
+            for _ in 0..(f.x(1) & 0xffff_ffff) { swift.values.release_bridge(o) }
+        }
+        .IsUnique => f.ret_bool(f.x(0) != 0 && objc.references(f.x(0)) == 1)
+        .IsUniqueBridge => f.ret_bool(swift.values.bridged(f.x(0)) != 0 && objc.references(swift.values.bridged(f.x(0))) == 1)
+        .IsShared => f.ret_bool(f.x(0) != 0 && objc.references(f.x(0)) > 1)
+        .DestroyPlain => objc.free(f.x20())
+        .DestroyBox => swift.classes.destroy_box(f.x20())
+        .DestroyError => swift.errors.destroy(f.x20())
+        .DestroyArray => swift.arrays.destroy(f.x20())
+
+        // ---- weak and unowned references ----
+        .WeakInit => {
+            k.w64(f.x(0), 0)
+            let _ = objc.store_weak(f.x(0), f.x(1))
+        }
+        .WeakAssign => { let _ = objc.store_weak(f.x(0), f.x(1)) }
+        .WeakLoad => f.ret(objc.load_weak(f.x(0)))
+        .WeakTake => {
+            let o = objc.load_weak(f.x(0))
+            let _ = objc.store_weak(f.x(0), 0)
+            f.ret(o)
+        }
+        .WeakDestroy => { let _ = objc.store_weak(f.x(0), 0) }
+        .WeakCopyInit | .WeakTakeInit => {
+            k.w64(f.x(0), 0)
+            let _ = objc.store_weak(f.x(0), k.r64(f.x(1)))
+            if what == .WeakTakeInit { let _ = objc.store_weak(f.x(1), 0) }
+        }
+        .WeakCopyAssign | .WeakTakeAssign => {
+            let _ = objc.store_weak(f.x(0), k.r64(f.x(1)))
+            if what == .WeakTakeAssign { let _ = objc.store_weak(f.x(1), 0) }
+        }
+        .UnownedLoad => { let _ = objc.retain(f.x(0)) }
+        .UnownedInit => k.w64(f.x(0), f.x(1))
+        .UnownedLoadAt => f.ret(objc.retain(k.r64(f.x(0))))
+        .UnownedCopy => k.w64(f.x(0), k.r64(f.x(1)))
+
+        // ---- boxes and errors ----
+        .AllocBox => {
+            let o = swift.classes.box(f.x(0))
+            f.set(1, o + swift.abi.boxed_at(f.x(0)))
+            f.set(0, o)
+        }
+        .ProjectBox => f.ret(if f.x(0) == 0 { 0 } else { f.x(0) + k.r64(k.r64(f.x(0)) + 8) })
+        .UniqueBox => {
+            let o = k.r64(f.x(0))
+            let t = f.x(1)
+            let at = swift.abi.boxed_at(t)
+            if objc.references(o) != 1 {
+                let fresh = swift.classes.box(t)
+                swift.values.copy(fresh + at, o + at, t)
+                k.w64(f.x(0), fresh)
+                objc.release(o)
+                o = fresh
+            }
+            f.set(0, o)
+            f.set(1, o + at)
+        }
+        .AllocError => {
+            let t = f.x(0)
+            let from = f.x(2)
+            let taken = (f.x(3) & 1) != 0
+            let (o, at) = swift.errors.make(t, f.x(1))
+            if from != 0 { if taken { swift.values.take(at, from, t) } else { swift.values.copy(at, from, t) } }
+            f.set(0, o)
+            f.set(1, at)
+        }
+        .ErrorValue => {
+            let e = swift.errors.value(f.x(0))
+            k.w64(f.x(2), e.at)
+            k.w64(f.x(2) + 8, e.type_)
+            k.w64(f.x(2) + 16, e.table)
+        }
+        .UnexpectedError => {
+            let e = swift.errors.value(f.x(0))
+            k.die("the app stopped: Fatal error: Error raised at top level: ${swift.show.describe(e.at, e.type_, false)}")
+        }
+        .DeletedMethod => k.die("the app stopped: Fatal error: Call of deleted method")
+
+        // ---- types ----
+        .TypeByName => f.ret(swift.names.type_of(f.x(0), f.x(1), env(f, 2)))
+        .TypeByNameInState => ret_type(f, swift.names.type_of(f.x(1), f.x(2), env(f, 3)))
+        .Singleton => ret_type(f, swift.meta.singleton(f.x(1)))
+        .GenericMetadata => ret_type(f, swift.meta.generic(f.x(2), words(f.x(1), swift.abi.generics(f.x(2)).keys)))
+        .AllocateValueMetadata => f.ret(swift.meta.allocate_value(f.x(0), f.x(1), f.x(2), f.x(3)))
+        .AllocateClassMetadata => f.ret(swift.classes.allocate_generic(f.x(0), f.x(1), f.x(2)))
+        .CheckMetadata => ret_type(f, f.x(1))
+        .InitStruct => swift.meta.init_struct(f.x(0), f.x(1), f.x(2), f.x(3), f.x(4))
+        .InitSingleCase => {
+            let one = heap.alloc(16)
+            k.w64(one, f.x(2))
+            swift.meta.init_struct(f.x(0), f.x(1), 1, one, one + 8)
+            heap.free(one)
+        }
+        .InitSinglePayload => swift.meta.init_single(f.x(0), f.x(1), f.x(2), f.x(3) & 0xffff_ffff)
+        .InitMultiPayload => swift.meta.init_multi(f.x(0), f.x(1), f.x(2), f.x(3))
+        // Answers what it still waits for: nothing.
+        .InitClass => {
+            swift.classes.init(f.x(0), f.x(2), f.x(3), f.x(4))
+            f.set(0, 0)
+            f.set(1, 0)
+        }
+        .ForeignMetadata => ret_type(f, f.x(1))
+        .ClassMetadata => f.ret(swift.meta.object_type(f.x(0)))
+        .MetadataClass => f.ret(swift.meta.class_of(f.x(0)))
+        .ObjectClass => f.ret(k.r64(f.x(0)))
+        .ObjectType => f.ret(swift.meta.object_type(k.r64(f.x(0))))
+        .DynamicType => f.ret(swift.casts.dynamic_type(f.x(0), f.x(1)))
+        .MetatypeMetadata => f.ret(swift.meta.metatype(f.x(0)))
+        .ExistentialMetadata => f.ret(swift.meta.existential(words(f.x(3), f.x(2)), (f.x(0) & 1) == 0, f.x(1)))
+        .FunctionMetadata => f.ret(swift.meta.function(f.x(0) & ~0xffffu64, f.x(3), words(f.x(1), f.x(0) & 0xffff)))
+        .FunctionMetadata0 => f.ret(swift.meta.function(f.x(0) & ~0xffffu64, f.x(1), []))
+        .FunctionMetadata1 => f.ret(swift.meta.function(f.x(0) & ~0xffffu64, f.x(2), [f.x(1)]))
+        .FunctionMetadata2 => f.ret(swift.meta.function(f.x(0) & ~0xffffu64, f.x(3), [f.x(1), f.x(2)]))
+        .FunctionMetadata3 => f.ret(swift.meta.function(f.x(0) & ~0xffffu64, f.x(4), [f.x(1), f.x(2), f.x(3)]))
+        .TupleMetadata => tuple(f, words(f.x(2), f.x(1) & 0xffff), f.x(3))
+        .TupleMetadata2 => tuple(f, [f.x(1), f.x(2)], f.x(3))
+        .TupleMetadata3 => tuple(f, [f.x(1), f.x(2), f.x(3)], f.x(4))
+        .TupleLayout => {
+            let to = f.x(1)
+            let offsets = tuple_layout(f.x(0), words(f.x(3), f.x(2) & 0xffff))
+            for i in 0..offsets.len() { k.w32(to + i * 4, offsets[i].to_u32()) }
+        }
+        .TupleLayout2 => f.ret(tuple_layout(f.x(0), [f.x(1), f.x(2)])[1])
+        .TupleLayout3 => {
+            let offsets = tuple_layout(f.x(0), [f.x(1), f.x(2), f.x(3)])
+            f.set(0, offsets[1])
+            f.set(1, offsets[2])
+        }
+        .IsClassType => f.ret_bool(swift.meta.class_of(f.x(0)) != 0)
+
+        // ---- conformances ----
+        .WitnessTable => f.ret(swift.witness.get(f.x(0), f.x(1), f.x(2)))
+        .AssociatedType => ret_type(f, swift.witness.associated(f.x(1), f.x(2), (f.x(4) - f.x(3)) / 8))
+        .AssociatedConformance => f.ret(swift.witness.associated_conformance(f.x(0), f.x(1), f.x(2), (f.x(4) - f.x(3)) / 8))
+        .Conforms => f.ret(swift.witness.find(f.x(0), f.x(1)))
+        .OpaqueMetadata => ret_type(f, swift.witness.opaque_at(f.x(2), f.x(1), f.x(3)))
+        .OpaqueConformance => f.ret(swift.witness.opaque_at(f.x(1), f.x(0), f.x(2)))
+
+        // ---- casts ----
+        .Cast => f.ret_bool(swift.casts.dynamic(f.x(0), f.x(1), f.x(2), f.x(3), f.x(4)))
+        .CastClass => f.ret(if as_class(f.x(0), f.x(1)) { f.x(0) } else { 0 })
+        .MustCastClass => f.ret(must(f.x(0), as_class(f.x(0), f.x(1)), f.x(1)))
+        .CastUnknownClass => f.ret(if as_class(f.x(0), swift.meta.class_of(f.x(1))) { f.x(0) } else { 0 })
+        .MustCastUnknownClass => f.ret(must(f.x(0), as_class(f.x(0), swift.meta.class_of(f.x(1))), swift.meta.class_of(f.x(1))))
+        .CastMetatype => f.ret(if swift.casts.subtype(f.x(0), f.x(1)) { f.x(0) } else { 0 })
+        .CastObjcProtocol => {
+            let good = true
+            for p in words(f.x(2), f.x(1)) { good = good && objc.conforms(k.r64(f.x(0)), p) }
+            f.ret(if good { f.x(0) } else { 0 })
+        }
+
+        // ---- enums and arrays of values ----
+        .SingleTag => f.ret(swift.values.single_tag(f.x(0), f.x(1) & 0xffff_ffff, f.x(2), f.x(3)))
+        .StoreSingleTag => swift.values.store_single_tag(f.x(0), f.x(1) & 0xffff_ffff, f.x(2) & 0xffff_ffff, f.x(3), f.x(4))
+        .MultiCase => {
+            let (size, bytes, n) = swift.meta.multi_layout(f.x(1))
+            f.ret(swift.values.multi_case(f.x(0), size, bytes, n))
+        }
+        .StoreMultiCase => {
+            let (size, bytes, n) = swift.meta.multi_layout(f.x(1))
+            swift.values.set_multi_case(f.x(0), size, bytes, n, f.x(2) & 0xffff_ffff)
+        }
+        .ArrayCopy => bulk(f.x(0), f.x(1), f.x(2), f.x(3), .Copy, false)
+        .ArrayTake => bulk(f.x(0), f.x(1), f.x(2), f.x(3), .Take, false)
+        .ArrayTakeBack => bulk(f.x(0), f.x(1), f.x(2), f.x(3), .Take, true)
+        .ArrayAssign => bulk(f.x(0), f.x(1), f.x(2), f.x(3), .Assign, false)
+        .ArrayAssignTake => bulk(f.x(0), f.x(1), f.x(2), f.x(3), .AssignTake, false)
+        .ArrayDestroy => {
+            let t = f.x(2)
+            if (swift.abi.flags(t) & swift.abi.NON_POD) != 0 {
+                for i in 0..f.x(1) { swift.values.destroy(f.x(0) + i * swift.abi.stride(t), t) }
+            }
+        }
+
+        // ---- the rest ----
+        .Random => {
+            for i in 0..f.x(1) { k.w8(f.x(0) + i, (world.random() & 0xff).to_u8()) }
+        }
+        .Yes => f.ret(1)
+        .Print => print(f, false)
+        .DebugPrint => print(f, true)
+
+        // ---- witnesses of our own types ----
+        .Equal => f.ret_bool(swift.hashing.equal(f.x(0), f.x(1), f.x(2)))
+        .Less => f.ret_bool(swift.hashing.order(f.x(0), f.x(1), f.x(2)).0)
+        .Greater => f.ret_bool(swift.hashing.order(f.x(1), f.x(0), f.x(2)).0)
+        .LessOrEqual => {
+            let (before, same) = swift.hashing.order(f.x(0), f.x(1), f.x(2))
+            f.ret_bool(before || same)
+        }
+        .GreaterOrEqual => {
+            let (before, same) = swift.hashing.order(f.x(1), f.x(0), f.x(2))
+            f.ret_bool(before || same)
+        }
+        .HashInto => swift.hashing.feed(f.x(0), f.x20(), f.x(1))
+        .HashValue => f.ret(swift.hashing.hash(f.x20(), f.x(0), 0))
+        .RawHash => f.ret(swift.hashing.hash(f.x20(), f.x(1), f.x(0)))
+        .Description => swift.text.ret(f, swift.show.describe(f.x20(), f.x(0), false))
+        .DebugDescription => swift.text.ret(f, swift.show.describe(f.x20(), f.x(0), true))
+        .NoWitness => {
+            api.report("a method of one of our types, through a protocol")
+            f.ret(0)
+        }
+        _ => swift.values.call(what, f)
+    }
+}

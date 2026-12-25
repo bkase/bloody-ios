@@ -1,0 +1,411 @@
+/// The canvas as a whole: what it knows, what arrives from the simulator, and what one frame does.
+/// What the user does is in `input.blood`, what it looks like in `canvas.blood` and `panels.blood`.
+///
+/// Nothing here touches the world outside. A caller feeds in input, messages and the time, then
+/// takes what came out: [[App.shapes]] to draw, [[App.out]] to send.
+namespace viewer
+
+@derive(Copy, Eq)
+pub enum Link {
+    Connecting
+    Open
+    Lost
+}
+
+/// The panel at the right.
+@derive(Copy, Eq)
+pub enum Side {
+    Closed
+    /// The outline. Inspect mode is on while it shows: clicks on a phone pick layers.
+    Layers
+    Log
+}
+
+/// What the simulator says about itself, see `docs/PROTOCOL.md`.
+@derive(std.Json)
+pub struct Status {
+    pub app: str = ""
+    /// Which build of the app this is, counted from 1.
+    pub version: u64 = 0
+    pub reloads: u64 = 0
+    pub reload_ms: u64 = 0
+    pub building: bool = false
+    pub error: str = ""
+}
+
+/// A clickable place on the page.
+@derive(Copy)
+pub struct Zone {
+    pub at: Rect
+    pub act: Act
+}
+
+/// What a click does.
+@derive(Copy, Eq)
+pub enum Act {
+    /// Nothing: a panel's own background, which hides the canvas.
+    Block
+    Fork { count: u32 }
+    Restart
+    Close
+    Show { side: Side }
+    Type
+    Fit
+    Zoom { factor: f64 }
+    Help
+    /// Select this layer, by its id.
+    Pick { layer: u64 }
+    /// Show or hide what is in it.
+    Fold { layer: u64 }
+}
+
+/// How long nodes that arrive after connecting are taken to have been there all along.
+const ARRIVING_MS: f64 = 400.0
+/// How long after a fork the view moves to show the new nodes.
+const FOLLOW_MS: f64 = 3000.0
+const RETRY_MS: f64 = 1000.0
+/// The least time between two requests for the outline of an app that keeps moving.
+const OUTLINE_MS: f64 = 150.0
+/// Lines of output kept for each node.
+const LOG_LINES: u64 = 2000
+
+pub struct App {
+    pub tree: Tree = Tree {}
+    pub camera: Camera = Camera {}
+    /// The camera as the last frame had it.
+    pub view: Camera = Camera {}
+    pub gallery: Gallery = Gallery.new()
+    pub widths: Widths = Widths {}
+    pub width: f64
+    pub height: f64
+    /// Device pixels for each page pixel.
+    pub density: f64
+    pub link: Link = .Connecting
+    pub status: Status = Status {}
+    pub selected: u32 = NOBODY
+    pub side: Side = .Closed
+    /// Whether the keyboard belongs to the selected app.
+    pub typing: bool = false
+    pub help: bool = false
+
+    pub outline: Outline = Outline {}
+    /// Whose outline that is.
+    pub outline_node: u32 = NOBODY
+    /// The layer picked in the inspector and the one under the pointer, by id; 0 is none.
+    pub picked: u64 = 0
+    pub pointed: u64 = 0
+    folded: Set<u64> = Set.new()
+    outline_asked: bool = false
+    outline_stale: bool = false
+    outline_at: f64 = 0.0
+    /// Where the last touch began, until we know whether that was a text field.
+    touched: Option<(u32, f64, f64)> = .None
+
+    logs: Map<u32, Vec<str>> = Map.new<u32, Vec<str>>()
+    /// How far each panel is scrolled, from the top; the log from the bottom.
+    layers_scroll: f64 = 0.0
+    log_scroll: f64 = 0.0
+
+    fingers: Vec<Finger> = []
+    /// Where the mouse is, if it is on the page.
+    mouse: Option<(f64, f64)> = .None
+    over: u32 = NOBODY
+    over_act: Option<Act> = .None
+    space: bool = false
+    wheel: Wheel = Wheel {}
+    last_click: Click = Click {}
+
+    /// When something last happened, and when the last frame was drawn, in milliseconds.
+    pub time: f64 = 0.0
+    drawn_at: f64 = 0.0
+    /// When the connection last opened or closed.
+    opened: f64 = 0.0
+    /// The view shows everything until the user moves it.
+    homing: bool = true
+    /// The node that was just forked, and until when to follow its forks.
+    follow: Option<(u32, f64)> = .None
+    frames: u64 = 0
+    /// The key of the picture being drawn.
+    drawing: u64 = 0
+    pictures_kept: u64 = 0
+    dirty: bool = true
+    moving: bool = false
+    /// Something else moves than the canvas as a whole.
+    loose: bool = false
+
+    pub shapes: Vec<Shape> = []
+    pub zones: Vec<Zone> = []
+    /// Messages to send.
+    pub out: Vec<Vec<u8>> = []
+    /// Set when the page should open a connection.
+    pub connect: bool = false
+}
+
+pub fn App.new(width: f64, height: f64, density: f64) -> App { App { width, height, density } }
+
+pub fn App.resize(mut a: App, width: f64, height: f64, density: f64) {
+    a.width = width
+    a.height = height
+    a.density = density
+    a.dirty = true
+}
+
+/// Whether the next refresh of the screen should call [[App.frame]].
+pub fn App.wants_frame(a: App) -> bool { a.dirty || a.moving || a.gallery.busy() }
+
+/// The time to call [[App.frame]] at if nothing happens before.
+pub fn App.alarm(a: App) -> Option<f64> {
+    if a.link is .Lost { return .Some(a.opened + RETRY_MS) }
+    if a.outline_stale && !a.outline_asked { return .Some(a.outline_at + OUTLINE_MS) }
+    .None
+}
+
+/// The connection to the simulator opened or closed.
+pub fn App.connected(mut a: App, open: bool, now: f64) {
+    a.time = now
+    a.dirty = true
+    a.opened = a.time
+    a.link = if open { .Open } else { .Lost }
+    a.outline_asked = false
+    if !open { return }
+    // It tells us about every node again.
+    a.tree = Tree {}
+    a.typing = false
+    if a.side is .Layers { a.outline_stale = true }
+}
+
+/// Takes in a message from the simulator.
+pub fn App.receive(mut a: App, bytes: [u8], now: f64) {
+    a.time = now
+    let news = read(bytes) ?? return
+    a.dirty = true
+    match news {
+        .Node { node, parent, state, fork_us, private_kb, name } => {
+            let fresh = a.tree.put(node, parent, state)
+            let i = a.tree.find(node) ?? return
+            a.tree.nodes[i].fork_us = fork_us
+            a.tree.nodes[i].private_kb = private_kb
+            a.tree.nodes[i].name = name
+            if fresh && a.tree.find(parent) is .Some(p) {
+                // At first a fork looks just like its parent.
+                a.tree.nodes[i].front = a.tree.nodes[p].front
+                a.tree.resize(i, a.tree.nodes[p].w, a.tree.nodes[p].h)
+            }
+            if a.selected == NOBODY && parent == NOBODY { a.select(node) }
+        }
+        .Picture { node, version: _, list } => {
+            let i = a.tree.find(node) ?? return
+            let key = a.gallery.add(list)
+            if key == 0 { return }
+            a.tree.nodes[i].newest = key
+            if a.gallery.find(key) is .Some(p) { a.tree.resize(i, p.w, p.h) }
+            if node == a.selected && a.side is .Layers { a.outline_stale = true }
+            a.forget_pictures()
+        }
+        .Gone(node) => {
+            if node == a.selected { a.select(a.tree.neighbor(node, .ToParent) ?? NOBODY) }
+            a.tree.gone(node)
+            let _ = a.logs.remove(node)
+        }
+        .Outline { node, json } => a.take_outline(node, json)
+        .Log { node, text } => a.take_log(node, text)
+        .Image { hash, file } => a.gallery.image(hash, file)
+        // One we cannot read must not look like good news.
+        .Status(json) => { a.status = std.json.decode<Status>(json) catch { _ => Status { error: "The simulator and this page do not understand each other. Reload the page." } } }
+    }
+}
+
+priv fn App.take_outline(mut a: App, node: u32, json: str) {
+    a.outline_asked = false
+    let tapped = a.touched
+    a.touched = .None
+    if node != a.selected { return }
+    a.outline = outline_of(json)
+    a.outline_node = node
+    // Touching a text field gives its app the keyboard; touching anything else takes it back.
+    if tapped is .Some((who, x, y)) && who == node {
+        let under = a.outline.under(x, y)
+        a.typing = under.len() > 0 && a.outline.takes_text(under[0])
+    }
+}
+
+priv fn App.take_log(mut a: App, node: u32, text: str) {
+    let k = a.logs.ensure(node, [""])
+    a.logs.with_value_mut(k) { mut lines =>
+        // The last line is the one still being printed.
+        let parts = text.split("\n")
+        for i in 0..parts.len() {
+            if i > 0 { lines.push("") }
+            let last = lines.len() - 1
+            lines[last].push(parts[i])
+        }
+        if lines.len() > LOG_LINES + LOG_LINES / 4 { lines.drop_front(lines.len() - LOG_LINES) }
+    }
+}
+
+/// Drops pictures nobody shows, once enough of them have piled up.
+priv fn App.forget_pictures(mut a: App) {
+    if a.gallery.len() < a.pictures_kept * 2 + 32 { return }
+    let used: Set<u64> = Set.new()
+    for n in a.tree.nodes {
+        let _ = used.insert(n.newest)
+        let _ = used.insert(n.front)
+    }
+    a.gallery.keep(used)
+    a.pictures_kept = a.gallery.len()
+}
+
+/// Selects a node, or none.
+pub fn App.select(mut a: App, node: u32) {
+    if a.selected == node { return }
+    a.selected = node
+    a.typing = false
+    a.picked = 0
+    a.pointed = 0
+    a.layers_scroll = 0.0
+    a.log_scroll = 0.0
+    a.outline = Outline {}
+    a.outline_node = NOBODY
+    a.outline_asked = false
+    a.outline_stale = a.side is .Layers
+    a.outline_at = 0.0
+    a.touched = .None
+    a.dirty = true
+}
+
+pub fn App.picked_node(a: App) -> Option<view Node> { a.tree.get(a.selected) }
+
+priv fn App.ask_for_outline(mut a: App) {
+    if !a.outline_stale || a.outline_asked || a.time < a.outline_at + OUTLINE_MS || a.tree.get(a.selected).is_none() { return }
+    a.outline_stale = false
+    a.outline_asked = true
+    a.outline_at = a.time
+    a.out.push(ask_outline(a.selected))
+}
+
+/// The part of the page no panel covers.
+pub fn App.room(a: App) -> Rect {
+    let side = if a.side is .Closed { 0.0 } else { a.side_width() }
+    Rect { x: 0.0, y: 0.0, w: a.width - side, h: a.height - STATUS_H - TOOLS_H - TOOLS_GAP }
+}
+
+pub fn App.side_width(a: App) -> f64 { std.f64.min(SIDE_W, a.width * 0.8) }
+
+/// The same with some air around it, for fitting things into.
+pub fn App.frame_room(a: App) -> Rect { a.room().grow(-std.f64.min(40.0, a.width * 0.04)) }
+
+/// Shows every phone.
+pub fn App.fit(mut a: App) { a.camera.fit(a.tree.bounds(), a.frame_room(), 1.0) }
+
+/// Shows one phone as big as it goes, but not bigger than life.
+pub fn App.focus(mut a: App, node: u32) {
+    let n = a.tree.get(node) ?? return
+    let at = Rect { x: n.x, y: n.y - LABEL, w: n.w, h: n.h + LABEL }
+    a.camera.fit(at.grow(BEZEL_W), a.frame_room(), 1.0)
+}
+
+/// One refresh of the screen. Returns whether [[App.shapes]] is a new picture of the page.
+pub fn App.frame(mut a: App, now: f64) -> bool {
+    // After a rest the last frame was long ago, and anything that starts now starts now.
+    let ms = if a.moving { std.f64.clamp(now - a.drawn_at, 1.0, 50.0) } else { 16.0 }
+    a.time = now
+    a.drawn_at = now
+    a.frames += 1
+    if a.link is .Connecting && a.frames == 1 { a.connect = true }
+    if a.link is .Lost && now >= a.opened + RETRY_MS {
+        a.link = .Connecting
+        a.connect = true
+    }
+    a.ask_for_outline()
+    a.tree.arrange(now < a.opened + ARRIVING_MS)
+    if a.homing { a.fit() }
+    if a.homing && a.frames < 3 { a.camera.settle() }
+    a.follow_forks()
+    let grew = a.tree.advance(ms)
+    let panned = a.camera.advance(ms)
+    a.loose = grew || a.camera.step != a.view.step
+    a.view = if a.loose { a.camera } else { a.camera.on_pixels(a.density) }
+    a.moving = panned || a.loose
+    if !a.dirty && !a.moving { return false }
+    // The last frame of a movement is followed by one at rest, where everything is sharp.
+    a.dirty = a.moving
+    a.watch_visible()
+    a.paint()
+    true
+}
+
+/// Moves the view just enough to have the newest forks of a node in it.
+priv fn App.follow_forks(mut a: App) {
+    let (node, until) = a.follow ?? return
+    let i = a.tree.find(node) ?? return
+    if a.time > until { a.follow = .None }
+    if a.tree.nodes[i].forks.len() == 0 { return }
+    let all = Rect { x: a.tree.nodes[i].x, y: a.tree.nodes[i].y - LABEL, w: a.tree.nodes[i].w, h: a.tree.nodes[i].h + LABEL }
+    for f in a.tree.nodes[i].forks {
+        let k = a.tree.find(f) ?? continue
+        all = all.join(Rect { x: a.tree.nodes[k].x, y: a.tree.nodes[k].y - LABEL, w: a.tree.nodes[k].w, h: a.tree.nodes[k].h + LABEL })
+    }
+    let room = a.frame_room()
+    let zoom = a.camera.next_zoom()
+    if all.w * zoom > room.w || all.h * zoom > room.h { a.camera.fit(all, room, zoom) } else { a.camera.reveal(all, room) }
+}
+
+/// Asks for pictures of the phones on the page and a little around it, and of no others.
+priv fn App.watch_visible(mut a: App) {
+    if !(a.link is .Open) { return }
+    let near = Rect { w: a.width, h: a.height }.grow(std.f64.max(a.width, a.height) * 0.2)
+    for n in mut a.tree.nodes {
+        let wanted = n.state != CLOSED && a.camera.on_page(n.place()).overlaps(near)
+        // While the view moves, a phone may leave and come back. It is let go once at rest.
+        if wanted == n.watched || !wanted && (a.camera.moving() || n.state == CLOSED) { continue }
+        n.watched = wanted
+        a.out.push(watch(n.id, wanted))
+    }
+}
+
+/// How many device pixels cover a point of an app right now.
+priv fn App.scale(a: App) -> f64 { a.camera.zoom() * a.density }
+
+/// Draws a few rows of some picture that is on the page, if any is missing or blurred. Returns
+/// `.None` when all are as they should be.
+pub fn App.work(mut a: App) -> Option<Rows> {
+    if !a.gallery.busy() {
+        let (key, scale) = a.next_picture() ?? return .None
+        a.gallery.start(key, scale)
+        for n in mut a.tree.nodes { n.coming = n.newest == key }
+        a.drawing = key
+    }
+    let rows = a.gallery.step(a.frames)
+    if !a.gallery.busy() {
+        // It goes on the page even if its app has moved on in the meantime: an app that changes
+        // faster than we draw must not look frozen.
+        for n in mut a.tree.nodes {
+            if n.coming { n.front = a.drawing }
+            n.coming = false
+        }
+        a.dirty = true
+    }
+    rows
+}
+
+/// What to draw next: first what the selected phone shows, then phones without any picture, then
+/// changed ones, and last, once the view is at rest, those drawn for another zoom.
+priv fn App.next_picture(a: App) -> Option<(u64, f64)> {
+    let page = Rect { w: a.width, h: a.height }
+    let scale = a.scale()
+    let best: u64 = 0
+    let rank: u64 = 0
+    for n in a.tree.nodes {
+        if n.newest == 0 || n.state == CLOSED || !a.camera.on_page(n.place()).overlaps(page) { continue }
+        let r: u64 = if !a.gallery.drawn(n.newest) {
+            if n.id == a.selected { 4 } else if n.front == 0 { 3 } else { 2 }
+        } else if !a.camera.moving() && !a.gallery.sharp(n.newest, scale) {
+            1
+        } else { 0 }
+        if r > rank {
+            rank = r
+            best = n.newest
+        }
+    }
+    if rank == 0 { .None } else { .Some((best, scale)) }
+}

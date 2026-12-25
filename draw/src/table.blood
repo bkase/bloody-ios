@@ -1,0 +1,199 @@
+/// How wide text is. One table per font face, made by [[Face.table]] from the font file, answers
+/// everything layout needs: which glyph shows a character, how far it moves the pen, how much a
+/// pair is pulled together, and the face's heights.
+///
+/// The table is plain 16-bit words with no pointers, read through the service [[Table]]. So the
+/// renderer can keep it in a `Vec`, the simulator can keep it in the app's memory where forks
+/// share it, and both run the same code: text is always drawn exactly as wide as it was measured.
+///
+///     0 units per em    1 ascender    2 descender    3 cap height    4 x-height
+///     5 glyph count     6 number of kerning steps
+///     8 page list       10 advances   12 kerning steps            (offsets, low word first)
+///
+/// The page list has a page number for every 128 characters below U+20000; a page is 128 glyph
+/// numbers. A kerning step is ten words: lookup, form, columns, 0, and the offsets of three lists.
+namespace draw
+
+pub service Table { fn at(i: u64) -> u16; }
+
+/// A table in ordinary memory.
+pub layer Table.Of(words: view [u16]): Table { fn at(i: u64) -> u16 { words[i] } }
+
+pub const UNITS: u64 = 0
+pub const ASCENDER: u64 = 1
+pub const DESCENDER: u64 = 2
+pub const CAP_HEIGHT: u64 = 3
+pub const X_HEIGHT: u64 = 4
+const GLYPHS: u64 = 5
+const STEPS: u64 = 6
+const PAGES_AT: u64 = 8
+const ADVANCES_AT: u64 = 10
+const STEPS_AT: u64 = 12
+const HEADER: u64 = 14
+const PAGE_COUNT: u64 = 1024
+const STEP_WORDS: u64 = 10
+/// "This glyph starts no pair", in the low byte of a class word.
+const NO_CLASS: u16 = 255
+
+/// A font file and what it is for. SF, and Inter after it, has one cut for reading sizes and a
+/// tighter one for headlines; iOS changes over at 20 points.
+pub struct FaceFile {
+    pub file: str
+    pub display: bool
+    pub weight: u32
+}
+
+pub const FACES: [FaceFile; 8] = [
+    FaceFile { file: "Inter-Regular.ttf", display: false, weight: 400 }
+    FaceFile { file: "Inter-Medium.ttf", display: false, weight: 500 }
+    FaceFile { file: "Inter-SemiBold.ttf", display: false, weight: 600 }
+    FaceFile { file: "Inter-Bold.ttf", display: false, weight: 700 }
+    FaceFile { file: "InterDisplay-Regular.ttf", display: true, weight: 400 }
+    FaceFile { file: "InterDisplay-Medium.ttf", display: true, weight: 500 }
+    FaceFile { file: "InterDisplay-SemiBold.ttf", display: true, weight: 600 }
+    FaceFile { file: "InterDisplay-Bold.ttf", display: true, weight: 700 }
+]
+
+/// The face, as an index into [[FACES]], for text of this size and weight. Weights we have no
+/// file for get the nearest one.
+pub fn face_for(size: f64, weight: u32) -> u64 {
+    let w: u64 = if weight < 450 { 0 } else if weight < 550 { 1 } else if weight < 650 { 2 } else { 3 }
+    if size < 20.0 { w } else { w + 4 }
+}
+
+priv fn long(at: u64) -> u64 needs { Table } { Table.at(at).to_u64() | (Table.at(at + 1).to_u64() << 16) }
+priv fn signed(w: u16) -> i64 { w.to_i16().to_i64() }
+
+/// One of `UNITS` … `X_HEIGHT`, in font units.
+pub fn metric(which: u64) -> i64 needs { Table } { signed(Table.at(which)) }
+
+/// The glyph for a character; 0 for what the font does not have.
+pub fn glyph(c: u32) -> u32 needs { Table } {
+    let page = (c >> 7).to_u64()
+    if page >= PAGE_COUNT { return 0 }
+    let pages = long(PAGES_AT)
+    let number = Table.at(pages + page).to_u64()
+    Table.at(pages + PAGE_COUNT + number * 128 + (c & 127).to_u64()).to_u32()
+}
+
+/// How far a glyph moves the pen, in font units. What the font does not have is drawn as a
+/// square, which is about right for emoji and exactly right for Chinese and Japanese.
+pub fn advance(g: u32) -> i64 needs { Table } { if g == 0 { metric(UNITS) } else { Table.at(long(ADVANCES_AT) + g.to_u64()).to_i64() } }
+
+/// What the font adds between two neighbouring glyphs, in font units; mostly negative.
+pub fn kern(left: u32, right: u32) -> i64 needs { Table } {
+    let sum: i64 = 0
+    let done: u16 = 0xffff
+    let step = long(STEPS_AT)
+    for _ in 0..Table.at(STEPS) {
+        let lookup = Table.at(step)
+        // Of the steps that belong to one lookup, only the first that knows the pair counts.
+        if lookup != done {
+            let found = if Table.at(step + 1) == 1 { pair_in_list(step, left, right) } else { pair_in_classes(step, left, right) }
+            if found is .Some(v) {
+                sum += v
+                done = lookup
+            }
+        }
+        step += STEP_WORDS
+    }
+    sum
+}
+
+/// Form 1: for each first glyph, its second glyphs in order, each followed by its value.
+priv fn pair_in_list(step: u64, left: u32, right: u32) -> Option<i64> needs { Table } {
+    let starts = long(step + 4)
+    let lo = Table.at(starts + left.to_u64()).to_u64()
+    let end = Table.at(starts + left.to_u64() + 1).to_u64()
+    let hi = end
+    let pairs = long(step + 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if Table.at(pairs + mid * 2).to_u32() < right { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < end && Table.at(pairs + lo * 2).to_u32() == right { .Some(signed(Table.at(pairs + lo * 2 + 1))) } else { .None }
+}
+
+/// Form 2: a value for each class of first glyphs and class of second glyphs.
+priv fn pair_in_classes(step: u64, left: u32, right: u32) -> Option<i64> needs { Table } {
+    let classes = long(step + 4)
+    let first = Table.at(classes + left.to_u64()) & 255
+    if first == NO_CLASS { return .None }
+    let second = Table.at(classes + right.to_u64()) >> 8
+    .Some(signed(Table.at(long(step + 6) + first.to_u64() * Table.at(step + 2).to_u64() + second.to_u64())))
+}
+
+/// Characters that steer others and show nothing themselves: joiners, direction marks, variation
+/// selectors and skin tones.
+pub fn invisible(c: u32) -> bool {
+    if c < 0x200b { return c < 32 || c == 0xad }
+    (c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0000 && c < 0xe1000)
+}
+
+/// Extra space after each character, as a fraction of the size. These are the values Apple
+/// publishes for its system font in the Human Interface Guidelines, in thousandths of an em, from
+/// 6 to 36 points. Inter was drawn to SF's proportions, so with SF's spacing a line comes out
+/// about as wide as on an iPhone, and wraps and truncates in the same places.
+const TRACKING: [i16; 31] = [41, 34, 26, 19, 12, 6, 0, -6, -11, -16, -20, -26, -25, -26, -23, -18, -12, -4, 3, 6, 8, 11, 14, 14, 14, 13, 13, 12, 12, 11, 10]
+
+pub fn tracking(size: f64) -> f64 {
+    if !(size > 6.0) { return 0.041 }
+    if size >= 80.0 { return 0.0 }
+    // Beyond the table the spacing fades out until 80 points.
+    if size >= 36.0 { return 0.010 * (80.0 - size) / 44.0 }
+    let i = size.to_u64()
+    let part = size - i.to_f64()
+    let a = TRACKING[i - 6].to_f64()
+    let b = TRACKING[i - 5].to_f64()
+    (a + (b - a) * part) / 1000.0
+}
+
+/// Moves along a line of text, character by character.
+@derive(Copy)
+pub struct Pen {
+    priv scale: f64
+    priv extra: f64
+    // The pen counts in font units, and the letter spacing is added at the end once for each
+    // character, so that a long line does not collect rounding errors.
+    priv units: i64
+    priv count: u64
+    priv before: u32
+}
+
+pub fn Pen.new(size: f64) -> Pen needs { Table } { Pen { scale: size / metric(UNITS).to_f64(), extra: tracking(size) * size, units: 0, count: 0, before: 0 } }
+
+/// How far the pen has come, in points: the width of the text so far.
+pub fn Pen.width(p: Pen) -> f64 { p.units.to_f64() * p.scale + p.count.to_f64() * p.extra }
+
+/// Sets the next character. Answers its glyph and where that starts, unless nothing shows.
+pub fn Pen.set(mut p: Pen, c: u32) -> Option<(u32, f64)> needs { Table } {
+    if invisible(c) { return .None }
+    let g = glyph(c)
+    if p.count > 0 { p.units += kern(p.before, g) }
+    let x = p.width()
+    p.units += advance(g)
+    p.count += 1
+    p.before = g
+    .Some((g, x))
+}
+
+/// Width of one line of text in points.
+pub fn text_width(text: str, size: f64) -> f64 needs { Table } {
+    let p = Pen.new(size)
+    for c in text.chars() { let _ = p.set(c) }
+    p.width()
+}
+
+/// A table for when there is no font file: every character is a bit more than half as wide as
+/// it is high, which is the average of ordinary text.
+pub fn even_table() -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(HEADER + PAGE_COUNT + 128, 0)
+    for i in 0..128u64 { out[HEADER + PAGE_COUNT + i] = 1 }
+    out[UNITS] = 2048
+    out[GLYPHS] = 2
+    out[PAGES_AT] = HEADER.to_u16()
+    out[ADVANCES_AT] = out.len().to_u16()
+    out.push(2048)
+    out.push(1100)
+    out
+}

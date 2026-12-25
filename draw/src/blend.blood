@@ -1,0 +1,232 @@
+/// Putting colors onto pixels.
+///
+/// A pixel is four bytes, red first, with the colors already multiplied by alpha. As a
+/// little-endian number that is `0xAABBGGRR`. Colors are mixed as they are stored, in sRGB, which
+/// is how iOS composites: half-transparent black over white is 0x80, not the lighter 0xbc that
+/// mixing light would give. Text follows the same rule, so it looks as heavy as on the phone.
+///
+/// Two channels are worked on at once in one 32-bit number, and four pixels at once in a vector.
+/// Every product is divided by 255 with correct rounding, so opaque stays exactly opaque.
+namespace draw
+
+/// Where a pixel buffer lies: its top left pixel and its size, in pixels of the whole picture.
+@derive(Copy)
+pub struct Area {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Which pixel of a buffer this is.
+@inline @overflow(wrap)
+priv fn place(area: Area, x: i32, y: i32) -> u64 { ((y - area.y).to_i64() * area.w.to_i64() + (x - area.x).to_i64()).to_u64() }
+
+const PAIRS: u32 = 0x00ff_00ff
+const HALVES: u32 = 0x0080_0080
+
+/// A pixel with every channel multiplied by `k` / 255.
+@inline @overflow(wrap)
+pub fn faded(p: u32, k: u32) -> u32 {
+    let lo = (p & PAIRS) * k + HALVES
+    let hi = ((p >> 8) & PAIRS) * k + HALVES
+    (((lo + ((lo >> 8) & PAIRS)) >> 8) & PAIRS) | ((hi + ((hi >> 8) & PAIRS)) & ~PAIRS)
+}
+
+@inline @overflow(wrap)
+priv fn faded4(p: simd<u32, 4>, k: simd<u32, 4>) -> simd<u32, 4> {
+    let lo = (p & PAIRS) * k + HALVES
+    let hi = ((p >> 8) & PAIRS) * k + HALVES
+    (((lo + ((lo >> 8) & PAIRS)) >> 8) & PAIRS) | ((hi + ((hi >> 8) & PAIRS)) & ~PAIRS)
+}
+
+/// A color as the list writes it, `0xRRGGBBAA`, as a pixel.
+pub fn pixel(rgba: u32) -> u32 {
+    let a = rgba & 255
+    let full = (rgba >> 24) | ((rgba >> 8) & 0xff00) | ((rgba << 8) & 0xff_0000) | 0xff00_0000
+    faded(full, a)
+}
+
+@inline @overflow(wrap)
+priv fn over(dst: u32, src: u32) -> u32 { src + faded(dst, 255 - (src >> 24)) }
+
+@inline
+priv fn load(px: [u8], i: u64) -> u32 { std.bytes.load_u32_le(px, i * 4) }
+@inline @overflow(wrap)
+priv fn store(mut px: [u8], i: u64, v: u32) {
+    px[i * 4] = (v & 255).to_u8()
+    px[i * 4 + 1] = ((v >> 8) & 255).to_u8()
+    px[i * 4 + 2] = ((v >> 16) & 255).to_u8()
+    px[i * 4 + 3] = (v >> 24).to_u8()
+}
+
+/// Lays one color over `n` pixels from number `i` on.
+@overflow(wrap)
+pub fn fill_run(mut px: [u8], i: u64, n: u64, color: u32) {
+    let alpha = color >> 24
+    if alpha == 0 { return }
+    let c = std.simd.u32x4.splat(color)
+    let keep = std.simd.u32x4.splat(255 - alpha)
+    let j = i
+    let end = i + n
+    if alpha == 255 {
+        while j + 4 <= end {
+            std.simd.u32x4.store(c, mut px, j * 4)
+            j += 4
+        }
+        while j < end {
+            store(mut px, j, color)
+            j += 1
+        }
+        return
+    }
+    while j + 4 <= end {
+        std.simd.u32x4.store(c + faded4(std.simd.u32x4.load(px, j * 4), keep), mut px, j * 4)
+        j += 4
+    }
+    while j < end {
+        store(mut px, j, over(load(px, j), color))
+        j += 1
+    }
+}
+
+/// Lays one color over `n` pixels, each as much as a byte of `cover` says.
+@overflow(wrap)
+pub fn mask_run(mut px: [u8], i: u64, cover: [u8], from: u64, n: u64, color: u32) {
+    let c = std.simd.u32x4.splat(color)
+    let shifts: simd<u32, 4> = std.simd.u32x4.from_array([0, 8, 16, 24])
+    let full = std.simd.u32x4.splat(255)
+    let solid = (color >> 24) == 255
+    let j: u64 = 0
+    while j + 4 <= n {
+        let four = std.bytes.load_u32_le(cover, from + j)
+        if four == 0xffff_ffff && solid { std.simd.u32x4.store(c, mut px, (i + j) * 4) } else if four != 0 {
+            let src = faded4(c, (std.simd.u32x4.splat(four) >> shifts) & full)
+            let dst = std.simd.u32x4.load(px, (i + j) * 4)
+            std.simd.u32x4.store(src + faded4(dst, full - (src >> 24)), mut px, (i + j) * 4)
+        }
+        j += 4
+    }
+    while j < n {
+        let k = cover[from + j].to_u32()
+        if k != 0 { store(mut px, i + j, over(load(px, i + j), faded(color, k))) }
+        j += 1
+    }
+}
+
+/// Lays `n` pixels of `src` over those of `px`, all faded by `cover` / 255.
+@overflow(wrap)
+pub fn copy_run(mut px: [u8], i: u64, src: [u8], from: u64, n: u64, cover: u32) {
+    let k = std.simd.u32x4.splat(cover)
+    let full = std.simd.u32x4.splat(255)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let s = std.simd.u32x4.load(src, (from + j) * 4)
+        let faint = if cover == 255 { s } else { faded4(s, k) }
+        let dst = std.simd.u32x4.load(px, (i + j) * 4)
+        std.simd.u32x4.store(faint + faded4(dst, full - (faint >> 24)), mut px, (i + j) * 4)
+        j += 4
+    }
+    while j < n {
+        store(mut px, i + j, over(load(px, i + j), faded(load(src, from + j), cover)))
+        j += 1
+    }
+}
+
+/// Moves `n` pixels of `px` toward those of `src` by `part` / 255.
+@overflow(wrap)
+pub fn mix_run(mut px: [u8], i: u64, src: [u8], from: u64, n: u64, part: u32) {
+    let j: u64 = 0
+    while j + 4 <= n {
+        let m = mix4(std.simd.u32x4.load(px, (i + j) * 4), std.simd.u32x4.load(src, (from + j) * 4), part)
+        std.simd.u32x4.store(m, mut px, (i + j) * 4)
+        j += 4
+    }
+    while j < n {
+        store(mut px, i + j, mixed(load(px, i + j), load(src, from + j), part))
+        j += 1
+    }
+}
+
+/// `p` moved toward `q` by `part` / 255. One division for both, so equal pixels stay the same.
+@inline @overflow(wrap)
+priv fn mixed(p: u32, q: u32, part: u32) -> u32 {
+    let lo = (p & PAIRS) * (255 - part) + (q & PAIRS) * part + HALVES
+    let hi = ((p >> 8) & PAIRS) * (255 - part) + ((q >> 8) & PAIRS) * part + HALVES
+    (((lo + ((lo >> 8) & PAIRS)) >> 8) & PAIRS) | ((hi + ((hi >> 8) & PAIRS)) & ~PAIRS)
+}
+
+@inline @overflow(wrap)
+priv fn mix4(p: simd<u32, 4>, q: simd<u32, 4>, part: u32) -> simd<u32, 4> {
+    let lo = (p & PAIRS) * (255 - part) + (q & PAIRS) * part + HALVES
+    let hi = ((p >> 8) & PAIRS) * (255 - part) + ((q >> 8) & PAIRS) * part + HALVES
+    (((lo + ((lo >> 8) & PAIRS)) >> 8) & PAIRS) | ((hi + ((hi >> 8) & PAIRS)) & ~PAIRS)
+}
+
+/// The corners of a rounded clip.
+///
+/// Cutting every child of a clipped layer by itself would let the children behind shine through
+/// along the edge, where each covers a pixel only in part. So the children are drawn as if the
+/// clip were a plain rectangle, over a copy of the few pixels that the shape does not fully
+/// cover, and at the end those pixels are moved back by as much as the shape leaves out.
+pub struct Corners {
+    priv y0: i32
+    /// The spans of row `y0 + i` end before `ends[i]`.
+    priv ends: Vec<u32>
+    /// Runs that are not fully covered, left to right, top to bottom.
+    priv spans: Vec<Span>
+    priv saved: Vec<u8>
+}
+
+pub fn Corners.new() -> Corners { Corners { y0: 0, ends: [], spans: [], saved: [] } }
+
+/// Saves what the shape in `cells`, sorted already, leaves out of its rectangle.
+pub fn Corners.save(mut k: Corners, cells: Cells, area: Area, px: [u8]) {
+    k.ends.clear()
+    k.spans.clear()
+    k.saved.clear()
+    let (x0, y0, x1, y1) = cells.limits()
+    k.y0 = y0
+    let row: Vec<Span> = []
+    for y in y0..y1 {
+        cells.row(y, mut row)
+        let x = x0
+        for s in row {
+            if s.x > x { k.keep(Span { x, n: s.x - x, cover: 0 }, y, area, px) }
+            if s.cover != 255 { k.keep(s, y, area, px) }
+            x = s.x + s.n
+        }
+        if x < x1 { k.keep(Span { x, n: x1 - x, cover: 0 }, y, area, px) }
+        k.ends.push(k.spans.len().to_u32())
+    }
+}
+
+priv fn Corners.keep(mut k: Corners, s: Span, y: i32, area: Area, px: [u8]) {
+    let at = place(area, s.x, y) * 4
+    k.spans.push(s)
+    k.saved.push_bytes(px[at..(at + s.n.to_u64() * 4)])
+}
+
+/// Puts back what the shape leaves out.
+pub fn Corners.restore(k: Corners, area: Area, mut px: [u8]) {
+    let i: u64 = 0
+    let from: u64 = 0
+    for r in 0..k.ends.len() {
+        while i < k.ends[r].to_u64() {
+            let s = k.spans[i]
+            mix_run(mut px, place(area, s.x, k.y0 + r.to_i32()), k.saved, from, s.n.to_u64(), 255 - s.cover)
+            from += s.n.to_u64()
+            i += 1
+        }
+    }
+}
+
+/// Undoes the multiplication by alpha, for files and places that want plain colors.
+@overflow(wrap)
+pub fn unmultiply(mut px: [u8]) {
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3].to_u32()
+        if a == 255 || a == 0 { continue }
+        for c in 0..3u64 { px[i * 4 + c] = std.num.min((px[i * 4 + c].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}

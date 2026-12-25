@@ -1,0 +1,1498 @@
+/// `bloody serve`: shows a running app, and every fork of it, on the canvas in the browser, and
+/// replaces all of them when the app is built again.
+///
+/// One process, one thread, one loop that waits for everything at once: browsers, the socket of
+/// each node, file changes, a build that runs. Nothing in it may block: a slow browser misses
+/// pictures, it does not slow down the others. The apps run in processes of their own (see
+/// `node.blood`), all of them children of this one, so it learns how each of them ends.
+///
+/// docs/PROTOCOL.md describes what goes over the WebSocket, `link.blood` what goes to the nodes.
+namespace serve
+
+pub struct Options {
+    pub app: str
+    pub address: str = "127.0.0.1"
+    pub port: u16 = 8123
+    /// More names this machine is reached by.
+    pub names: Vec<str> = []
+    /// Folder with the canvas. "" looks next to our own binary.
+    pub web: str = ""
+    /// Command that builds the app, run whenever something in `sources` changes.
+    pub build: str = ""
+    pub sources: str = ""
+}
+
+/// What the other end of a descriptor is.
+@derive(Copy, Eq)
+priv enum Kind {
+    Nobody, WebDoor, NodeDoor, Signals, AppFiles, SourceFiles, BuildOutput
+    /// A browser that asks for files, and one that shows the canvas.
+    Web, Canvas
+    /// A process that has not said who it is; then one that belongs to a node, or one that will
+    /// when the reload it is part of is complete, or one that finishes its last errands.
+    Stranger, Node, Arrival, Leaving, Template
+}
+
+/// How far a browser is with a node it shows.
+@derive(Copy)
+priv struct View {
+    /// Number of the last picture it was sent.
+    seen: u32
+    /// Whether the node is in the browser's `stale` list.
+    queued: bool
+}
+
+priv struct Peer {
+    kind: Kind
+    fd: i32
+    /// Tells this peer from an earlier one with the same descriptor.
+    serial: u32
+    out: socket.Outbox
+    /// In the list of peers with something to send; waiting for room to send it.
+    dirty: bool
+    blocked: bool
+    /// Hang up as soon as everything is sent.
+    last: bool
+    raw: std.bytes.Bytes
+    inbox: link.Inbox
+    pid: i32
+    node: u32
+    reader: websocket.Reader
+    /// Bytes of messages it was sent; how many of them it had been sent at the last ping; and how
+    /// many it had read by its last answer to one.
+    sent: u64
+    pinged: u64
+    heard: u64
+    views: Map<u32, View>
+    /// Nodes with a picture this browser has not seen, longest waiting first, from `stale_from`.
+    stale: Vec<u32>
+    stale_from: u64
+    images: Set<u64>
+}
+
+priv struct Node {
+    /// On the canvas. Numbers are never used twice.
+    open: bool
+    parent: u32
+    state: u8
+    fork_us: u32
+    private_kb: u32
+    /// Its process, or -1 and 0.
+    fd: i32
+    pid: i32
+    /// When its process was told to start.
+    since: u64
+    /// Messages for a process that has not arrived yet.
+    unsent: std.bytes.Bytes
+    /// What a process that died left behind, so that a reload can still bring the node back.
+    past: Vec<u8>
+    picture: Vec<u8>
+    images: Vec<u64>
+    /// Goes up with every picture, whatever build it came from. 0: none yet.
+    number: u32
+    watchers: Vec<i32>
+    /// The process waits to hear that its picture was taken.
+    owed: bool
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Quiet
+    /// The app changed; waiting for the writing to end.
+    Settling
+    /// The new build starts, while the old one goes on as if nothing happened.
+    Launching
+    /// Collecting the past of every node. From here on, what the user does is held back.
+    Asking
+    /// Playing the pasts into the new build.
+    Playing
+}
+
+priv struct Arrival {
+    node: u32
+    fd: i32
+    pid: i32
+    state: u8
+    why: str
+}
+
+/// A new build on its way in.
+priv struct Reload {
+    stage: Stage
+    /// Tells its processes from those of a build given up on.
+    build: u32
+    /// The process that holds the new build as it was launched.
+    fd: i32
+    pid: i32
+    /// Group of all its processes.
+    group: i32
+    /// When the app was last written to, and whether a file is still open for writing.
+    changed: u64
+    writing: bool
+    /// When to go on, or to give up.
+    due: u64
+    /// Nodes we still have to hear from.
+    missing: Set<u32>
+    pasts: Vec<session.Past>
+    arrivals: Vec<Arrival>
+}
+
+priv struct Server {
+    options: Options
+    web: str
+    home: node.Home
+    poller: socket.Poller
+    peers: Vec<Peer>
+    serials: u32
+    dirty: Vec<i32>
+    browsers: Vec<i32>
+    nodes: Vec<Node>
+    /// Which node a process belongs to.
+    owners: Map<i32, u32>
+    images: Map<u64, Vec<u8>>
+    /// The process that holds the running build as it was launched, or -1 and 0.
+    template: i32
+    template_pid: i32
+    /// Group of all processes of the running build.
+    group: i32
+    next: Reload
+    /// Processes that were told to end, and when to lose patience with them.
+    leaving: Vec<(i32, u64)>
+    /// What browsers asked for while it could not be done, and which of them.
+    held: Vec<(u32, Vec<u8>)>
+    /// Our folder for copies of the app, one folder in it per build.
+    stage: str
+    running: u32
+    app_files: watch.Watch
+    source_files: watch.Watch
+    /// Hashes of source files, because saving a file does not always change it.
+    prints: Map<str, u64>
+    build_due: u64
+    build_pid: i32
+    build_text: std.bytes.Bytes
+    status: wire.Status
+    status_due: u64
+    /// See the functions of the same names.
+    trouble: str
+    build_trouble: str
+    /// When to look for processes that never started or never ended.
+    start_due: u64
+    /// Since when a reload has been waiting for its first picture.
+    timing: u64
+    stop: bool
+}
+
+const MS: u64 = 1_000_000
+const NEVER: u64 = world.FOREVER
+/// No change for this long: the new build is complete.
+const QUIET: u64 = 15 * MS
+/// A build that is cut off gets this long to become whole.
+const UNFINISHED: u64 = 2000 * MS
+const LAUNCH_LIMIT: u64 = 30_000 * MS
+/// A node that does not tell its past within this time never will. It loses it.
+const ASK_LIMIT: u64 = 5000 * MS
+const START_LIMIT: u64 = 10_000 * MS
+const STATUS_EVERY: u64 = 100 * MS
+
+/// As long as a browser has not read all but this much, new pictures wait, and are replaced by
+/// newer ones while they do. It is asked how far it is with a ping every so often: what the
+/// system keeps for it on both ends would make the picture seconds old.
+const ENOUGH: u64 = 64 * 1024
+const PING_EVERY: u64 = 16 * 1024
+/// It misses what apps print if it has this much to read.
+const PLENTY: u64 = 1024 * 1024
+/// One that lets this much pile up is not reading at all.
+const TOO_MUCH: u64 = 64 * 1024 * 1024
+/// Most of a build's output worth keeping, and worth showing.
+const BUILD_TEXT: u64 = 65536
+const ERROR_TEXT: u64 = 4000
+
+const MAX_NODES: u64 = 10_000
+/// What a node costs the kernel, besides its own memory: page tables, a process, a socket.
+const NODE_KB: u64 = 400
+
+const SIGINT: i32 = 2
+const SIGKILL: i32 = 9
+const SIGTERM: i32 = 15
+const SIGCHLD: i32 = 17
+
+// ---- start and main loop ----
+
+/// Serves until interrupted. Returns the exit status.
+pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let s = open(o) catch { std.os.Errno { code } => {
+        let why = match code {
+            98 => "port ${o.port} is taken; is another `bloody serve` running? (--port N takes another)"
+            22 => "`${o.address}` is not an IPv4 address"
+            _ => "cannot listen on ${o.address}:${o.port} (error $code)"
+        }
+        std.sys.Stdio.eprintln("bloody: $why")
+        return 1
+    } }
+    if !o.sources.is_empty() && !s.source_files.tree(o.sources) {
+        std.sys.Stdio.eprintln("bloody: there is no folder ${o.sources} to watch")
+        return 1
+    }
+    let port = socket.port_of(s.web_door())
+    std.sys.Stdio.eprintln("bloody: ${s.status.app} is at http://${if o.address == "127.0.0.1" { "localhost" } else { o.address.clone() }}:$port/")
+    let _ = add_node(mut s, wire.NOBODY)
+    if !o.build.is_empty() { build(mut s) }
+    if (std.sys.Fs.exists(bundle.executable(o.app)) ?? false) {
+        launch(mut s)
+    } else if o.build.is_empty() {
+        std.sys.Stdio.eprintln("bloody: there is no app at ${o.app}")
+        return 1
+    }
+    while !s.stop {
+        for r in s.poller.wait(time_left(s)) { ready(mut s, r) }
+        timers(mut s)
+        flush(mut s)
+    }
+    // Every node ends with us: see `node.launch`.
+    let _ = try std.sys.Fs.remove_tree(s.stage)
+    0
+}
+
+priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fails { std.os.Errno } {
+    more_files()
+    let secret: Vec<u8> = Vec.filled(16, 0)
+    let _ = k.Sys.fill_random(mut secret, 0)
+    let name = "bloody-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
+    let s = Server {
+        options: o.clone()
+        web: web_folder(o)
+        home: node.Home { name: name.clone(), secret, build: 0 }
+        poller: socket.Poller.open()?
+        peers: []
+        serials: 0
+        dirty: []
+        browsers: []
+        nodes: []
+        owners: Map.new()
+        images: Map.new()
+        template: -1
+        template_pid: 0
+        group: 0
+        next: no_reload()
+        leaving: []
+        held: []
+        stage: std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", name)
+        running: 0
+        app_files: watch.Watch.open(false)?
+        source_files: watch.Watch.open(true)?
+        prints: Map.new()
+        build_due: NEVER
+        build_pid: 0
+        build_text: std.bytes.Bytes.new()
+        status: wire.Status { app: bundle.title(o.app), version: 0, reloads: 0, reload_ms: 0, nodes: 0, private_kb: 0, building: false, error: "" }
+        status_due: NEVER
+        trouble: ""
+        build_trouble: ""
+        start_due: NEVER
+        timing: 0
+        stop: false
+    }
+    let web = socket.listen_tcp(o.address, o.port)?
+    let local = socket.listen_local(name)?
+    welcome(mut s, web, .WebDoor)
+    welcome(mut s, local, .NodeDoor)
+    let set = signals([SIGINT, SIGTERM, SIGCHLD])
+    let _ = k.Sys.signal_mask(0, set, 0)
+    welcome(mut s, k.Sys.signal_file(-1, set, 0x8_0800)?, .Signals)
+    welcome(mut s, s.app_files.fd, .AppFiles)
+    welcome(mut s, s.source_files.fd, .SourceFiles)
+    watch_app(mut s)
+    s
+}
+
+/// The canvas is built into `web` next to our own binary.
+priv fn web_folder(o: Options) -> str needs { std.sys.Fs } {
+    let own = std.path.parent(std.sys.Fs.read_link("/proc/self/exe") ?? "") ?? ""
+    let folder = if o.web.is_empty() { std.path.join(own, "web") } else { o.web.clone() }
+    std.sys.Fs.resolve(folder) ?? folder
+}
+
+/// Every node costs a descriptor, and the usual limit is meant for smaller programs.
+priv fn more_files() needs { k.Sys } {
+    // RLIMIT_NOFILE: what applies now, then the most it may be raised to.
+    let limit: [u8; 16] = [0u8; 16]
+    let _ = k.Sys.file_limit(7, mut limit)
+    for i in 0..8u64 { limit[i] = limit[i + 8] }
+    let _ = k.Sys.set_limit(7, limit)
+}
+
+priv fn signals(list: [i32]) -> Vec<u8> {
+    let set: Vec<u8> = Vec.filled(128, 0)
+    for n in list {
+        let bit = (n - 1).to_u64()
+        set[bit / 8] = set[bit / 8] | (1u8 << (bit % 8).to_u8())
+    }
+    set
+}
+
+priv fn Server.web_door(s: Server) -> i32 {
+    for p in s.peers {
+        if p.kind == Kind.WebDoor { return p.fd }
+    }
+    -1
+}
+
+/// Milliseconds until something is due by itself. An idle server waits forever.
+priv fn time_left(s: Server) -> i32 {
+    let due = std.num.min(std.num.min(s.next.due, s.build_due), std.num.min(s.status_due, s.start_due))
+    if due == NEVER { return -1 }
+    let now = std.perf.now_ns()
+    if due <= now { 0 } else { ((due - now) / MS + 1).to_i32() }
+}
+
+priv fn timers(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if now >= s.next.due { reload_due(mut s, now) }
+    if now >= s.build_due { build(mut s) }
+    if now >= s.start_due { find_stillborn(mut s, now) }
+    if now >= s.status_due { send_status(mut s) }
+}
+
+priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let fd = (r.tag & 0xffff_ffff).to_i32()
+    let i = fd.to_u64()
+    if i >= s.peers.len() || s.peers[i].serial.to_u64() != r.tag >> 32 { return }
+    match s.peers[i].kind {
+        .WebDoor => {
+            while socket.accept(fd) is .Some(new) {
+                socket.prompt(new)
+                welcome(mut s, new, .Web)
+            }
+        }
+        .NodeDoor => {
+            while socket.accept(fd) is .Some(new) { welcome(mut s, new, .Stranger) }
+        }
+        .Signals => signal(mut s, fd)
+        .AppFiles => app_changed(mut s)
+        .SourceFiles => sources_changed(mut s)
+        .BuildOutput => read_build(mut s, fd)
+        .Web | .Canvas => {
+            if (r.what & socket.WRITE) != 0 { touch(mut s, fd) }
+            if (r.what & (socket.READ | socket.HANG_UP)) != 0 { hear_browser(mut s, fd) }
+        }
+        .Stranger | .Node | .Arrival | .Leaving | .Template => {
+            if (r.what & socket.WRITE) != 0 { touch(mut s, fd) }
+            if (r.what & (socket.READ | socket.HANG_UP)) != 0 { hear_process(mut s, fd) }
+        }
+        .Nobody => {}
+    }
+}
+
+// ---- peers ----
+
+priv fn nobody() -> Peer {
+    Peer {
+        kind: .Nobody
+        fd: -1
+        serial: 0
+        out: socket.Outbox.new()
+        dirty: false
+        blocked: false
+        last: false
+        raw: std.bytes.Bytes.new()
+        inbox: link.Inbox.new()
+        pid: 0
+        node: 0
+        reader: websocket.Reader.new()
+        sent: 0
+        pinged: 0
+        heard: 0
+        views: Map.new()
+        stale: []
+        stale_from: 0
+        images: Set.new()
+    }
+}
+
+priv fn welcome(mut s: Server, fd: i32, kind: Kind) needs { k.Sys } {
+    while s.peers.len() <= fd.to_u64() { s.peers.push(nobody()) }
+    s.serials += 1
+    s.peers[fd.to_u64()] = Peer { kind, fd, serial: s.serials, ..nobody() }
+    s.poller.add(fd, socket.READ, tag(s, fd))
+}
+
+priv fn tag(s: Server, fd: i32) -> u64 { s.peers[fd.to_u64()].serial.to_u64() << 32 | fd.to_u64() }
+
+/// Closes a connection and forgets everything about it.
+priv fn dismiss(mut s: Server, fd: i32) needs { k.Sys } {
+    if fd < 0 || s.peers[fd.to_u64()].kind == Kind.Nobody { return }
+    let was = s.peers[fd.to_u64()].kind
+    let views = s.peers[fd.to_u64()].views.keys()
+    s.poller.drop(fd)
+    let _ = k.Sys.close(fd)
+    s.peers[fd.to_u64()] = nobody()
+    if was != Kind.Canvas { return }
+    s.browsers = [b for b in s.browsers if b != fd]
+    for id in views { stop_watching(mut s, fd, id) }
+}
+
+/// Notes that a peer may have something to send. It goes out at the end of this turn, together
+/// with whatever else is added until then.
+priv fn touch(mut s: Server, fd: i32) {
+    if s.peers[fd.to_u64()].dirty { return }
+    s.peers[fd.to_u64()].dirty = true
+    s.dirty.push(fd)
+}
+
+priv fn flush(mut s: Server) needs { k.Sys } {
+    // Sending to a browser frees its nodes to send their next pictures, so the list may grow.
+    let i: u64 = 0
+    while i < s.dirty.len() {
+        let fd = s.dirty[i]
+        i += 1
+        let at = fd.to_u64()
+        if s.peers[at].kind == Kind.Nobody { continue }
+        s.peers[at].dirty = false
+        fill(mut s, fd)
+        let sent = s.peers[at].out.flush(fd)
+        let left = s.peers[at].out.left()
+        if !sent || left > TOO_MUCH || (left == 0 && s.peers[at].last) {
+            if s.peers[at].kind == Kind.Web || s.peers[at].kind == Kind.Canvas { dismiss(mut s, fd) }
+            continue
+        }
+        if left == 0 && s.peers[at].stale_from < s.peers[at].stale.len() && keeps_up(s.peers[at]) {
+            touch(mut s, fd)
+            continue
+        }
+        if (left > 0) != s.peers[at].blocked {
+            s.peers[at].blocked = left > 0
+            s.poller.change(fd, if left > 0 { socket.READ | socket.WRITE } else { socket.READ }, tag(s, fd))
+        }
+    }
+    s.dirty.clear()
+}
+
+// ---- browsers ----
+
+priv fn hear_browser(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    let at = fd.to_u64()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if socket.read(fd, mut raw) is .End {
+        dismiss(mut s, fd)
+        return
+    }
+    if s.peers[at].kind == Kind.Web {
+        s.peers[at].raw.push_bytes(raw)
+        answer(mut s, fd)
+        return
+    }
+    s.peers[at].reader.feed(raw)
+    hear_canvas(mut s, fd)
+}
+
+/// Answers every complete HTTP request that has arrived.
+priv fn answer(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    let at = fd.to_u64()
+    while !s.peers[at].last {
+        match http.parse(s.peers[at].raw) {
+            .More => return
+            .Bad(why) => refuse(mut s, fd, "400 Bad Request", why)
+            .Full { request, bytes } => {
+                s.peers[at].raw.consume(bytes)
+                if !http.host_is_ours(request, s.options.names) {
+                    refuse(mut s, fd, "403 Forbidden", "This name is not known to belong to this machine. Start with --name NAME to allow it.")
+                } else if request.target == "/ws" {
+                    if upgrade(mut s, fd, request) { return }
+                } else if request.method != "GET" && request.method != "HEAD" {
+                    refuse(mut s, fd, "405 Method Not Allowed", "Only GET.")
+                } else {
+                    let reply = file_reply(s.web, request)
+                    s.peers[at].out.bytes.push_bytes(reply)
+                    if http.lists(request, "connection", "close") { s.peers[at].last = true }
+                    touch(mut s, fd)
+                }
+            }
+        }
+    }
+}
+
+priv fn refuse(mut s: Server, fd: i32, status: str, why: str) {
+    s.peers[fd.to_u64()].out.bytes.push_bytes(http.reply(status, ["Content-Type: text/plain; charset=utf-8", "Connection: close"], "$why\n"))
+    s.peers[fd.to_u64()].last = true
+    touch(mut s, fd)
+}
+
+priv fn file_reply(web: str, r: http.Request) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let name = http.file_path(r.target) ?? ""
+    // Resolved, so that a link in the folder cannot lead out of it either.
+    let path = std.sys.Fs.resolve(std.path.join(web, name)) ?? ""
+    let inside = !name.is_empty() && path.starts_with("$web/")
+    let file: Option<Vec<u8>> = if inside { (try std.sys.Fs.read(path)).ok() } else { Option.None }
+    if file is .Some(bytes) {
+        let head = http.reply("200 OK", ["Content-Type: ${http.content_type(path)}"], bytes)
+        if r.method == "HEAD" { head.truncate(head.len() - bytes.len()) }
+        return head
+    }
+    let why = if name == "index.html" { "The canvas has not been built: there is no $web/index.html\n" } else { "There is no such file.\n" }
+    http.reply("404 Not Found", ["Content-Type: text/plain; charset=utf-8"], why)
+}
+
+/// Turns the connection into a WebSocket. False if it must not or cannot be one.
+priv fn upgrade(mut s: Server, fd: i32, r: http.Request) -> bool needs { k.Sys, std.sys.Fs } {
+    if !http.origin_is_ours(r) {
+        refuse(mut s, fd, "403 Forbidden", "Only the canvas itself may connect.")
+        return false
+    }
+    let key = http.header(r, "sec-websocket-key") ?? ""
+    if !http.lists(r, "upgrade", "websocket") || key.is_empty() || http.header(r, "sec-websocket-version") != Option.Some("13") {
+        refuse(mut s, fd, "400 Bad Request", "This is a WebSocket, version 13.")
+        return false
+    }
+    let at = fd.to_u64()
+    s.peers[at].out.bytes.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${websocket.accept_key(key)}\r\n\r\n")
+    s.peers[at].kind = .Canvas
+    let early = s.peers[at].raw.clone()
+    s.peers[at].reader.feed(early)
+    s.peers[at].raw.clear()
+    s.browsers.push(fd)
+    send(mut s, fd, wire.status(count(mut s)))
+    for id in 0..s.nodes.len() {
+        if s.nodes[id].open { send(mut s, fd, describe(s, id.to_u32())) }
+    }
+    touch(mut s, fd)
+    hear_canvas(mut s, fd)
+    true
+}
+
+priv fn hear_canvas(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    let at = fd.to_u64()
+    while !s.peers[at].last {
+        match s.peers[at].reader.next() {
+            .More => return
+            .Message(m) => command(mut s, fd, m)
+            .Ping(m) => {
+                websocket.pong(mut s.peers[at].out.bytes, m)
+                touch(mut s, fd)
+            }
+            .Pong(m) => {
+                let read = if m.len() == 8 { std.bytes.load_u64_le(m, 0) } else { 0 }
+                if read > s.peers[at].heard && read <= s.peers[at].pinged { s.peers[at].heard = read }
+                touch(mut s, fd)
+            }
+            .Closed => bye(mut s, fd, 1000)
+            .Broken(code) => bye(mut s, fd, code)
+        }
+    }
+}
+
+priv fn bye(mut s: Server, fd: i32, code: u16) {
+    websocket.close(mut s.peers[fd.to_u64()].out.bytes, code)
+    s.peers[fd.to_u64()].last = true
+    touch(mut s, fd)
+}
+
+priv fn send(mut s: Server, fd: i32, message: std.bytes.Bytes) {
+    add(mut s.peers[fd.to_u64()], message)
+    touch(mut s, fd)
+}
+
+priv fn add(mut p: Peer, message: std.bytes.Bytes) {
+    websocket.binary(mut p.out.bytes, message)
+    p.sent += message.len()
+    if p.sent - p.pinged < PING_EVERY { return }
+    p.pinged = p.sent
+    let mark: std.bytes.Bytes = std.bytes.Bytes.new()
+    mark.push_u64_le(p.sent)
+    websocket.ping(mut p.out.bytes, mark)
+}
+
+/// Whether a browser has read most of what it was sent.
+priv fn keeps_up(p: Peer) -> bool { p.sent - p.heard < ENOUGH }
+
+priv fn send_all(mut s: Server, message: std.bytes.Bytes) {
+    for i in 0..s.browsers.len() { send(mut s, s.browsers[i], message) }
+}
+
+priv fn describe(s: Server, id: u32) -> std.bytes.Bytes {
+    let title = s.status.app
+    let n = s.nodes[id.to_u64()]
+    wire.node(id, n.parent, n.state, n.fork_us, n.private_kb, if id == 0 { title.clone() } else { "$title $id" })
+}
+
+priv fn announce(mut s: Server, id: u32) {
+    send_all(mut s, describe(s, id))
+    status_soon(mut s)
+}
+
+/// Text for the log of a node. A browser that does not keep up misses some.
+priv fn log(mut s: Server, id: u32, text: [u8]) {
+    if text.len() == 0 { return }
+    let m = wire.log(id, text)
+    for i in 0..s.browsers.len() {
+        let fd = s.browsers[i]
+        if s.peers[fd.to_u64()].out.left() < PLENTY { send(mut s, fd, m) }
+    }
+}
+
+// ---- status ----
+
+priv fn status_soon(mut s: Server) { if s.status_due == NEVER { s.status_due = std.perf.now_ns() + STATUS_EVERY } }
+
+priv fn status_now(mut s: Server) { s.status_due = 0 }
+
+/// Tells the user why what they last asked for did not happen, or with "" that it did.
+priv fn trouble(mut s: Server, why: str) needs { k.Sys } {
+    s.trouble = why.trim()
+    complain(mut s, s.trouble)
+}
+
+/// Tells the user why the app they see is not what is on disk, or with "" that it is. More
+/// important than anything else there may be to complain about.
+priv fn build_trouble(mut s: Server, why: str) needs { k.Sys } {
+    s.build_trouble = why.trim()
+    complain(mut s, s.build_trouble)
+}
+
+priv fn complain(mut s: Server, why: str) needs { k.Sys } {
+    // Also where the server was started, for when nobody looks at the canvas.
+    if why != s.status.error && !why.is_empty() { let _ = k.Sys.write_bytes(2, "bloody: $why\n") }
+    s.status.error = if s.build_trouble.is_empty() { s.trouble.clone() } else { s.build_trouble.clone() }
+    status_now(mut s)
+}
+
+priv fn count(mut s: Server) -> wire.Status {
+    let nodes: u64 = 0
+    let kb: u64 = 0
+    for n in s.nodes {
+        if n.open {
+            nodes += 1
+            kb += n.private_kb.to_u64()
+        }
+    }
+    s.status.nodes = nodes
+    s.status.private_kb = kb
+    s.status.building = s.build_pid != 0
+    s.status.clone()
+}
+
+priv fn send_status(mut s: Server) {
+    s.status_due = NEVER
+    let m = wire.status(count(mut s))
+    send_all(mut s, m)
+}
+
+// ---- pictures ----
+
+/// A node drew something new.
+priv fn new_picture(mut s: Server, id: u32, body: Vec<u8>) {
+    let at = id.to_u64()
+    let names = std.bytes.load_u32_le(body, 0).to_u64()
+    s.nodes[at].images = [std.bytes.load_u64_le(body, 4 + i * 8) for i in 0..names]
+    s.nodes[at].picture = std.slice.to_vec(body.view_of()[(4 + names * 8)..])
+    s.nodes[at].number += 1
+    s.nodes[at].owed = true
+    if s.timing != 0 {
+        s.status.reload_ms = (std.perf.now_ns() - s.timing) / MS
+        s.timing = 0
+        status_now(mut s)
+    }
+    for i in 0..s.nodes[at].watchers.len() { queue(mut s, s.nodes[at].watchers[i], id) }
+    settle_debt(mut s, id)
+}
+
+/// Puts a node on a browser's list, unless it is there or the browser is up to date.
+priv fn queue(mut s: Server, fd: i32, id: u32) {
+    let at = fd.to_u64()
+    let v = s.peers[at].views.get_cloned(id) ?? return
+    if v.queued || v.seen == s.nodes[id.to_u64()].number { return }
+    s.peers[at].views.insert(id, View { seen: v.seen, queued: true })
+    s.peers[at].stale.push(id)
+    touch(mut s, fd)
+}
+
+/// Gives a browser the newest pictures it lacks, as long as it keeps up.
+priv fn fill(mut s: Server, fd: i32) {
+    let at = fd.to_u64()
+    while s.peers[at].stale_from < s.peers[at].stale.len() && keeps_up(s.peers[at]) {
+        let id = s.peers[at].stale[s.peers[at].stale_from]
+        s.peers[at].stale_from += 1
+        if s.peers[at].views.get_cloned(id) is .None { continue }
+        let n = id.to_u64()
+        s.peers[at].views.insert(id, View { seen: s.nodes[n].number, queued: false })
+        for i in 0..s.nodes[n].images.len() {
+            let hash = s.nodes[n].images[i]
+            if s.peers[at].images.contains(hash) { continue }
+            if s.images.get_view(hash) is .Some(file) {
+                add(mut s.peers[at], wire.image(hash, file.view_of()))
+                s.peers[at].images.insert(hash)
+            }
+        }
+        add(mut s.peers[at], wire.picture(id, s.nodes[n].number, s.nodes[n].picture))
+        if s.nodes[n].owed {
+            s.nodes[n].owed = false
+            tell(mut s, id, link.TAKEN, "")
+        }
+    }
+    if s.peers[at].stale_from == s.peers[at].stale.len() {
+        s.peers[at].stale.clear()
+        s.peers[at].stale_from = 0
+    }
+}
+
+/// Nobody is there to take the picture, so the node need not wait for it.
+priv fn settle_debt(mut s: Server, id: u32) {
+    let at = id.to_u64()
+    if !s.nodes[at].owed || s.nodes[at].watchers.len() > 0 { return }
+    s.nodes[at].owed = false
+    tell(mut s, id, link.TAKEN, "")
+}
+
+priv fn start_watching(mut s: Server, fd: i32, id: u32) {
+    if s.peers[fd.to_u64()].views.contains(id) { return }
+    s.peers[fd.to_u64()].views.insert(id, View { seen: 0, queued: false })
+    s.nodes[id.to_u64()].watchers.push(fd)
+    if s.nodes[id.to_u64()].watchers.len() == 1 { tell(mut s, id, link.WATCH, [1]) }
+    // What we have may be old, but it is there at once.
+    queue(mut s, fd, id)
+}
+
+priv fn stop_watching(mut s: Server, fd: i32, id: u32) {
+    let _ = s.peers[fd.to_u64()].views.remove(id)
+    let at = id.to_u64()
+    let before = s.nodes[at].watchers.len()
+    s.nodes[at].watchers = [w for w in s.nodes[at].watchers if w != fd]
+    if before > 0 && s.nodes[at].watchers.len() == 0 { tell(mut s, id, link.WATCH, [0]) }
+    settle_debt(mut s, id)
+}
+
+// ---- nodes ----
+
+/// Sends a message to a node's process, or keeps it for the process that is on its way.
+priv fn tell(mut s: Server, id: u32, kind: u8, body: [u8]) {
+    let at = id.to_u64()
+    if s.nodes[at].fd >= 0 {
+        link.message(mut s.peers[s.nodes[at].fd.to_u64()].out.bytes, kind, body)
+        touch(mut s, s.nodes[at].fd)
+    } else if s.nodes[at].state == wire.STARTING && s.nodes[at].open { link.message(mut s.nodes[at].unsent, kind, body) }
+}
+
+/// Puts a new node on the canvas, whose process will follow.
+priv fn add_node(mut s: Server, parent: u32) -> u32 {
+    s.nodes.push(Node {
+        open: true
+        parent
+        state: wire.STARTING
+        fork_us: 0
+        private_kb: 0
+        fd: -1
+        pid: 0
+        since: 0
+        unsent: std.bytes.Bytes.new()
+        past: []
+        picture: []
+        images: []
+        number: 0
+        watchers: []
+        owed: false
+    })
+    let id = (s.nodes.len() - 1).to_u32()
+    expect_process(mut s, id)
+    id
+}
+
+/// Whatever is sent to the node from now on is for a process that is being made.
+priv fn expect_process(mut s: Server, id: u32) {
+    let now = std.perf.now_ns()
+    s.nodes[id.to_u64()].state = wire.STARTING
+    s.nodes[id.to_u64()].since = now
+    s.start_due = std.num.min(s.start_due, now + START_LIMIT)
+    announce(mut s, id)
+}
+
+/// Whether nodes are between two processes: they are being asked for their past or playing it, or
+/// there has not been a build yet but one is on its way.
+priv fn busy(s: Server) -> bool {
+    if s.running == 0 { return s.next.stage != Stage.Quiet || s.build_pid != 0 }
+    s.next.stage == Stage.Asking || s.next.stage == Stage.Playing
+}
+
+/// Does what a browser asks for.
+priv fn command(mut s: Server, fd: i32, m: Vec<u8>) needs { k.Sys, std.sys.Fs } {
+    let .Some(c) = wire.command(m) else { return }
+    // Whether a node is looked at has nothing to do with its past.
+    if c is .Watch { node, on } {
+        if !is_open(s, node) { return }
+        if on { start_watching(mut s, fd, node) } else { stop_watching(mut s, fd, node) }
+        return
+    }
+    if busy(s) {
+        s.held.push((s.peers[fd.to_u64()].serial, m.clone()))
+        return
+    }
+    obey(mut s, s.peers[fd.to_u64()].serial, c)
+}
+
+priv fn is_open(s: Server, id: u32) -> bool { id.to_u64() < s.nodes.len() && s.nodes[id.to_u64()].open }
+
+priv fn obey(mut s: Server, asked_by: u32, c: wire.Command) needs { k.Sys, std.sys.Fs } {
+    match c {
+        .Event { node: id, event } => { if is_open(s, id) { tell(mut s, id, link.EVENT, event) } }
+        .Fork { node: id, count: n } => {
+            if id == wire.NOBODY { start_fresh(mut s, n) } else if is_open(s, id) { fork(mut s, id, n) }
+        }
+        .Close(id) => { if is_open(s, id) { close(mut s, id) } }
+        .Outline(id) => { if is_open(s, id) { tell(mut s, id, link.DESCRIBE, number(asked_by)) } }
+        .Restart(id) => {
+            if is_open(s, id) && has_template(mut s) {
+                retire(mut s, id)
+                s.nodes[id.to_u64()].past = []
+                expect_process(mut s, id)
+                grow(mut s, s.template, [session.fresh(id)])
+            }
+        }
+        .Watch { .. } => {}
+    }
+}
+
+priv fn number(v: u32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(v)
+    b
+}
+
+priv fn has_template(mut s: Server) -> bool needs { k.Sys } {
+    if s.template < 0 { trouble(mut s, if s.running == 0 { "there is no build that works yet" } else { "the app as it was launched is gone; build it again" }) }
+    s.template >= 0
+}
+
+priv fn grow(mut s: Server, template: i32, pasts: Vec<session.Past>) {
+    link.message(mut s.peers[template.to_u64()].out.bytes, link.GROW, session.plan(pasts))
+    touch(mut s, template)
+}
+
+priv fn fork(mut s: Server, id: u32, wanted: u32) needs { k.Sys, std.sys.Fs } {
+    if s.nodes[id.to_u64()].fd < 0 && s.nodes[id.to_u64()].state != wire.STARTING {
+        trouble(mut s, "node $id has no process left to copy; restart it first")
+        return
+    }
+    let n = afford(mut s, wanted)
+    if n == 0 { return }
+    let first = s.nodes.len().to_u32()
+    for _ in 0..n {
+        // Until it draws, a copy looks like what it is a copy of. A crashed one never draws.
+        let new = add_node(mut s, id).to_u64()
+        s.nodes[new].picture = s.nodes[id.to_u64()].picture.clone()
+        s.nodes[new].images = s.nodes[id.to_u64()].images.clone()
+        s.nodes[new].number = std.num.min(s.nodes[id.to_u64()].number, 1)
+    }
+    let body = number(first)
+    body.push_u32_le(n)
+    tell(mut s, id, link.FORK, body)
+}
+
+priv fn start_fresh(mut s: Server, wanted: u32) needs { k.Sys, std.sys.Fs } {
+    if !has_template(mut s) { return }
+    let pasts: Vec<session.Past> = []
+    for _ in 0..afford(mut s, wanted) { pasts.push(session.fresh(add_node(mut s, wire.NOBODY))) }
+    if pasts.len() > 0 { grow(mut s, s.template, pasts) }
+}
+
+/// How many more nodes this machine can carry, at most `wanted`. Says so if that is fewer.
+priv fn afford(mut s: Server, wanted: u32) -> u32 needs { k.Sys, std.sys.Fs } {
+    let now = count(mut s)
+    let typical = NODE_KB + now.private_kb / std.num.max(now.nodes, 1)
+    let more = if now.nodes < MAX_NODES { MAX_NODES - now.nodes } else { 0 }
+    let (n, why) = limits.fit(limits.room(), wanted.to_u64(), more, typical)
+    if n < wanted.to_u64() { trouble(mut s, "only $n of $wanted copies: $why") } else { trouble(mut s, "") }
+    n.to_u32()
+}
+
+/// Ends the process behind a node, and forgets it before it can be missed.
+priv fn end_process(mut s: Server, id: u32) needs { k.Sys } {
+    let at = id.to_u64()
+    let pid = s.nodes[at].pid
+    dismiss(mut s, s.nodes[at].fd)
+    s.nodes[at].fd = -1
+    s.nodes[at].pid = 0
+    if pid > 0 {
+        let _ = s.owners.remove(pid)
+        let _ = k.Sys.kill(pid, SIGKILL)
+    }
+}
+
+/// Ends the process behind a node as soon as it has made the copies asked of it.
+priv fn retire(mut s: Server, id: u32) needs { k.Sys } {
+    let at = id.to_u64()
+    let wanted = false
+    for n in s.nodes {
+        if n.parent == id && n.state == wire.STARTING { wanted = true }
+    }
+    if wanted && s.nodes[at].fd >= 0 {
+        tell(mut s, id, link.LEAVE, "")
+        let due = std.perf.now_ns() + START_LIMIT
+        s.leaving.push((s.nodes[at].pid, due))
+        s.start_due = std.num.min(s.start_due, due)
+        s.peers[s.nodes[at].fd.to_u64()].kind = .Leaving
+        let _ = s.owners.remove(s.nodes[at].pid)
+        s.nodes[at].fd = -1
+        s.nodes[at].pid = 0
+    }
+    end_process(mut s, id)
+}
+
+priv fn close(mut s: Server, id: u32) needs { k.Sys } {
+    retire(mut s, id)
+    let at = id.to_u64()
+    for fd in s.nodes[at].watchers.clone() { let _ = s.peers[fd.to_u64()].views.remove(id) }
+    s.nodes[at].open = false
+    s.nodes[at].watchers = []
+    s.nodes[at].picture = []
+    s.nodes[at].past = []
+    s.nodes[at].unsent = std.bytes.Bytes.new()
+    send_all(mut s, wire.gone(id))
+    status_soon(mut s)
+}
+
+/// Gives a node the process that has arrived for it, in place of the one it may have.
+priv fn adopt(mut s: Server, a: Arrival, fork_us: u32) needs { k.Sys } {
+    let at = a.node.to_u64()
+    if !is_open(s, a.node) {
+        dismiss(mut s, a.fd)
+        let _ = k.Sys.kill(a.pid, SIGKILL)
+        return
+    }
+    end_process(mut s, a.node)
+    s.nodes[at].fd = a.fd
+    s.nodes[at].pid = a.pid
+    s.nodes[at].state = a.state
+    s.nodes[at].past = []
+    s.nodes[at].owed = false
+    if fork_us > 0 { s.nodes[at].fork_us = fork_us }
+    s.owners.insert(a.pid, a.node)
+    s.peers[a.fd.to_u64()].kind = .Node
+    s.peers[a.fd.to_u64()].node = a.node
+    let unsent = std.mem.replace(mut s.nodes[at].unsent, std.bytes.Bytes.new())
+    // Whether somebody is watching may have changed since; the last word counts.
+    if s.nodes[at].watchers.len() > 0 { tell(mut s, a.node, link.WATCH, [1]) }
+    s.peers[a.fd.to_u64()].out.bytes.push_bytes(unsent)
+    touch(mut s, a.fd)
+    if !a.why.is_empty() { log(mut s, a.node, a.why) }
+    announce(mut s, a.node)
+    if s.next.stage == Stage.Asking && s.next.missing.contains(a.node) { tell(mut s, a.node, link.TELL_PAST, "") }
+}
+
+/// A node whose process is gone, or never came.
+priv fn lose(mut s: Server, id: u32, why: str) needs { k.Sys, std.sys.Fs } {
+    end_process(mut s, id)
+    s.nodes[id.to_u64()].state = wire.CRASHED
+    s.nodes[id.to_u64()].unsent = std.bytes.Bytes.new()
+    log(mut s, id, "$why\n")
+    announce(mut s, id)
+    // Its last words were its past, if it had any.
+    if s.next.stage == Stage.Asking { heard_past(mut s, id, s.nodes[id.to_u64()].past.clone()) }
+}
+
+priv fn find_stillborn(mut s: Server, now: u64) needs { k.Sys, std.sys.Fs } {
+    s.start_due = NEVER
+    for p in s.leaving {
+        if now >= p.1 { let _ = k.Sys.kill(p.0, SIGKILL) } else { s.start_due = std.num.min(s.start_due, p.1) }
+    }
+    s.leaving = [p for p in s.leaving if now < p.1]
+    // While there is no build at all, nodes wait for the first one.
+    if s.template < 0 { return }
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].open || s.nodes[i].state != wire.STARTING { continue }
+        let due = s.nodes[i].since + START_LIMIT
+        if now >= due { lose(mut s, i.to_u32(), "this copy did not start") } else { s.start_due = std.num.min(s.start_due, due) }
+    }
+}
+
+// ---- processes ----
+
+/// Reads what a process sent and acts on it. The process may be gone afterwards.
+priv fn hear_process(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    let at = fd.to_u64()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ended = false
+    // Everything a process said before it ended counts.
+    while true {
+        match socket.read(fd, mut raw) {
+            .Some => { if raw.len() > 1u64 << 20 { break } }
+            .Nothing => break
+            .End => {
+                ended = true
+                break
+            }
+        }
+    }
+    s.peers[at].inbox.feed(raw)
+    let serial = s.peers[at].serial
+    act(mut s, fd)
+    if !ended || s.peers[at].serial != serial { return }
+    let kind = s.peers[at].kind
+    let id = s.peers[at].node
+    if kind == Kind.Arrival { return }
+    dismiss(mut s, fd)
+    // How it ended comes with a signal.
+    if kind == Kind.Node && s.nodes[id.to_u64()].fd == fd { s.nodes[id.to_u64()].fd = -1 }
+    if kind == Kind.Template && fd == s.template { s.template = -1 }
+}
+
+/// Handles the messages a process has sent. Those of an arrival wait until its reload is done.
+priv fn act(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    let at = fd.to_u64()
+    let serial = s.peers[at].serial
+    while s.peers[at].serial == serial && s.peers[at].kind != Kind.Arrival {
+        let .Some(m) = s.peers[at].inbox.take() else { return }
+        if m.kind == link.SHORT { fell_short(mut s, m.body) } else if s.peers[at].kind == Kind.Stranger { introduce(mut s, fd, m) } else if s.peers[at].kind == Kind.Node { hear_node(mut s, s.peers[at].node, m) }
+    }
+}
+
+/// The first message of a process: who it is.
+priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.Fs } {
+    let (pid, user) = socket.peer(fd)
+    let b = m.body.view_of()
+    // Any program on this machine can find the socket. Only our own processes know the secret.
+    if user != k.Sys.getuid() || b.len() < 21 || !(b[0..16] == s.home.secret.view_of()) {
+        dismiss(mut s, fd)
+        return
+    }
+    let build = std.bytes.load_u32_le(b, 16)
+    if m.kind == link.FAILED {
+        let unfinished = b[20] != 0
+        let why = std.text.from_utf8_lossy(b[21..])
+        dismiss(mut s, fd)
+        if s.next.stage != Stage.Quiet && build == s.next.build { reload_failed(mut s, why, unfinished) } else { trouble(mut s, why) }
+        return
+    }
+    if m.kind != link.HELLO || b.len() < 29 {
+        dismiss(mut s, fd)
+        return
+    }
+    let a = Arrival { node: std.bytes.load_u32_le(b, 20), fd, pid, state: b[24], why: std.text.from_utf8_lossy(b[29..]) }
+    s.peers[fd.to_u64()].pid = pid
+    s.peers[fd.to_u64()].node = a.node
+    let coming = s.next.stage != Stage.Quiet && build == s.next.build
+    if a.node == link.TEMPLATE && coming {
+        s.peers[fd.to_u64()].kind = .Template
+        launched(mut s, fd)
+    } else if coming {
+        s.peers[fd.to_u64()].kind = .Arrival
+        arrived(mut s, a)
+    } else if build == s.running {
+        adopt(mut s, a, std.bytes.load_u32_le(b, 25))
+    } else {
+        // Left over from a reload that was given up.
+        dismiss(mut s, fd)
+        let _ = k.Sys.kill(pid, SIGKILL)
+    }
+}
+
+priv fn hear_node(mut s: Server, id: u32, m: link.Message) needs { k.Sys, std.sys.Fs } {
+    let at = id.to_u64()
+    let b = m.body.view_of()
+    match m.kind {
+        link.PICTURE => new_picture(mut s, id, m.body)
+        link.IMAGE => s.images.insert(std.bytes.load_u64_le(b, 0), std.slice.to_vec(b[8..]))
+        link.OUTLINE => {
+            let asked_by = std.bytes.load_u32_le(b, 0)
+            for i in 0..s.browsers.len() {
+                if s.peers[s.browsers[i].to_u64()].serial == asked_by { send(mut s, s.browsers[i], wire.outline(id, b[4..])) }
+            }
+        }
+        link.LOG => log(mut s, id, b)
+        link.STATE => {
+            s.nodes[at].state = b[0]
+            s.nodes[at].private_kb = std.bytes.load_u32_le(b, 1)
+            announce(mut s, id)
+        }
+        link.PAST => { if s.next.stage == Stage.Asking && s.next.missing.contains(id) { heard_past(mut s, id, m.body) } else { s.nodes[at].past = m.body.clone() } }
+        _ => {}
+    }
+}
+
+/// Some copies could not be made.
+priv fn fell_short(mut s: Server, b: Vec<u8>) needs { k.Sys } {
+    let first = std.bytes.load_u32_le(b, 0)
+    let n = std.bytes.load_u32_le(b, 4)
+    for i in first..(first + n) {
+        if is_open(s, i) { close(mut s, i) }
+    }
+    trouble(mut s, "$n copies could not be made: the system allows no more processes")
+}
+
+/// Something ended: a node's process, a launch or a build. Or the user wants us to end.
+priv fn signal(mut s: Server, fd: i32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = socket.read(fd, mut raw)
+    for i in 0..(raw.len() / 128) {
+        let n = std.bytes.load_u32_le(raw, i * 128).to_i32()
+        if n == SIGINT || n == SIGTERM { s.stop = true }
+    }
+    while true {
+        let status: [u8; 4] = [0u8; 4]
+        let pid = k.Sys.reap(-1, mut status, 1)
+        if pid <= 0 { return }
+        ended(mut s, pid, std.bytes.load_u32_le(status, 0))
+    }
+}
+
+priv fn how(status: u32) -> str {
+    if (status & 0x7f) == 0 { return "with status ${(status >> 8) & 0xff}" }
+    if (status & 0x7f) == 9 { "because the system killed it, perhaps for lack of memory" } else { "with signal ${status & 0x7f}" }
+}
+
+priv fn ended(mut s: Server, pid: i32, status: u32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    s.leaving = [p for p in s.leaving if p.0 != pid]
+    if pid == s.build_pid {
+        built(mut s, status)
+    } else if pid == s.next.pid {
+        s.next.pid = 0
+        // Its reason, if it gave one, is still in its socket.
+        hear_strangers(mut s)
+        if s.next.stage != Stage.Quiet && s.next.stage != Stage.Settling { reload_failed(mut s, "the app's launcher ended ${how(status)}; the terminal may say more", false) }
+    } else if pid == s.template_pid {
+        dismiss(mut s, s.template)
+        s.template = -1
+        s.template_pid = 0
+    } else if s.owners.get_cloned(pid) is .Some(id) {
+        if s.nodes[id.to_u64()].fd >= 0 { hear_process(mut s, s.nodes[id.to_u64()].fd) }
+        if s.nodes[id.to_u64()].pid == pid { lose(mut s, id, "the process of this node ended ${how(status)}") }
+    }
+}
+
+/// A process may connect, speak and end before we look at the door.
+priv fn hear_strangers(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    for i in 0..s.peers.len() {
+        if s.peers[i].kind == Kind.NodeDoor {
+            while socket.accept(s.peers[i].fd) is .Some(new) { welcome(mut s, new, .Stranger) }
+        }
+    }
+    for i in 0..s.peers.len() {
+        if s.peers[i].kind == Kind.Stranger { hear_process(mut s, s.peers[i].fd) }
+    }
+}
+
+// ---- reload ----
+
+priv fn no_reload() -> Reload {
+    Reload {
+        stage: .Quiet
+        build: 0
+        fd: -1
+        pid: 0
+        group: 0
+        changed: 0
+        writing: false
+        due: NEVER
+        missing: Set.new()
+        pasts: []
+        arrivals: []
+    }
+}
+
+priv fn watch_app(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    // The folder around it, too: many builds replace the whole app.
+    let around = std.path.parent(s.options.app) ?? ""
+    // If that does not exist either, whatever is there of the way to it.
+    while !s.app_files.folder(if around.is_empty() { "." } else { around.clone() }) && !around.is_empty() { around = std.path.parent(around) ?? "" }
+    if s.options.app.ends_with(".app") { let _ = s.app_files.tree(s.options.app) }
+}
+
+priv fn app_changed(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    let app = s.options.app.clone()
+    let ours = false
+    for c in s.app_files.changes() {
+        if c.path == app || c.path.starts_with("$app/") {
+            ours = true
+            s.next.writing = c.writing
+        } else if app.starts_with("${c.path}/") {
+            // A folder on the way to the app has come or gone, and the app with it.
+            watch_app(mut s)
+            if (std.sys.Fs.exists(bundle.executable(app)) ?? false) {
+                ours = true
+                s.next.writing = false
+            }
+        }
+    }
+    if !ours { return }
+    s.next.changed = std.perf.now_ns()
+    // Our own build command says when it is done.
+    if s.build_pid != 0 { return }
+    settle_down(mut s)
+}
+
+/// Waits for the end of the writing. What was being launched is out of date.
+priv fn settle_down(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    let changed = s.next.changed
+    let writing = s.next.writing
+    abandon(mut s)
+    s.next.changed = changed
+    s.next.writing = writing
+    s.next.stage = .Settling
+    s.next.due = changed + QUIET
+}
+
+priv fn reload_due(mut s: Server, now: u64) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    s.next.due = NEVER
+    match s.next.stage {
+        .Quiet => {}
+        .Settling => {
+            // A writer that is not done says so when it is. One that never does was killed.
+            if s.next.writing && now < s.next.changed + UNFINISHED { s.next.due = now + QUIET } else { launch(mut s) }
+        }
+        .Launching => reload_failed(mut s, "the new build did not launch within ${LAUNCH_LIMIT / (1000 * MS)} seconds", false)
+        .Asking => {
+            // Whoever does not answer is stuck; it can only start over.
+            for id in std.slice.to_vec(s.next.missing.items_view()) { s.next.pasts.push(session.fresh(id)) }
+            s.next.missing = Set.new()
+            play(mut s)
+        }
+        .Playing => reload_failed(mut s, "the new build did not catch up with ${s.next.missing.len()} nodes within ${LAUNCH_LIMIT / (1000 * MS)} seconds", false)
+    }
+}
+
+/// Starts the app as it is on disk now, in a process of its own.
+priv fn launch(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let changed = s.next.changed
+    abandon(mut s)
+    s.home.build += 1
+    s.next.build = s.home.build
+    s.next.changed = changed
+    s.next.stage = .Launching
+    s.next.due = std.perf.now_ns() + LAUNCH_LIMIT
+    let into = std.path.join(s.stage, "${s.home.build}")
+    let pid = k.Sys.fork()
+    if pid == 0 { node.launch(s.home, s.options.app, into) }
+    if pid < 0 {
+        reload_failed(mut s, "the system allows no more processes", false)
+        return
+    }
+    let _ = k.Sys.set_group(pid, pid)
+    s.next.pid = pid
+    s.next.group = pid
+}
+
+/// The new build runs and waits. Now the pasts of the old one's nodes are needed.
+priv fn launched(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
+    s.next.fd = fd
+    s.next.stage = .Asking
+    s.next.due = std.perf.now_ns() + ASK_LIMIT
+    for i in 0..s.nodes.len() {
+        if !s.nodes[i].open { continue }
+        let id = i.to_u32()
+        // Copies that are being made at this moment are asked as soon as they are there.
+        let coming = s.template >= 0 && s.nodes[i].state == wire.STARTING
+        if s.nodes[i].fd >= 0 || coming {
+            s.next.missing.insert(id)
+            if !coming { tell(mut s, id, link.TELL_PAST, "") }
+        } else { s.next.pasts.push(session.read_past(id, s.nodes[i].past)) }
+    }
+    if s.next.missing.len() == 0 { play(mut s) }
+}
+
+priv fn heard_past(mut s: Server, id: u32, b: Vec<u8>) needs { k.Sys, std.sys.Fs } {
+    if !s.next.missing.remove(id) { return }
+    s.next.pasts.push(session.read_past(id, b))
+    if s.next.missing.len() == 0 { play(mut s) }
+}
+
+/// Has the new build repeat everything that happened to every node.
+priv fn play(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    s.next.stage = .Playing
+    s.next.due = std.perf.now_ns() + LAUNCH_LIMIT
+    let pasts = std.mem.take(mut s.next.pasts)
+    for p in pasts { s.next.missing.insert(p.node) }
+    if pasts.len() == 0 {
+        // Every node was closed: the build is only kept for the next one.
+        commit(mut s)
+        return
+    }
+    grow(mut s, s.next.fd, pasts)
+}
+
+priv fn arrived(mut s: Server, a: Arrival) needs { k.Sys, std.sys.Fs } {
+    let id = a.node
+    if s.next.stage != Stage.Playing || !s.next.missing.remove(id) {
+        dismiss(mut s, a.fd)
+        let _ = k.Sys.kill(a.pid, SIGKILL)
+        return
+    }
+    // The first build has nothing to be worse than.
+    let worse = a.state == wire.CRASHED && s.running != 0 && s.nodes[id.to_u64()].state != wire.CRASHED
+    let why = a.why.clone()
+    // It watches before it is shown, so that its first picture is there when all have arrived.
+    if s.nodes[id.to_u64()].watchers.len() > 0 {
+        link.message(mut s.peers[a.fd.to_u64()].out.bytes, link.WATCH, [1])
+        touch(mut s, a.fd)
+    }
+    s.next.arrivals.push(a.clone())
+    if worse {
+        reload_failed(mut s, "the new build crashed when it repeated what happened to node $id; the old one goes on\n$why", false)
+        return
+    }
+    if s.next.missing.len() == 0 { commit(mut s) }
+}
+
+/// Every node has its new process: swap them all at once.
+priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    let next = std.mem.replace(mut s.next, no_reload())
+    let old = s.running
+    let old_template = s.template
+    let old_group = s.group
+    s.running = next.build
+    s.group = next.group
+    s.template = next.fd
+    s.template_pid = next.pid
+    s.status.version += 1
+    trouble(mut s, "")
+    build_trouble(mut s, "")
+    if old != 0 {
+        s.status.reloads += 1
+        s.timing = next.changed
+    }
+    let watched = false
+    for a in next.arrivals {
+        if is_open(s, a.node) && s.nodes[a.node.to_u64()].watchers.len() > 0 { watched = true }
+        adopt(mut s, a, 0)
+    }
+    for a in next.arrivals {
+        if s.peers[a.fd.to_u64()].kind == Kind.Node { act(mut s, a.fd) }
+    }
+    if s.timing != 0 && !watched {
+        // Nobody looks, so no picture will come.
+        s.status.reload_ms = (std.perf.now_ns() - s.timing) / MS
+        s.timing = 0
+    }
+    if old_template >= 0 { dismiss(mut s, old_template) }
+    if old_group > 0 { let _ = k.Sys.kill(-old_group, SIGKILL) }
+    if old != 0 { let _ = try std.sys.Fs.remove_tree(std.path.join(s.stage, "$old")) }
+    status_now(mut s)
+    release(mut s)
+}
+
+/// Does what the user asked for in the meantime.
+priv fn release(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    if busy(s) { return }
+    for h in std.mem.take(mut s.held) {
+        if wire.command(h.1) is .Some(c) { obey(mut s, h.0, c) }
+    }
+}
+
+/// Ends whatever has been started for the build that was coming.
+priv fn abandon(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    let next = std.mem.replace(mut s.next, no_reload())
+    if next.fd >= 0 { dismiss(mut s, next.fd) }
+    if next.group > 0 { let _ = k.Sys.kill(-next.group, SIGKILL) }
+    for a in next.arrivals { dismiss(mut s, a.fd) }
+    release(mut s)
+}
+
+/// The new build is no good; the old one goes on.
+priv fn reload_failed(mut s: Server, why: str, unfinished: bool) needs { k.Sys, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let changed = s.next.changed
+    abandon(mut s)
+    if unfinished && now < changed + UNFINISHED {
+        s.next.changed = changed
+        s.next.stage = .Settling
+        s.next.due = now + 100 * MS
+        return
+    }
+    build_trouble(mut s, why)
+    no_first_build(mut s, why)
+}
+
+/// If there never was a build, the nodes have nothing to show until the next one.
+priv fn no_first_build(mut s: Server, why: str) needs { k.Sys, std.sys.Fs } {
+    if s.running != 0 { return }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].open { lose(mut s, i.to_u32(), why) }
+    }
+    release(mut s)
+}
+
+// ---- builds ----
+
+priv fn sources_changed(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    for c in s.source_files.changes() {
+        let name = bundle.file_name(c.path)
+        if c.writing || name.starts_with(".") || name.ends_with("~") { continue }
+        // The app itself may be built into the folder of its sources.
+        if c.path == s.options.app || c.path.starts_with("${s.options.app}/") { continue }
+        if (try std.sys.Fs.list(c.path)) is .Err(_) {
+            let print = std.slice.hash<u8>(std.sys.Fs.read(c.path) ?? [])
+            if s.prints.get_cloned(c.path) == Option.Some(print) { continue }
+            s.prints.insert(c.path.clone(), print)
+        }
+        // Whatever is being built is out of date already.
+        s.build_due = std.perf.now_ns() + QUIET
+    }
+}
+
+priv fn build(mut s: Server) needs { k.Sys } {
+    s.build_due = NEVER
+    if s.build_pid != 0 {
+        let _ = k.Sys.kill(-s.build_pid, SIGKILL)
+        s.build_pid = 0
+    }
+    s.build_text.clear()
+    let (out, in) = socket.pipe(true)
+    let pid = k.Sys.fork()
+    if pid == 0 { run_shell(s.options.build, in) }
+    let _ = k.Sys.close(in)
+    if pid < 0 {
+        let _ = k.Sys.close(out)
+        build_trouble(mut s, "the build could not start: the system allows no more processes")
+        return
+    }
+    let _ = k.Sys.set_group(pid, pid)
+    s.build_pid = pid
+    welcome(mut s, out, .BuildOutput)
+    status_now(mut s)
+}
+
+/// Becomes `sh -c command`, in a group of its own so that all of it can be stopped.
+priv fn run_shell(command: str, out: i32) needs { k.Sys } {
+    let _ = k.Sys.set_group(0, 0)
+    let _ = k.Sys.duplicate(out, 1)
+    let _ = k.Sys.duplicate(out, 2)
+    let _ = k.Sys.signal_mask(1, signals([SIGINT, SIGTERM, SIGCHLD]), 0)
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_str("/bin/sh\0-c\0$command\0")
+    // exec wants pointers, so everything goes to memory whose address we know.
+    let at = k.Sys.mmap(0, k.round_up(text.len() + 64, k.PAGE), k.PROT_RW, 0x22, -1, 0)
+    k.put_bytes(at + 32, text)
+    let args: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in [at + 32, at + 40, at + 43, 0] { args.push_u64_le(p) }
+    k.put_bytes(at, args)
+    let _ = k.Sys.exec(at + 32, at)
+    k.Sys.exit_now(127)
+}
+
+priv fn read_build(mut s: Server, fd: i32) needs { k.Sys } {
+    let ended = socket.read(fd, mut s.build_text) is .End
+    if s.build_text.len() > BUILD_TEXT * 2 { s.build_text.consume(s.build_text.len() - BUILD_TEXT) }
+    if ended { dismiss(mut s, fd) }
+}
+
+priv fn built(mut s: Server, status: u32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    s.build_pid = 0
+    for i in 0..s.peers.len() {
+        if s.peers[i].kind == Kind.BuildOutput {
+            // What it wrote is all there; a child it left behind must not keep us waiting.
+            if socket.wait_one(s.peers[i].fd, 0) { let _ = socket.read(s.peers[i].fd, mut s.build_text) }
+            dismiss(mut s, s.peers[i].fd)
+        }
+    }
+    status_now(mut s)
+    if status != 0 {
+        let text = std.text.from_utf8_lossy(s.build_text)
+        let from = if text.len() > ERROR_TEXT { text.len() - ERROR_TEXT } else { 0 }
+        while !text.is_char_boundary(from) { from += 1 }
+        let why = "the build failed ${how(status)}\n${text[from..].clone()}"
+        build_trouble(mut s, why)
+        no_first_build(mut s, why)
+        return
+    }
+    build_trouble(mut s, "")
+    app_changed(mut s)
+    watch_app(mut s)
+    if s.next.changed == 0 && s.running == 0 { s.next.changed = std.perf.now_ns() }
+    if s.next.changed != 0 { launch(mut s) }
+}

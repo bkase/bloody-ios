@@ -15,9 +15,9 @@ accept=no
 if [ "${1:-}" = --accept ]; then accept=yes; shift; fi
 if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected' | sed 's|^\./||; s|\.expected$||' | sort); fi
 
-once() { # app, arguments: its output, then how it ended
-    timeout 30 "$root/build/bloody" run "$root/build/guests/$1" $2 </dev/null 2>&1
-    echo "exit $?"
+# Runs an app once: its output, then how it ended. Where an object lies is nobody's business.
+once() { # app, arguments
+    { timeout 30 "$root/build/bloody" run "$root/build/guests/$1" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x[0-9a-f]\{8,\}/0x…/g'
 }
 
 run() {

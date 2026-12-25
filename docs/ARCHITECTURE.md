@@ -69,12 +69,35 @@ pixels rasterizes the list. A running app never draws pixels.
 `runloop.run()` is the main thread's loop: due work, then touches (`ui.handle`), then animation
 (`layer.tick`), then `ui.update()`, then sleep.
 
+## The server (`serve.blood`, `node.blood`, `session.blood`)
+
+`bloody serve APP` is one process with one loop that never blocks. Every node is a process of its
+own, a fork of the node it came from, and talks to the server over a Unix socket (`link.blood`);
+the browser only ever talks to the server ([PROTOCOL.md](PROTOCOL.md)). All of them are children of
+the server, whoever they were forked from, so it learns how each ended.
+
+A node runs the app with `sched.run_for` up to what the real clock says, sends a picture if
+`layer.version()` moved and somebody watches, and sleeps until the app's next deadline or the next
+message. An idle node uses no CPU. A crash is caught in `crash.blood`: the process stays, with its
+last picture, its log and its past.
+
+One process per build keeps the app as it was right after launch, frozen. New nodes fork from it.
+On a reload the new build gets such a process, the server collects every node's past (`session.blood`:
+its events, with app time), makes a tree of them, and the new process plays that tree, forking where
+the pasts part. When every node has arrived, the server swaps them all at once and ends the old
+build's processes. What makes this work is that a run depends on nothing but its events: do not let
+real time, real randomness or addresses from the host into the app.
+
+A framework has nothing to do for this: events come through `ui.handle` and pictures from the
+layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images.add` first.
+
 ## Trying things
 
 ```sh
 blood check && blood test && blood build bloody.main -o build/bloody
 sh fixtures/guests/build.sh workers                    # compile a test app on Linux
 printf 'tree\ntap Tap me\nexpect Count: 1\n' | timeout 20 ./build/bloody script APP
+python3 -I fixtures/serve_test.py                      # test the server like a browser would
 BLOODY_TRACE=1 …    # print every call the app makes
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 ```

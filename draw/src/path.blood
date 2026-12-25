@@ -1,0 +1,370 @@
+/// Shapes as paths: transforms, rounded rectangles, flattening curves, and strokes.
+namespace draw
+
+/// `x' = a·x + c·y + x0`, `y' = b·x + d·y + y0`, with (x0, y0) stored as `x` and `y`.
+@derive(Copy)
+pub struct Matrix {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub x: f32
+    pub y: f32
+}
+
+pub fn Matrix.scale(s: f32) -> Matrix { Matrix { a: s, b: 0.0, c: 0.0, d: s, x: 0.0, y: 0.0 } }
+
+@inline
+pub fn Matrix.apply(m: Matrix, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y + m.x, m.b * x + m.d * y + m.y) }
+
+/// The matrix for something drawn in `inner`'s coordinates, themselves inside `m`'s.
+pub fn Matrix.then_inside(m: Matrix, inner: Matrix) -> Matrix {
+    let (x, y) = m.apply(inner.x, inner.y)
+    Matrix {
+        a: m.a * inner.a + m.c * inner.b
+        b: m.b * inner.a + m.d * inner.b
+        c: m.a * inner.c + m.c * inner.d
+        d: m.b * inner.c + m.d * inner.d
+        x
+        y
+    }
+}
+
+/// `m` for contents moved by (x, y).
+pub fn Matrix.moved(m: Matrix, x: f32, y: f32) -> Matrix { m.then_inside(Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x, y }) }
+
+pub fn Matrix.inverse(m: Matrix) -> Option<Matrix> {
+    let det = m.a * m.d - m.b * m.c
+    if det.abs() < 1.0e-12 { return .None }
+    let a = m.d / det
+    let b = -m.b / det
+    let c = -m.c / det
+    let d = m.a / det
+    .Some(Matrix { a, b, c, d, x: -(a * m.x + c * m.y), y: -(b * m.x + d * m.y) })
+}
+
+/// True if rectangles stay upright rectangles.
+pub fn Matrix.upright(m: Matrix) -> bool { m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 }
+
+/// How much a length grows, on average over directions.
+pub fn Matrix.stretch(m: Matrix) -> f32 { (m.a * m.d - m.b * m.c).abs().sqrt() }
+
+/// A rectangle given by two corners, in pixels.
+@derive(Copy)
+pub struct Bounds {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+/// The smallest upright rectangle around a transformed one.
+pub fn Matrix.bounds(m: Matrix, x: f32, y: f32, w: f32, h: f32) -> Bounds {
+    let (ax, ay) = m.apply(x, y)
+    let out = Bounds { x0: ax, y0: ay, x1: ax, y1: ay }
+    for corner in [m.apply(x + w, y), m.apply(x, y + h), m.apply(x + w, y + h)] {
+        out.x0 = std.num.min(out.x0, corner.0)
+        out.y0 = std.num.min(out.y0, corner.1)
+        out.x1 = std.num.max(out.x1, corner.0)
+        out.y1 = std.num.max(out.y1, corner.1)
+    }
+    out
+}
+
+// ---- rounded rectangles ----
+//
+// iOS does not join a straight side to a circle: the bend starts half a radius earlier and eases
+// in. The curve below is that published shape, as distances from the corner in units of the
+// radius, next to a true circle cut at the same angles. Where a side is too short for the longer
+// bend the shape slides from the one to the other, so a square with half its side as radius is
+// exactly a circle and a capsule has round ends.
+
+/// How far along the side the bend reaches: control points along one side and across.
+const SMOOTH: [f32; 10] = [1.528665, 1.0884933, 0.8684069, 0.631494, 0.074911, 0.372824, 0.169059, 0.169059, 0.372824, 0.0]
+const CIRCLE: [f32; 10] = [1.0, 0.8732603, 0.7476758, 0.6299339, 0.0709946, 0.3747659, 0.1726399, 0.1726399, 0.3747659, 0.0240925]
+
+/// How far from the corner a rounded rectangle's sides are no longer straight.
+pub fn bend(w: f32, h: f32, radius: f32) -> f32 {
+    let (r, s) = roundness(w, h, radius)
+    r * (1.0 + 0.528665 * s)
+}
+
+/// The radius that fits, and how smooth a corner there is room for: 0 a circle, 1 the full bend.
+priv fn roundness(w: f32, h: f32, radius: f32) -> (f32, f32) {
+    let room = std.num.min(w, h) / 2.0
+    let r = std.num.min(radius, room)
+    if r <= 0.0 { return (0.0, 0.0) }
+    (r, std.num.min((room / r - 1.0) / 0.528665, 1.0))
+}
+
+/// Adds a rounded rectangle to a path. `reversed` turns it around, to cut it out of another.
+pub fn add_rounded(mut path: Vec<f32>, x: f32, y: f32, w: f32, h: f32, radius: f32, reversed: bool) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let (r, s) = roundness(w, h, radius)
+    let k: [f32; 10] = CIRCLE
+    for i in 0..10u64 { k[i] = r * (k[i] + (SMOOTH[i] - k[i]) * s) }
+    // Clockwise from the top left. Each corner knows the way along the side that leads to it and
+    // the way along the next one.
+    let corners: [(f32, f32, f32, f32); 4] = [(x + w, y, 1.0, 0.0), (x + w, y + h, 0.0, 1.0), (x, y + h, -1.0, 0.0), (x, y, 0.0, -1.0)]
+    for n in 0..4u64 {
+        let i = if reversed { 3 - n } else { n }
+        let (cx, cy, dx, dy) = corners[i]
+        // From the corner back along the side we come from, and on along the side we go to.
+        let ux = if reversed { -dy } else { -dx }
+        let uy = if reversed { dx } else { -dy }
+        let vx = if reversed { -dx } else { -dy }
+        let vy = if reversed { -dy } else { dx }
+        path.push(if n == 0 { MOVE } else { LINE })
+        if r <= 0.0 {
+            path.push(cx)
+            path.push(cy)
+            continue
+        }
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[0], 0.0)
+        path.push(CURVE)
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[1], 0.0)
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[2], k[9])
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[3], k[4])
+        path.push(CURVE)
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[5], k[6])
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[7], k[8])
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[4], k[3])
+        path.push(CURVE)
+        push_at(mut path, cx, cy, ux, uy, vx, vy, k[9], k[2])
+        push_at(mut path, cx, cy, ux, uy, vx, vy, 0.0, k[1])
+        push_at(mut path, cx, cy, ux, uy, vx, vy, 0.0, k[0])
+    }
+    path.push(CLOSE)
+}
+
+@inline
+priv fn push_at(mut path: Vec<f32>, cx: f32, cy: f32, ux: f32, uy: f32, vx: f32, vy: f32, along: f32, into: f32) {
+    path.push(cx + ux * along + vx * into)
+    path.push(cy + uy * along + vy * into)
+}
+
+// ---- flattening ----
+
+@derive(Copy)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy)
+priv struct Piece {
+    from: u64
+    to: u64
+    closed: bool
+}
+
+/// A path as straight lines, in pixels.
+pub struct Outline {
+    priv points: Vec<Point>
+    priv pieces: Vec<Piece>
+    /// The path asked for round ends and corners, see [[ROUND]].
+    priv round: bool
+}
+
+pub fn Outline.new() -> Outline { Outline { points: [], pieces: [], round: false } }
+
+/// Curves are cut into lines that stay this close to them, in pixels.
+const FLATNESS: f32 = 0.03
+
+/// Replaces `out` with a path in the number format of [[Op.Path]], moved by `m`. Reading stops
+/// at the first number that makes no sense.
+pub fn Outline.set(mut out: Outline, path: [f32], m: Matrix) {
+    out.points.clear()
+    out.pieces.clear()
+    out.round = false
+    let i: u64 = 0
+    let start: u64 = 0
+    let pen = Point { x: 0.0, y: 0.0 }
+    while i < path.len() {
+        let verb = path[i]
+        let left = path.len() - i - 1
+        if verb == MOVE && left >= 2 {
+            finish(mut out, start, false)
+            start = out.points.len()
+            pen = at(path, i + 1, m)
+            out.points.push(pen)
+            i += 3
+        } else if verb == LINE && left >= 2 {
+            pen = at(path, i + 1, m)
+            out.points.push(pen)
+            i += 3
+        } else if verb == CURVE && left >= 6 {
+            let to = at(path, i + 5, m)
+            curve(mut out.points, pen, at(path, i + 1, m), at(path, i + 3, m), to)
+            pen = to
+            i += 7
+        } else if verb == CLOSE {
+            finish(mut out, start, true)
+            // Drawing on without a move goes on from where the closed piece began.
+            pen = if start < out.points.len() { out.points[start] } else { pen }
+            start = out.points.len()
+            i += 1
+            if i < path.len() && path[i] != MOVE { out.points.push(pen) }
+        } else if verb == ROUND {
+            out.round = true
+            i += 1
+        } else { break }
+    }
+    finish(mut out, start, false)
+}
+
+priv fn at(path: [f32], i: u64, m: Matrix) -> Point {
+    let (x, y) = m.apply(path[i], path[i + 1])
+    Point { x, y }
+}
+
+priv fn finish(mut out: Outline, start: u64, closed: bool) {
+    if out.points.len() > start { out.pieces.push(Piece { from: start, to: out.points.len(), closed }) }
+}
+
+priv fn curve(mut out: Vec<Point>, a: Point, b: Point, c: Point, d: Point) {
+    // The second differences bound how far a curve strays from its chord (Wang's formula).
+    let ux = a.x - 2.0 * b.x + c.x
+    let uy = a.y - 2.0 * b.y + c.y
+    let vx = b.x - 2.0 * c.x + d.x
+    let vy = b.y - 2.0 * c.y + d.y
+    let worst = std.num.max(ux * ux + uy * uy, vx * vx + vy * vy).sqrt()
+    let parts = std.num.min((worst * 0.75 / FLATNESS).sqrt().ceil(), 200.0)
+    let n = std.num.max(parts.to_u64(), 1)
+    let step = 1.0 / n.to_f32()
+    for i in 1..n {
+        let t = i.to_f32() * step
+        let s = 1.0 - t
+        let wa = s * s * s
+        let wb = 3.0 * s * s * t
+        let wc = 3.0 * s * t * t
+        let wd = t * t * t
+        out.push(Point { x: wa * a.x + wb * b.x + wc * c.x + wd * d.x, y: wa * a.y + wb * b.y + wc * c.y + wd * d.y })
+    }
+    out.push(d)
+}
+
+/// The rectangle around the points, grown by `by` on each side.
+pub fn Outline.bounds(o: Outline, by: f32) -> Bounds {
+    if o.points.is_empty() { return Bounds { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+    let p = o.points[0]
+    let b = Bounds { x0: p.x, y0: p.y, x1: p.x, y1: p.y }
+    for q in o.points {
+        b.x0 = std.num.min(b.x0, q.x)
+        b.y0 = std.num.min(b.y0, q.y)
+        b.x1 = std.num.max(b.x1, q.x)
+        b.y1 = std.num.max(b.y1, q.y)
+    }
+    Bounds { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }
+}
+
+/// Adds the area inside the outline to `cells`.
+pub fn Outline.fill(o: Outline, mut cells: Cells) {
+    for piece in o.pieces { cells.polygon(o.points.view_of()[piece.from..piece.to]) }
+}
+
+// ---- strokes ----
+
+/// Corners sharper than this are cut off instead of drawn to a point; iOS's default.
+const MITER_LIMIT: f32 = 10.0
+
+/// Adds the area of a line of this width along the outline to `cells`. As on iOS, ends are flat
+/// and corners pointed unless the path says otherwise.
+pub fn Outline.stroke(o: Outline, width: f32, mut cells: Cells) {
+    let half = width / 2.0
+    let line: Vec<Point> = []
+    let side: Vec<Point> = []
+    for piece in o.pieces {
+        line.clear()
+        for i in piece.from..piece.to {
+            // Points on top of each other have no direction.
+            if line.len() == 0 || distance(line[line.len() - 1], o.points[i]) > 0.001 { line.push(o.points[i]) }
+        }
+        let closed = piece.closed
+        while closed && line.len() > 1 && distance(line[0], line[line.len() - 1]) <= 0.001 { line.truncate(line.len() - 1) }
+        let n = line.len()
+        if n == 1 {
+            // A dot: only round ends give it a shape.
+            if o.round {
+                side.clear()
+                fan(mut side, line[0], half, 0.0, 6.2831855)
+                cells.polygon(side)
+            }
+            continue
+        }
+        if n < 2 { continue }
+        side.clear()
+        if closed && n > 2 {
+            for i in 0..n { corner(mut side, line[(i + n - 1) % n], line[i], line[(i + 1) % n], half, o.round) }
+            cells.polygon(side)
+            side.clear()
+            for i in 0..n { corner(mut side, line[(n - i) % n], line[n - 1 - i], line[(2 * n - 2 - i) % n], half, o.round) }
+            cells.polygon(side)
+            continue
+        }
+        end(mut side, line[1], line[0], half, o.round)
+        for i in 1..n - 1 { corner(mut side, line[i - 1], line[i], line[i + 1], half, o.round) }
+        end(mut side, line[n - 2], line[n - 1], half, o.round)
+        for i in 1..n - 1 { corner(mut side, line[n - i], line[n - 1 - i], line[n - 2 - i], half, o.round) }
+        cells.polygon(side)
+    }
+}
+
+priv fn distance(p: Point, q: Point) -> f32 { ((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)).sqrt() }
+
+/// The direction from p to q, one long.
+priv fn way(p: Point, q: Point) -> Point {
+    let d = distance(p, q)
+    Point { x: (q.x - p.x) / d, y: (q.y - p.y) / d }
+}
+
+/// Points around `c` from one angle to another, close enough together to look round.
+priv fn fan(mut side: Vec<Point>, c: Point, r: f32, from: f32, to: f32) {
+    let step = 2.0 * (2.0 * FLATNESS / std.num.max(r, 0.25)).sqrt()
+    let n = ((to - from).abs() / step).ceil().to_u64() + 1
+    for i in 0..n + 1 {
+        let a = from + (to - from) * i.to_f32() / n.to_f32()
+        side.push(Point { x: c.x + r * a.cos(), y: c.y + r * a.sin() })
+    }
+}
+
+/// The left edge where the line coming from `p` turns at `q` toward `r`.
+priv fn corner(mut side: Vec<Point>, p: Point, q: Point, r: Point, half: f32, round: bool) {
+    let u = way(p, q)
+    let v = way(q, r)
+    let cross = u.x * v.y - u.y * v.x
+    let dot = u.x * v.x + u.y * v.y
+    let before = Point { x: q.x + u.y * half, y: q.y - u.x * half }
+    let after = Point { x: q.x + v.y * half, y: q.y - v.x * half }
+    // Where the two offset lines meet, for a turn that is not a full reversal.
+    let grow = 1.0 / std.num.max(1.0 + dot, 1.0e-6)
+    let meet = Point { x: q.x + (u.y + v.y) * half * grow, y: q.y - (u.x + v.x) * half * grow }
+    if dot > 0.94 {
+        // A step along a curve: one point is exact, and keeps the edge free of overlaps.
+        side.push(meet)
+        return
+    }
+    side.push(before)
+    if cross < 0.0 {
+        // The inner side of the turn. Going through the corner itself keeps the overlap of the
+        // two pieces wound the same way as the rest.
+        side.push(q)
+    } else if round {
+        let from = (-u.x).atan2(u.y)
+        let turn = cross.atan2(dot)
+        fan(mut side, q, half, from, from + turn)
+    } else if 2.0 * grow <= MITER_LIMIT * MITER_LIMIT { side.push(meet) }
+    side.push(after)
+}
+
+/// The end of a line that comes from `p` and stops at `q`: across from its left to its right edge.
+priv fn end(mut side: Vec<Point>, p: Point, q: Point, half: f32, round: bool) {
+    let u = way(p, q)
+    if round {
+        let from = (-u.x).atan2(u.y)
+        fan(mut side, q, half, from, from + 3.1415927)
+        return
+    }
+    side.push(Point { x: q.x + u.y * half, y: q.y - u.x * half })
+    side.push(Point { x: q.x - u.y * half, y: q.y + u.x * half })
+}
