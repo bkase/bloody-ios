@@ -19,6 +19,7 @@ typedef unsigned long long uint64_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
 typedef uint8_t uuid_t[16];
+#define UINTPTR_MAX (~0ul)
 
 #ifdef __cplusplus
 extern "C" {
