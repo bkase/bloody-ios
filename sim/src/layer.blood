@@ -48,12 +48,18 @@ pub const ID: u64 = 224
 pub const LABEL: u64 = 232
 /// Free for the owner.
 pub const TAG: u64 = 240
+/// Operations that everything the layer shows is drawn inside of, such as a group with a filter:
+/// a block written by [[set_effect]].
+const EFFECT: u64 = 248
 const BYTES: u64 = 256
 
 pub const HIDDEN: u32 = 1
 pub const CLIP: u32 = 2
 /// Touches pass through to what is behind.
 pub const NO_TOUCH: u32 = 4
+/// The layer's effect goes around each drawing in it by itself, not around all of them together:
+/// a shadow then also falls on what else is in the layer.
+const EFFECT_EACH: u32 = 8
 
 /// The layer the screen shows.
 pub fn root() -> u64 needs { std.Unsafe } { k.r64(world.ROOT_LAYER) }
@@ -87,6 +93,7 @@ pub fn free(l: u64) needs { std.Unsafe, k.Sys } {
     while k.r64(l + FIRST) != 0 { remove(k.r64(l + FIRST)) }
     stop(l)
     heap.free(k.r64(l + CONTENT))
+    heap.free(k.r64(l + EFFECT))
     heap.free(k.r64(l + LABEL))
     heap.free(l)
 }
@@ -169,20 +176,40 @@ pub fn set_label(l: u64, s: str) needs { std.Unsafe, k.Sys } {
 
 /// Replaces what the layer shows with these operations.
 pub fn set_content(l: u64, ops: Vec<draw.Op>) needs { std.Unsafe, k.Sys } {
+    if ops.is_empty() && k.r64(l + CONTENT) == 0 { return }
     heap.free(k.r64(l + CONTENT))
-    k.w64(l + CONTENT, 0)
-    if ops.len() > 0 {
-        let b = (draw.List { width: 0.0, height: 0.0, ops: ops.clone() }).encode()
-        let at = heap.alloc(b.len() + 8)
-        k.w64(at, b.len())
-        k.put_bytes(at + 8, b)
-        k.w64(l + CONTENT, at)
-    }
+    k.w64(l + CONTENT, block(ops))
     changed()
 }
 
-priv fn content(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
-    let at = k.r64(l + CONTENT)
+/// Draws everything the layer shows, with the layers in it, inside of `opens`: operations such as
+/// [[draw.Op.Group]] and [[draw.Op.Clip]], which begin something. Each is ended by itself. With
+/// `each`, every layer inside that draws something goes through them alone.
+pub fn set_effect(l: u64, opens: Vec<draw.Op>, each: bool) needs { std.Unsafe, k.Sys } {
+    flag(l, EFFECT_EACH, each)
+    if opens.is_empty() && k.r64(l + EFFECT) == 0 { return }
+    let new = block(opens)
+    let old = k.r64(l + EFFECT)
+    if old != 0 && new != 0 && k.r64(old) == k.r64(new) && k.bytes(old + 8, k.r64(old)) == k.bytes(new + 8, k.r64(new)) {
+        heap.free(new)
+        return
+    }
+    heap.free(old)
+    k.w64(l + EFFECT, new)
+    changed()
+}
+
+/// Operations as they are kept: how many bytes, and those. 0 for none.
+pub fn block(ops: Vec<draw.Op>) -> u64 needs { std.Unsafe, k.Sys } {
+    if ops.is_empty() { return 0 }
+    let b = (draw.List { width: 0.0, height: 0.0, ops: ops.clone() }).encode()
+    let at = heap.alloc(b.len() + 8)
+    k.w64(at, b.len())
+    k.put_bytes(at + 8, b)
+    at
+}
+
+pub fn unblock(at: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
     if at == 0 { return [] }
     let list = draw.decode(k.bytes(at + 8, k.r64(at))) catch { _ => return [] }
     list.ops
@@ -195,7 +222,7 @@ pub fn picture() -> draw.List needs { std.Unsafe, k.Sys } {
     let l = root()
     if l == 0 { return draw.List { width: ui.WIDTH.to_f32(), height: ui.HEIGHT.to_f32(), ops: [] } }
     let out = draw.List { width: get(l, W).to_f32(), height: get(l, H).to_f32(), ops: [] }
-    paint(mut out.ops, l)
+    paint(mut out.ops, l, [])
     for op in move chrome.over() { out.ops.push(move op) }
     out
 }
@@ -203,11 +230,23 @@ pub fn picture() -> draw.List needs { std.Unsafe, k.Sys } {
 /// What draws one layer and everything in it, in its parent's coordinates.
 pub fn operations(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
     let out: Vec<draw.Op> = []
-    paint(mut out, l)
+    paint(mut out, l, [])
     out
 }
 
-priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
+/// What draws the layers in a layer, in its own coordinates.
+pub fn ops_inside(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let out: Vec<draw.Op> = []
+    let child = k.r64(l + FIRST)
+    while child != 0 {
+        paint(mut out, child, [])
+        child = k.r64(child + NEXT)
+    }
+    out
+}
+
+/// `around` are the effects of the layers around that go around each drawing alone.
+priv fn paint(mut out: Vec<draw.Op>, l: u64, around: Vec<draw.Op>) needs { std.Unsafe, k.Sys } {
     let opacity = get(l, OPACITY)
     if is(l, HIDDEN) || opacity <= 0.0 { return }
     let w = get(l, W).to_f32()
@@ -218,6 +257,26 @@ priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
     let clip = is(l, CLIP)
     let opens = fn_push(l, false, opacity, w, h, radius)
     out.push(move opens)
+    let own = unblock(k.r64(l + EFFECT))
+    let effects = own.len()
+    let each: Vec<draw.Op> = []
+    // What is cut or filtered as a whole is one drawing for the effects around it.
+    let whole = clip || effects > 0 && !is(l, EFFECT_EACH)
+    if whole {
+        effects += around.len()
+        for op in around { out.push(op.clone()) }
+        if is(l, EFFECT_EACH) {
+            effects -= own.len()
+            for op in move own { each.push(move op) }
+        } else { for op in move own { out.push(move op) } }
+    } else {
+        effects = 0
+        for op in around { each.push(op.clone()) }
+        for op in move own { each.push(move op) }
+    }
+    let line = get(l, BORDER).to_f32()
+    let draws = !each.is_empty() && ((shade & 0xff) != 0 || (back & 0xff) != 0 || k.r64(l + CONTENT) != 0)
+    if draws { for op in each { out.push(op.clone()) } }
     // A clip must not cut off the layer's own shadow.
     if (shade & 0xff) != 0 {
         out.push(.Shadow { x: get(l, SHADOW_X).to_f32(), y: get(l, SHADOW_Y).to_f32(), w, h, radius, blur: get(l, SHADOW_BLUR).to_f32(), color: shade })
@@ -226,18 +285,24 @@ priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
     let sx = get(l, SCROLL_X).to_f32()
     let sy = get(l, SCROLL_Y).to_f32()
     let inner = clip || sx != 0.0 || sy != 0.0
+    let content = unblock(k.r64(l + CONTENT))
+    // The effects end before the views inside, so they must not have been begun around the clip.
+    if draws && inner { for _ in each { out.push(.Pop) } }
     if inner { out.push(.Push { id: 0, x: 0.0, y: 0.0, w, h, a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip, radius }) }
     if sx != 0.0 || sy != 0.0 { out.push(.Push { id: 0, x: -sx, y: -sy, w, h, a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: false, radius: 0.0 }) }
-    for op in move content(l) { out.push(move op) }
+    if draws && inner && !content.is_empty() { for op in each { out.push(op.clone()) } }
+    let ends = draws && (!inner || !content.is_empty())
+    for op in move content { out.push(move op) }
+    if ends { for _ in each { out.push(.Pop) } }
     let child = k.r64(l + FIRST)
     while child != 0 {
-        paint(mut out, child)
+        paint(mut out, child, each)
         child = k.r64(child + NEXT)
     }
     if sx != 0.0 || sy != 0.0 { out.push(.Pop) }
     if inner { out.push(.Pop) }
-    let line = get(l, BORDER).to_f32()
     if line > 0.0 { out.push(.Border { x: 0.0, y: 0.0, w, h, radius, width: line, color: k.r32(l + BORDER_COLOR) }) }
+    for _ in 0..effects { out.push(.Pop) }
     out.push(.Pop)
 }
 
@@ -357,6 +422,18 @@ pub fn find_label(l: u64, label: str) -> u64 needs { std.Unsafe, k.Sys } {
         child = k.r64(child + PREV)
     }
     if k.r64(l + LABEL) != 0 && k.cstr(k.r64(l + LABEL)) == label { l } else { 0 }
+}
+
+/// The first visible layer, front to back, with this name.
+pub fn find_name(l: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    if l == 0 || is(l, HIDDEN) { return 0 }
+    let child = k.r64(l + LAST)
+    while child != 0 {
+        let found = find_name(child, name)
+        if found != 0 { return found }
+        child = k.r64(child + PREV)
+    }
+    if k.r64(l + NAME) != 0 && k.cstr(k.r64(l + NAME)) == name { l } else { 0 }
 }
 
 pub fn find_id(l: u64, id: u64) -> u64 needs { std.Unsafe } {
