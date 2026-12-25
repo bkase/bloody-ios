@@ -1,0 +1,125 @@
+/// Triggers: each becomes a program of its own, which a statement's program runs with the old and the
+/// new row in registers ([[O_PROGRAM]]).
+namespace sqlite
+
+pub fn has_triggers(to: Target, event: u32) -> bool needs { std.Unsafe } {
+    for t in to.triggers { if k.r32(t + TR_EVENT) == event { return true } }
+    false
+}
+pub fn has_triggers_when(to: Target, event: u32, when: u32) -> bool needs { std.Unsafe } {
+    for t in to.triggers { if k.r32(t + TR_EVENT) == event && k.r32(t + TR_WHEN) == when { return true } }
+    false
+}
+
+/// Starts all triggers for an event. `names` are the columns an update sets; `block` is where the old
+/// row begins, with the new one behind it; `ignore` is where RAISE(IGNORE) goes.
+pub fn fire(mut b: Build, to: Target, event: u32, when: u32, block: i32, on: u32, ignore: i32, names: [u64]) needs { guest.App } fails { Bad } {
+    for t in to.triggers {
+        if k.r32(t + TR_EVENT) != event { continue }
+        let own = k.r32(t + TR_WHEN)
+        if own != when && !(own == T_INSTEAD && when == T_AFTER) { continue }
+        let columns = k.r64(t + TR_COLUMNS)
+        if columns != 0 {
+            let some = false
+            for i in 0..count(columns) { for n in names { if same_name(k.r64(item(columns, i)), n) { some = true } } }
+            if !some { continue }
+        }
+        let program = trigger_program(mut b, t, to.table, on)?
+        let once = !setting(b.db, CONN_RECURSIVE_TRIGGERS) && k.r64(t + TR_NAME) != 0
+        let _ = b.emit4(O_PROGRAM, block, ignore, 0, program, if once { 1 } else { 0 })
+    }
+}
+
+/// The program of a trigger, compiled once for each statement and each way to handle conflicts.
+pub fn trigger_program(mut b: Build, t: u64, table: u64, on: u32) -> u64 needs { guest.App } fails { Bad } {
+    for f in b.fired { if f.trigger == t && f.conflict == on { return f.program } }
+    // It may start itself, so its place is known before it is.
+    let program = take(b.arena, PR_BYTES)
+    b.fired.push(Fired { trigger: t, conflict: on, program, old: 0, new: 0 })
+    let inner = Build { db: b.db, trees: b.trees, arena: b.arena, sql: b.sql, explain: if b.explain == 2 && !setting(b.db, CONN_TRIGGER_EQP) { 1 } else { b.explain }, trigger: t, trigger_table: table, event: k.r32(t + TR_EVENT), conflict: on, fired: b.fired.clone(), nested: b.nested, selects: b.selects, home: k.r32(t + TR_DB).to_i64(), actions: b.actions.clone() }
+    if k.r32(t + TR_DB) == 1 { inner.home = -1 }
+    let _ = inner.emit(O_INIT, 0, 1, 0)
+    let failed: Option<u32> = .None
+    try { trigger_body(mut inner, t)? } catch { Bad { code } => { failed = .Some(code) } }
+    if failed is .Some(code) {
+        b.message = inner.message.clone()
+        b.code = inner.code
+        b.missing = b.missing || inner.missing
+        b.error_at = -1
+        fail Bad { code }
+    }
+    let made = inner.finish(false)?
+    let _ = k.Sys.memcpy(program, made, PR_BYTES)
+    k.w64(program + PR_TOKEN, t)
+    b.fired = inner.fired.clone()
+    b.actions = inner.actions.clone()
+    b.uses = b.uses | inner.uses
+    b.writes = b.writes | inner.writes
+    b.multi_write = true
+    b.may_abort = b.may_abort || inner.may_abort
+    b.selects = inner.selects
+    program
+}
+
+priv fn trigger_body(mut b: Build, t: u64) needs { guest.App } fails { Bad } {
+    let end = b.label()
+    let when = copy_expr(b.trees, k.r64(t + TR_CONDITION))
+    if when != 0 {
+        let at = b.scope(Scope {})
+        resolve(mut b, at, when)?
+        b.leave()
+        jump_unless(mut b, when, end, true)?
+    }
+    let steps = k.r64(t + TR_STEPS)
+    for i in 0..count(steps) {
+        let step = copy_statement(b.trees, k.r64(item(steps, i)))
+        b.forget_spare()
+        match k.r32(step) {
+            K_INSERT => code_insert(mut b, step)?
+            K_UPDATE => code_update(mut b, step)?
+            K_DELETE => code_delete(mut b, step)?
+            _ => {
+                let q = k.r64(step + 8)
+                prepare_select(mut b, -1, q)?
+                let dest = Dest { kind: TO_NOWHERE }
+                code_select(mut b, q, mut dest)?
+            }
+        }
+    }
+    b.place(end)
+    let _ = b.emit(O_HALT, 0, 0, 0)
+}
+
+/// A copy of a statement that changes rows, for compiling, which works on the tree.
+pub fn copy_statement(arena: u64, s: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = take(arena, STATEMENT_BYTES)
+    let _ = k.Sys.memcpy(c, s, STATEMENT_BYTES)
+    match k.r32(s) {
+        K_SELECT => k.w64(c + 8, copy_select(arena, k.r64(s + 8)))
+        K_INSERT => {
+            k.w64(c + 16, copy_from(arena, k.r64(s + 16)))
+            k.w64(c + 32, copy_select(arena, k.r64(s + 32)))
+            let last: u64 = 0
+            let u = k.r64(s + 40)
+            while u != 0 {
+                let v = take(arena, U_BYTES)
+                let _ = k.Sys.memcpy(v, u, U_BYTES)
+                k.w64(v + U_TARGET, copy_list(arena, k.r64(u + U_TARGET)))
+                k.w64(v + U_WHERE, copy_expr(arena, k.r64(u + U_WHERE)))
+                k.w64(v + U_SET, copy_assignments(arena, k.r64(u + U_SET)))
+                k.w64(v + U_SET_WHERE, copy_expr(arena, k.r64(u + U_SET_WHERE)))
+                if last == 0 { k.w64(c + 40, v) } else { k.w64(last + U_NEXT, v) }
+                last = v
+                u = k.r64(u + U_NEXT)
+            }
+        }
+        K_UPDATE | K_DELETE => {
+            k.w64(c + 16, copy_from(arena, k.r64(s + 16)))
+            if k.r32(s) == K_UPDATE { k.w64(c + 24, copy_assignments(arena, k.r64(s + 24))) }
+            for at in [32u64, 48, 56] { k.w64(c + at, copy_expr(arena, k.r64(s + at))) }
+            k.w64(c + 40, copy_list(arena, k.r64(s + 40)))
+        }
+        _ => {}
+    }
+    c
+}
