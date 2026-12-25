@@ -1,0 +1,502 @@
+/// Pages and transactions.
+///
+/// A committed page is read where it lies: in the file, or in the write-ahead log. The first change
+/// to a page in a transaction makes a copy of it, a *changed page*, which only this store sees; a
+/// commit puts all of them in their places at once, a rollback forgets them. As one thread runs all
+/// threads of the app and never leaves this code in between, a commit is never seen half done, and
+/// no journal is needed to undo one.
+///
+///     a store         see the `S_` words
+///     changed pages   an open-addressed table by page number, 16 bytes each: number (4 bytes), the
+///                     number of the last savepoint that has an older copy of it (4 bytes), address
+///                     of the copy, or 0 for a page that is as it was after all
+///     savepoints      24 bytes each: its number, how long the list of older copies was when it was
+///                     opened, how many pages the database had
+///     older copies    16 bytes each: page number (4 bytes), what the page's own number of the last
+///                     savepoint was (4 bytes), address of the copy, or 0 if it was not changed
+namespace sqlite.store
+
+const S_FILE: u64 = 0
+/// The next store of the same file.
+const S_PEER: u64 = 8
+const S_STATE: u64 = 16
+const S_LOCK: u64 = 24
+const S_FLAGS: u64 = 32
+/// Bytes of a page, and how many of them are used.
+const S_SIZE: u64 = 40
+const S_USABLE: u64 = 48
+/// Pages of the database as this transaction sees it, and when it began to write.
+const S_PAGES: u64 = 56
+const S_WAS_PAGES: u64 = 64
+const S_CHANGED: u64 = 72
+const S_CHANGED_ROOM: u64 = 80
+const S_CHANGED_COUNT: u64 = 88
+const S_POINTS: u64 = 96
+const S_POINT_ROOM: u64 = 104
+const S_POINT_COUNT: u64 = 112
+const S_OLD: u64 = 120
+const S_OLD_ROOM: u64 = 128
+const S_OLD_COUNT: u64 = 136
+/// The number of the savepoint opened last in this transaction.
+const S_SERIAL: u64 = 144
+const S_CURSORS: u64 = 152
+/// 0 while it reads the database file only, else how many frames of the log it sees.
+const S_FRAMES: u64 = 160
+/// Is the database in WAL mode? True from the first transaction on that found it so.
+const S_LOGGED: u64 = 168
+const S_BUSY_RUN: u64 = 176
+const S_BUSY_ME: u64 = 184
+const S_BUSY_MS: u64 = 192
+/// `PRAGMA locking_mode = EXCLUSIVE`.
+const S_KEEPS_LOCKS: u64 = 200
+const S_MODE: u64 = 208
+const S_MOST_PAGES: u64 = 216
+/// The commit of the file that it has seen last, and how often others had changed it by then.
+const S_SEEN: u64 = 224
+const S_VERSION: u64 = 232
+/// 0, 1 (full) or 2 (incremental); see sqlite_space.blood.
+const S_AUTO_VACUUM: u64 = 240
+/// What an empty database is to be made with: page size and reserved bytes.
+const S_NEW_SIZE: u64 = 248
+const S_NEW_RESERVED: u64 = 256
+/// A page of a file that ends in the middle of it.
+const S_CUT_PAGE: u64 = 264
+/// How much of an index's key at most lies on its page, and how much of a longer payload at least.
+const S_MOST_KEY: u64 = 272
+const S_LEAST: u64 = 280
+const S_BYTES: u64 = 288
+
+const IS_READ_ONLY: u64 = 1
+/// Nobody else changes the file, says the app; no locks and no log.
+const IS_IMMUTABLE: u64 = 2
+
+const HEAD_BYTES: u64 = 100
+const MAGIC: [u8; 16] = b"SQLite format 3\0"
+/// Written into files as the version that changed them last: 3.43.2, that of iOS 18.6.
+const OUR_VERSION: u64 = 3_043_002
+
+const FIRST_CHANGED_ROOM: u64 = 32
+
+@inline
+priv fn stamp(s: u64) needs { std.Unsafe } {
+    let at = k.r64(s + S_FILE) + F_STAMP
+    k.w64(at, k.r64(at) + 1)
+}
+
+// ---- reading pages ----
+
+/// Where page `n` is as this transaction sees it. Good until anything is written or a transaction
+/// ends, which `F_STAMP` tells.
+priv fn look(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    if n == 0 || n > k.r64(s + S_PAGES) { fail corrupt() }
+    if k.r64(s + S_CHANGED_COUNT) != 0 {
+        let e = changed(s, n)
+        if e != 0 && k.r64(e + 8) != 0 { return k.r64(e + 8) }
+    }
+    look_below(s, n)
+}
+
+/// The page as it was last committed.
+priv fn look_below(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(s + S_FRAMES) != 0 {
+        let at = logged_page(s, n)
+        if at != 0 { return at }
+    }
+    let size = k.r64(s + S_SIZE)
+    let contents = k.r64(k.r64(s + S_FILE) + F_DATA)
+    let from = (n - 1) * size
+    let have = length_of(contents)
+    if from + size <= have { return bytes_of(contents) + from }
+    // The file is shorter than it says. What is not there reads as zeros.
+    if k.r64(s + S_CUT_PAGE) == 0 { k.w64(s + S_CUT_PAGE, heap.alloc(0x1_0000)) }
+    let page = k.r64(s + S_CUT_PAGE)
+    let _ = k.Sys.memset(page, 0, size)
+    if from < have { let _ = k.Sys.memcpy(page, bytes_of(contents) + from, have - from) }
+    page
+}
+
+/// The entry of a page in the table of changed ones, or 0.
+@inline
+priv fn changed(s: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = k.r64(s + S_CHANGED)
+    let mask = k.r64(s + S_CHANGED_ROOM) - 1
+    let i = n & mask
+    while true {
+        let e = table + i * 16
+        let m = k.r32(e).to_u64()
+        if m == n { return e }
+        if m == 0 { return 0 }
+        i = (i + 1) & mask
+    }
+    0
+}
+
+// ---- changing pages ----
+
+/// Page `n` to be written to: the same address as long as the transaction lasts.
+priv fn own(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    if n == 0 || n > k.r64(s + S_PAGES) { fail corrupt() }
+    let e = changed_entry(s, n)
+    let at = k.r64(e + 8)
+    let level = last_serial(s)
+    if at != 0 {
+        if k.r32(e + 4).to_u64() < level {
+            let size = k.r64(s + S_SIZE)
+            let old = heap.alloc(size)
+            let _ = k.Sys.memcpy(old, at, size)
+            remember_old(s, n, k.r32(e + 4), old)
+            k.w32(e + 4, level.to_u32())
+        }
+        return at
+    }
+    let size = k.r64(s + S_SIZE)
+    let from = look_below(s, n)
+    at = heap.alloc(size)
+    let _ = k.Sys.memcpy(at, from, size)
+    if level != 0 { remember_old(s, n, k.r32(e + 4), 0) }
+    k.w64(e + 8, at)
+    k.w32(e + 4, level.to_u32())
+    stamp(s)
+    at
+}
+
+/// The number of the innermost open savepoint, or 0.
+@inline
+priv fn last_serial(s: u64) -> u64 needs { std.Unsafe } {
+    let n = k.r64(s + S_POINT_COUNT)
+    if n == 0 { 0 } else { k.r64(k.r64(s + S_POINTS) + (n - 1) * 24) }
+}
+
+/// The entry of a page in the table, which is made if there is none.
+priv fn changed_entry(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let room = k.r64(s + S_CHANGED_ROOM)
+    if room == 0 {
+        k.w64(s + S_CHANGED, heap.zalloc(FIRST_CHANGED_ROOM * 16))
+        k.w64(s + S_CHANGED_ROOM, FIRST_CHANGED_ROOM)
+    } else if (k.r64(s + S_CHANGED_COUNT) + 1) * 4 > room * 3 { widen_changed(s, room * 4) }
+    let table = k.r64(s + S_CHANGED)
+    let mask = k.r64(s + S_CHANGED_ROOM) - 1
+    let i = n & mask
+    while true {
+        let e = table + i * 16
+        let m = k.r32(e).to_u64()
+        if m == n { return e }
+        if m == 0 {
+            k.w32(e, n.to_u32())
+            k.w64(s + S_CHANGED_COUNT, k.r64(s + S_CHANGED_COUNT) + 1)
+            return e
+        }
+        i = (i + 1) & mask
+    }
+    0
+}
+priv fn widen_changed(s: u64, room: u64) needs { std.Unsafe, k.Sys } {
+    let old = k.r64(s + S_CHANGED)
+    let was = k.r64(s + S_CHANGED_ROOM)
+    let table = heap.zalloc(room * 16)
+    for j in 0..was {
+        let e = old + j * 16
+        if k.r32(e) == 0 { continue }
+        let i = k.r32(e).to_u64() & (room - 1)
+        while k.r32(table + i * 16) != 0 { i = (i + 1) & (room - 1) }
+        k.w64(table + i * 16, k.r64(e))
+        k.w64(table + i * 16 + 8, k.r64(e + 8))
+    }
+    heap.free(old)
+    k.w64(s + S_CHANGED, table)
+    k.w64(s + S_CHANGED_ROOM, room)
+}
+
+/// Forgets all changed pages: they are in their places now, or are not wanted.
+priv fn drop_changed(s: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(s + S_CHANGED_COUNT) == 0 { return }
+    let table = k.r64(s + S_CHANGED)
+    let room = k.r64(s + S_CHANGED_ROOM)
+    for i in 0..room { heap.free(k.r64(table + i * 16 + 8)) }
+    if room > FIRST_CHANGED_ROOM * 16 {
+        heap.free(table)
+        k.w64(s + S_CHANGED, 0)
+        k.w64(s + S_CHANGED_ROOM, 0)
+    } else { let _ = k.Sys.memset(table, 0, room * 16) }
+    k.w64(s + S_CHANGED_COUNT, 0)
+    stamp(s)
+}
+
+// ---- savepoints ----
+
+priv fn remember_old(s: u64, n: u64, level: u32, copy: u64) needs { std.Unsafe, k.Sys } {
+    let count = k.r64(s + S_OLD_COUNT)
+    if count == k.r64(s + S_OLD_ROOM) {
+        k.w64(s + S_OLD_ROOM, count * 2 + 16)
+        k.w64(s + S_OLD, heap.realloc(k.r64(s + S_OLD), (count * 2 + 16) * 16))
+    }
+    let o = k.r64(s + S_OLD) + count * 16
+    k.w32(o, n.to_u32())
+    k.w32(o + 4, level)
+    k.w64(o + 8, copy)
+    k.w64(s + S_OLD_COUNT, count + 1)
+}
+
+priv fn open_points(s: u64, count: u64) needs { std.Unsafe, k.Sys } {
+    let have = k.r64(s + S_POINT_COUNT)
+    if count > k.r64(s + S_POINT_ROOM) {
+        k.w64(s + S_POINT_ROOM, count + 8)
+        k.w64(s + S_POINTS, heap.realloc(k.r64(s + S_POINTS), (count + 8) * 24))
+    }
+    for i in have..count {
+        let p = k.r64(s + S_POINTS) + i * 24
+        let serial = k.r64(s + S_SERIAL) + 1
+        k.w64(s + S_SERIAL, serial)
+        k.w64(p, serial)
+        k.w64(p + 8, k.r64(s + S_OLD_COUNT))
+        k.w64(p + 16, k.r64(s + S_PAGES))
+    }
+    if count > have { k.w64(s + S_POINT_COUNT, count) }
+}
+
+/// Forgets savepoint `i` and those after it. Of their older copies the savepoint before needs only
+/// those of pages that had not changed since it was opened itself.
+priv fn release_points(s: u64, i: u64) needs { std.Unsafe, k.Sys } {
+    if i >= k.r64(s + S_POINT_COUNT) { return }
+    k.w64(s + S_POINT_COUNT, i)
+    let list = k.r64(s + S_OLD)
+    let from = k.r64(k.r64(s + S_POINTS) + i * 24 + 8)
+    let count = k.r64(s + S_OLD_COUNT)
+    let before = last_serial(s)
+    let kept = from
+    for j in from..count {
+        let o = list + j * 16
+        if i > 0 && k.r32(o + 4).to_u64() < before {
+            k.w64(list + kept * 16, k.r64(o))
+            k.w64(list + kept * 16 + 8, k.r64(o + 8))
+            kept += 1
+        } else { heap.free(k.r64(o + 8)) }
+    }
+    k.w64(s + S_OLD_COUNT, kept)
+}
+
+/// Makes everything as it was when savepoint `i` was opened, which stays open.
+priv fn return_to_point(s: u64, i: u64) needs { std.Unsafe, k.Sys } {
+    if i >= k.r64(s + S_POINT_COUNT) { return }
+    let p = k.r64(s + S_POINTS) + i * 24
+    let j = k.r64(s + S_OLD_COUNT)
+    while j > k.r64(p + 8) {
+        j -= 1
+        let o = k.r64(s + S_OLD) + j * 16
+        let e = changed_entry(s, k.r32(o).to_u64())
+        heap.free(k.r64(e + 8))
+        k.w64(e + 8, k.r64(o + 8))
+        // Nobody has an older copy any more: the next change has to make one again.
+        k.w32(e + 4, k.r32(o + 4))
+    }
+    k.w64(s + S_OLD_COUNT, j)
+    k.w64(s + S_PAGES, k.r64(p + 16))
+    k.w64(s + S_POINT_COUNT, i + 1)
+    stamp(s)
+}
+
+// ---- beginning ----
+
+priv fn begin_transaction(s: u64, how: u64) needs { guest.App } fails { Fault } {
+    let have = k.r64(s + S_STATE)
+    if have >= how || (have == WRITE && how == WRITE) { return }
+    if how >= WRITE && (k.r64(s + S_FLAGS) & IS_READ_ONLY) != 0 { fail Fault { code: sqlite.codes.READONLY } }
+    let tries: u64 = 0
+    while true {
+        let code = begin_once(s, how)
+        if code == 0 { return }
+        if have == NONE { end(s, false) }
+        // Who reads already does not wait for the right to write: the one it would wait for may be
+        // waiting for it to stop reading.
+        if have != NONE || (code & 0xff) != sqlite.codes.BUSY || !wait(s, tries) { fail Fault { code } }
+        tries += 1
+    }
+}
+
+priv fn begin_once(s: u64, how: u64) -> u64 needs { guest.App } {
+    try {
+        if k.r64(s + S_STATE) == NONE { begin_reading(s)? }
+        if how >= WRITE { begin_writing(s, how)? }
+        0
+    } catch { Fault { code } => code }
+}
+
+priv fn begin_reading(s: u64) needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    if (k.r64(s + S_FLAGS) & IS_IMMUTABLE) == 0 {
+        if !lock(s, SHARED_LOCK) { fail busy_fault(s) }
+        if k.r64(f + F_LOOKED) == 0 { look_for_journal(s)? }
+    }
+    k.w64(s + S_STATE, READ)
+    k.w64(s + S_FRAMES, 0)
+    let contents = k.r64(f + F_DATA)
+    let at = bytes_of(contents)
+    let have = length_of(contents)
+    // Bytes 18 and 19 are 2 for WAL: what page 1 says may be in the log, so that comes first.
+    if have >= HEAD_BYTES && k.r8(at + 19) == 2 && k.r8(at) == MAGIC[0] && (k.r64(s + S_FLAGS) & IS_IMMUTABLE) == 0 { read_through_log(s)? } else { k.w64(s + S_LOGGED, 0) }
+    if k.r64(s + S_FRAMES) != 0 { at = logged_page(s, 1) }
+    if at == 0 { at = bytes_of(contents) }
+    if have == 0 && k.r64(s + S_FRAMES) == 0 {
+        k.w64(s + S_PAGES, 0)
+        set_shape(s, k.r64(s + S_NEW_SIZE), k.r64(s + S_NEW_SIZE) - k.r64(s + S_NEW_RESERVED))
+    } else { read_head(s, at, have)? }
+    note_version(s)
+}
+
+priv fn set_shape(s: u64, size: u64, usable: u64) needs { std.Unsafe } {
+    k.w64(s + S_SIZE, size)
+    k.w64(s + S_USABLE, usable)
+    k.w64(s + S_MOST_KEY, (usable - 12) * 64 / 255 - 23)
+    k.w64(s + S_LEAST, (usable - 12) * 32 / 255 - 23)
+}
+
+/// Others may have changed the database since this store has looked last.
+priv fn note_version(s: u64) needs { std.Unsafe } {
+    let now = k.r64(k.r64(s + S_FILE) + F_COMMITS)
+    if k.r64(s + S_SEEN) == now { return }
+    k.w64(s + S_SEEN, now)
+    k.w64(s + S_VERSION, k.r64(s + S_VERSION) + 1)
+}
+
+/// Is this a database, and what does its header say about the pages?
+priv fn read_head(s: u64, at: u64, have: u64) needs { guest.App } fails { Fault } {
+    if have < HEAD_BYTES && k.r64(s + S_FRAMES) == 0 { fail Fault { code: sqlite.codes.NOTADB } }
+    for i in 0u64..16 { if k.r8(at + i) != MAGIC[i] { fail Fault { code: sqlite.codes.NOTADB } } }
+    let size = sqlite.record.be16(at + 16)
+    if size == 1 { size = 0x1_0000 }
+    let usable = size - std.num.min(k.r8(at + 20).to_u64(), size)
+    if k.r8(at + 19) > 2 || k.r8(at + 21) != 64 || k.r8(at + 22) != 32 || k.r8(at + 23) != 32 || size < 512 || (size & (size - 1)) != 0 || usable < 480 { fail Fault { code: sqlite.codes.NOTADB } }
+    set_shape(s, size, usable)
+    let pages = sqlite.record.be32(at + 28)
+    let there = if k.r64(s + S_FRAMES) != 0 { logged_pages(s) } else { (have + size - 1) / size }
+    // Very old versions did not keep the number of pages up to date, which these two tell.
+    if pages == 0 || k.r32(at + 24) != k.r32(at + 92) { pages = there }
+    if pages > there { fail corrupt() }
+    k.w64(s + S_PAGES, pages)
+    k.w64(s + S_AUTO_VACUUM, if k.r32(at + 52) == 0 { 0 } else if k.r32(at + 64) == 0 { 1 } else { 2 })
+}
+
+priv fn begin_writing(s: u64, how: u64) needs { guest.App } fails { Fault } {
+    if k.r64(s + S_STATE) < WRITE {
+        if k.r64(s + S_LOGGED) != 0 { begin_logging(s)? } else {
+            // Bytes 18: a file of a version to come may be read, but not written.
+            if k.r64(s + S_PAGES) != 0 && k.r8(look(s, 1)? + 18) > 2 { fail Fault { code: sqlite.codes.READONLY } }
+            if !lock(s, RESERVED_LOCK) { fail busy_fault(s) }
+        }
+    }
+    if how == EXCLUSIVE && k.r64(s + S_LOGGED) == 0 && !lock(s, EXCLUSIVE_LOCK) {
+        unlock(s, SHARED_LOCK)
+        fail busy_fault(s)
+    }
+    if k.r64(s + S_STATE) == WRITE { return }
+    k.w64(s + S_STATE, WRITE)
+    k.w64(s + S_WAS_PAGES, k.r64(s + S_PAGES))
+    if k.r64(s + S_PAGES) == 0 { make_first_page(s)? }
+}
+
+/// The header of a new database, and an empty table for the schema.
+priv fn make_first_page(s: u64) needs { guest.App } fails { Fault } {
+    let size = k.r64(s + S_SIZE)
+    let usable = k.r64(s + S_USABLE)
+    k.w64(s + S_PAGES, 1)
+    let at = own(s, 1)?
+    let _ = k.Sys.memset(at, 0, size)
+    k.put_bytes(at, MAGIC)
+    sqlite.record.put_be16(at + 16, if size == 0x1_0000 { 1 } else { size })
+    k.w8(at + 18, 1)
+    k.w8(at + 19, 1)
+    k.w8(at + 20, (size - usable).to_u8())
+    k.w8(at + 21, 64)
+    k.w8(at + 22, 32)
+    k.w8(at + 23, 32)
+    sqlite.record.put_be32(at + 28, 1)
+    if k.r64(s + S_AUTO_VACUUM) != 0 {
+        sqlite.record.put_be32(at + 52, 1)
+        sqlite.record.put_be32(at + 64, k.r64(s + S_AUTO_VACUUM) - 1)
+    }
+    empty_page(s, at, 1, TABLE_LEAF)
+}
+
+// ---- ending ----
+
+/// Gets every lock a commit needs and writes the header, so that nothing can go wrong after it.
+priv fn prepare_commit(s: u64) needs { guest.App } fails { Fault } {
+    if k.r64(s + S_STATE) != WRITE || k.r64(s + S_CHANGED_COUNT) == 0 { return }
+    if k.r64(s + S_AUTO_VACUUM) == 1 { vacuum_at_commit(s)? }
+    let head = look(s, 1)?
+    if sqlite.record.be32(head + 28) != k.r64(s + S_PAGES) { sqlite.record.put_be32(own(s, 1)? + 28, k.r64(s + S_PAGES)) }
+    if k.r64(s + S_LOGGED) != 0 { return }
+    let tries: u64 = 0
+    while !lock(s, EXCLUSIVE_LOCK) {
+        if !wait(s, tries) { fail busy_fault(s) }
+        tries += 1
+    }
+}
+
+priv fn finish_commit(s: u64) needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    // With a log the counter changes only along with something else on page 1.
+    if k.r64(s + S_LOGGED) == 0 || is_changed(s, 1) {
+        let head = own(s, 1)?
+        let count = (sqlite.record.be32(head + 24) + 1) & 0xffff_ffff
+        sqlite.record.put_be32(head + 24, count)
+        sqlite.record.put_be32(head + 92, count)
+        sqlite.record.put_be32(head + 96, OUR_VERSION)
+    }
+    if k.r64(s + S_LOGGED) != 0 { write_log(s) } else { write_file_pages(s) }
+    drop_changed(s)
+    stamp(s)
+    k.w64(f + F_COMMITS, k.r64(f + F_COMMITS) + 1)
+    k.w64(s + S_SEEN, k.r64(f + F_COMMITS))
+}
+
+priv fn is_changed(s: u64, n: u64) -> bool needs { std.Unsafe } {
+    let e = if k.r64(s + S_CHANGED_COUNT) == 0 { 0 } else { changed(s, n) }
+    e != 0 && k.r64(e + 8) != 0
+}
+
+priv fn write_file_pages(s: u64) needs { guest.App } {
+    let f = k.r64(s + S_FILE)
+    let contents = k.r64(f + F_DATA)
+    let size = k.r64(s + S_SIZE)
+    let pages = k.r64(s + S_PAGES)
+    let was = length_of(contents)
+    set_length(contents, pages * size)
+    let at = bytes_of(contents)
+    for n in was / size + 1..pages + 1 { if !is_changed(s, n) { let _ = k.Sys.memset(at + (n - 1) * size, 0, size) } }
+    let table = k.r64(s + S_CHANGED)
+    for i in 0..k.r64(s + S_CHANGED_ROOM) {
+        let n = k.r32(table + i * 16).to_u64()
+        let from = k.r64(table + i * 16 + 8)
+        if n != 0 && n <= pages && from != 0 { let _ = k.Sys.memcpy(at + (n - 1) * size, from, size) }
+    }
+    date_file(f)
+}
+
+/// Ends the transaction, or goes on with one that only reads.
+priv fn end(s: u64, keep_reading: bool) needs { guest.App } {
+    release_points(s, 0)
+    k.w64(s + S_SERIAL, 0)
+    if k.r64(s + S_STATE) == WRITE {
+        if k.r64(s + S_LOGGED) != 0 { end_logging(s) }
+        end_journal(s)
+    }
+    if keep_reading && k.r64(s + S_STATE) != NONE {
+        k.w64(s + S_STATE, READ)
+        unlock(s, SHARED_LOCK)
+        return
+    }
+    k.w64(s + S_STATE, NONE)
+    k.w64(s + S_FRAMES, 0)
+    unlock(s, UNLOCKED)
+}
+
+priv fn roll_back(s: u64, keep_reading: bool) needs { guest.App } {
+    if k.r64(s + S_STATE) == WRITE {
+        save_cursors(s, 0, 0)
+        drop_changed(s)
+        k.w64(s + S_PAGES, k.r64(s + S_WAS_PAGES))
+        stamp(s)
+    }
+    end(s, keep_reading)
+}
