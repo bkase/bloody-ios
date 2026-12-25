@@ -1,0 +1,1011 @@
+/// Dates and numbers as people write them: NSDateFormatter, NSISO8601DateFormatter,
+/// NSNumberFormatter, NSByteCountFormatter.
+///
+///     NSDateFormatter     +8 format   +16 locale   +24 time zone   +32 calendar
+///                         +40 date style   +48 time style   +56 says "today"   +64 lenient
+///     NSISO8601…          +8 time zone   +16 options
+///     NSNumberFormatter   twelve words of text (see `N_…`), then numbers: what was set, or -1
+///                         for what the style decides
+namespace foundation
+
+// ---- date patterns ----
+
+/// Between a time and AM or PM, Apple puts a narrow space that does not break.
+const NARROW_SPACE: str = "\u{202f}"
+
+/// The pattern for a date style and a time style: none, short, medium, long, full.
+priv fn style_pattern(date: u64, time: u64, locale: str) -> str {
+    let (language, country) = locale_parts(locale)
+    let american = language == "en" && (country == "US" || country.is_empty())
+    let clock = if american || language == "en" && country != "GB" && country != "IE" { ["", "h:mm${NARROW_SPACE}a", "h:mm:ss${NARROW_SPACE}a", "h:mm:ss${NARROW_SPACE}a z", "h:mm:ss${NARROW_SPACE}a zzzz"] } else { ["", "HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"] }
+    let day = if american { ["", "M/d/yy", "MMM d, y", "MMMM d, y", "EEEE, MMMM d, y"] } else if language == "en" { ["", "dd/MM/y", "d MMM y", "d MMMM y", "EEEE, d MMMM y"] } else if language == "de" { ["", "dd.MM.yy", "dd.MM.y", "d. MMMM y", "EEEE, d. MMMM y"] } else { ["", "dd/MM/y", "d MMM y", "d MMMM y", "EEEE d MMMM y"] }
+    let a = day[std.num.min(date, 4)].clone()
+    let b = clock[std.num.min(time, 4)].clone()
+    if a.is_empty() || b.is_empty() { return "$a$b" }
+    "$a${if date >= 3 { " 'at' " } else { ", " }}$b"
+}
+
+/// `-setLocalizedDateFormatFromTemplate:`: the fields asked for, in the order Americans use.
+priv fn template_pattern(template: str) -> str {
+    let weekday = run_of(template, "Eec")
+    let month = run_of(template, "ML")
+    let day = run_of(template, "d")
+    let year = run_of(template, "yu")
+    let twelve = run_of(template, "jhKJC")
+    let hour = if twelve.is_empty() { run_of(template, "Hk") } else { twelve.clone() }
+    let minute = run_of(template, "m")
+    let second = run_of(template, "s")
+    let zone = run_of(template, "zvZV")
+    let words = month.len() >= 3
+    let date: str = ""
+    if words {
+        date = std.text.join([x.clone() for x in [month.clone(), day.clone()] if !x.is_empty()], " ")
+        if !year.is_empty() { date = "$date${if day.is_empty() { " " } else { ", " }}$year" }
+    } else { date = std.text.join([x.clone() for x in [month.clone(), day.clone(), year.clone()] if !x.is_empty()], "/") }
+    if !weekday.is_empty() { date = if date.is_empty() { weekday.clone() } else { "$weekday, $date" } }
+    let time: str = ""
+    if !hour.is_empty() {
+        let h = if twelve.is_empty() { "HH" } else { "h" }
+        time = if minute.is_empty() { h.clone() } else { "$h:mm${if second.is_empty() { "" } else { ":ss" }}" }
+        if !twelve.is_empty() { time.push("${NARROW_SPACE}a") }
+    } else if !minute.is_empty() { time = if second.is_empty() { minute.clone() } else { "mm:ss" } } else if !second.is_empty() { time = second.clone() }
+    if !zone.is_empty() { time = "$time $zone" }
+    if date.is_empty() || time.is_empty() { "$date$time" } else { "$date, $time" }
+}
+
+/// The letters of a template that are any of `letters`.
+priv fn run_of(template: str, letters: str) -> str {
+    let out: str = ""
+    for i in 0..template.len() { if letters.contains(template[i..(i + 1)]) { out.push(template[i..(i + 1)]) } }
+    out
+}
+
+/// A pattern taken apart: letters that mean a field with how many there are, and text between.
+@derive(Eq, Show)
+priv enum Field {
+    Part { letter: u8, n: u64 }
+    Plain(str)
+}
+
+priv fn fields(pattern: str) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(pattern)
+    let i: u64 = 0
+    let quoted = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\'' {
+            // Two quotes are one quote, inside quoted text and outside.
+            if i + 1 < b.len() && b[i + 1] == '\'' {
+                plain.push_byte('\'')
+                i += 1
+            } else { quoted = !quoted }
+            i += 1
+            continue
+        }
+        if quoted || !((c | 32) >= 'a' && (c | 32) <= 'z') {
+            plain.push_byte(c)
+            i += 1
+            continue
+        }
+        let n: u64 = 1
+        while i + n < b.len() && b[i + n] == c { n += 1 }
+        if !plain.is_empty() {
+            out.push(.Plain(plain.to_str() ?? ""))
+            plain.clear()
+        }
+        out.push(.Part { letter: c, n })
+        i += n
+    }
+    if !plain.is_empty() { out.push(.Plain(plain.into_str_lossy())) }
+    out
+}
+
+priv fn cut(name: str, n: u64) -> str { if n >= 5 { name[0..1].clone() } else if n == 4 { name.clone() } else { name[0..3].clone() } }
+
+/// `+0130`, `+01:30`, `GMT+01:30`, with `Z` for zero where the form has it.
+priv fn offset_text(offset: i64, colon: bool, z: bool) -> str {
+    if offset == 0 && z { return "Z" }
+    let size = if offset < 0 { -offset } else { offset }
+    "${if offset < 0 { "-" } else { "+" }}${padded(size / 3600, 2)}${if colon { ":" } else { "" }}${padded(size / 60 % 60, 2)}"
+}
+
+/// A date written by a pattern (Unicode Technical Standard 35).
+priv fn format_date(pattern: str, seconds: f64, zone: u64, w: Weeks) -> str needs { std.Unsafe, k.Sys } {
+    let offset = zone_offset(zone, seconds)
+    let m = moment_at(seconds, offset)
+    let day = day_number(m.year, m.month, m.day)
+    let out: str = ""
+    for f in fields(pattern) {
+        let (letter, n) = match f {
+            .Plain(s) => {
+                out.push(s)
+                continue
+            }
+            .Part { letter, n } => (letter, n)
+        }
+        out.push(match letter {
+            'y' | 'u' => if n == 2 { padded(m.year % 100, 2) } else { padded(m.year, n) }
+            'Y' => if n == 2 { padded(week_of(day, w).0 % 100, 2) } else { padded(week_of(day, w).0, n) }
+            'M' | 'L' => if n <= 2 { padded(m.month, n) } else { cut(MONTHS[(m.month - 1).to_u64()], n) }
+            'd' => padded(m.day, n)
+            'D' => padded(day - day_number(m.year, 1, 1) + 1, n)
+            'E' => if n == 6 { DAYS[(weekday(day) - 1).to_u64()][0..2].clone() } else { cut(DAYS[(weekday(day) - 1).to_u64()], n) }
+            'e' | 'c' => if n <= 2 { padded((weekday(day) - w.first + 7) % 7 + 1, n) } else { cut(DAYS[(weekday(day) - 1).to_u64()], n) }
+            'a' | 'b' | 'B' => if m.hour < 12 { "AM" } else { "PM" }
+            'h' => padded((m.hour + 11) % 12 + 1, n)
+            'H' => padded(m.hour, n)
+            'K' => padded(m.hour % 12, n)
+            'k' => padded((m.hour + 23) % 24 + 1, n)
+            'm' => padded(m.minute, n)
+            's' => padded(m.second, n)
+            'S' => {
+                let digits = padded(m.nanosecond, 9)
+                if n <= 9 { digits[0..n].clone() } else { digits }
+            }
+            'A' => padded(((m.hour * 60 + m.minute) * 60 + m.second) * 1000 + m.nanosecond / 1_000_000, n)
+            'z' => if n < 4 { zone_short(zone, seconds) } else { zone_long(zone, seconds) }
+            'v' | 'V' => if n == 2 { if zone == 0 { "GMT" } else { text(slot(zone, 1)) } } else { zone_short(zone, seconds) }
+            'Z' => if n <= 3 { offset_text(offset, false, false) } else if n == 4 { if offset == 0 { "GMT" } else { "GMT${offset_text(offset, true, false)}" } } else { offset_text(offset, true, true) }
+            'X' => if n == 1 { if offset == 0 { "Z" } else { offset_text(offset, false, true)[0..3].clone() } } else { offset_text(offset, n == 3 || n == 5, true) }
+            'x' => if n == 1 { offset_text(offset, false, false)[0..3].clone() } else { offset_text(offset, n == 3 || n == 5, false) }
+            'G' => if n <= 3 { "AD" } else { "Anno Domini" }
+            'Q' | 'q' => {
+                let q = (m.month - 1) / 3 + 1
+                if n <= 2 { padded(q, n) } else if n == 3 { "Q$q" } else { ["1st quarter", "2nd quarter", "3rd quarter", "4th quarter"][(q - 1).to_u64()].clone() }
+            }
+            'w' => padded(week_of(day, w).1, n)
+            'W' => padded(week_of_month(m, w), n)
+            'F' => padded((m.day - 1) / 7 + 1, n)
+            _ => ""
+        })
+    }
+    out
+}
+
+/// `Pacific Standard Time`.
+priv fn zone_long(zone: u64, seconds: f64) -> str needs { std.Unsafe, k.Sys } {
+    let short = zone_short(zone, seconds)
+    let area = match short {
+        "GMT" => return "Greenwich Mean Time"
+        "UTC" => return "Coordinated Universal Time"
+        "EST" | "EDT" => "Eastern"
+        "CST" | "CDT" => "Central"
+        "MST" | "MDT" => "Mountain"
+        "PST" | "PDT" => "Pacific"
+        "AKST" | "AKDT" => "Alaska"
+        "HST" => "Hawaii-Aleutian"
+        _ => return "GMT${offset_text(zone_offset(zone, seconds), true, false)}"
+    }
+    "$area ${if is_summer(zone, seconds) { "Daylight" } else { "Standard" }} Time"
+}
+
+// ---- reading dates ----
+
+/// Reads text by a pattern. Nothing if it does not fit.
+priv fn parse_date(pattern: str, s: str, zone: u64) -> Option<f64> needs { std.Unsafe, k.Sys } {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    // Without a year, a time lies in the year 2000.
+    let m = Moment { year: 2000, month: 1, day: 1 }
+    let afternoon: Option<bool> = .None
+    let offset: Option<i64> = .None
+    let list = fields(pattern)
+    for i in 0..list.len() {
+        let (letter, n) = match list[i] {
+            .Plain(p) => {
+                for c in std.bytes.of_str(p.replace(NARROW_SPACE, " ")) {
+                    if c == ' ' {
+                        at = past_spaces(b, at)
+                        continue
+                    }
+                    if at >= b.len() || b[at] != c { return .None }
+                    at += 1
+                }
+                continue
+            }
+            .Part { letter, n } => (letter, n)
+        }
+        // Fields that touch, as in yyyyMMdd, take exactly their width.
+        let tight = i + 1 < list.len() && list[i + 1] is .Part { .. }
+        match letter {
+            'y' | 'u' | 'M' | 'L' | 'd' | 'h' | 'H' | 'K' | 'k' | 'm' | 's' | 'S' | 'D' | 'e' | 'c' if !((letter == 'M' || letter == 'L') && n > 2) => {
+                let start = at
+                while at < b.len() && b[at] >= '0' && b[at] <= '9' && (!tight || at - start < n) { at += 1 }
+                if at == start { return .None }
+                let digits = std.text.from_utf8_lossy(b.view_of()[start..at])
+                let v = std.num.parse_i64(digits) ?? return .None
+                match letter {
+                    'y' | 'u' => { m.year = if n == 2 && at - start == 2 { if v < 77 { 2000 + v } else { 1900 + v } } else { v } }
+                    'M' | 'L' => {
+                        if v < 1 || v > 12 { return .None }
+                        m.month = v
+                    }
+                    'd' => {
+                        if v < 1 || v > 31 { return .None }
+                        m.day = v
+                    }
+                    'D' => {
+                        m.month = 1
+                        m.day = v
+                    }
+                    'h' | 'K' => {
+                        if v > 12 { return .None }
+                        m.hour = v % 12
+                    }
+                    'H' | 'k' => {
+                        if v > 24 { return .None }
+                        m.hour = if letter == 'k' { v % 24 } else { v }
+                    }
+                    'm' => {
+                        if v > 59 { return .None }
+                        m.minute = v
+                    }
+                    's' => {
+                        if v > 60 { return .None }
+                        m.second = v
+                    }
+                    'S' => {
+                        let full = digits.clone()
+                        while full.len() < 9 { full.push("0") }
+                        m.nanosecond = std.num.parse_i64(full[0..9]) ?? 0
+                    }
+                    _ => {}
+                }
+            }
+            'M' | 'L' => {
+                let (v, next) = named(b, at, MONTHS) ?? return .None
+                m.month = v + 1
+                at = next
+            }
+            'E' | 'e' | 'c' => { at = (named(b, at, DAYS) ?? return .None).1 }
+            'a' | 'b' | 'B' => {
+                if at + 2 > b.len() { return .None }
+                let c = b[at] | 32
+                if (b[at + 1] | 32) != 'm' || (c != 'a' && c != 'p') { return .None }
+                afternoon = .Some(c == 'p')
+                at += 2
+            }
+            'z' | 'Z' | 'X' | 'x' | 'v' | 'V' => {
+                let (v, next) = read_offset(b, at) ?? return .None
+                offset = .Some(v)
+                at = next
+            }
+            'G' => { at = std.num.min(at + 2, b.len()) }
+            _ => {}
+        }
+    }
+    if past_spaces(b, at) != b.len() { return .None }
+    if afternoon is .Some(pm) { m.hour = m.hour % 12 + (if pm { 12 } else { 0 }) }
+    if m.day > month_length(m.year, m.month) && !pattern.contains("D") { return .None }
+    .Some(if offset is .Some(o) { seconds_at(m, o) } else { seconds_in(zone, m) })
+}
+
+/// Spaces of every kind: plain, unbreakable (C2 A0), narrow (E2 80 AF).
+priv fn past_spaces(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() {
+        if b[at] == ' ' { at += 1 } else if at + 1 < b.len() && b[at] == 0xc2 && b[at + 1] == 0xa0 { at += 2 } else if at + 2 < b.len() && b[at] == 0xe2 && b[at + 1] == 0x80 && b[at + 2] == 0xaf { at += 3 } else { break }
+    }
+    at
+}
+
+/// Which name stands here, whole or its first three letters, and where it ends.
+priv fn named(b: [u8], at: u64, names: [str]) -> Option<(i64, u64)> {
+    for whole_name in [true, false] {
+        for i in 0..names.len() {
+            let n = if whole_name { names[i].len() } else { 3 }
+            if at + n > b.len() { continue }
+            let same = true
+            for j in 0..n { same = same && (b[at + j] | 32) == (names[i].byte(j) | 32) }
+            if same { return .Some((i.to_i64(), at + n)) }
+        }
+    }
+    .None
+}
+
+/// `Z`, `+01:30`, `+0130`, `GMT+1`, `PST`: seconds ahead of Greenwich and where the text ends.
+priv fn read_offset(b: [u8], from: u64) -> Option<(i64, u64)> {
+    let at = from
+    while at < b.len() && (b[at] | 32) >= 'a' && (b[at] | 32) <= 'z' { at += 1 }
+    let word = std.text.from_utf8_lossy(b[from..at])
+    if !word.is_empty() && word != "GMT" && word != "UTC" && word != "Z" {
+        for z in ZONES {
+            if z.1 == word { return .Some((z.3 * 60, at)) }
+            if z.2 == word { return .Some((z.3 * 60 + 3600, at)) }
+        }
+        return .None
+    }
+    if at >= b.len() || (b[at] != '+' && b[at] != '-') { return if word.is_empty() { .None } else { .Some((0, at)) } }
+    let sign: i64 = if b[at] == '-' { -1 } else { 1 }
+    at += 1
+    let digits: str = ""
+    while at < b.len() && ((b[at] >= '0' && b[at] <= '9') || b[at] == ':') {
+        if b[at] != ':' { std.text.push_scalar(mut digits, b[at].to_u32()) }
+        at += 1
+    }
+    let v = std.num.parse_i64(digits) ?? return .None
+    .Some((sign * (if digits.len() <= 2 { v * 3600 } else { v / 100 * 3600 + v % 100 * 60 }), at))
+}
+
+priv fn formatter_zone(o: u64) -> u64 needs { std.Unsafe, k.Sys } { if slot(o, 3) != 0 { slot(o, 3) } else { default_zone() } }
+priv fn formatter_pattern(o: u64) -> str needs { std.Unsafe, k.Sys } { if slot(o, 1) != 0 { text(slot(o, 1)) } else { style_pattern(slot(o, 5), slot(o, 6), text(slot(formatter_locale(o), 1))) } }
+priv fn formatter_locale(o: u64) -> u64 needs { std.Unsafe, k.Sys } { if slot(o, 2) != 0 { slot(o, 2) } else { current_locale() } }
+
+priv fn date_string(o: u64, seconds: f64) -> str needs { std.Unsafe, k.Sys } {
+    let zone = formatter_zone(o)
+    let w = weeks_of(slot(o, 4))
+    if slot(o, 7) != 0 && slot(o, 1) == 0 && slot(o, 5) != 0 {
+        let now = right_now()
+        for near in [(0i64, "Today"), (1i64, "Tomorrow"), (-1i64, "Yesterday")] {
+            let day = moment_at(add_unit(now, U_DAY, near.0, zone), zone_offset(zone, now))
+            let it = moment_at(seconds, zone_offset(zone, seconds))
+            if day.year != it.year || day.month != it.month || day.day != it.day { continue }
+            if slot(o, 6) == 0 { return near.1.clone() }
+            return "${near.1}${if slot(o, 5) >= 3 { " at " } else { ", " }}${format_date(style_pattern(0, slot(o, 6), text(slot(formatter_locale(o), 1))), seconds, zone, w)}"
+        }
+    }
+    format_date(formatter_pattern(o), seconds, zone, w)
+}
+
+// ---- numbers ----
+
+/// A number as decimal digits: the value is 0.d1d2d3… times ten to the `point`.
+priv struct Digits {
+    negative: bool
+    d: Vec<u8>
+    point: i64
+}
+
+/// The fewest digits that say a number exactly.
+priv fn digits_of(o: u64, times: f64) -> Digits needs { std.Unsafe, k.Sys } {
+    if times == 1.0 && !(num(o) is .Real(_)) {
+        let s = number_text(o)
+        let negative = s.starts_with("-")
+        let d = std.bytes.of_str(if negative { s[1..].clone() } else { s.clone() })
+        for c in mut d { c -= '0' }
+        let point = d.len().to_i64()
+        return trimmed(Digits { negative, d, point })
+    }
+    digits_of_real(as_double(o) * times)
+}
+
+priv fn digits_of_real(v: f64) -> Digits needs { std.Unsafe, k.Sys } {
+    let precision: i64 = 0
+    let s: str = ""
+    // `%.*e` with one more digit each time, until reading it back gives the same number.
+    while precision < 17 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        printf.push_f64(mut b, v, 'e', precision, false)
+        s = b.into_str_lossy()
+        if (std.num.parse_f64(s) ?? 0.0) == v { break }
+        precision += 1
+    }
+    let negative = s.starts_with("-")
+    let e = s.find("e") ?? s.len()
+    let d: Vec<u8> = []
+    for c in std.bytes.of_str(s[0..e]) { if c >= '0' && c <= '9' { d.push(c - '0') } }
+    let power = if e < s.len() { std.num.parse_i64(s[(e + 1)..].clone().replace("+", "")) ?? 0 } else { 0 }
+    trimmed(Digits { negative, d, point: power + 1 })
+}
+
+/// Without zeros at either end; zero itself has no digits.
+priv fn trimmed(move x: Digits) -> Digits {
+    let lead: u64 = 0
+    while lead < x.d.len() && x.d[lead] == 0 { lead += 1 }
+    let end = x.d.len()
+    while end > lead && x.d[end - 1] == 0 { end -= 1 }
+    if lead == end { return Digits { negative: x.negative, d: [], point: 0 } }
+    Digits { negative: x.negative, d: x.d.view_of()[lead..end].to_vec(), point: x.point - lead.to_i64() }
+}
+
+const ROUND_CEILING: u64 = 0
+const ROUND_FLOOR: u64 = 1
+const ROUND_DOWN: u64 = 2
+const ROUND_UP: u64 = 3
+const ROUND_HALF_EVEN: u64 = 4
+const ROUND_HALF_DOWN: u64 = 5
+
+/// Keeps `keep` digits, counted from the first one, and rounds away the rest.
+priv fn rounded(move x: Digits, keep: i64, mode: u64) -> Digits {
+    if keep >= x.d.len().to_i64() { return x }
+    let n = if keep < 0 { 0 } else { keep.to_u64() }
+    // How the part that goes compares to half a unit: below, exactly, above.
+    let half: i64 = if keep < 0 { -1 } else if x.d[n] != 5 { if x.d[n] < 5 { -1 } else { 1 } } else if n + 1 == x.d.len() { 0 } else { 1 }
+    let odd = n > 0 && x.d[n - 1] % 2 == 1
+    let away = match mode {
+        ROUND_CEILING => !x.negative
+        ROUND_FLOOR => x.negative
+        ROUND_DOWN => false
+        ROUND_UP => true
+        ROUND_HALF_EVEN => half > 0 || (half == 0 && odd)
+        ROUND_HALF_DOWN => half > 0
+        _ => half >= 0
+    }
+    let d = x.d.view_of()[0..n].to_vec()
+    let point = x.point
+    if away {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if d[i] < 9 {
+                d[i] += 1
+                return trimmed(Digits { negative: x.negative, d, point })
+            }
+            d[i] = 0
+        }
+        // Nothing but nines: one more digit in front.
+        return Digits { negative: x.negative, d: [1], point: if keep < 0 { point - keep + 1 } else { point + 1 } }
+    }
+    trimmed(Digits { negative: x.negative, d, point })
+}
+
+/// What a number formatter does to a number, once style and settings are put together.
+priv struct NumberFormat {
+    least_whole: u64 = 1
+    least_part: u64 = 0
+    most_part: u64 = 0
+    /// Counts all digits instead, when `most_digits` is not zero.
+    least_digits: u64 = 1
+    most_digits: u64 = 0
+    group: u64 = 0
+    mode: u64 = 4
+    decimal: str = "."
+    comma: str = ","
+}
+
+priv fn write_digits(move x: Digits, how: NumberFormat) -> str {
+    let count = if how.most_digits > 0 { how.most_digits.to_i64() } else { x.point + how.most_part.to_i64() }
+    let r = rounded(x, count, how.mode)
+    let whole_part: std.bytes.Bytes = std.bytes.Bytes.new()
+    let size = r.d.len().to_i64()
+    for i in 0..std.num.max(r.point, 0) { whole_part.push_byte(if i < size { r.d[i.to_u64()] + '0' } else { '0' }) }
+    while whole_part.len() < how.least_whole { whole_part = std.bytes.Bytes.from_vec(std.bytes.of_str("0${whole_part.into_str_lossy()}")) }
+    let part_: str = ""
+    let least = if how.most_digits > 0 { std.num.max(how.least_digits.to_i64() - std.num.max(r.point, 0), 0) } else { how.least_part.to_i64() }
+    let i = r.point
+    while i < size || part_.len().to_i64() < least {
+        part_.push(if i >= 0 && i < size { "${r.d[i.to_u64()]}" } else { "0" })
+        i += 1
+    }
+    let w = whole_part.into_str_lossy()
+    let out: str = ""
+    for j in 0..w.len() {
+        let left = w.len() - j
+        if how.group > 0 && j > 0 && left % how.group == 0 { out.push(how.comma) }
+        out.push(w[j..(j + 1)])
+    }
+    if !part_.is_empty() {
+        out.push(how.decimal)
+        out.push(part_)
+    }
+    out
+}
+
+const SMALL_WORDS: [str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"
+]
+const TENS_WORDS: [str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+const BIG_WORDS: [(u64, str); 6] = [(1_000_000_000_000_000, "quadrillion"), (1_000_000_000_000, "trillion"), (1_000_000_000, "billion"), (1_000_000, "million"), (1000, "thousand"), (100, "hundred")]
+
+/// `one thousand two hundred thirty-four`.
+priv fn spelled(v: u64) -> str {
+    if v < 20 { return SMALL_WORDS[v].clone() }
+    if v < 100 { return "${TENS_WORDS[v / 10]}${if v % 10 == 0 { "" } else { "-${SMALL_WORDS[v % 10]}" }}" }
+    for b in BIG_WORDS {
+        if v < b.0 { continue }
+        return "${spelled(v / b.0)} ${b.1}${if v % b.0 == 0 { "" } else { " ${spelled(v % b.0)}" }}"
+    }
+    ""
+}
+
+priv fn ordinal_end(v: u64) -> str {
+    if v % 100 >= 11 && v % 100 <= 13 { return "th" }
+    match v % 10 {
+        1 => "st"
+        2 => "nd"
+        3 => "rd"
+        _ => "th"
+    }
+}
+
+// Words of an NSNumberFormatter. The first twelve are text or objects.
+const N_LOCALE: u64 = 1
+const N_CODE: u64 = 2
+const N_SIGN: u64 = 3
+const N_FORMAT: u64 = 4
+const N_GROUP: u64 = 5
+const N_DECIMAL: u64 = 6
+const N_PREFIX: u64 = 7
+const N_SUFFIX: u64 = 8
+const N_MINUS_PREFIX: u64 = 9
+const N_MINUS_SUFFIX: u64 = 10
+const N_NIL: u64 = 11
+const N_ZERO: u64 = 12
+const N_STYLE: u64 = 13
+const N_LEAST_PART: u64 = 14
+const N_MOST_PART: u64 = 15
+const N_LEAST_WHOLE: u64 = 16
+const N_GROUPS: u64 = 17
+const N_BY_DIGITS: u64 = 18
+const N_LEAST_DIGITS: u64 = 19
+const N_MOST_DIGITS: u64 = 20
+const N_MODE: u64 = 21
+const N_TIMES: u64 = 22
+const N_WORDS: u64 = 23
+const UNSET: u64 = 0xffff_ffff_ffff_ffff
+
+const DECIMAL_STYLE: u64 = 1
+const CURRENCY_STYLE: u64 = 2
+const PERCENT_STYLE: u64 = 3
+const SCIENTIFIC_STYLE: u64 = 4
+const SPELLED_STYLE: u64 = 5
+const ORDINAL_STYLE: u64 = 6
+const CURRENCY_CODE_STYLE: u64 = 8
+
+priv fn set_up_number_formatter(o: u64) needs { std.Unsafe } {
+    for i in N_LEAST_PART..N_WORDS { put(o, i, UNSET) }
+    put(o, N_BY_DIGITS, 0)
+}
+
+priv fn setting(o: u64, i: u64, other: u64) -> u64 needs { std.Unsafe } { if slot(o, i) == UNSET { other } else { slot(o, i) } }
+
+/// What a pattern such as `$#,##0.00` or `0.#%` says.
+priv struct Pattern {
+    prefix: str = ""
+    suffix: str = ""
+    least_whole: u64 = 0
+    least_part: u64 = 0
+    most_part: u64 = 0
+    group: u64 = 0
+}
+
+priv fn number_pattern(s: str) -> Pattern {
+    let p = Pattern {}
+    let positive = s[0..(s.find(";") ?? s.len())].clone()
+    let first: Option<u64> = .None
+    let end: u64 = 0
+    for i in 0..positive.len() {
+        let c = positive.byte(i)
+        if c == '#' || c == '0' || c == ',' || c == '.' {
+            if first is .None { first = .Some(i) }
+            end = i + 1
+        }
+    }
+    let from = first ?? positive.len()
+    if end < from { end = from }
+    p.prefix = positive[0..from].clone().replace("'", "")
+    p.suffix = positive[end..].clone().replace("'", "")
+    let digits = positive[from..end].clone()
+    let dot = digits.find(".") ?? digits.len()
+    let since: Option<u64> = .None
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if i < dot {
+            if c == ',' { since = .Some(0) } else if since is .Some(n) { since = .Some(n + 1) }
+            if c == '0' { p.least_whole += 1 }
+        } else if c == '0' {
+            p.least_part += 1
+            p.most_part += 1
+        } else if c == '#' { p.most_part += 1 }
+    }
+    p.group = since ?? 0
+    p
+}
+
+/// A number the way a formatter writes it.
+priv fn number_string(o: u64, v: u64) -> str needs { std.Unsafe, k.Sys } {
+    let style = slot(o, N_STYLE)
+    let locale = text(slot(if slot(o, N_LOCALE) != 0 { slot(o, N_LOCALE) } else { current_locale() }, 1))
+    let value = as_double(v)
+    if value == 0.0 && slot(o, N_ZERO) != 0 { return text(slot(o, N_ZERO)) }
+    if value != value { return "NaN" }
+    let negative = value < 0.0
+    let size = if negative { -value } else { value }
+    if style == ORDINAL_STYLE { return "${if negative { "−" } else { "" }}${plain_int(size)}${ordinal_end(plain_whole(size))}" }
+    if style == SPELLED_STYLE {
+        let words_ = spelled(plain_whole(size))
+        let part_ = write_digits(digits_of_real(size - plain_whole(size).to_f64()), NumberFormat { least_whole: 1, most_part: 6 })
+        if part_.len() > 2 {
+            words_.push(" point")
+            for c in std.bytes.of_str(part_[2..]) { words_.push(" ${SMALL_WORDS[(c - '0').to_u64()]}") }
+        }
+        return "${if negative { "minus " } else { "" }}$words_"
+    }
+    let (decimal, comma, sign_last) = separators(locale)
+    let how = NumberFormat { decimal, comma, mode: setting(o, N_MODE, ROUND_HALF_EVEN) }
+    let (prefix, suffix) = ("", "")
+    let times: f64 = 1.0
+    let grouped = style == DECIMAL_STYLE || style == CURRENCY_STYLE || style == PERCENT_STYLE || style == CURRENCY_CODE_STYLE
+    let code = if slot(o, N_CODE) != 0 { text(slot(o, N_CODE)) } else { money_of(locale).0 }
+    let money = if style == CURRENCY_CODE_STYLE { code.clone() } else if slot(o, N_SIGN) != 0 { text(slot(o, N_SIGN)) } else { money_sign(code, locale) }
+    match style {
+        DECIMAL_STYLE => { how.most_part = 3 }
+        CURRENCY_STYLE | CURRENCY_CODE_STYLE => {
+            let cents: u64 = if code == "JPY" || code == "KRW" { 0 } else { 2 }
+            how.least_part = cents
+            how.most_part = cents
+            // A code needs a space, a sign does not.
+            let gap = if (money.byte(money.len() - 1) | 32) >= 'a' && (money.byte(money.len() - 1) | 32) <= 'z' { "\u{a0}" } else { "" }
+            if sign_last { suffix = "\u{a0}$money" } else { prefix = "$money$gap" }
+        }
+        PERCENT_STYLE => {
+            times = 100.0
+            suffix = if sign_last { "\u{a0}%" } else { "%" }
+        }
+        SCIENTIFIC_STYLE => { how.most_part = 340 }
+        _ => {}
+    }
+    if grouped { how.group = 3 }
+    if slot(o, N_FORMAT) != 0 {
+        let p = number_pattern(text(slot(o, N_FORMAT)))
+        how.least_whole = p.least_whole
+        how.least_part = p.least_part
+        how.most_part = p.most_part
+        how.group = p.group
+        prefix = p.prefix.replace("¤", money)
+        suffix = p.suffix.replace("¤", money)
+        times = if p.prefix.contains("%") || p.suffix.contains("%") { 100.0 } else if p.suffix.contains("‰") { 1000.0 } else { 1.0 }
+    }
+    // Setting one end moves the other when they cross.
+    if slot(o, N_LEAST_PART) != UNSET {
+        how.least_part = slot(o, N_LEAST_PART)
+        how.most_part = std.num.max(how.most_part, how.least_part)
+    }
+    if slot(o, N_MOST_PART) != UNSET {
+        how.most_part = slot(o, N_MOST_PART)
+        how.least_part = std.num.min(how.least_part, how.most_part)
+    }
+    how.least_whole = setting(o, N_LEAST_WHOLE, how.least_whole)
+    if slot(o, N_GROUPS) != UNSET { how.group = if slot(o, N_GROUPS) == 0 { 0 } else { std.num.max(how.group, 3) } }
+    if slot(o, N_BY_DIGITS) != 0 {
+        how.least_digits = setting(o, N_LEAST_DIGITS, 1)
+        how.most_digits = std.num.max(setting(o, N_MOST_DIGITS, 6), 1)
+    }
+    if slot(o, N_GROUP) != 0 { how.comma = text(slot(o, N_GROUP)) }
+    if slot(o, N_DECIMAL) != 0 { how.decimal = text(slot(o, N_DECIMAL)) }
+    if slot(o, N_TIMES) != UNSET { times = as_double(slot(o, N_TIMES)) }
+    if slot(o, N_PREFIX) != 0 { prefix = text(slot(o, N_PREFIX)) }
+    if slot(o, N_SUFFIX) != 0 { suffix = text(slot(o, N_SUFFIX)) }
+    let minus = "-$prefix"
+    let minus_end = suffix.clone()
+    if slot(o, N_MINUS_PREFIX) != 0 { minus = text(slot(o, N_MINUS_PREFIX)) }
+    if slot(o, N_MINUS_SUFFIX) != 0 { minus_end = text(slot(o, N_MINUS_SUFFIX)) }
+    if size > 1.7e308 { return "${if negative { minus } else { prefix }}∞${if negative { minus_end } else { suffix }}" }
+    let d = digits_of(v, times)
+    let body = if style == SCIENTIFIC_STYLE {
+        let power = if d.d.is_empty() { 0i64 } else { d.point - 1 }
+        "${write_digits(Digits { negative: d.negative, d: d.d.clone(), point: 1 }, how)}E$power"
+    } else { write_digits(d, how) }
+    if negative { "$minus$body$minus_end" } else { "$prefix$body$suffix" }
+}
+
+priv fn plain_whole(v: f64) -> u64 { if v > 1.8e19 { 0xffff_ffff_ffff_ffff } else { v.to_u64() } }
+priv fn plain_int(v: f64) -> str needs { std.Unsafe, k.Sys } { write_digits(digits_of_real(v), NumberFormat { group: 3 }) }
+
+/// Reads a number written the way the formatter writes it. Nothing if anything else is there.
+priv fn number_from(o: u64, s: str) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let locale = text(slot(if slot(o, N_LOCALE) != 0 { slot(o, N_LOCALE) } else { current_locale() }, 1))
+    let (decimal, comma, _) = separators(locale)
+    if slot(o, N_GROUP) != 0 { comma = text(slot(o, N_GROUP)) }
+    if slot(o, N_DECIMAL) != 0 { decimal = text(slot(o, N_DECIMAL)) }
+    let rest = s.trim().clone()
+    let style = slot(o, N_STYLE)
+    let negative = rest.starts_with("-")
+    if negative { rest = rest[1..].clone() }
+    let percent = style == PERCENT_STYLE && rest.ends_with("%")
+    if percent { rest = rest[0..(rest.len() - 1)].clone() }
+    if style == CURRENCY_STYLE {
+        let sign = if slot(o, N_SIGN) != 0 { text(slot(o, N_SIGN)) } else { money_sign(if slot(o, N_CODE) != 0 { text(slot(o, N_CODE)) } else { money_of(locale).0 }, locale) }
+        let bare = rest.replace(sign, "")
+        // Money without its sign is no money.
+        if bare.len() == rest.len() { return .None }
+        rest = bare.replace("\u{a0}", "")
+    }
+    if style != 0 && style != SCIENTIFIC_STYLE { rest = rest.replace(comma, "") }
+    if decimal != "." {
+        if rest.contains(".") { return .None }
+        rest = rest.replace(decimal, ".")
+    }
+    if rest.is_empty() { return .None }
+    let whole_number = true
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' { whole_number = false }
+        if !((c >= '0' && c <= '9') || c == '.' || c == 'E' || c == 'e' || ((c == '-' || c == '+') && i > 0 && (rest.byte(i - 1) | 32) == 'e')) { return .None }
+    }
+    if whole_number && !percent {
+        let v = std.num.parse_i64(rest) ?? return .Some(new_double(std.num.parse_f64(rest) ?? 0.0))
+        return .Some(new_int(if negative { -v } else { v }))
+    }
+    let v = std.num.parse_f64(if rest.starts_with(".") { "0$rest" } else if rest.ends_with(".") { "${rest}0" } else { rest }) ?? return .None
+    .Some(new_double((if negative { -v } else { v }) / (if percent { 100.0 } else { 1.0 })))
+}
+
+/// `12.3 MB`: three significant digits at most, none after the point for kilobytes.
+priv fn bytes_text(n: i64, style: u64) -> str needs { std.Unsafe, k.Sys } {
+    let step: f64 = if style == 1 || style == 3 { 1024.0 } else { 1000.0 }
+    let size = if n < 0 { -n.to_f64() } else { n.to_f64() }
+    if n == 0 { return "Zero KB" }
+    let sign = if n < 0 { "-" } else { "" }
+    if size < step { return "$sign${plain_int(size)} byte${if size == 1.0 { "" } else { "s" }}" }
+    let names = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let i: u64 = 0
+    let v = size / step
+    // What would round up to the next unit is written in it.
+    while i + 1 < names.len() && v >= step - 0.5 {
+        v /= step
+        i += 1
+    }
+    let places: u64 = if i == 0 { 0 } else if i == 1 { 1 } else { 2 }
+    "$sign${write_digits(digits_of_real(v), NumberFormat { most_part: places, group: 3 })} ${names[i]}"
+}
+
+@derive(Copy, Eq, Show)
+priv enum FormatFn {
+    None, Nothing, Object, ObjectFrom,
+    Word(u64), SetWord(u64), SetCopy(u64), Number(u64), SetNumber(u64), SetFlag(u64), Style(u64),
+    DateText, DateFrom, Pattern_, SetPattern, DZone, DLocale, DCalendar, Template, ClassTemplate, ClassDate, DSymbols, DCopy, AmPm,
+    IsoInit, IsoText, IsoFrom, IsoClass,
+    NInit, NText, NFrom, NClass, NCode, NSign, NLeastPart, NMostPart, NLeastWhole, NComma, NPoint, NGroups, NAsk(u64), NMode, NCopy, NPrefix, NSuffix,
+    BInit, BText, BClass
+}
+
+const FORMAT_TABLE: [(str, FormatFn); 131] = [
+    ("", .None)
+    ("-[NSFormatter stringForObjectValue:]", .Object)
+    ("-[NSFormatter editingStringForObjectValue:]", .Object)
+    ("-[NSFormatter getObjectValue:forString:errorDescription:]", .ObjectFrom)
+
+    ("-[NSDateFormatter stringFromDate:]", .DateText)
+    ("-[NSDateFormatter stringForObjectValue:]", .DateText)
+    ("-[NSDateFormatter dateFromString:]", .DateFrom)
+    ("-[NSDateFormatter dateFormat]", .Pattern_)
+    ("-[NSDateFormatter setDateFormat:]", .SetPattern)
+    ("-[NSDateFormatter setLocalizedDateFormatFromTemplate:]", .Template)
+    ("+[NSDateFormatter dateFormatFromTemplate:options:locale:]", .ClassTemplate)
+    ("+[NSDateFormatter localizedStringFromDate:dateStyle:timeStyle:]", .ClassDate)
+    ("-[NSDateFormatter locale]", .DLocale)
+    ("-[NSDateFormatter setLocale:]", .SetWord(2))
+    ("-[NSDateFormatter timeZone]", .DZone)
+    ("-[NSDateFormatter setTimeZone:]", .SetWord(3))
+    ("-[NSDateFormatter calendar]", .DCalendar)
+    ("-[NSDateFormatter setCalendar:]", .SetWord(4))
+    ("-[NSDateFormatter dateStyle]", .Number(5))
+    ("-[NSDateFormatter setDateStyle:]", .Style(5))
+    ("-[NSDateFormatter timeStyle]", .Number(6))
+    ("-[NSDateFormatter setTimeStyle:]", .Style(6))
+    ("-[NSDateFormatter doesRelativeDateFormatting]", .Number(7))
+    ("-[NSDateFormatter setDoesRelativeDateFormatting:]", .SetFlag(7))
+    ("-[NSDateFormatter isLenient]", .Number(8))
+    ("-[NSDateFormatter setLenient:]", .SetFlag(8))
+    ("-[NSDateFormatter setFormatterBehavior:]", .Nothing)
+    ("-[NSDateFormatter setGeneratesCalendarDates:]", .Nothing)
+    ("-[NSDateFormatter setDefaultDate:]", .Nothing)
+    ("-[NSDateFormatter setAMSymbol:]", .Nothing)
+    ("-[NSDateFormatter setPMSymbol:]", .Nothing)
+    ("-[NSDateFormatter AMSymbol]", .AmPm)
+    ("-[NSDateFormatter PMSymbol]", .AmPm)
+    ("-[NSDateFormatter monthSymbols]", .DSymbols)
+    ("-[NSDateFormatter standaloneMonthSymbols]", .DSymbols)
+    ("-[NSDateFormatter shortMonthSymbols]", .DSymbols)
+    ("-[NSDateFormatter shortStandaloneMonthSymbols]", .DSymbols)
+    ("-[NSDateFormatter veryShortMonthSymbols]", .DSymbols)
+    ("-[NSDateFormatter weekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter standaloneWeekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter shortWeekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter shortStandaloneWeekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter veryShortWeekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter veryShortStandaloneWeekdaySymbols]", .DSymbols)
+    ("-[NSDateFormatter copyWithZone:]", .DCopy)
+
+    ("-[NSISO8601DateFormatter init]", .IsoInit)
+    ("-[NSISO8601DateFormatter stringFromDate:]", .IsoText)
+    ("-[NSISO8601DateFormatter dateFromString:]", .IsoFrom)
+    ("-[NSISO8601DateFormatter formatOptions]", .Number(2))
+    ("-[NSISO8601DateFormatter setFormatOptions:]", .SetNumber(2))
+    ("-[NSISO8601DateFormatter timeZone]", .Word(1))
+    ("-[NSISO8601DateFormatter setTimeZone:]", .SetWord(1))
+    ("+[NSISO8601DateFormatter stringFromDate:timeZone:formatOptions:]", .IsoClass)
+
+    ("-[NSNumberFormatter init]", .NInit)
+    ("-[NSNumberFormatter stringFromNumber:]", .NText)
+    ("-[NSNumberFormatter stringForObjectValue:]", .NText)
+    ("-[NSNumberFormatter numberFromString:]", .NFrom)
+    ("+[NSNumberFormatter localizedStringFromNumber:numberStyle:]", .NClass)
+    ("-[NSNumberFormatter copyWithZone:]", .NCopy)
+    ("-[NSNumberFormatter numberStyle]", .Number(13))
+    ("-[NSNumberFormatter setNumberStyle:]", .SetNumber(13))
+    ("-[NSNumberFormatter locale]", .Word(1))
+    ("-[NSNumberFormatter setLocale:]", .SetWord(1))
+    ("-[NSNumberFormatter currencyCode]", .NCode)
+    ("-[NSNumberFormatter setCurrencyCode:]", .SetCopy(2))
+    ("-[NSNumberFormatter currencySymbol]", .NSign)
+    ("-[NSNumberFormatter setCurrencySymbol:]", .SetCopy(3))
+    ("-[NSNumberFormatter positiveFormat]", .Word(4))
+    ("-[NSNumberFormatter setPositiveFormat:]", .SetCopy(4))
+    ("-[NSNumberFormatter format]", .Word(4))
+    ("-[NSNumberFormatter setFormat:]", .SetCopy(4))
+    ("-[NSNumberFormatter setNegativeFormat:]", .Nothing)
+    ("-[NSNumberFormatter groupingSeparator]", .NComma)
+    ("-[NSNumberFormatter setGroupingSeparator:]", .SetCopy(5))
+    ("-[NSNumberFormatter setCurrencyGroupingSeparator:]", .SetCopy(5))
+    ("-[NSNumberFormatter decimalSeparator]", .NPoint)
+    ("-[NSNumberFormatter setDecimalSeparator:]", .SetCopy(6))
+    ("-[NSNumberFormatter setCurrencyDecimalSeparator:]", .SetCopy(6))
+    ("-[NSNumberFormatter positivePrefix]", .Word(7))
+    ("-[NSNumberFormatter setPositivePrefix:]", .SetCopy(7))
+    ("-[NSNumberFormatter positiveSuffix]", .Word(8))
+    ("-[NSNumberFormatter setPositiveSuffix:]", .SetCopy(8))
+    ("-[NSNumberFormatter negativePrefix]", .Word(9))
+    ("-[NSNumberFormatter setNegativePrefix:]", .SetCopy(9))
+    ("-[NSNumberFormatter negativeSuffix]", .Word(10))
+    ("-[NSNumberFormatter setNegativeSuffix:]", .SetCopy(10))
+    ("-[NSNumberFormatter nilSymbol]", .Word(11))
+    ("-[NSNumberFormatter setNilSymbol:]", .SetCopy(11))
+    ("-[NSNumberFormatter zeroSymbol]", .Word(12))
+    ("-[NSNumberFormatter setZeroSymbol:]", .SetCopy(12))
+    ("-[NSNumberFormatter minimumFractionDigits]", .NAsk(14))
+    ("-[NSNumberFormatter setMinimumFractionDigits:]", .NLeastPart)
+    ("-[NSNumberFormatter maximumFractionDigits]", .NAsk(15))
+    ("-[NSNumberFormatter setMaximumFractionDigits:]", .NMostPart)
+    ("-[NSNumberFormatter minimumIntegerDigits]", .NAsk(16))
+    ("-[NSNumberFormatter setMinimumIntegerDigits:]", .SetNumber(16))
+    ("-[NSNumberFormatter setMaximumIntegerDigits:]", .Nothing)
+    ("-[NSNumberFormatter usesGroupingSeparator]", .NAsk(17))
+    ("-[NSNumberFormatter setUsesGroupingSeparator:]", .SetFlag(17))
+    ("-[NSNumberFormatter setGroupingSize:]", .Nothing)
+    ("-[NSNumberFormatter usesSignificantDigits]", .Number(18))
+    ("-[NSNumberFormatter setUsesSignificantDigits:]", .SetFlag(18))
+    ("-[NSNumberFormatter minimumSignificantDigits]", .NAsk(19))
+    ("-[NSNumberFormatter setMinimumSignificantDigits:]", .SetNumber(19))
+    ("-[NSNumberFormatter maximumSignificantDigits]", .NAsk(20))
+    ("-[NSNumberFormatter setMaximumSignificantDigits:]", .SetNumber(20))
+    ("-[NSNumberFormatter roundingMode]", .NAsk(21))
+    ("-[NSNumberFormatter setRoundingMode:]", .SetNumber(21))
+    ("-[NSNumberFormatter setRoundingIncrement:]", .Nothing)
+    ("-[NSNumberFormatter setMultiplier:]", .NMode)
+    ("-[NSNumberFormatter setMinimum:]", .Nothing)
+    ("-[NSNumberFormatter setMaximum:]", .Nothing)
+    ("-[NSNumberFormatter setAllowsFloats:]", .Nothing)
+    ("-[NSNumberFormatter setAlwaysShowsDecimalSeparator:]", .Nothing)
+    ("-[NSNumberFormatter setLenient:]", .Nothing)
+    ("-[NSNumberFormatter setGeneratesDecimalNumbers:]", .Nothing)
+    ("-[NSNumberFormatter setFormatterBehavior:]", .Nothing)
+    ("-[NSNumberFormatter setPartialStringValidationEnabled:]", .Nothing)
+    ("-[NSNumberFormatter setPaddingCharacter:]", .Nothing)
+    ("-[NSNumberFormatter setFormatWidth:]", .Nothing)
+
+    ("-[NSByteCountFormatter stringFromByteCount:]", .BText)
+    ("+[NSByteCountFormatter stringFromByteCount:countStyle:]", .BClass)
+    ("-[NSByteCountFormatter countStyle]", .Number(1))
+    ("-[NSByteCountFormatter setCountStyle:]", .SetNumber(1))
+    ("-[NSByteCountFormatter setAllowedUnits:]", .Nothing)
+    ("-[NSByteCountFormatter setIncludesUnit:]", .Nothing)
+    ("-[NSByteCountFormatter setIncludesCount:]", .Nothing)
+    ("-[NSByteCountFormatter setIncludesActualByteCount:]", .Nothing)
+    ("-[NSByteCountFormatter setAdaptive:]", .Nothing)
+    ("-[NSByteCountFormatter setAllowsNonnumericFormatting:]", .Nothing)
+    ("-[NSByteCountFormatter setZeroPadsFractionDigits:]", .Nothing)
+]
+
+pub fn format_name(i: u64) -> str { if FORMAT_TABLE[i].0.is_empty() { "NSFormatter" } else { FORMAT_TABLE[i].0.clone() } }
+
+/// What the style of a number formatter decides for a setting nobody changed.
+priv fn style_default(o: u64, i: u64) -> u64 needs { std.Unsafe } {
+    let style = slot(o, N_STYLE)
+    match i {
+        N_LEAST_PART => if style == CURRENCY_STYLE { 2 } else { 0 }
+        N_MOST_PART => if style == CURRENCY_STYLE { 2 } else if style == DECIMAL_STYLE { 3 } else { 0 }
+        N_LEAST_WHOLE | N_LEAST_DIGITS => 1
+        N_GROUPS => if style == DECIMAL_STYLE || style == CURRENCY_STYLE || style == PERCENT_STYLE { 1 } else { 0 }
+        N_MOST_DIGITS => 6
+        N_MODE => ROUND_HALF_EVEN
+        _ => 0
+    }
+}
+
+pub fn call_format(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = FORMAT_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Nothing => {}
+        .Object => f.ret(if f.x(2) == 0 { 0 } else { string(described(f.x(2))) })
+        .ObjectFrom => f.ret(0)
+        .Word(i) => f.ret(slot(me, i))
+        .SetWord(i) => keep(me, i, f.x(2))
+        .SetCopy(i) => countcopy(me, i, f.x(2))
+        .Number(i) => f.ret(slot(me, i))
+        .SetNumber(i) => put(me, i, f.x(2))
+        .SetFlag(i) => put(me, i, f.x(2) & 0xff)
+        .Style(i) => {
+            // A style takes the place of a format set before.
+            keep(me, 1, 0)
+            put(me, i, f.x(2))
+        }
+
+        .DateText => f.ret(if f.x(2) == 0 { 0 } else { string(date_string(me, seconds_of(f.x(2)))) })
+        .DateFrom => f.ret(if f.x(2) == 0 { 0 } else if parse_date(formatter_pattern(me), text(f.x(2)), formatter_zone(me)) is .Some(at) { objc.autorelease(new_date(at)) } else { 0 })
+        .Pattern_ => f.ret(string(formatter_pattern(me)))
+        .SetPattern => countcopy(me, 1, f.x(2))
+        .Template => {
+            let s = new_string(template_pattern(text(f.x(2))))
+            keep(me, 1, s)
+            objc.release(s)
+        }
+        .ClassTemplate => f.ret(string(template_pattern(text(f.x(2)))))
+        .ClassDate => f.ret(string(format_date(style_pattern(f.x(3), f.x(4), text(slot(current_locale(), 1))), seconds_of(f.x(2)), default_zone(), weeks_of(0))))
+        .DLocale => f.ret(formatter_locale(me))
+        .DZone => f.ret(formatter_zone(me))
+        .DCalendar => f.ret(if slot(me, 4) != 0 { slot(me, 4) } else { objc.autorelease(new_calendar("gregorian")) })
+        .DSymbols => f.ret(symbols_named(k.cstr(f.x(1))))
+        .AmPm => f.ret(string(if k.cstr(f.x(1)) == "AMSymbol" { "AM" } else { "PM" }))
+        .DCopy => f.ret(copy_words(me, DATE_FORMATTER, 4, 9))
+
+        .IsoInit => put(me, 2, 0x773)
+        .IsoText => f.ret(if f.x(2) == 0 { 0 } else { string(iso_with(seconds_of(f.x(2)), slot(me, 1), slot(me, 2))) })
+        .IsoClass => f.ret(string(iso_with(seconds_of(f.x(2)), f.x(3), f.x(4))))
+        .IsoFrom => f.ret(if iso_seconds(text(f.x(2))) is .Some(at) { objc.autorelease(new_date(at)) } else { 0 })
+
+        .NInit => set_up_number_formatter(me)
+        .NText => f.ret(if f.x(2) == 0 { slot(me, N_NIL) } else if kind(f.x(2)) != NUMBER { 0 } else { string(number_string(me, f.x(2))) })
+        .NFrom => f.ret(if f.x(2) == 0 { 0 } else if number_from(me, text(f.x(2))) is .Some(n) { objc.autorelease(n) } else { 0 })
+        .NClass => {
+            let o = new(NUMBER_FORMATTER)
+            set_up_number_formatter(o)
+            put(o, N_STYLE, f.x(3))
+            f.ret(string(number_string(o, f.x(2))))
+            objc.release(o)
+        }
+        .NCopy => f.ret(copy_words(me, NUMBER_FORMATTER, 12, N_WORDS))
+        .NCode | .NSign | .NComma | .NPoint => {
+            let locale = text(slot(if slot(me, N_LOCALE) != 0 { slot(me, N_LOCALE) } else { current_locale() }, 1))
+            let own = slot(me, match run {
+                .NCode => N_CODE
+                .NSign => N_SIGN
+                .NComma => N_GROUP
+                _ => N_DECIMAL
+            })
+            f.ret(if own != 0 { own } else { string(match run {
+                .NCode => money_of(locale).0
+                .NSign => money_sign(if slot(me, N_CODE) != 0 { text(slot(me, N_CODE)) } else { money_of(locale).0 }, locale)
+                .NComma => separators(locale).1
+                _ => separators(locale).0
+            }) })
+        }
+        .NAsk(i) => f.ret(setting(me, i, style_default(me, i)))
+        .NLeastPart => {
+            put(me, N_LEAST_PART, f.x(2))
+            if slot(me, N_MOST_PART) != UNSET && slot(me, N_MOST_PART) < f.x(2) { put(me, N_MOST_PART, f.x(2)) }
+        }
+        .NMostPart => {
+            put(me, N_MOST_PART, f.x(2))
+            if slot(me, N_LEAST_PART) != UNSET && slot(me, N_LEAST_PART) > f.x(2) { put(me, N_LEAST_PART, f.x(2)) }
+        }
+        // The multiplier is an object, kept for good: there is seldom more than one.
+        .NMode => put(me, N_TIMES, if f.x(2) == 0 { UNSET } else { objc.retain(f.x(2)) })
+
+        .BText => f.ret(string(bytes_text(f.i(2), slot(me, 1))))
+        .BClass => f.ret(string(bytes_text(f.i(2), f.x(3))))
+        _ => {}
+    }
+}
+
+/// ISO 8601 with NSISO8601DateFormatOptions: which parts, with which marks between them.
+priv fn iso_with(seconds: f64, zone: u64, options: u64) -> str needs { std.Unsafe, k.Sys } {
+    let date: Vec<str> = []
+    if (options & 1) != 0 { date.push("yyyy") }
+    if (options & 2) != 0 { date.push("MM") }
+    if (options & 16) != 0 { date.push("dd") }
+    let day = std.text.join(date, if (options & 256) != 0 { "-" } else { "" })
+    let time: str = ""
+    if (options & 32) != 0 {
+        time = if (options & 512) != 0 { "HH:mm:ss" } else { "HHmmss" }
+        if (options & 2048) != 0 { time.push(".SSS") }
+    }
+    let mark = if day.is_empty() || time.is_empty() { "" } else if (options & 128) != 0 { " " } else { "'T'" }
+    let end = if (options & 64) != 0 { if (options & 1024) != 0 { "XXX" } else { "XX" } } else { "" }
+    format_date("$day$mark$time$end", seconds, if zone == 0 { 0 } else { zone }, Weeks { first: 2, least: 4 })
+}
