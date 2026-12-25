@@ -10,7 +10,7 @@ pub enum FileFn {
     ToData, ToUrl, Describe, Add, AddFrom, Finish, Written
 }
 
-// A CGImageSource: an NSData, and whether more of it may come.
+// A CGImageSource: an NSData, and whether more of it may come (1), or did until now (2).
 const SO_DATA: u64 = 8
 const SO_GROWS: u64 = 16
 const SOURCE_BYTES: u64 = 24
@@ -26,8 +26,8 @@ const DESTINATION_BYTES: u64 = 48
 // CGImageSourceStatus, as unsigned words.
 const COMPLETE: i64 = 0
 const INCOMPLETE: i64 = -1
-const READING_HEADER: i64 = -2
 const UNKNOWN_TYPE: i64 = -3
+const INVALID: i64 = -4
 const UNEXPECTED_END: i64 = -5
 
 const PNG_FILE: str = "public.png"
@@ -86,28 +86,28 @@ priv fn file_call(what: FileFn, f: frame.Frame) needs { guest.App } {
         .Growing => f.ret(new_source(0, true))
         .Update | .UpdateProvider => if o != 0 {
             let _ = keep(o + SO_DATA, if what == .UpdateProvider { provided(f.x(1)) } else { f.x(1) })
-            k.w64(o + SO_GROWS, if (f.x(2) & 0xff) == 0 { 1 } else { 0 })
+            k.w64(o + SO_GROWS, if (f.x(2) & 0xff) == 0 { 1 } else { 2 })
         }
-        .Count => f.ret(if is_there(o) { 1 } else { 0 })
+        .Count => f.ret(if file_type(source_bytes(o)) == .None { 0 } else { 1 })
         .Type => f.ret(if file_type(source_bytes(o)) is .Some(t) { foundation.string(t) } else { 0 })
         .Types | .Written => f.ret(foundation.new_array([foundation.string(PNG_FILE), foundation.string(JPEG_FILE)]))
         .Status => f.ret(status(o).to_u64())
-        .StatusAt => f.ret((if f.x(1) != 0 { UNKNOWN_TYPE } else { status(o) }).to_u64())
+        .StatusAt => f.ret(status_of_picture(o).to_u64())
         .First | .Forget => f.ret(0)
-        .Whole => {
+        .Whole => if file_type(source_bytes(o)) != .None {
             let d = foundation.new_mutable_dictionary()
             put_number(d, "FileSize", source_bytes(o).len().to_f64())
             f.ret(d)
-        }
+        } else { f.ret(0) }
         .Props => f.ret(if f.x(1) != 0 || !is_there(o) { 0 } else { described(source_bytes(o)) })
-        .Picture => f.ret(if f.x(1) != 0 || !is_there(o) { 0 } else { new_picture(exif.without(source_bytes(o))) })
+        .Picture => f.ret(if f.x(1) != 0 || !is_there(o) { 0 } else { picture_in(exif.without(source_bytes(o))) })
         .Small => f.ret(if f.x(1) != 0 || !is_there(o) { 0 } else { smaller(source_bytes(o), f.x(2)) })
         .ToData | .ToUrl => f.ret(new_destination(o, f.x(1), f.x(2)))
         .Describe => if o != 0 { let _ = keep(o + DE_PROPS, f.x(1)) }
         .Add => add_file(o, f.x(1), [], f.x(2))
         .AddFrom => {
             let b = source_bytes(f.x(1))
-            let from = if f.x(2) != 0 || !is_there(f.x(1)) { 0 } else { new_picture(exif.without(b)) }
+            let from = if f.x(2) != 0 || !is_there(f.x(1)) { 0 } else { picture_in(exif.without(b)) }
             add_file(o, from, exif.of(b), f.x(3))
             objc.release(from)
         }
@@ -141,14 +141,38 @@ pub fn is_whole(b: [u8]) -> bool {
     n > 20 && b[(n - 8)..(n - 4)] == b"IEND"[..]
 }
 
-/// Is there a picture to be asked for?
-priv fn is_there(o: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { picture_size(source_bytes(o)) != .None }
+/// Is there a picture to be asked for? One that comes bit by bit is when the first of its pixels are.
+priv fn is_there(o: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let b = source_bytes(o)
+    picture_size(b) != .None && (k.r64(o + SO_GROWS) != 1 || b[0] != 0x89 || part_at(b, "IDAT") != 0)
+}
+/// Where a part of a PNG begins, or 0; it may be there in part.
+priv fn part_at(b: [u8], name: str) -> u64 {
+    let at: u64 = 8
+    while at + 8 < b.len() {
+        if std.text.from_utf8_lossy(b[(at + 4)..(at + 8)]) == name { return at }
+        at += 12 + big(b, at, 4)
+    }
+    0
+}
+/// Files that end too early are as good as whole ones, unless more of them may come.
 priv fn status(o: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
     let b = source_bytes(o)
-    let more = o != 0 && k.r64(o + SO_GROWS) != 0
-    if file_type(b) == .None { return if more { READING_HEADER } else { UNKNOWN_TYPE } }
-    if is_whole(b) { COMPLETE } else if more { INCOMPLETE } else { UNEXPECTED_END }
+    if file_type(b) == .None { INVALID } else if o != 0 && k.r64(o + SO_GROWS) == 1 && !is_whole(b) { INCOMPLETE } else { COMPLETE }
 }
+priv fn status_of_picture(o: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
+    let b = source_bytes(o)
+    if b.is_empty() { UNEXPECTED_END } else if file_type(b) == .None { UNKNOWN_TYPE } else if o != 0 && k.r64(o + SO_GROWS) != 0 { INCOMPLETE } else { COMPLETE }
+}
+
+/// The picture of a file, which says of itself whether one can see through it.
+priv fn picture_in(b: Vec<u8>) -> u64 needs { std.Unsafe, k.Sys } {
+    let opaque = is_opaque(b)
+    let o = new_picture(b)
+    if o != 0 && opaque { write_layout(o + I_LAYOUT, Layout { info: SKIP_LAST, ..read_layout(o + I_LAYOUT) }) }
+    o
+}
+pub fn is_opaque(b: [u8]) -> bool { draw.jpeg.is_one(b) || b.len() > 25 && b[0] == 0x89 && b[25] < 4 && part_at(b, "tRNS") == 0 }
 
 priv fn put_owned(d: u64, key: str, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
     foundation.put_text(d, key, value)
@@ -165,10 +189,22 @@ priv fn described(b: Vec<u8>) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     if draw.jpeg.is_one(b) {
         put_owned(d, "ColorModel", foundation.new_string("RGB"))
         put_number(d, "Depth", 8.0)
-        let notes = exif.of(b)
-        if notes.len() > 0 { put_notes(d, notes) }
+        describe_jpeg(d, b)
     } else { describe_png(d, b) }
+    let notes = exif.of(b)
+    if notes.len() > 0 { put_notes(d, notes) }
     d
+}
+
+/// Every JPEG begins with a part that says how dense its pixels are, if only that nobody knows.
+priv fn describe_jpeg(d: u64, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
+    if b.len() < 18 || b[3] != 0xe0 || b[6..10] != b"JFIF"[..] { return }
+    let own = foundation.new_mutable_dictionary()
+    put_owned(own, "JFIFVersion", foundation.new_array([objc.autorelease(foundation.new_int(v.to_i64())) for v in [b[11], b[12] / 16, b[12] % 16]]))
+    put_number(own, "DensityUnit", b[13].to_f64())
+    put_number(own, "XDensity", big(b, 14, 2).to_f64())
+    put_number(own, "YDensity", big(b, 16, 2).to_f64())
+    put_owned(d, "{JFIF}", own)
 }
 
 priv fn describe_png(d: u64, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
@@ -185,11 +221,13 @@ priv fn describe_png(d: u64, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
             "gAMA" if n == 4 => put_number(own, "Gamma", big(body, 0, 4).to_f64() / 100000.0)
             "sRGB" if n == 1 => {
                 put_number(own, "sRGBIntent", body[0].to_f64())
+                put_number(own, "Gamma", 0.45455)
+                put_owned(own, "Chromaticities", foundation.new_array([objc.autorelease(foundation.new_double(v)) for v in [0.3127f64, 0.329, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06]]))
                 put_owned(d, "ProfileName", foundation.new_string("sRGB IEC61966-2.1"))
             }
             "pHYs" if n == 9 && body[8] == 1 => for (i, axis, name) in [(0u64, "X", "DPIWidth"), (4u64, "Y", "DPIHeight")] {
                 put_number(own, "${axis}PixelsPerMeter", big(body, i, 4).to_f64())
-                put_number(d, name, (big(body, i, 4).to_f64() * 0.0254 * 1000.0).round() / 1000.0)
+                put_number(d, name, (big(body, i, 4).to_f64() * 0.0254).round())
             }
             "tEXt" => {
                 let words = std.text.from_utf8_lossy(body)
@@ -201,7 +239,7 @@ priv fn describe_png(d: u64, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
         at += 12 + n
     }
     put_number(d, "Depth", b[24].to_f64())
-    foundation.put_text(d, "HasAlpha", foundation.boolean(alpha))
+    if alpha { foundation.put_text(d, "HasAlpha", foundation.boolean(true)) }
     put_owned(d, "ColorModel", foundation.new_string(if kind == 0 || kind == 4 { "Gray" } else { "RGB" }))
     put_owned(d, "{PNG}", own)
 }
@@ -216,6 +254,10 @@ priv fn put_notes(d: u64, notes: Vec<exif.Note>) needs { std.Unsafe, k.Sys, k.Ca
         if foundation.members(own).len() > 0 { put_owned(d, GROUPS[g].1, own) } else { objc.release(own) }
     }
     if notes.any({ n => n.group == exif.PICTURE && n.tag == exif.ORIENTATION }) { put_number(d, "Orientation", exif.orientation(notes).to_f64()) }
+    for n in notes {
+        if n.group == exif.PICTURE && n.tag == X_DENSITY { if n.value is .Numbers(v) { for name in ["DPIWidth", "DPIHeight"] { put_number(d, name, v[0]) } } }
+        if n.group == exif.SHOT && n.tag == COLOR_SPACE { if n.value is .Numbers(v) { if v[0] == 1.0 { put_owned(d, "ProfileName", foundation.new_string("sRGB IEC61966-2.1")) } } }
+    }
 }
 priv fn put_note(d: u64, name: str, n: exif.Note) needs { std.Unsafe, k.Sys, k.Call } {
     match n.value {
@@ -243,18 +285,20 @@ pub fn within(s: geo.Size, most: f64) -> geo.Size {
     geo.size(std.num.max((s.w * most / long).round(), 1.0), std.num.max((s.h * most / long).round(), 1.0))
 }
 
-/// The picture of a file made smaller. Files carry none, so there is one only if the app wants it made.
+/// The picture of a file made smaller. Files carry none, so it is made, whatever the app says about that.
 priv fn smaller(b: Vec<u8>, options: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
-    if !asks(options, "kCGImageSourceCreateThumbnailFromImageAlways") && !asks(options, "kCGImageSourceCreateThumbnailFromImageIfAbsent") { return 0 }
+    let most = foundation.get_text(options, "kCGImageSourceThumbnailMaxPixelSize")
     // `draw` turns photos the way the camera was held.
-    let o = new_picture(if asks(options, "kCGImageSourceCreateThumbnailWithTransform") { b } else { exif.without(b) })
+    let held = if asks(options, "kCGImageSourceCreateThumbnailWithTransform") { b } else { exif.without(b) }
+    if most == 0 && asks(options, "kCGImageSourceCreateThumbnailFromImageAlways") { return picture_in(held) }
+    let opaque = is_opaque(held)
+    let o = new_picture(held)
     if o == 0 { return 0 }
     let s = geo.read_size(o + I_SIZE)
-    let most = foundation.get_text(options, "kCGImageSourceThumbnailMaxPixelSize")
     let to = within(s, if most == 0 { 0.0 } else { foundation.as_double(most) })
-    if to == s { return o }
     let small = drawn_image(image_ops(o, geo.rect(0.0, 0.0, to.w, to.h)), to, 1.0)
     objc.release(o)
+    if opaque { write_layout(small + I_LAYOUT, Layout { info: SCREEN_INFO - PREMULTIPLIED_FIRST + SKIP_FIRST, ..read_layout(small + I_LAYOUT) }) }
     small
 }
 
@@ -288,16 +332,50 @@ priv fn add_file(o: u64, image: u64, had: Vec<exif.Note>, own: u64) needs { std.
             objc.release(small)
         }
     }
-    let notes = asked_notes(props, had)
+    let notes = with_size(asked_notes(props, had), m.w, m.h)
     let file = if foundation.text(k.r64(o + DE_TYPE)) == JPEG_FILE {
         let good = foundation.get_text(props, "kCGImageDestinationLossyCompressionQuality")
         // What is not opaque lies on white there.
         for i in 0..m.w * m.h { for c in 0..4u64 { m.pixels[i * 4 + c] = m.pixels[i * 4 + c] + (255 - m.pixels[i * 4 + 3]) } }
         exif.with(draw.jpeg.write(m, if good == 0 { USUAL_QUALITY } else { foundation.as_double(good) }), notes)
-    } else { draw.write_png_with(m.pixels, m.w, m.h, png_words(props)) }
+    } else {
+        let parts = png_words(props)
+        parts.push((exif.PNG_PART, exif.write(notes)))
+        draw.write_png_with(m.pixels, m.w, m.h, parts)
+    }
     seq.push(o + DE_FILES, foundation.new_data(file))
 }
 const USUAL_QUALITY: f64 = 0.75
+
+const COLOR_SPACE: u64 = 0xa001
+const X_DENSITY: u64 = 0x11a
+/// Every file says how large its picture is and that its colors are the usual ones, in the notes, too.
+priv fn with_size(move notes: Vec<exif.Note>, w: u64, h: u64) -> Vec<exif.Note> {
+    for (tag, v) in [(COLOR_SPACE, 1.0f64), (0xa002u64, w.to_f64()), (0xa003u64, h.to_f64())] {
+        if !notes.any({ n => n.group == exif.SHOT && n.tag == tag }) { notes.push(exif.Note { group: exif.SHOT, tag, value: .Numbers([v]) }) }
+    }
+    notes
+}
+
+/// The file that UIKit makes of a picture: upright, with 72 pixels to the inch. `quality` is that of
+/// a JPEG; without one it is a PNG.
+pub fn plain_file(m: draw.Image, quality: Option<f64>) -> Vec<u8> {
+    let notes = with_size([
+        exif.Note { group: exif.PICTURE, tag: exif.ORIENTATION, value: .Numbers([1.0]) }, exif.Note { group: exif.PICTURE, tag: X_DENSITY, value: .Numbers([72.0]) }
+        exif.Note { group: exif.PICTURE, tag: 0x11b, value: .Numbers([72.0]) }, exif.Note { group: exif.PICTURE, tag: 0x128, value: .Numbers([2.0]) }
+    ], m.w, m.h)
+    match quality {
+        .Some(q) => exif.with(draw.jpeg.write(m, q), notes)
+        .None => draw.write_png_with(m.pixels, m.w, m.h, [("pHYs", density(72.0, 72.0)), (exif.PNG_PART, exif.write(notes))])
+    }
+}
+/// How many pixels there are to the inch, as a PNG says it: to the meter.
+priv fn density(across: f64, down: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [across, down] { b.push_u32_be((v / 0.0254).round().to_u32()) }
+    b.push_byte(1)
+    b.into_vec()
+}
 
 /// The notes that a dictionary of properties asks for, over the ones there were.
 priv fn asked_notes(props: u64, had: Vec<exif.Note>) -> Vec<exif.Note> needs { std.Unsafe, k.Sys, k.Call } {
@@ -325,12 +403,7 @@ priv fn asked_notes(props: u64, had: Vec<exif.Note>) -> Vec<exif.Note> needs { s
 priv fn png_words(props: u64) -> Vec<(str, Vec<u8>)> needs { std.Unsafe, k.Sys, k.Call } {
     let out: Vec<(str, Vec<u8>)> = []
     let (across, down) = (foundation.get_text(props, "DPIWidth"), foundation.get_text(props, "DPIHeight"))
-    if across != 0 && down != 0 {
-        let b = std.bytes.Bytes.new()
-        for v in [across, down] { b.push_u32_be((foundation.as_double(v) / 0.0254).round().to_u32()) }
-        b.push_byte(1)
-        out.push(("pHYs", b.into_vec()))
-    }
+    if across != 0 && down != 0 { out.push(("pHYs", density(foundation.as_double(across), foundation.as_double(down)))) }
     let own = foundation.get_text(props, "{PNG}")
     for name in ["Title", "Author", "Description", "Copyright", "Software"] {
         let v = foundation.get_text(own, name)

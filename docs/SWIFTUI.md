@@ -709,11 +709,9 @@ Mistakes that cost time:
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
   The title of a split view's middle column that came first can stay small on Apple's when somebody
-  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps the color
-  of the first screen that gives it one on Apple's; ours takes each screen's. Closures of
-  `userActivity` run once when a view appears, on Apple's three times. When a stack, a split view or a
-  tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
-  once more; ours stay silent.
+  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps what the
+  first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
+  each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
   any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
@@ -867,6 +865,8 @@ needed.
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
 | bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
+| in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
 | links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
 
 A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
@@ -898,14 +898,22 @@ What other parts use of it:
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
+- `swiftui.sharing.with_rename(env, function, context)`: an environment whose `rename` does this.
+- `keyboard.expect(may_be_large, before, is_empty)` and `Traits.waits` are for a field whose return key
+  is gray until something is written in it, as that of every search is.
+
 Rules that were measured, and that are easy to break:
 
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
   state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
-- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
-  once, but only the one that shows appears.
+- Whatever goes away with screens or tabs behind it: these hear that they come and go once more, first
+  the covered screens of a stack, then what shows, then the first screen again (`swiftui.farewell`).
+  What has never been on the stage of a new stack comes only when what it replaces has gone
+  (`swiftui.life.hold_back`).
+- A tab is evaluated when it first shows, and keeps its state. So does a page of the page style, as
+  far as the number of pages and their tags can be known without it (`swiftui.paging.rests`).
 - A bar shows its background only while something is behind it. The first screen has no bar if there
   is nothing to say in it, further ones always have.
 - Bars are UIKit's: of a gradient that an app wants behind one they show only the first color, of
@@ -1062,8 +1070,9 @@ Rules that were measured, and that are easy to break:
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
 - An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
-  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
-  of the row. In edit mode the red circle only shows the button.
+  where it came down. A destructive one, such as the `Delete` of `onDelete`, also waits until the
+  finger is 49 points from the other side of the list. In edit mode the red circle only shows the
+  button.
 - Rows of plain and inset lists have the background of the screen behind them, and what `.background`
   puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
