@@ -18,5 +18,11 @@ for g in "$@"; do
     # A first line `// flags: …` adds compiler flags, such as -fobjc-arc.
     head -1 "$g.m" | grep -q '^// flags: ' && extra=$(head -1 "$g.m" | sed 's|^// flags: ||')
     clang $flags $extra -c "$g.m" -o "$out/$g.o"
-    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains -lSystem "$out/$g.o" -o "$out/$g"
+    # `// links: NAME` as the first line: it uses the library /usr/lib/libNAME.dylib too, whose names are among ours.
+    also=""
+    for l in $(head -1 "$g.m" | sed -n 's|^// links: ||p'); do
+        sed "s|/usr/lib/libSystem.B.dylib|/usr/lib/lib$l.dylib|" "$out/sdk/usr/lib/libSystem.tbd" >"$out/sdk/usr/lib/lib$l.tbd"
+        also="$also -l$l"
+    done
+    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $also -lSystem "$out/$g.o" -o "$out/$g"
 done
