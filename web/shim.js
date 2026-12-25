@@ -9,10 +9,7 @@ const fromUtf8 = new TextDecoder()
 
 // The faces of the interface, in the order of `viewer.Face`, and every font a picture may need.
 const FACES = ['400 ', '500 ', '600 ', 'mono ']
-const INTERFACE = { 'Inter-Regular': 400, 'Inter-Medium': 500, 'Inter-SemiBold': 600 }
-const FONTS = ['Inter-Regular', 'Inter-Medium', 'Inter-SemiBold', 'Inter-Bold',
-  'InterDisplay-Regular', 'InterDisplay-Medium', 'InterDisplay-SemiBold', 'InterDisplay-Bold',
-  'Inter-Light', 'Inter-ExtraBold', 'Inter-Black', 'InterDisplay-Thin', 'InterDisplay-ExtraLight', 'InterDisplay-Light', 'InterDisplay-ExtraBold', 'InterDisplay-Black']
+const FONTS = ['Inter', 'SourceSerif', 'SourceSerif-Italic', 'GeistMono']
 const KEYS = { Backspace: 8, Tab: 9, Enter: 10, Escape: 27, Delete: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703 }
 const CURSORS = ['default', 'pointer', 'grab', 'grabbing', 'crosshair']
 
@@ -200,9 +197,7 @@ async function start() {
     return answer.arrayBuffer()
   }
   const [code, ...fonts] = await Promise.all(['viewer.wasm', ...FONTS.map((name) => `fonts/${name}.ttf`)].map(get))
-  await Promise.all(FONTS.map(async (name, i) => {
-    if (INTERFACE[name]) document.fonts.add(await new FontFace('Inter', fonts[i], { weight: INTERFACE[name] }).load())
-  }))
+  document.fonts.add(await new FontFace('Inter', fonts[0], { weight: '100 900' }).load())
   blood = (await WebAssembly.instantiate(code, { env })).instance.exports
   resize()
   page = blood.page_open(innerWidth, innerHeight, density)
