@@ -1297,8 +1297,9 @@ two symbols look the same unless they are the same thing.
 
 What was measured, and is easy to break:
 
-- Lines grow with the weight, but not into each other: `heavier` gives each as much as there is room
-  between it and its neighbours, so a heavy bar code still has bars.
+- Lines grow with the weight, but not into each other: `heavier` measures how far each is from its
+  neighbours and from itself, and gives it as much as there is room. So a heavy bar code still has bars,
+  the "!" in a badge its point and a hand its finger. Lines that meet get at least 40 % of the growth.
 - What stands in a circle is as large as it is by what it is (`INNER_SIZES`): letters, signs and
   arrows differ. Its lines are thinner than those of the same symbol alone.
 - Which level a part has is measured for each symbol; a filled one can have others than its outline
