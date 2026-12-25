@@ -46,7 +46,7 @@ An update (`swiftui_app`) goes through them in this order, and each step only vi
    it all starts again; when nothing changes any more, views that are gone get their `onDisappear`.
 
 All of it lives in guest memory, because an app is forked thousands of times. **Never keep anything
-about an app in a Blood value between two calls**: use the four words of `MEMORY` a node and an item
+about an app in a Blood value between two calls**: use the words of `MEMORY` a node (five) and an item (four)
 each have, `heap.alloc` for more, and your part's `ROOT` for what exists once.
 
 A node's **shape** says what it is to the layout. `evaluate` returns it:
@@ -695,11 +695,14 @@ Mistakes that cost time:
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
 - Right to left: `layoutDirection` is there, but nothing is mirrored.
-- Motion: how a symbol effect moves the parts of a symbol is our own work after how it looks, since
-  our symbols are drawings of our own; `rotation nan` that iOS sends for exactly a quarter turn of
-  two fingers is a number here. A view that comes into sight in a lazy container during an animated
-  update fades in, whatever its transition; there a transition made of the app's own views fades too.
-  `navigationTransition(.zoom)` and the sheets' own movements are described with their parts.
+- Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings. A
+  symbol that comes or goes with `transition(.symbolEffect)` does so as a whole; Apple's go part by
+  part. `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
+  `phaseAnimator` around an `Animatable` modifier of the app's waits two to four times as long
+  between phases on Apple's. The first row of a lazy stack that becomes the last leaves over the top
+  edge there, and over the lower one here; rows that go far away start or end up to one row from
+  Apple's, which are not the same twice. `navigationTransition(.zoom)` and the sheets' own movements
+  are described with their parts.
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
@@ -717,7 +720,9 @@ Mistakes that cost time:
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
   takes nothing that is dropped on it. Indicators show how far a scroll view is and cannot be dragged.
   iOS keeps a few rows above the screen that VoiceOver could read; ours are gone when they are out of
-  sight. A `ScrollTargetBehavior` of the app's is not asked for its iOS 18 `properties`.
+  sight. A `ScrollTargetBehavior` of the app's is not asked for its `properties` (iOS 18.4), and
+  `accessibilityScrollAction` is never called. A lazy stack with sections that starts at an id in the
+  middle guesses where that is on Apple's and can be a hundred points off; ours is exact.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
@@ -842,6 +847,7 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
 | `Animatable` views and modifiers of the app's: a body for every picture | `swiftui.movers` |
 | `withAnimation`'s completion | `swiftui.completions` |
 | views that come and go: *passages* and their phases | `swiftui.passing`; what a transition looks like: `swiftui.transitions` |
+| rows that come into sight or leave it while others make room | `swiftui.spots` |
 | `matchedGeometryEffect` | `swiftui.matched` |
 | `phaseAnimator`, `keyframeAnimator`, `KeyframeTimeline` | `swiftui.animators`, `swiftui.keyframes` |
 | `symbolEffect` | `swiftui.symbol_effects`; the parts of a symbol: `symbols.Drawn.parts` |
@@ -869,9 +875,17 @@ other.
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
 again if it comes back. `prepare` puts items around it that look as `swiftui.transitions.look(steps,
-phase, rect)` says. Containers with children of their own order (`swiftui.lazy`, lists) do not get
-passages: their rows go through `swiftui.motion.arrive(layer)` and `depart(node)`, which play the same
-looks on the layers alone. A container that takes views away itself should call those two.
+phase, rect)` says; lazy stacks and grids do the same. Lists do not: their rows go through
+`swiftui.motion.arrive(layer)` and `depart(node)`, which play the same looks on the layers alone. A
+container that takes views away itself should call those two.
+
+**Rows out of sight** have no views. When others make room in an animated update, those that come into
+sight have never been anywhere: `swiftui.spots.come` says from their number where they would have been,
+and `place` sends them home from there; `leaving` and `slide_off` have the layers of those that are
+pushed out go on to where the rows are now. A container that only makes what one sees keeps a block
+of `spots.keep` for that. What comes from far away starts not much more than a screen beyond the edge,
+as measured (`far`). In a list a row that changes places goes in front of the others, and all of it
+takes the 0.3 seconds of UIKit's tables, 25 ms before SwiftUI's own animations begin.
 
 **Matched geometry** needs the final layout first. The first pass of an update leaves everything where it
 was; `matched.start` puts what appeared to where it comes from, `follow` sends it home; each is a layout
@@ -879,9 +893,21 @@ pass of its own, and only pages with such views have them.
 
 **Completions** run just behind the picture after the last one that moved, even if nothing moved at all.
 
-**Fingers.** A finger is a disc of 20 points around its middle: where nothing can be tapped exactly
-there, it means the button or the gesture that most of the disc is on (`swiftui.touch.meant`). Then, from the innermost view out, everybody hears of it, in this
-order of rank: `highPriorityGesture`, the view's own, gestures around it; `simultaneousGesture` is
+**Texts that change.** `contentTransition(.numericText())` keeps the letters that both texts begin with
+and those that both end with; what is between rolls, letter after letter, with the app's animation.
+`.interpolate` moves whole words (`swiftui.wording`), and a changed text without either fades.
+
+**Symbols.** An effect is a record in the environment that the images below find
+(`swiftui.symbol_effects.KEY`); it draws each part of a symbol into a layer of its own and moves those
+with every picture (`tick`). A state such as `scale` or `disappear` is there at once when it becomes
+active, whatever the animation, and only the way back from it is seen. `replace` is a way of
+`swiftui.changes`.
+
+**Fingers.** A finger is a disc: its middle and 31 points on two circles around that. Where nothing can
+be tapped exactly in the middle, it means the button or the gesture that most of the points are on. One
+is enough where there is nothing at all, 3 have to be there beside something that does nothing, 5 in
+something that takes fingers itself (`swiftui.touch.meant`). Then, from the innermost view out,
+everybody hears of it, in this order of rank: `highPriorityGesture`, the view's own, gestures around it; `simultaneousGesture` is
 asked besides. A gesture that may still be recognized makes those behind it wait, and what they
 wanted to say is said, or never, when it is decided. A long press that has begun to count keeps
 taps behind it away; a button behind a gesture acts, but does not look pressed; a scroll view takes the
@@ -893,7 +919,7 @@ step.
 **Drags between views** are made on the page: what is dragged is a picture of the view that follows the
 finger, the payload an `NSItemProvider` (`uikit.provides`). A list or grid that wants to take drops
 between its rows answers in `swiftui.drags` through `DynamicViewContent`'s modifiers; nothing else is
-needed.
+needed. A gap opens before the row that is under the finger; that row's number is what the app is told.
 
 **Lines.** Text and `UILabel` do not leave a short word alone in the second of exactly two lines
 (`swiftui.lines.keep_company`).
@@ -1087,6 +1113,7 @@ Rules that were measured, and that are easy to break:
 | lazy stacks and grids; `Grid` | `swiftui.lazy`, `swiftui.grids` |
 | `ScrollView`: names and layout; how it moves; the modifiers around it; where it stops | `swiftui.scrolls`, `swiftui.scroller`, `swiftui.surroundings`, `swiftui.targets` |
 | `ScrollPosition`, `ScrollViewReader`; `scrollTransition`, `visualEffect` | `swiftui.positions`; `swiftui.visuals` |
+| where the view with an id is, also in rows that nobody has seen | `swiftui.targets`, `swiftui.ids` |
 | `DisclosureGroup`, `Table`, `ContentUnavailableView` | `swiftui.disclosures`, `swiftui.tables`, `swiftui.empties` |
 | `Group(subviews:)` and its relatives, `containerValue`; `_VariadicView` | `swiftui.subviews`, `swiftui.variadic` |
 
@@ -1135,8 +1162,27 @@ Rules that were measured, and that are easy to break:
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
+- An id on a section, its header or its footer means the first row of the section in a list, below a
+  header that stays at the top; in stacks and grids it is the first view, the header. Ids that are
+  written with `.id(…)` in rows nobody has seen are found: `swiftui.ids` looks at the types first and
+  makes only views that can have one.
+- A list goes to a row as a UIKit scroll view does, half a cosine wave of 0.3 s, whatever animation the
+  app asks for (`swiftui.motion.across_list`). Lists and forms do not hear `scrollPosition` at all and
+  never tell it anything; `ScrollViewReader` is for them.
+- A position that is there before the scroll view is: only lazy stacks and grids start there. The place
+  is worked out without what bars cover, then the bar at the top moves it.
+- A list that is dragged past the place where the large title is gone is put on exactly that place for
+  one step, and goes on from there.
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
-  `animating` before it.
+  `animating` before it. A `List` without a style tells nothing but the first `idle`; with a style, and
+  as a `Form`, it tells them all.
+- `onScrollGeometryChange` hears of zeros first (in a list or on a page of a stack), then a scroll view
+  of its size without insets, then of everything. The `containerSize` of a scroll view is what is
+  between its insets, that of a list is all of it.
+- A row that is moved by hand gets the place of the row the finger is on (not of the one its own middle
+  is on). Over a row of another section, or one with `moveDisabled`, it goes back to its own.
+- A `ScrollView` in a row is no longer in the row: links in it have no chevron and the tint, buttons in
+  it are single buttons.
 - An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
   where it came down. A destructive one, such as the `Delete` of `onDelete`, also waits until the
   finger is 49 points from the other side of the list. In edit mode the red circle only shows the
