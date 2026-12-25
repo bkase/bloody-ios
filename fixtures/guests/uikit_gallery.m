@@ -140,15 +140,15 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Settings";
+    self.navigationItem.title = @"Settings";
     _table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _table.dataSource = self;
     _table.delegate = self;
     [self.view addSubview:_table];
     UIMenu *menu = [UIMenu menuWithTitle:@"" children:@[
-        [UIAction actionWithTitle:@"Rename" image:[UIImage systemImageNamed:@"pencil"] identifier:nil handler:^(UIAction *action) { self.title = @"Renamed"; }],
-        [UIAction actionWithTitle:@"Reset" image:nil identifier:nil handler:^(UIAction *action) { self.title = @"Settings"; }],
+        [UIAction actionWithTitle:@"Rename" image:[UIImage systemImageNamed:@"pencil"] identifier:nil handler:^(UIAction *action) { self.navigationItem.title = @"Renamed"; }],
+        [UIAction actionWithTitle:@"Reset" image:nil identifier:nil handler:^(UIAction *action) { self.navigationItem.title = @"Settings"; }],
     ]];
     UIButton *more = [UIButton buttonWithType:UIButtonTypeSystem];
     [more setTitle:@"More" forState:UIControlStateNormal];
@@ -184,7 +184,7 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
         return;
     }
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Choose" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Tea" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { self.title = @"Tea"; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Tea" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { self.navigationItem.title = @"Tea"; }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Never mind" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];
 }
