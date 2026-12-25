@@ -205,6 +205,10 @@ pub fn handle(e: events.Event) needs { guest.App } {
         events.TOUCH_MOVE => pass(.Move, e.x, e.y, e.finger)
         events.TOUCH_UP | events.TOUCH_CANCEL => {
             if k.r64(FINGERS) == 0 { return }
+            if k.r64(FINGERS) == 1 {
+                for i in late_presses() { tell_pressing(i) }
+                release()
+            }
             pass(if e.kind == events.TOUCH_UP { .Up } else { .Cancel }, e.x, e.y, e.finger)
             k.w64(FINGERS, k.r64(FINGERS) - 1)
             if k.r64(swiftui.world.FINGER) == e.finger + 1 { k.w64(swiftui.world.FINGER, NO_FINGER) }
@@ -224,6 +228,11 @@ pub fn handle(e: events.Event) needs { guest.App } {
 const FINGERS: u64 = swiftui.gestures.FINGER_X + 16
 const TIMER: u64 = swiftui.gestures.FINGER_X + 24
 const TIMER_DUE: u64 = swiftui.gestures.FINGER_X + 32
+/// Those that do not know of the finger yet, when they will, and whose `onPressingChanged` has said
+/// that one is down.
+const LATE: u64 = swiftui.gestures.FINGER_X + 40
+const LATE_DUE: u64 = swiftui.gestures.FINGER_X + 48
+const PRESSING: u64 = swiftui.gestures.FINGER_X + 56
 
 priv fn touch_at(phase: Phase, x: f64, y: f64) -> Touch needs { std.Unsafe } { Touch { phase, x, y, start_x: k.rf64(swiftui.world.START_X), start_y: k.rf64(swiftui.world.START_Y) } }
 
@@ -269,11 +278,39 @@ priv fn down(x: f64, y: f64, finger: u64) needs { guest.App } {
         }
         if !own { continue }
         swiftui.gestures.start(i)
-        // Those alongside do not take part, but hear of the finger before those inside, too.
-        if swiftui.gestures.rank(i) == swiftui.gestures.USUAL { order.push(i) } else { order.insert(0, i) catch { _ => {} } }
+        // Those alongside do not take part, but hear of the finger before those inside, too. Two
+        // taps come before one, whichever view they are on.
+        let at = if swiftui.gestures.rank(i) == swiftui.gestures.USUAL { order.len() } else { 0 }
+        let taps = swiftui.recognizers.taps(k.r64(i + swiftui.gestures.RECOGNIZER))
+        if taps > 1 {
+            for j in 0..at {
+                let other = if has_gesture(order[j]) { swiftui.recognizers.taps(k.r64(order[j] + swiftui.gestures.RECOGNIZER)) } else { 0 }
+                if other != 0 && other < taps {
+                    at = j
+                    break
+                }
+            }
+        }
+        order.insert(at, i) catch { _ => {} }
     }
     let _ = swiftui.list.replace(TOUCHED, order)
     pass(.Down, x, y, finger)
+    if !first { return }
+    for i in order {
+        // What the gestures have done may have ended it.
+        if !swiftui.list.has(k.r64(TOUCHED), i) || k.r64(i + swiftui.items.KIND) != swiftui.gestures.ON_LONG_PRESS { continue }
+        if swiftui.scroller.around(i) != 0 { be_late(i) } else { tell_pressing(i) }
+    }
+    schedule()
+}
+
+/// Takes out and returns the views that wait to say that a finger is on them.
+priv fn late_presses() -> Vec<u64> needs { std.Unsafe } {
+    let l = k.r64(LATE)
+    let out: Vec<u64> = []
+    for j in 0..swiftui.list.count(l) { if has_gesture(swiftui.list.get(l, j)) { out.push(swiftui.list.get(l, j)) } }
+    for i in out { swiftui.list.take_out(l, i) }
+    out
 }
 
 priv fn waiting() -> Vec<u64> needs { std.Unsafe } {
@@ -288,7 +325,7 @@ priv fn drop(i: u64) needs { guest.App } {
     swiftui.list.take_out(k.r64(TOUCHED), i)
     if k.r64(HELD) == i { k.w64(HELD, 0) }
     if !has_gesture(i) {
-        let _ = tell(i, touch_at(.Cancel, k.rf64(swiftui.world.START_X), k.rf64(swiftui.world.START_Y)))
+        let _ = tell_view(i, touch_at(.Cancel, k.rf64(swiftui.world.START_X), k.rf64(swiftui.world.START_Y)))
         return
     }
     let r = k.r64(i + swiftui.gestures.RECOGNIZER)
@@ -301,6 +338,7 @@ priv fn drop(i: u64) needs { guest.App } {
 /// From now on the finger belongs to `i` alone, and to the gestures that go alongside any other.
 pub fn take(i: u64) needs { guest.App } {
     k.w64(HELD, i)
+    for late in late_presses() { tell_pressing(late) }
     for other in waiting() {
         if other == i || has_gesture(other) && swiftui.gestures.rank(other) == swiftui.gestures.ALONGSIDE { continue }
         drop(other)
@@ -315,46 +353,51 @@ enum Step { Down, Move, Up, Cancel, Time, Settle }
 /// Tells everybody in the list of an event, one after the other, until somebody takes the finger.
 ///
 /// A gesture that is still possible keeps those behind it waiting: they follow the finger, but the
-/// app hears of them only when those before them have failed. Views that are no gestures, such as
-/// buttons and scroll views, neither wait nor let others wait.
+/// app hears of them only when those before them have failed. What has the finger without being
+/// sure of it, a button or a long press that the app knows of ([[swiftui.recognizers.holds]]),
+/// keeps them waiting too, and a gesture that would have been complete by now has lost. Other views
+/// that are no gestures, such as scroll views, neither wait nor let others wait.
 priv fn pass(step: Step, x: f64, y: f64, finger: u64) needs { guest.App } {
     if step != .Time && step != .Settle {
         k.wf64(swiftui.gestures.FINGER_X, x)
         k.wf64(swiftui.gestures.FINGER_Y, y)
     }
     let primary = k.r64(swiftui.world.FINGER) == finger + 1
-    let blocked = false
+    // Whether somebody further in front may still be recognized, or has the finger; and who had it
+    // when this began.
+    let waits = false
+    let holds = false
+    let held = first_holding()
+    let behind = false
     let j: u64 = 0
     while j < swiftui.list.count(k.r64(TOUCHED)) {
         let i = swiftui.list.get(k.r64(TOUCHED), j)
+        let lost = behind
+        if i == held { behind = true }
         if !has_gesture(i) {
-            let phase: Phase = match step {
-                .Down => .Down
-                .Move => .Move
-                .Up => .Up
-                .Cancel => .Cancel
-                _ => {
-                    j += 1
+            let went = step == .Time || step == .Settle || !primary || k.r64(HELD) != 0 && k.r64(HELD) != i
+            if !went {
+                let phase: Phase = match step {
+                    .Down => .Down
+                    .Move => .Move
+                    .Up => .Up
+                    _ => .Cancel
+                }
+                let reply = tell_view(i, touch_at(phase, x, y))
+                // It may have been ended by what it did.
+                if !swiftui.list.has(k.r64(TOUCHED), i) { continue }
+                if reply == .Take && k.r64(HELD) != i {
+                    if step == .Down { forget_after(j) }
+                    take(i)
+                    j = place_of(i)
+                }
+                if reply == .Ignore && phase != .Cancel {
+                    swiftui.list.take_out(k.r64(TOUCHED), i)
+                    if k.r64(HELD) == i { k.w64(HELD, 0) }
                     continue
                 }
             }
-            if !primary || k.r64(HELD) != 0 && k.r64(HELD) != i {
-                j += 1
-                continue
-            }
-            let reply = tell(i, touch_at(phase, x, y))
-            // It may have been ended by what it did.
-            if !swiftui.list.has(k.r64(TOUCHED), i) { continue }
-            if reply == .Take && k.r64(HELD) != i {
-                if step == .Down { forget_after(j) }
-                take(i)
-                j = place_of(i)
-            }
-            if reply == .Ignore && phase != .Cancel {
-                swiftui.list.take_out(k.r64(TOUCHED), i)
-                if k.r64(HELD) == i { k.w64(HELD, 0) }
-                continue
-            }
+            if holds_finger(i) { holds = true }
             j += 1
             continue
         }
@@ -368,17 +411,24 @@ priv fn pass(step: Step, x: f64, y: f64, finger: u64) needs { guest.App } {
             .Time => .Some(.Time)
             .Settle => .None
         }
-        if what is .Some(w) { swiftui.recognizers.advance(r, i, swiftui.recognizers.Input { what: w, x, y, finger }) }
+        if what is .Some(w) { swiftui.recognizers.hear(r, i, swiftui.recognizers.Input { what: w, time: sched.now(), x, y, finger }) }
         let alongside = swiftui.gestures.rank(i) == swiftui.gestures.ALONGSIDE
-        if blocked && !alongside {
-            if swiftui.recognizers.phase(r) == swiftui.recognizers.FAILED { drop(i) } else { j += 1 }
-            continue
-        }
-        swiftui.recognizers.speak(r, i)
-        if !swiftui.list.has(k.r64(TOUCHED), i) { continue }
         let phase = swiftui.recognizers.phase(r)
         if !alongside {
-            if phase == swiftui.recognizers.POSSIBLE { blocked = true } else if phase != swiftui.recognizers.FAILED && k.r64(HELD) != i {
+            if phase == swiftui.recognizers.FAILED && (waits || holds) || phase == swiftui.recognizers.ENDED && lost {
+                drop(i)
+                continue
+            }
+            if waits || holds {
+                j += 1
+                continue
+            }
+        }
+        swiftui.recognizers.tell(r, i)
+        if !swiftui.list.has(k.r64(TOUCHED), i) { continue }
+        phase = swiftui.recognizers.phase(r)
+        if !alongside {
+            if phase == swiftui.recognizers.POSSIBLE { if swiftui.recognizers.holds(r) { holds = true } else { waits = true } } else if phase != swiftui.recognizers.FAILED && k.r64(HELD) != i {
                 if step == .Down { forget_after(j) }
                 take(i)
                 j = place_of(i)
@@ -387,6 +437,75 @@ priv fn pass(step: Step, x: f64, y: f64, finger: u64) needs { guest.App } {
         if phase >= swiftui.recognizers.ENDED { drop(i) } else { j += 1 }
     }
     schedule()
+}
+
+/// The first one that has the finger without being sure of it, or 0.
+priv fn first_holding() -> u64 needs { guest.App } {
+    let l = k.r64(TOUCHED)
+    for j in 0..swiftui.list.count(l) {
+        let i = swiftui.list.get(l, j)
+        if !has_gesture(i) {
+            if holds_finger(i) { return i }
+            continue
+        }
+        if swiftui.gestures.rank(i) == swiftui.gestures.ALONGSIDE { continue }
+        if swiftui.recognizers.holds(k.r64(i + swiftui.gestures.RECOGNIZER)) { return i }
+        // Nobody behind one that is still possible has a say.
+        return 0
+    }
+    0
+}
+
+/// Is it a button with a finger on it?
+priv fn holds_finger(i: u64) -> bool needs { guest.App } {
+    if !presses(k.r64(i + swiftui.items.KIND)) || k.r64(FINGERS) == 0 { return false }
+    near(i, k.rf64(swiftui.gestures.FINGER_X), k.rf64(swiftui.gestures.FINGER_Y), swiftui.controls.SLOP)
+}
+priv fn presses(kind: u64) -> bool { kind == swiftui.controls.BUTTON || kind == swiftui.controls.LINK }
+
+// ---- fingers in what scrolls ----
+
+/// A finger in something that scrolls may be about to do that. Buttons there, and views that
+/// want to know of a long press, hear of it only after so long, when it is lifted, or when it is
+/// clear whose it is.
+const LATE_BY: u64 = 150_000_000
+
+/// Tells a view that is no gesture of a finger, and buttons in what scrolls not at once.
+priv fn tell_view(i: u64, t: Touch) -> Reply needs { guest.App } {
+    if t.phase == .Down && presses(k.r64(i + swiftui.items.KIND)) && swiftui.scroller.around(i) != 0 {
+        be_late(i)
+        return .Watch
+    }
+    if swiftui.list.has(k.r64(LATE), i) {
+        if t.phase == .Move { return .Watch }
+        swiftui.list.take_out(k.r64(LATE), i)
+        if t.phase == .Cancel { return .Ignore }
+        let _ = tell(i, touch_at(.Down, k.rf64(swiftui.world.START_X), k.rf64(swiftui.world.START_Y)))
+    }
+    tell(i, t)
+}
+
+priv fn be_late(i: u64) needs { std.Unsafe, k.Sys } {
+    if swiftui.list.count(k.r64(LATE)) == 0 { k.w64(LATE_DUE, sched.now() + LATE_BY) }
+    swiftui.list.push(LATE, i)
+}
+
+/// Tells all those that do not know of the finger yet.
+priv fn catch_up() needs { guest.App } {
+    while swiftui.list.count(k.r64(LATE)) != 0 {
+        let i = swiftui.list.take_first(LATE)
+        if has_gesture(i) { tell_pressing(i) } else { let _ = tell(i, touch_at(.Down, k.rf64(swiftui.world.START_X), k.rf64(swiftui.world.START_Y))) }
+    }
+}
+
+/// `onLongPressGesture` says that a finger is on the view, whoever the finger belongs to in the
+/// end, until it is lifted.
+priv fn tell_pressing(i: u64) needs { guest.App } {
+    swiftui.list.push(PRESSING, i)
+    swiftui.gestures.tell_pressing(i, true)
+}
+priv fn release() needs { guest.App } {
+    while swiftui.list.count(k.r64(PRESSING)) != 0 { swiftui.gestures.tell_pressing(swiftui.list.take_first(PRESSING), false) }
 }
 
 priv fn place_of(i: u64) -> u64 needs { std.Unsafe } {
@@ -421,6 +540,7 @@ priv fn schedule() needs { guest.App } {
         let due = swiftui.recognizers.due(k.r64(i + swiftui.gestures.RECOGNIZER))
         if due != 0 && (first == 0 || due < first) { first = due }
     }
+    if swiftui.list.count(k.r64(LATE)) != 0 && (first == 0 || k.r64(LATE_DUE) < first) { first = k.r64(LATE_DUE) }
     if first == k.r64(TIMER_DUE) { return }
     if k.r64(TIMER_DUE) != 0 { runloop.cancel(k.r64(TIMER)) }
     k.w64(TIMER_DUE, first)
@@ -430,12 +550,13 @@ priv fn schedule() needs { guest.App } {
 
 pub fn tick() needs { guest.App } {
     k.w64(TIMER_DUE, 0)
+    if swiftui.list.count(k.r64(LATE)) != 0 && sched.now() >= k.r64(LATE_DUE) { catch_up() }
     pass(.Time, 0.0, 0.0, NO_FINGER)
 }
 
 /// The item is about to end.
 pub fn forget(i: u64) needs { std.Unsafe } {
-    swiftui.list.take_out(k.r64(TOUCHED), i)
+    for l in [TOUCHED, LATE, PRESSING] { swiftui.list.take_out(k.r64(l), i) }
     if k.r64(HELD) == i { k.w64(HELD, 0) }
     if k.r64(swiftui.world.KEYS) == i { k.w64(swiftui.world.KEYS, 0) }
     if k.r64(swiftui.world.WINDOW) == i { k.w64(swiftui.world.WINDOW, 0) }

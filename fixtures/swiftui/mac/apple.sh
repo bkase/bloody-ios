@@ -3,6 +3,8 @@
 #   apple.sh NAME.app NAME.script OUT
 #   apple.sh run NAME.app OUT     only runs the app, for up to 20 s: OUT/apple.txt gets what it
 #                                 printed, OUT/apple.png the screen at the end
+#                                 BLOODY_SECONDS=60 lets it run longer, BLOODY_PAUSE=60 takes
+#                                 hardly any pictures meanwhile, for apps that measure time
 #   apple.sh prepare              only builds the player and boots the simulator
 # OUT gets NAME.png and NAME.json for each shot, app.log and result.json. Exits 1 if the script
 # could not be played at all; script lines that failed are in result.json and on stdout.
@@ -63,7 +65,7 @@ if [ "$1" = run ]; then
 	# On a terminal the app's lines come out as they are printed. simctl ends when the app does,
 	# and adds a line of its own with the process id.
 	xcrun simctl launch --console-pty "$id" "$bundle" > >(head -c 5000000 | tr -d '\r' | sed "/^$bundle: [0-9]*$/d" >"$out/apple.txt") 2>&1 </dev/null &
-	launch=$! end=$((SECONDS + 20))
+	launch=$! seconds=${BLOODY_SECONDS:-20} end=$((SECONDS + ${BLOODY_SECONDS:-20}))
 	# Keeps the last picture after which the app was still there, not the home screen it leaves behind.
 	# simctl notices the end of the app late, so this looks for the app's own process.
 	here_still() { pgrep -f "/$id/data/Containers/Bundle/.*/$(basename "$app")/" >/dev/null; }
@@ -71,12 +73,12 @@ if [ "$1" = run ]; then
 	while kill -0 $launch 2>/dev/null && [ $SECONDS -lt $end ]; do
 		picture "$out/next.png"
 		here_still && [ -f "$out/next.png" ] && mv "$out/next.png" "$out/apple.png"
-		sleep 0.2
+		sleep "${BLOODY_PAUSE:-0.2}"
 	done
 	[ -f "$out/next.png" ] && rm "$out/next.png"
 	if kill -0 $launch 2>/dev/null; then
 		xcrun simctl terminate "$id" "$bundle" 2>/dev/null
-		echo "run: stopped after 20 s"
+		echo "run: stopped after $seconds s"
 	else
 		echo "run: the app ended by itself"
 	fi
