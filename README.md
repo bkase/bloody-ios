@@ -11,7 +11,7 @@ live copies.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood build bloody.main -o build/bloody
+blood build bloody.main -o build/bloody --lto thin
 sh fixtures/guests/build.sh
 ./build/bloody stress build/guests/workers 3000
 ```
