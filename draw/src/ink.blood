@@ -1,0 +1,282 @@
+/// Inks: what color each pixel of a shape gets.
+namespace draw
+
+/// A [[Paint]] made ready for one shape: everything counted in pixels of the page.
+@derive(Copy)
+priv enum Ink {
+    Color { pixel: u32 }
+    /// The ramp's color at `start + across·x + down·y`.
+    Ramp { start: f32, across: f32, down: f32, spread: u32 }
+    /// The ramp's color by distance or angle. `back` leads from the page to the gradient's own
+    /// space; there the ramp starts at `from` and one unit is `per` ramps long.
+    Around { kind: u32, back: Matrix, from: f32, per: f32, spread: u32 }
+    /// The blurred backdrop.
+    Glass
+    /// A picture of `sized`, with the matrix from the page to its pixels.
+    Picture { index: u64, back: Matrix, tile: bool, smooth: bool, tint: u32 }
+    /// A shadow of `shades`, `w × h` pixels in full, with the matrix from the page to it.
+    Shadow { index: u64, back: Matrix, w: f32, h: f32, pixel: u32 }
+}
+
+/// Gets a paint ready for a shape within `b`. `.None` if it shows nothing at all.
+priv fn ink_for(mut r: Renderer, paint: Paint, s: State, b: Bounds, area: Area, px: [u8]) -> Option<Ink> {
+    match paint {
+        .Color { color } => if (color & 255) == 0 { .None } else { .Some(.Color(pixel(color))) }
+        .Gradient { kind, spread, place: own, from, to, stops } => {
+            if stops.is_empty() { return .None }
+            let last = pixel(stops[stops.len() - 1].color)
+            let back = s.m.then_inside(own).inverse() ?? return .Some(.Color(last))
+            let long = to - from
+            if long.abs() < 1.0e-6 { return .Some(.Color(last)) }
+            fill_ramp(mut r, stops)
+            if kind != LINEAR { return .Some(.Around { kind, back, from, per: 1.0 / long, spread }) }
+            .Some(.Ramp { start: (back.x - from) / long, across: back.a / long, down: back.c / long, spread })
+        }
+        .Picture { hash, place: own, tile, smooth, tint } => {
+            let size = if r.images.get_view(hash) is .Some(m) { (m.w.to_f32(), m.h.to_f32()) } else { return .None }
+            let m = s.m.then_inside(own)
+            // Looking up single pixels skips most of a picture that is shown smaller, so it is
+            // shrunk first.
+            let w = std.num.min(std.num.max((m.a * m.a + m.b * m.b).sqrt().round(), 1.0), size.0)
+            let h = std.num.min(std.num.max((m.c * m.c + m.d * m.d).sqrt().round(), 1.0), size.1)
+            let back = m.then_inside(Matrix { a: 1.0 / w, b: 0.0, c: 0.0, d: 1.0 / h, x: 0.0, y: 0.0 }).inverse() ?? return .None
+            let index = sized_for(mut r, hash, w.to_u64(), h.to_u64()) ?? return .None
+            .Some(.Picture { index, back, tile, smooth, tint: pixel(tint) })
+        }
+        .Glass { blur, vivid, curve } => {
+            if curve.len() < 5 { return .None }
+            let (x0, y0, x1, y1) = seen(s, b)
+            let look = Look { vivid, curve: [curve[0], curve[1], curve[2], curve[3], curve[4]] }
+            r.backdrop.take(px, area, x0, y0, x1, y1, width_of_blur(blur * s.m.stretch()), .Some(look), 0)
+            .Some(.Glass)
+        }
+        .Mesh { columns, rows, at, colors } => mesh(mut r, columns.to_u64(), rows.to_u64(), at, colors, s)
+    }
+}
+
+/// Works out the ink's colors for the pixels `x0` to `x1` of a row, into `r.colors`.
+@overflow(wrap)
+priv fn color_row(mut r: Renderer, ink: Ink, y: i32, x0: i32, x1: i32) {
+    let n = (x1 - x0).to_u64()
+    make_room(mut r.colors, n * 4)
+    let fy = y.to_f32() + 0.5
+    let fx = x0.to_f32() + 0.5
+    match ink {
+        .Color(c) => for i in 0..n { store(mut r.colors, i, c) }
+        .Glass => r.backdrop.row(y, x0, x1, mut r.colors)
+        .Ramp { start, across, down, spread } => {
+            let t = start + across * fx + down * fy
+            for i in 0..n { store(mut r.colors, i, r.ramp[ramp_place(t + across * i.to_f32(), spread)]) }
+        }
+        .Around { kind, back, from, per, spread } => {
+            for i in 0..n {
+                let (u, v) = back.apply(fx + i.to_f32(), fy)
+                let t = if kind == RADIAL { ((u * u + v * v).sqrt() - from) * per } else {
+                    let turn = turns(v, u) - from
+                    let t = (turn - turn.floor()) * per
+                    // Past the last color, the rest of the circle is split between both ends.
+                    if t > 1.0 && spread == PAD && t - 1.0 > (per - 1.0) / 2.0 { 0.0 } else { t }
+                }
+                store(mut r.colors, i, r.ramp[ramp_place(t, spread)])
+            }
+        }
+        .Picture { index, back, tile, smooth, tint } => {
+            for i in 0..n {
+                let (u, v) = back.apply(fx + i.to_f32(), fy)
+                let p = sampled(r.sized[index].image, u, v, tile, smooth)
+                store(mut r.colors, i, if tint == 0 { p } else { faded(tint, p >> 24) })
+            }
+        }
+        .Shadow { index, back, w, h, pixel: p } => {
+            for i in 0..n {
+                let (u, v) = back.apply(fx + i.to_f32(), fy)
+                store(mut r.colors, i, faded(p, r.shades[index].shown(u, v, w, h)))
+            }
+        }
+    }
+}
+
+// ---- gradients ----
+
+const RAMP_STEPS: u64 = 1024
+
+/// Which color of the ramp belongs to `t`, where 0 is its start and 1 its end.
+@inline
+priv fn ramp_place(t: f32, spread: u32) -> u64 {
+    let u = if spread == PAD { t } else if spread == REPEAT { t - t.floor() } else { ((t * 0.5 - (t * 0.5 + 0.5).floor()) * 2.0).abs() }
+    // Conversion stops at zero by itself.
+    std.num.min((u * (RAMP_STEPS - 1).to_f32() + 0.5).to_u64(), RAMP_STEPS - 1)
+}
+
+/// The angle of a direction, clockwise on the page from the x axis, in full turns from -1/2 to
+/// 1/2. A polynomial for the arc tangent, off by less than a thousandth of a color step.
+@inline
+priv fn turns(y: f32, x: f32) -> f32 {
+    let ax = x.abs()
+    let ay = y.abs()
+    let hi = std.num.max(ax, ay)
+    if hi == 0.0 { return 0.0 }
+    let z = std.num.min(ax, ay) / hi
+    let q = z * z
+    let a = z * (0.99997726 + q * (-0.33262347 + q * (0.19354346 + q * (-0.11643287 + q * (0.05265332 - q * 0.0117212))))) * 0.15915494
+    let first = if ay > ax { 0.25 - a } else { a }
+    let half = if x < 0.0 { 0.5 - first } else { first }
+    if y < 0.0 { -half } else { half }
+}
+
+/// Fills the ramp with the colors of the stops. Colors are mixed after multiplying by alpha:
+/// fading to transparent does not pass through black.
+priv fn fill_ramp(mut r: Renderer, stops: [Stop]) {
+    r.ramp.clear()
+    let k: u64 = 0
+    for i in 0..RAMP_STEPS {
+        let t = i.to_f32() / (RAMP_STEPS - 1).to_f32()
+        while k < stops.len() && stops[k].at <= t { k += 1 }
+        if k == 0 || k == stops.len() {
+            r.ramp.push(pixel(stops[if k == 0 { 0 } else { k - 1 }].color))
+            continue
+        }
+        let a = stops[k - 1]
+        let b = stops[k]
+        let part = (t - a.at) / (b.at - a.at)
+        let p = std.simd.f32x4.from_array(floats(pixel(a.color)))
+        let q = std.simd.f32x4.from_array(floats(pixel(b.color)))
+        r.ramp.push(from_floats(std.simd.f32x4.to_array(p + (q - p) * part)))
+    }
+}
+
+/// The ink for a gradient between two points and two colors.
+priv fn plain_gradient(mut r: Renderer, m: Matrix, x0: f32, y0: f32, x1: f32, y1: f32, first: u32, last: u32) -> Option<Ink> {
+    let back = m.inverse() ?? return .None
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let long = dx * dx + dy * dy
+    if long < 1.0e-9 { return .Some(.Color(pixel(last))) }
+    fill_ramp(mut r, [Stop { at: 0.0, color: first }, Stop { at: 1.0, color: last }])
+    .Some(.Ramp { start: ((back.x - x0) * dx + (back.y - y0) * dy) / long, across: (back.a * dx + back.b * dy) / long, down: (back.c * dx + back.d * dy) / long, spread: PAD })
+}
+
+/// A net of colors is drawn once, at most this wide and high, and shown as a picture.
+const MESH_SIZE: f32 = 256.0
+/// Into how many squares each way one field of the net is cut.
+const MESH_PARTS: u64 = 12
+
+/// The ink for a net of colored points. Where fields meet, colors go on without a crease.
+priv fn mesh(mut r: Renderer, columns: u64, rows: u64, at: [f32], colors: [u32], s: State) -> Option<Ink> {
+    if columns < 2 || rows < 2 || columns > 64 || rows > 64 || at.len() < columns * rows * 2 || colors.len() < columns * rows { return .None }
+    let lo = (at[0], at[1])
+    let hi = lo
+    let name: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..columns * rows {
+        lo = (std.num.min(lo.0, at[i * 2]), std.num.min(lo.1, at[i * 2 + 1]))
+        hi = (std.num.max(hi.0, at[i * 2]), std.num.max(hi.1, at[i * 2 + 1]))
+        for v in [at[i * 2].to_bits(), at[i * 2 + 1].to_bits(), colors[i], columns.to_u32()] { name = (name ^ v.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    }
+    let (w, h) = (hi.0 - lo.0, hi.1 - lo.1)
+    if !(w > 0.0 && h > 0.0) { return .None }
+    let size = s.m.stretch()
+    let pw = std.num.clamp((w * size).ceil(), 2.0, MESH_SIZE)
+    let ph = std.num.clamp((h * size).ceil(), 2.0, MESH_SIZE)
+    let own = Matrix { a: w / pw, b: 0.0, c: 0.0, d: h / ph, x: lo.0, y: lo.1 }
+    let back = s.m.then_inside(own).inverse() ?? return .None
+    let known = r.sized.find_index({ p => p.hash == name && p.image.w == pw.to_u64() && p.image.h == ph.to_u64() })
+    let index = known ?? {
+        let image = Image { w: pw.to_u64(), h: ph.to_u64(), pixels: Vec.filled(pw.to_u64() * ph.to_u64() * 4, 0) }
+        let into = own.inverse() ?? return .None
+        for row in 0..rows - 1 {
+            for column in 0..columns - 1 { field(mut image, [row * columns + column, row * columns + column + 1, (row + 1) * columns + column, (row + 1) * columns + column + 1], at, colors, into) }
+        }
+        r.sized.push(Sized { hash: name, image })
+        r.sized.len() - 1
+    }
+    .Some(.Picture { index, back, tile: false, smooth: true, tint: 0 })
+}
+
+/// Draws the field between four points of a net.
+priv fn field(mut image: Image, corners: [u64; 4], at: [f32], colors: [u32], into: Matrix) {
+    let p: Vec<Point> = []
+    let c: Vec<simd<f32, 4>> = []
+    for i in corners {
+        let (x, y) = into.apply(at[i * 2], at[i * 2 + 1])
+        p.push(Point { x, y })
+        c.push(std.simd.f32x4.from_array(floats(pixel(colors[i]))))
+    }
+    let places: Vec<Point> = []
+    let shades: Vec<simd<f32, 4>> = []
+    for j in 0..MESH_PARTS + 1 {
+        for i in 0..MESH_PARTS + 1 {
+            let u = i.to_f32() / MESH_PARTS.to_f32()
+            let v = j.to_f32() / MESH_PARTS.to_f32()
+            let (a, b, d, e) = ((1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v)
+            places.push(Point { x: p[0].x * a + p[1].x * b + p[2].x * d + p[3].x * e, y: p[0].y * a + p[1].y * b + p[2].y * d + p[3].y * e })
+            let su = u * u * (3.0 - 2.0 * u)
+            let sv = v * v * (3.0 - 2.0 * v)
+            let top = c[0] + (c[1] - c[0]) * su
+            let bottom = c[2] + (c[3] - c[2]) * su
+            shades.push(top + (bottom - top) * sv)
+        }
+    }
+    let line = MESH_PARTS + 1
+    for j in 0..MESH_PARTS {
+        for i in 0..MESH_PARTS {
+            let k = j * line + i
+            triangle(mut image, places, shades, k, k + 1, k + line)
+            triangle(mut image, places, shades, k + 1, k + line + 1, k + line)
+        }
+    }
+}
+
+/// Fills every pixel whose middle is in the triangle, or on its edge.
+priv fn triangle(mut image: Image, p: [Point], c: [simd<f32, 4>], i: u64, j: u64, k: u64) {
+    let (a, b, d) = (p[i], p[j], p[k])
+    let whole = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+    if whole.abs() < 1.0e-6 { return }
+    let x0 = std.num.min(a.x, std.num.min(b.x, d.x)).floor().to_u64()
+    let y0 = std.num.min(a.y, std.num.min(b.y, d.y)).floor().to_u64()
+    let x1 = std.num.min(std.num.max(a.x, std.num.max(b.x, d.x)).ceil().to_u64() + 1, image.w)
+    let y1 = std.num.min(std.num.max(a.y, std.num.max(b.y, d.y)).ceil().to_u64() + 1, image.h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let v = ((fx - a.x) * (d.y - a.y) - (fy - a.y) * (d.x - a.x)) / whole
+            let w = ((b.x - a.x) * (fy - a.y) - (b.y - a.y) * (fx - a.x)) / whole
+            if v < -0.001 || w < -0.001 || v + w > 1.001 { continue }
+            store(mut image.pixels, y * image.w + x, from_floats(std.simd.f32x4.to_array(c[i] * (1.0 - v - w) + c[j] * v + c[k] * w)))
+        }
+    }
+}
+
+// ---- pictures ----
+
+priv fn picture(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, hash: u64, area: Area, mut px: [u8]) {
+    let b = s.m.bounds(x, y, w, h)
+    let (sx0, sy0, sx1, sy1) = seen(s, b)
+    if sx0 >= sx1 || sy0 >= sy1 || !(w > 0.0 && h > 0.0) { return }
+    if s.m.upright() && (w * s.m.a).round() * (h * s.m.d).round() <= MOST_SIZED {
+        let e = on_pixels(b)
+        let x0 = e.x0.floor().to_i32()
+        let y0 = e.y0.floor().to_i32()
+        let iw = std.num.max(e.x1.ceil().to_i32() - x0, 1)
+        let ih = std.num.max(e.y1.ceil().to_i32() - y0, 1)
+        let index = sized_for(mut r, hash, iw.to_u64(), ih.to_u64()) ?? return
+        let left = std.num.max(x0, s.x0)
+        let right = std.num.min(x0 + iw, s.x1)
+        if left >= right { return }
+        for v in std.num.max(y0, s.y0)..std.num.min(y0 + ih, s.y1) { copy_run(mut px, place(area, left, v), r.sized[index].image.pixels, ((v - y0) * iw + left - x0).to_u64(), (right - left).to_u64(), s.alpha) }
+        return
+    }
+    // Turned, or enlarged so much that a copy would be too big: look up every pixel.
+    let ink = ink_for(mut r, .Picture { hash, place: Matrix { a: w, b: 0.0, c: 0.0, d: h, x, y }, tile: false, smooth: true, tint: 0 }, s, b, area, px) ?? return
+    rounded(mut r, s, x, y, w, h, 0.0, ink, area, mut px)
+}
+
+/// The picture at this size, as an index into `r.sized`.
+priv fn sized_for(mut r: Renderer, hash: u64, w: u64, h: u64) -> Option<u64> {
+    for i in 0..r.sized.len() {
+        if r.sized[i].hash == hash && r.sized[i].image.w == w && r.sized[i].image.h == h { return .Some(i) }
+    }
+    let image = if r.images.get_view(hash) is .Some(m) { m.resized(w, h) } else { return .None }
+    r.sized.push(Sized { hash, image })
+    .Some(r.sized.len() - 1)
+}
