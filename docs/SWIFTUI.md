@@ -660,5 +660,4 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width; a popover of an iPad does not exist. UIKit's sheets have two detents and no
-  page that steps back.
+  as in a compact width; a popover of an iPad does not exist, neither SwiftUI's nor UIKit's.
