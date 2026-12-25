@@ -130,6 +130,10 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
 - An idle app does nothing: no blinking caret, and `world.WANTS_FRAME` is set only while a scroll view
   glides.
 
+- What Swift apps see of UIKit beyond its classes (configurations, accessories, snapshots, data
+  sources) is in `uikit_structs.blood`, `uikit_overlay.blood` and `uikit_diffing.blood`; section 17 of
+  `SWIFTUI.md` says how they belong together.
+
 `fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
 drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
 

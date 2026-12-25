@@ -724,16 +724,18 @@ Mistakes that cost time:
   as in a compact width. Quick Look shows pictures and text; of all other files (PDF, too) it says the
   name, the kind and the size. Titles of tiles in menus are not hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
-  there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
-  view takes the keys when the app's state says so, which on Apple's phones it never does.
+  nothing is corrected, there is no emoji keyboard, and the words above the keys are ours, not Apple's.
+  A text of thousands of characters is set anew with every key, about a millisecond for 3000.
 - Controls: the pipette of the color sheet says that it is missing; colors put aside there are kept
   as long as the app runs; colors that one mixes are called `#RRGGBB`. A calendar with a time below
   it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
   "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
   `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
-- UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
-  cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
-  struct and `defaultContentConfiguration()`.
+- UIKit, alone or inside SwiftUI: nothing is loaded from nib files and storyboards (`UINib` says so);
+  rows and cells are not picked up and moved by a finger, except with the handles of a list that is
+  being edited; what a cell offers in a context menu is not asked for; the diffable data sources are
+  those of Swift, not the classes of Objective-C. A sideways section of a compositional layout comes to
+  rest up to 24 points short of where a fling takes it on Apple's.
 - Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
   `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
 
@@ -780,6 +782,52 @@ Rules that were measured, and that are easy to break:
 - `onSubmit` closures run from the outermost to the innermost, up to a `submitScope`.
 - A field that goes away has lost the focus before its `onDisappear`, but a `FocusState` still says
   the old value in there.
+- `defaultFocus` focuses nothing on a phone, and a `.focusable()` view never has the focus there.
+- What `clipped()` or `clipShape` cut off still takes fingers.
+- A real keyboard does not change the shift of the one on the screen, unless the app puts another text
+  into the field or a toolbar over the keys is made anew.
+- A focused field is scrolled until its text just touches the edge of what covers it, and not again
+  while one types (`swiftui.scroller.reveal`).
+- Fields follow `UITextField.appearance()`: `backgroundColor` and `clearButtonMode`.
+
+### SwiftUI in UIKit
+
+Every tree of SwiftUI's views that something of UIKit's shows is a *host* (`swiftui_hosts`): a
+`UIHostingController`, a cell with a `UIHostingConfiguration`, or the view that such a configuration
+makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock and one state.
+
+- A finger goes to the innermost host at that place; if nothing there wants it, to those around it.
+- A controller with a host that is a screen of a `UINavigationController` hands its title, its toolbar
+  and its search to that controller's bars (`swiftui_hosts_screens`), and links push another host.
+  Scroll views in it move the large title and the bars' grounds (`swiftui.hosts.scrolled`,
+  `uikit.host_scrolled`). `navigationDestination(isPresented:)` and `(item:)` do nothing there without
+  a `NavigationStack`, as on Apple's; nor does `searchable` show a field.
+- `scenePhase` is `.background` in a host. `dismiss` closes a presented controller or pops one.
+- `swiftui.hosts.belong(host, owner)`: the host is the inside of a control of UIKit's (`UIDatePicker`
+  is SwiftUI's `DatePicker`), which says what the environment is; `surround(host)` when that changes.
+
+### UIKit's lists
+
+| what | where |
+|---|---|
+| where the items of a collection go, as arithmetic | `collecting` (with tests) |
+| layouts: flow, own, compositional, lists | `uikit_layouts`, `uikit_compositional` |
+| cells in sight, selection, changes | `uikit_collection`; for tables `uikit_table`, `uikit_table_edits` |
+| what a cell shows: list and other content configurations | `uikit_contents`, `uikit_backgrounds` |
+| accessories, swipes | `uikit_accessories`, `uikit_swipes` |
+| a screen without content | `uikit_empty` |
+| pages, wheels, dates | `uikit_pages`, `uikit_wheels`, `uikit_dates` |
+| those same things as structs of Swift's | `uikit_structs` (rows: properties, enums), `uikit_overlay` (functions, closures) |
+| snapshots, diffable data sources, registrations | `uikit_snapshots`, `uikit_diffing` |
+
+- A configuration is one object of ours, whether Objective-C or Swift holds it; Swift's struct is a
+  reference to it that is copied before it changes. A new property is a row in `props` and, for Swift,
+  a row in `uikit.PROPERTIES`.
+- A cell hears of its state once before it is laid out, however often that has changed: `settle_cell`.
+  Whoever changes something that belongs to the state calls `cell_updates(cell)`, which only marks it.
+- Cells are measured when they come into sight. If something above what one looks at turns out to be
+  longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
+- Colors with a name are equal only to themselves, as on Apple's, however alike they are.
 
 ## 18. What moves, and what fingers do
 
@@ -865,6 +913,8 @@ needed.
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
 | bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
+| in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
 | links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
 
 A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
@@ -896,14 +946,27 @@ What other parts use of it:
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
+- `swiftui.sharing.with_rename(env, function, context)`: an environment whose `rename` does this.
+- `keyboard.expect(may_be_large, before, is_empty)` and `Traits.waits` are for a field whose return key
+  is gray until something is written in it, as that of every search is.
+
 Rules that were measured, and that are easy to break:
 
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
   state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
-- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
-  once, but only the one that shows appears.
+- Whatever goes away with screens or tabs behind it: these hear that they come and go once more, first
+  the covered screens of a stack, then what shows, then the first screen again (`swiftui.farewell`).
+  What it had presented hears after all others that it goes (`swiftui.life.late`).
+- When a window, a pushed screen or a sheet is new, the modifiers around all that it shows hear first that
+  they appear, then the views inside, the last one first. They go in the same order. The rows of a new
+  list come after everything else that comes, and after what went; those of a list go from the first to
+  the last (`swiftui.life`, `swiftui.rows.goers`).
+  What has never been on the stage of a new stack comes only when what it replaces has gone
+  (`swiftui.life.hold_back`).
+- A tab is evaluated when it first shows, and keeps its state. So does a page of the page style, as
+  far as the number of pages and their tags can be known without it (`swiftui.paging.rests`).
 - A bar shows its background only while something is behind it. The first screen has no bar if there
   is nothing to say in it, further ones always have.
 - Bars are UIKit's: of a gradient that an app wants behind one they show only the first color, of
@@ -933,7 +996,7 @@ Rules that were measured, and that are easy to break:
 | `Picker`: which style means what | `swiftui.pickers`; closed: `swiftui.picked`; `segments`, `options` (rows), `wheels` |
 | `Slider`, `Stepper`, `ProgressView`, `Gauge` | files of that name; declared in `swiftui.meters` |
 | `DatePicker`, `MultiDatePicker` | `swiftui.datepicking`, `swiftui.datepanels`; declared in `swiftui.dates` |
-| `ColorPicker` | `swiftui.colorwells`, its sheet `swiftui.colorpanels` |
+| `ColorPicker`, `UIColorWell` | `swiftui.colorwells`, `uikit_wells`, their sheet `swiftui.colorpanels` |
 | `LabeledContent`, `Label`, `GroupBox`, `ControlGroup` | `swiftui.labeled`, `labels`, `groupboxes`, `groups` |
 | `ShareLink`, `PasteButton`, `RenameButton` | `swiftui.sharing`; the sheet with activities `uikit_activity`, the pasteboard `uikit_boards` |
 | `Transferable`, `UTType` | `swift.transfer`, `swift.filetypes` |
@@ -971,6 +1034,17 @@ What other parts use of it:
 - `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
   month; the first piece gets the layer the first piece had last time, and so on.
 - `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `swiftui.colors.accent_in(env)` is `Color.accentColor`: what `accentColor(_:)` said, else the tint *around*
+  the innermost list, page or `TabView`, which mark their insides with `swiftui.styles.hosted(env)`. A tint
+  that is set in there colors controls and not that color.
+- In a row of a list `.secondary` and what is below it are 50, 25 and 18 % of black or white, everywhere else
+  the system's label colors; `styles.secondary_word(env)` is that color for what a control says beside its
+  label. Headers, the values of `LabeledContent` and of pickers keep the label colors in rows, too.
+- `swiftui.styles.is_on_material(env)`: is there a material behind this? Gray plates of buttons are white there.
+- `uikit.alignment_insets(view)`: constraints and stack views line up what a view says it is, not its frame
+  (`alignmentRectInsets`): a slider's 0 2 1 2, segments' 0 0 1 0, a switch's 0 0 0 2, and the app's own.
+- Whoever asks the app or SwiftUI for something while the app waits, as a script does between two taps, does
+  so between `sched.enter_main()` and `sched.leave_main()`: code of the app may run, and it wants a thread.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
@@ -991,6 +1065,10 @@ Rules that were measured, and that are easy to break:
 - Segments that go by their content share the room in proportion to it, 17.6 points more for each.
 - What a style of the app's puts into a box of its own is in a box, too: a `GroupBox` in it is white.
 - A slider's track keeps the color it had at first when the phone turns dark.
+- Dates elsewhere: a compact picker writes the date in the `.medium` style of the locale, times of 24 hours
+  have digits of one width, and a week begins as in the country of the locale. `BLOODY_NOW` (seconds since
+  1970) sets the day, to compare with a picture of a calendar that was taken on another one.
+- The page of a `.navigationLink` picker has a small title, and choosing what is chosen already stays there.
 - Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
   `symbols.measure` works out other sizes and weights from those, within a pixel.
 
