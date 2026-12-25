@@ -1,0 +1,489 @@
+/// Goes back over the app's functions, from one to its caller, with the tables the linker made for
+/// it. Exceptions need this, and whoever wants to know how the app got somewhere.
+///
+/// Where it is stands in a *record* in the app's memory: the registers as the function it stands for
+/// has them, and what the tables say about that function. The app's own code may see it too: it is
+/// the "context" the functions `_Unwind_…` ask.
+///
+/// Between two functions of the app there may be ours: the app called us and we called it. We have
+/// no such tables, and nothing of ours needs an end of its own (what it borrowed is lost, which is
+/// little). So all of ours are skipped at once: the gate keeps what its caller had in the registers a
+/// call leaves alone, and our functions keep a chain of frame pointers that leads to it.
+namespace unwind
+
+/// The record: x0 to x30, 8 bytes each, then these. [[stubs.LAND]] reads it up to `START`.
+pub const SP: u64 = 31 * 8
+pub const PC: u64 = 32 * 8
+const D8: u64 = 33 * 8
+/// Where the function begins.
+pub const START: u64 = 41 * 8
+/// What the function does with exceptions, and the function that can read it. 0 if it does nothing.
+pub const TABLE: u64 = 42 * 8
+pub const PERSONALITY: u64 = 43 * 8
+/// How to get back to its caller, as the compiler packed it.
+const ENCODING: u64 = 44 * 8
+/// Its description in the older form, when that does not fit.
+const LONG_FORM: u64 = 45 * 8
+pub const RECORD: u64 = 46 * 8
+
+const FP: u64 = 29 * 8
+const LR: u64 = 30 * 8
+
+// Where the gate keeps things: from the frame's address, see `frame.blood`.
+const GATE_X19: u64 = 128
+const GATE_X23: u64 = 120
+const GATE_D8: u64 = 72
+const GATE_FP: u64 = 208
+const GATE_X20: u64 = 224
+
+/// Reads what is packed with as many bytes as it needs.
+pub struct Reader { pub at: u64 }
+
+pub fn Reader.byte(mut r: Reader) -> u8 needs { std.Unsafe } {
+    r.at += 1
+    k.r8(r.at - 1)
+}
+
+pub fn Reader.unsigned(mut r: Reader) -> u64 needs { std.Unsafe } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = r.byte()
+        if shift < 64 { v |= (b & 0x7f).to_u64() << shift }
+        shift += 7
+        if (b & 0x80) == 0 { break }
+    }
+    v
+}
+
+pub fn Reader.signed(mut r: Reader) -> i64 needs { std.Unsafe } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = r.byte()
+        if shift < 64 { v |= (b & 0x7f).to_u64() << shift }
+        shift += 7
+        if (b & 0x80) != 0 { continue }
+        if (b & 0x40) != 0 && shift < 64 { v |= std.u64.MAX << shift }
+        break
+    }
+    v.to_i64()
+}
+
+/// How a pointer is written: the lower half of the byte says how long it is, the upper half from
+/// where it counts, and the highest bit that there is another pointer at that place.
+pub const OMITTED: u8 = 0xff
+const FROM_HERE: u8 = 0x10
+const INDIRECT: u8 = 0x80
+
+/// Bytes of a pointer written like this, for tables that are read by row.
+pub fn width(encoding: u8) -> u64 {
+    match encoding & 0x0f {
+        2 | 10 => 2
+        3 | 11 => 4
+        _ => 8
+    }
+}
+
+/// A pointer. Nothing at all stays 0, wherever it would count from.
+pub fn Reader.pointer(mut r: Reader, encoding: u8) -> u64 needs { std.Unsafe } {
+    if encoding == OMITTED { return 0 }
+    let from = r.at
+    let v: u64 = match encoding & 0x0f {
+        1 => r.unsigned()
+        9 => r.signed().to_u64()
+        2 => k.r16(from).to_u64()
+        3 => k.r32(from).to_u64()
+        10 => k.r16(from).to_i16().to_i64().to_u64()
+        11 => k.r32(from).to_i32().to_i64().to_u64()
+        _ => k.r64(from)
+    }
+    if (encoding & 7) != 1 { r.at = from + width(encoding) }
+    if v == 0 { return 0 }
+    if (encoding & 0x70) == FROM_HERE { v = v.wrapping_add(from) }
+    if (encoding & INDIRECT) != 0 { k.r64(v) } else { v }
+}
+
+/// Is this in one of the app's images?
+priv fn is_app(pc: u64) -> bool { pc >= world.IMAGES && pc < world.HEAP }
+
+/// Fills a record with where the app called the function whose frame the gate made at `gate`.
+priv fn from_gate(r: u64, gate: u64) needs { std.Unsafe } {
+    k.w64(r + 19 * 8, k.r64(gate - GATE_X19))
+    for i in 0..3u64 { k.w64(r + (20 + i) * 8, k.r64(gate + GATE_X20 + i * 8)) }
+    for i in 0..6u64 { k.w64(r + (23 + i) * 8, k.r64(gate - GATE_X23 + i * 8)) }
+    for i in 0..8u64 { k.w64(r + D8 + i * 8, k.r64(gate - GATE_D8 + i * 8)) }
+    k.w64(r + FP, k.r64(gate + GATE_FP))
+    k.w64(r + PC, k.r64(gate + GATE_FP + 8))
+    k.w64(r + SP, gate + stubs.FRAME.to_u64())
+}
+
+/// If the record is in our own code, goes back to where the app called that. False if it did not:
+/// at the end of the stack.
+priv fn skip_ours(r: u64) -> bool needs { std.Unsafe } {
+    while !is_app(k.r64(r + PC)) {
+        let fp = k.r64(r + FP)
+        while fp != 0 && !stubs.in_gate(k.r64(fp + 8)) { fp = k.r64(fp) }
+        if fp == 0 { return false }
+        from_gate(r, k.r64(fp) - GATE_FP)
+    }
+    true
+}
+
+/// Fills a record with where the app called us last. False if it did not, on this stack.
+pub fn here(r: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    k.w64(r + PC, 0)
+    k.w64(r + FP, k.Call.call8(stubs.FRAME_POINTER, 0, 0, 0, 0, 0, 0, 0, 0))
+    skip_ours(r) && find(r)
+}
+
+/// Goes on to the caller. False at the end of the stack.
+pub fn step(r: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let encoding = k.r32(r + ENCODING)
+    match encoding >> 24 & 0xf {
+        2 => {
+            let size = (encoding >> 12 & 0xfff).to_u64() * 16
+            take_pairs(r, encoding, k.r64(r + SP) + size)
+            k.w64(r + PC, k.r64(r + LR))
+            k.w64(r + SP, k.r64(r + SP) + size)
+        }
+        3 => { if !step_long(r) { return false } }
+        _ => {
+            let fp = k.r64(r + FP)
+            if fp == 0 { return false }
+            take_pairs(r, encoding, fp)
+            k.w64(r + SP, fp + 16)
+            k.w64(r + PC, k.r64(fp + 8))
+            k.w64(r + LR, k.r64(fp + 8))
+            k.w64(r + FP, k.r64(fp))
+        }
+    }
+    skip_ours(r) && find(r)
+}
+
+/// The registers a function kept right below `at`, by pairs.
+priv fn take_pairs(r: u64, encoding: u32, at: u64) needs { std.Unsafe } {
+    let from = at
+    for i in 0..5u64 {
+        if (encoding >> i.to_u32() & 1) == 0 { continue }
+        k.w64(r + (19 + i * 2) * 8, k.r64(from - 8))
+        k.w64(r + (20 + i * 2) * 8, k.r64(from - 16))
+        from -= 16
+    }
+    for i in 0..4u64 {
+        if (encoding >> (8 + i).to_u32() & 1) == 0 { continue }
+        k.w64(r + D8 + i * 16, k.r64(from - 8))
+        k.w64(r + D8 + i * 16 + 8, k.r64(from - 16))
+        from -= 16
+    }
+}
+
+/// Notes in the record what the tables say about the function it is in.
+priv fn find(r: u64) -> bool needs { std.Unsafe, k.Sys } {
+    // The address is behind the call, which may have been the function's last instruction.
+    let at = k.r64(r + PC) - 1
+    k.w64(r + START, 0)
+    k.w64(r + TABLE, 0)
+    k.w64(r + PERSONALITY, 0)
+    k.w32(r + ENCODING, 0)
+    let row = loader.image_at(at)
+    if row == 0 { return false }
+    let base = k.r64(row)
+    if k.r64(row + loader.UNWIND) == 0 {
+        let (info, _) = loader.section(base, "__TEXT", "__unwind_info")
+        let (frames, _) = loader.section(base, "__TEXT", "__eh_frame")
+        k.w64(row + loader.UNWIND, if info == 0 { 1 } else { info })
+        k.w64(row + loader.FRAMES, frames)
+    }
+    let info = k.r64(row + loader.UNWIND)
+    // Functions nobody describes keep their frame pointer like all others.
+    if info > 1 { find_short(r, base, info, k.r64(row + loader.FRAMES), at) }
+    true
+}
+
+/// The last of the rows whose first 32 bits, as far as `mask` goes, are not above `want`.
+priv fn last_row(rows: u64, count: u64, width: u64, mask: u32, want: u32) -> u64 needs { std.Unsafe } {
+    let (low, high) = (0u64, count)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if (k.r32(rows + middle * width) & mask) <= want { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The linker's index has pages, each for the functions from one address on. A page has a row for
+/// each function that is described otherwise than the one before it.
+priv fn find_short(r: u64, base: u64, info: u64, frames: u64, at: u64) needs { std.Unsafe } {
+    let want = (at - base).to_u32()
+    let index = info + k.r32(info + 20).to_u64()
+    let pages = k.r32(info + 24).to_u64()
+    // The last one only says where the one before it ends.
+    if pages < 2 || want < k.r32(index) || want >= k.r32(index + (pages - 1) * 12) { return }
+    let entry = index + last_row(index, pages - 1, 12, 0xffff_ffff, want) * 12
+    let page = info + k.r32(entry + 4).to_u64()
+    if page == info { return }
+    let rows = page + k.r16(page + 4).to_u64()
+    let count = k.r16(page + 6).to_u64()
+    let (start, encoding) = if k.r32(page) == 2 {
+        let row = rows + last_row(rows, count, 8, 0xffff_ffff, want) * 8
+        (k.r32(row), k.r32(row + 4))
+    } else {
+        let first = k.r32(entry)
+        let row = k.r32(rows + last_row(rows, count, 4, 0xff_ffff, want - first) * 4)
+        let kind = (row >> 24).to_u64()
+        let common = k.r32(info + 8).to_u64()
+        let kinds = if kind < common { info + k.r32(info + 4).to_u64() + kind * 4 } else { page + k.r16(page + 8).to_u64() + (kind - common) * 4 }
+        (first + (row & 0xff_ffff), k.r32(kinds))
+    }
+    k.w64(r + START, base + start.to_u64())
+    k.w32(r + ENCODING, encoding)
+    if (encoding >> 24 & 0xf) == 3 {
+        read_long(r, frames + (encoding & 0xff_ffff).to_u64())
+        return
+    }
+    if (encoding & 0x4000_0000) != 0 {
+        let tables = info + k.r32(entry + 8).to_u64()
+        let row = tables + last_row(tables, (k.r32(entry + 20) - k.r32(entry + 8)).to_u64() / 8, 8, 0xffff_ffff, start) * 8
+        if k.r32(row) == start { k.w64(r + TABLE, base + k.r32(row + 4).to_u64()) }
+    }
+    let personality = (encoding >> 28 & 3).to_u64()
+    if personality != 0 { k.w64(r + PERSONALITY, k.r64(base + k.r32(info + k.r32(info + 12).to_u64() + (personality - 1) * 4).to_u64())) }
+}
+
+// ---- the older form ----
+//
+// For functions whose registers are not where they usually are: a little program that says, address
+// by address, where each register went.
+
+/// What the description says that many functions have in common.
+priv struct Common {
+    code_unit: u64
+    data_unit: i64
+    pointers: u8
+    tables: u8
+    has_more: bool
+    personality: u64
+    /// Its part of the program.
+    from: u64
+    to: u64
+}
+
+priv fn length_at(at: u64) -> (u64, u64) needs { std.Unsafe } { if k.r32(at) == 0xffff_ffff { (at + 12, at + 12 + k.r64(at + 4)) } else { (at + 4, at + 4 + k.r32(at).to_u64()) } }
+
+priv fn read_common(at: u64) -> Common needs { std.Unsafe } {
+    let (body, end) = length_at(at)
+    let c = Reader { at: body + 4 }
+    let version = c.byte()
+    let letters = c.at
+    while c.byte() != 0 {}
+    let code_unit = c.unsigned()
+    let data_unit = c.signed()
+    if version == 1 { let _ = c.byte() } else { let _ = c.unsigned() }
+    let out = Common { code_unit, data_unit, pointers: 0, tables: OMITTED, has_more: k.r8(letters) == 'z', personality: 0, from: 0, to: end }
+    if out.has_more {
+        let n = c.unsigned()
+        out.from = c.at + n
+        let l = letters + 1
+        while k.r8(l) != 0 {
+            match k.r8(l) {
+                'R' => { out.pointers = c.byte() }
+                'L' => { out.tables = c.byte() }
+                'P' => {
+                    let encoding = c.byte()
+                    out.personality = c.pointer(encoding)
+                }
+                _ => {}
+            }
+            l += 1
+        }
+    } else { out.from = c.at }
+    out
+}
+
+priv fn read_long(r: u64, at: u64) needs { std.Unsafe } {
+    let (body, _) = length_at(at)
+    let common = read_common(body - k.r32(body).to_u64())
+    let c = Reader { at: body + 4 }
+    k.w64(r + LONG_FORM, at)
+    k.w64(r + START, c.pointer(common.pointers))
+    let _ = c.pointer(common.pointers & 0x0f)
+    if common.has_more {
+        let _ = c.unsigned()
+        k.w64(r + TABLE, c.pointer(common.tables))
+    }
+    k.w64(r + PERSONALITY, common.personality)
+}
+
+/// Where a register is: as it was, at a distance from the stack pointer the caller had, that
+/// distance itself, or in another register.
+@derive(Copy, Eq)
+priv enum Place { Same, At, Is, In }
+
+/// x0 to x30, the stack pointer, d8 to d15.
+const TRACKED: u64 = 40
+const FIRST_D: u64 = 72
+
+@derive(Copy)
+priv struct Rules {
+    /// The caller's stack pointer is so much above this register.
+    register: u64
+    above: i64
+    places: [Place; 40]
+    values: [i64; 40]
+}
+
+/// Which of the tracked registers has this number, or [[TRACKED]].
+priv fn tracked(number: u64) -> u64 { if number < 32 { number } else if number >= FIRST_D && number < FIRST_D + 8 { number - FIRST_D + 32 } else { TRACKED } }
+priv fn place_of(i: u64) -> u64 { if i < 32 { i * 8 } else { D8 + (i - 32) * 8 } }
+
+/// Runs the program from `at` to `end`, until the function has come to `until`. False when it says
+/// something only hand-written code does.
+priv fn run(mut rules: Rules, at: u64, end: u64, c: view Common, start: u64, until: u64, first: Rules) -> bool needs { std.Unsafe } {
+    let r = Reader { at }
+    let here = start
+    let saved: Vec<Rules> = []
+    while r.at < end && here <= until {
+        let op = r.byte()
+        let low = (op & 0x3f).to_u64()
+        // Three have their first number in the same byte.
+        if op >> 6 == 1 {
+            here += low * c.code_unit
+            continue
+        }
+        if op >> 6 == 2 {
+            let v = r.unsigned().to_i64() * c.data_unit
+            set(mut rules, low, .At, v)
+            continue
+        }
+        if op >> 6 == 3 {
+            restore(mut rules, low, first)
+            continue
+        }
+        match op {
+            0x00 => {}
+            0x01 => { here = r.pointer(c.pointers) }
+            0x02 => { here += r.byte().to_u64() * c.code_unit }
+            0x03 => {
+                here += k.r16(r.at).to_u64() * c.code_unit
+                r.at += 2
+            }
+            0x04 => {
+                here += k.r32(r.at).to_u64() * c.code_unit
+                r.at += 4
+            }
+            0x05 | 0x11 | 0x14 | 0x15 | 0x2f => {
+                let n = r.unsigned()
+                let v = if op == 0x11 || op == 0x15 { r.signed() } else { r.unsigned().to_i64() }
+                set(mut rules, n, if op == 0x14 || op == 0x15 { .Is } else { .At }, if op == 0x2f { -v * c.data_unit } else { v * c.data_unit })
+            }
+            0x06 => restore(mut rules, r.unsigned(), first)
+            0x07 | 0x08 => set(mut rules, r.unsigned(), .Same, 0)
+            0x09 => {
+                let n = r.unsigned()
+                set(mut rules, n, .In, r.unsigned().to_i64())
+            }
+            0x0a => saved.push(rules)
+            0x0b => { rules = saved.pop() ?? rules }
+            0x0c => {
+                rules.register = r.unsigned()
+                rules.above = r.unsigned().to_i64()
+            }
+            0x0d => { rules.register = r.unsigned() }
+            0x0e => { rules.above = r.unsigned().to_i64() }
+            0x12 => {
+                rules.register = r.unsigned()
+                rules.above = r.signed() * c.data_unit
+            }
+            0x13 => { rules.above = r.signed() * c.data_unit }
+            // The return address is signed from here on, which nobody checks here.
+            0x2d => {}
+            0x2e => { let _ = r.unsigned() }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn set(mut rules: Rules, number: u64, place: Place, v: i64) {
+    let i = tracked(number)
+    if i == TRACKED { return }
+    rules.places[i] = place
+    rules.values[i] = v
+}
+
+priv fn restore(mut rules: Rules, number: u64, first: Rules) {
+    let i = tracked(number)
+    if i != TRACKED { set(mut rules, number, first.places[i], first.values[i]) }
+}
+
+/// The step for a function described in the older form.
+priv fn step_long(r: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let at = k.r64(r + LONG_FORM)
+    let (body, end) = length_at(at)
+    let c = read_common(body - k.r32(body).to_u64())
+    let f = Reader { at: body + 4 }
+    let start = f.pointer(c.pointers)
+    let _ = f.pointer(c.pointers & 0x0f)
+    if c.has_more {
+        let n = f.unsigned()
+        f.at += n
+    }
+    let none = Rules { register: 31, above: 0, places: [.Same; 40], values: [0; 40] }
+    let rules = none
+    if !run(mut rules, c.from, c.to, c, start, std.u64.MAX, none) { return false }
+    let first = rules
+    if !run(mut rules, f.at, end, c, start, k.r64(r + PC) - 1, first) { return false }
+    let base = k.r64(r + tracked(rules.register) * 8).wrapping_add(rules.above.to_u64())
+    let new: Vec<u64> = []
+    for i in 0..TRACKED {
+        let v = rules.values[i].to_u64()
+        new.push(match rules.places[i] {
+            .Same => k.r64(r + place_of(i))
+            .At => k.r64(base.wrapping_add(v))
+            .Is => base.wrapping_add(v)
+            .In => k.r64(r + place_of(tracked(v)))
+        })
+    }
+    for i in 0..TRACKED { k.w64(r + place_of(i), new[i]) }
+    k.w64(r + SP, base)
+    k.w64(r + PC, k.r64(r + LR))
+    true
+}
+
+/// Where [[land]] puts the record while it is no longer anybody's.
+const LANDING: u64 = exceptions.ROOT + 56
+
+/// Continues in the app where the record says, with its registers, and frees the record. Whatever of
+/// ours or the app's was running is over: this does not return.
+pub fn land(r: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(LANDING) == 0 { k.w64(LANDING, world.statics(START)) }
+    let at = k.r64(LANDING)
+    let _ = k.Sys.memcpy(at, r, START)
+    heap.free(r)
+    k.w64(world.IN_HOST, 0)
+    let _ = k.Call.call8(stubs.LAND, at, 0, 0, 0, 0, 0, 0, 0)
+}
+
+/// Where the app is, innermost first: the addresses behind its calls, at most so many.
+pub fn trail(most: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let out: Vec<u64> = []
+    let r = heap.zalloc(RECORD)
+    let more = here(r)
+    while more && out.len() < most {
+        out.push(k.r64(r + PC))
+        more = step(r)
+    }
+    heap.free(r)
+    out
+}
+
+/// Where the function around this address begins, or 0.
+pub fn start_of(at: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if !is_app(at) { return 0 }
+    let r = heap.zalloc(RECORD)
+    k.w64(r + PC, at + 1)
+    let _ = find(r)
+    let start = k.r64(r + START)
+    heap.free(r)
+    start
+}
