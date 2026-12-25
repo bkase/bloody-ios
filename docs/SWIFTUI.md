@@ -487,6 +487,7 @@ Only one thing is presented at a time at each level: whoever comes second waits 
 | `swiftui_lifts`, `swiftui_rowmenus`, `swiftui_piles` | `contextMenu`, for a view, for the rows of a list, or for several selected rows at once |
 | `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
 | `swiftui_dialogs`, `swiftui_photos` | files and photos: sheets that say they are not there and end with "Cancel"; the types of the photo library |
+| `swiftui_quicklook` | `quickLookPreview`: a cover with UIKit's `QLPreviewController` (`uikit_previews`) in it, shown by a `UIViewControllerRepresentable` like one of the app's |
 
 UIKit's are made of the same pieces, so that both look the same: `uikit_alerts` takes its plan from
 `swiftui.alerts.plan`, `uikit_sheets` its heights, springs and stepping back from `swiftui.sheets`,
@@ -718,8 +719,8 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width. Quick Look says "No Preview" for every file. Titles of tiles in menus are not
-  hyphenated.
+  as in a compact width. Quick Look shows pictures and text; of all other files (PDF, too) it says the
+  name, the kind and the size. Titles of tiles in menus are not hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
