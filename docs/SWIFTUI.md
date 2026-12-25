@@ -46,7 +46,7 @@ An update (`swiftui_app`) goes through them in this order, and each step only vi
    it all starts again; when nothing changes any more, views that are gone get their `onDisappear`.
 
 All of it lives in guest memory, because an app is forked thousands of times. **Never keep anything
-about an app in a Blood value between two calls**: use the four words of `MEMORY` a node and an item
+about an app in a Blood value between two calls**: use the words of `MEMORY` a node (five) and an item (four)
 each have, `heap.alloc` for more, and your part's `ROOT` for what exists once.
 
 A node's **shape** says what it is to the layout. `evaluate` returns it:
@@ -720,7 +720,9 @@ Mistakes that cost time:
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
   takes nothing that is dropped on it. Indicators show how far a scroll view is and cannot be dragged.
   iOS keeps a few rows above the screen that VoiceOver could read; ours are gone when they are out of
-  sight. A `ScrollTargetBehavior` of the app's is not asked for its iOS 18 `properties`.
+  sight. A `ScrollTargetBehavior` of the app's is not asked for its `properties` (iOS 18.4), and
+  `accessibilityScrollAction` is never called. A lazy stack with sections that starts at an id in the
+  middle guesses where that is on Apple's and can be a hundred points off; ours is exact.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
@@ -1111,6 +1113,7 @@ Rules that were measured, and that are easy to break:
 | lazy stacks and grids; `Grid` | `swiftui.lazy`, `swiftui.grids` |
 | `ScrollView`: names and layout; how it moves; the modifiers around it; where it stops | `swiftui.scrolls`, `swiftui.scroller`, `swiftui.surroundings`, `swiftui.targets` |
 | `ScrollPosition`, `ScrollViewReader`; `scrollTransition`, `visualEffect` | `swiftui.positions`; `swiftui.visuals` |
+| where the view with an id is, also in rows that nobody has seen | `swiftui.targets`, `swiftui.ids` |
 | `DisclosureGroup`, `Table`, `ContentUnavailableView` | `swiftui.disclosures`, `swiftui.tables`, `swiftui.empties` |
 | `Group(subviews:)` and its relatives, `containerValue`; `_VariadicView` | `swiftui.subviews`, `swiftui.variadic` |
 
@@ -1159,8 +1162,27 @@ Rules that were measured, and that are easy to break:
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
+- An id on a section, its header or its footer means the first row of the section in a list, below a
+  header that stays at the top; in stacks and grids it is the first view, the header. Ids that are
+  written with `.id(…)` in rows nobody has seen are found: `swiftui.ids` looks at the types first and
+  makes only views that can have one.
+- A list goes to a row as a UIKit scroll view does, half a cosine wave of 0.3 s, whatever animation the
+  app asks for (`swiftui.motion.across_list`). Lists and forms do not hear `scrollPosition` at all and
+  never tell it anything; `ScrollViewReader` is for them.
+- A position that is there before the scroll view is: only lazy stacks and grids start there. The place
+  is worked out without what bars cover, then the bar at the top moves it.
+- A list that is dragged past the place where the large title is gone is put on exactly that place for
+  one step, and goes on from there.
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
-  `animating` before it.
+  `animating` before it. A `List` without a style tells nothing but the first `idle`; with a style, and
+  as a `Form`, it tells them all.
+- `onScrollGeometryChange` hears of zeros first (in a list or on a page of a stack), then a scroll view
+  of its size without insets, then of everything. The `containerSize` of a scroll view is what is
+  between its insets, that of a list is all of it.
+- A row that is moved by hand gets the place of the row the finger is on (not of the one its own middle
+  is on). Over a row of another section, or one with `moveDisabled`, it goes back to its own.
+- A `ScrollView` in a row is no longer in the row: links in it have no chevron and the tint, buttons in
+  it are single buttons.
 - An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
   where it came down. A destructive one, such as the `Delete` of `onDelete`, also waits until the
   finger is 49 points from the other side of the list. In edit mode the red circle only shows the

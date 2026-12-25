@@ -5,6 +5,7 @@
 ///     the file    "bloody.store 1\n", then entries
 ///     an entry    length of what follows after the check (4 bytes), a check over it (4 bytes), then
 ///         'U' the store's UUID, once at the start
+///         'M' what an app has noted about the store, a dictionary as an archive
 ///         'K' number of a kind, its name, its version, how many columns; for each its name, sort and original name
 ///         'P' number of a kind, number of the row, for each column whether it is set and its value
 ///         'D' number of a kind, number of the row
@@ -159,6 +160,26 @@ fn describe(mut out: std.bytes.Bytes, s: u64, kind: u64) -> u64 needs { guest.Ap
     i
 }
 
+/// Writes down the store's metadata, with the save that is going on if there is one.
+pub fn write_facts(s: u64) needs { guest.App } {
+    if !is_kept(s) || k.r64(s + store.tables.S_FACTS) == 0 { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    facts_entry(mut out, k.r64(s + store.tables.S_FACTS))
+    let is_saving = seq.index_of(PENDING, s) < seq.len(PENDING)
+    add(s, out)
+    if !is_saving { finish(s) }
+}
+/// The same for a file that nobody has open.
+pub fn note_facts(path: str, facts: u64) needs { guest.App } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    facts_entry(mut out, facts)
+    let _ = foundation.append_file(path, sealed(out.into_vec()))
+}
+fn facts_entry(mut out: std.bytes.Bytes, facts: u64) needs { guest.App } {
+    out.push_byte('M')
+    store.codec.put_bytes(mut out, foundation.data_bytes(guest.send(part.class("NSKeyedArchiver"), objc.sel("archivedDataWithRootObject:"), facts, 0)))
+}
+
 /// Ends a save: what it has written goes to the file as one entry.
 pub fn finish(s: u64) needs { guest.App } {
     let i = seq.index_of(PENDING, s)
@@ -197,6 +218,7 @@ fn contents(s: u64) -> std.bytes.Bytes needs { guest.App } {
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     body.push_byte('U')
     store.codec.put_bytes(mut body, store.tables.uuid(s))
+    if k.r64(s + store.tables.S_FACTS) != 0 { facts_entry(mut body, k.r64(s + store.tables.S_FACTS)) }
     for i in 0..store.tables.tables(s) { let _ = describe(mut body, s, store.tables.kind(store.tables.table(s, i))) }
     for i in 0..store.tables.tables(s) {
         let t = store.tables.table(s, i)
@@ -247,20 +269,32 @@ struct Described {
     sorts: Vec<u64>
 }
 
-/// The names of the kinds in a file with their versions, to choose a migration by; nothing if it is
-/// no file of ours.
-pub fn versions(path: str) -> Option<Vec<(str, str)>> needs { guest.App } {
-    let bytes = foundation.read_file(path) ?? []
-    if !std.text.from_utf8_lossy(bytes).starts_with(HEAD) { return .None }
-    .Some([(d.name.clone(), d.version.clone()) for d in read(0, bytes, [])])
+/// What a file says without being opened: the store's UUID, its metadata, autoreleased or 0, and the
+/// names of its kinds with their versions, to choose a migration by.
+pub struct About {
+    pub uuid: str
+    pub facts: u64
+    pub kinds: Vec<(str, str)>
 }
+/// Nothing if it is no file of ours.
+pub fn about(path: str) -> Option<About> needs { guest.App } {
+    let bytes = foundation.read_file(path) ?? []
+    if !is_ours(bytes) { return .None }
+    let out = About { uuid: "", facts: 0, kinds: [] }
+    out.kinds = [(d.name.clone(), d.version.clone()) for d in read(0, bytes, [], mut out)]
+    .Some(out)
+}
+fn is_ours(bytes: [u8]) -> bool { bytes.len() >= HEAD.len() && std.text.from_utf8_lossy(bytes[..HEAD.len()]) == HEAD }
 
 /// Fills an empty store from its file. False if that is not one of ours.
 pub fn load(s: u64) -> bool needs { guest.App } {
     let bytes = foundation.read_file(store.tables.path(s)) ?? []
-    if bytes.len() < HEAD.len() || std.text.from_utf8_lossy(bytes[..HEAD.len()]) != HEAD { return false }
+    if !is_ours(bytes) { return false }
     let n = bytes.len()
-    let _ = read(s, bytes, [store.tables.kind(store.tables.table(s, i)) for i in 0..store.tables.tables(s)])
+    let found = About { uuid: "", facts: 0, kinds: [] }
+    let _ = read(s, bytes, [store.tables.kind(store.tables.table(s, i)) for i in 0..store.tables.tables(s)], mut found)
+    if !found.uuid.is_empty() { store.tables.set_uuid(s, found.uuid) }
+    if found.facts != 0 { store.tables.set_facts(s, found.facts) }
     // The kinds are numbered anew at the first save.
     k.w64(s + store.tables.S_BYTES, 0)
     k.w64(s + store.tables.S_WHOLE, n)
@@ -268,7 +302,7 @@ pub fn load(s: u64) -> bool needs { guest.App } {
 }
 
 /// Reads all entries; with no store, only what kinds there are.
-fn read(s: u64, bytes: [u8], kinds: [u64]) -> Vec<Described> needs { guest.App } {
+fn read(s: u64, bytes: [u8], kinds: [u64], mut about: About) -> Vec<Described> needs { guest.App } {
     let at = heap.alloc(bytes.len() + 8)
     k.put_bytes(at, bytes)
     let end = at + bytes.len()
@@ -278,18 +312,20 @@ fn read(s: u64, bytes: [u8], kinds: [u64]) -> Vec<Described> needs { guest.App }
         let n = k.r32(entry).to_u64()
         if n > end - entry - 8 || check(bytes[(entry + 8 - at)..(entry + 8 - at + n)]) != k.r32(entry + 4) { break }
         let r = store.codec.Reader { at: entry + 8, end: entry + 8 + n }
-        while r.at < r.end { if !read_one(s, mut r, kinds, mut out) { break } }
+        while r.at < r.end { if !read_one(s, mut r, kinds, mut out, mut about) { break } }
         entry += 8 + n
     }
     heap.free(at)
     out
 }
 
-fn read_one(s: u64, mut r: store.codec.Reader, kinds: [u64], mut known: Vec<Described>) -> bool needs { guest.App } {
+fn read_one(s: u64, mut r: store.codec.Reader, kinds: [u64], mut known: Vec<Described>, mut about: About) -> bool needs { guest.App } {
     match r.byte() {
-        'U' => {
-            let id = r.text()
-            if s != 0 { store.tables.set_uuid(s, id) }
+        'U' => about.uuid = r.text()
+        'M' => {
+            let (at, n) = r.span()
+            let data = objc.autorelease(foundation.new_data(k.bytes(at, n)))
+            about.facts = guest.send(part.class("NSKeyedUnarchiver"), objc.sel("unarchiveObjectWithData:"), data, 0)
         }
         'K' => {
             let i = r.count()
