@@ -1,0 +1,280 @@
+/// `bloody store -`: the storage without the language, for tests. Reads instructions, one per line, and
+/// writes what comes of them; see fixtures/sqlite/storage.py, which gives the files to the real SQLite.
+///
+///     put HOST PHONE            a file of this machine becomes one of the phone's; get PHONE HOST; wipe PHONE
+///     open DB PATH [FLAGS]      databases have numbers from 0 to 15; close DB
+///     shape DB SIZE RESERVED AUTO_VACUUM ENCODING     of a new database
+///     begin DB 1|2|3            commit DB, rollback DB, points DB N, release DB I, back DB I
+///     mode DB [N]               journal mode; checkpoint DB N
+///     table DB, index DB        makes a tree and says its root; drop DB ROOT, clear DB ROOT
+///     schema DB                 the schema has changed
+///     row DB ROOT ROWID VALUES  inserts; rm DB ROOT ROWID deletes
+///     key DB ROOT ORDER VALUES  the same in an index, rmkey
+///     rows DB ROOT, keys DB ROOT ORDER [back]        all of them
+///     find DB ROOT ORDER HOW VALUES                  the entry found, and the one after it
+///     vacuum DB N               incremental; check DB ROOTS
+///     fill DB ROOT FROM N       rows for the clock; seeks DB ROOT N
+///
+/// In names `~` is the app's folder for documents. A value is n, iNUMBER, rBITS, tHEX or bHEX. An order is a letter for each column: b, n, r for the
+/// collation, in capitals if it is descending.
+namespace sqlite.driver
+
+priv struct Bench {
+    stores: Vec<u64>
+    out: str
+}
+
+priv fn number(s: str) -> u64 { if s.starts_with("-") { 0u64.wrapping_sub(std.num.parse_u64(s[1..]) ?? 0) } else { std.num.parse_u64(s) ?? 0 } }
+
+/// Values as the executor has them, in a block to be freed with [[drop_values]].
+priv fn values(words: [str]) -> u64 needs { guest.App } {
+    let at = heap.zalloc(words.len() * 32 + 32)
+    for i in 0..words.len() {
+        let v = at + i * 32
+        let w = words[i]
+        match w[0..1] {
+            "n" => k.w8(v, 5)
+            "i" => {
+                k.w8(v, 1)
+                k.w64(v + 8, number(w[1..]))
+            }
+            "r" => {
+                k.w8(v, 2)
+                k.w64(v + 8, number(w[1..]))
+            }
+            _ => {
+                let b = std.enc.hex_decode_vec(w[1..]) ?? []
+                let to = heap.alloc(b.len() + 1)
+                k.put_bytes(to, b)
+                k.w8(v, if w.starts_with("t") { 3 } else { 4 })
+                k.w32(v + 4, b.len().to_u32())
+                k.w64(v + 8, to)
+            }
+        }
+    }
+    at
+}
+priv fn drop_values(at: u64, count: u64) needs { guest.App } {
+    for i in 0..count { if k.r8(at + i * 32) == 3 || k.r8(at + i * 32) == 4 { heap.free(k.r64(at + i * 32 + 8)) } }
+    heap.free(at)
+}
+
+/// A record of these values in a block, and its length.
+priv fn encoded(s: u64, words: [str]) -> (u64, u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = values(words)
+    let encoding = std.num.max(sqlite.store.meta(s, sqlite.store.ENCODING_META)?, 1)
+    let small = sqlite.store.meta(s, sqlite.store.FORMAT_META)? >= 4
+    let size = sqlite.record.encoded_size(v, words.len(), encoding, small)
+    let to = heap.alloc(size + 1)
+    let n = sqlite.record.encode(v, words.len(), to, encoding, small)
+    drop_values(v, words.len())
+    if n != size { fail sqlite.store.Fault { code: 9999 } }
+    (to, n)
+}
+
+priv fn show(at: u64, bytes: u64, encoding: u64) -> str needs { guest.App } {
+    let out: str = ""
+    let f = sqlite.record.fields(at, bytes)
+    let v = heap.zalloc(32)
+    while true {
+        let x = f.next()
+        if x.t == sqlite.record.NO_COLUMN { break }
+        let owned = sqlite.record.decode(x, v, encoding)
+        out.push(match k.r8(v) {
+            1 => " i${k.r64(v + 8).to_i64()}"
+            2 => " r${k.r64(v + 8)}"
+            5 => " n"
+            t => {
+                let text: str = if t == 3 { " t" } else { " b" }
+                text.push(std.enc.hex_str(k.bytes(k.r64(v + 8), k.r32(v + 4).to_u64())))
+                text
+            }
+        })
+        if owned { heap.free(k.r64(v + 8)) }
+    }
+    heap.free(v)
+    out
+}
+
+priv fn order_of(s: u64, letters: str) -> u64 needs { guest.App } fails { sqlite.store.Fault } {
+    let columns = [(match c | 32 {
+        110 => 1u64
+        114 => 2
+        _ => 0
+    }, if c < 97 { sqlite.record.DESCENDING } else { 0 }) for c in std.bytes.of_str(letters)]
+    sqlite.record.new_order(columns, std.num.max(sqlite.store.meta(s, sqlite.store.ENCODING_META)?, 1))
+}
+
+priv fn Bench.run(mut b: Bench, w: [str]) needs { guest.App, std.sys.Fs } fails { sqlite.store.Fault, sqlite.names.BadName } {
+    if w[0] == "put" {
+        let bytes = std.sys.Fs.read(w[1]) ?? []
+        let _ = foundation.write_file(w[2], bytes, 0)
+        return
+    }
+    if w[0] == "get" {
+        if foundation.read_file(w[1]) is .Some(bytes) { let _ = try std.sys.Fs.write(w[2], bytes) } else { b.out.push("none\n") }
+        return
+    }
+    if w[0] == "wipe" {
+        for x in ["", "-journal", "-wal", "-shm"] { foundation.take_file("${w[1]}$x") }
+        return
+    }
+    let i = number(w[1])
+    let s = b.stores[i]
+    if w[0] == "open" {
+        b.stores[i] = sqlite.store.open(sqlite.names.read(w[2], if w.len() > 3 { number(w[3]) } else { 6 })?)?
+        return
+    }
+    if s == 0 {
+        b.out.push("$i is not open\n")
+        return
+    }
+    match w[0] {
+        "close" => sqlite.store.close(s)
+        "shape" => {
+            sqlite.store.set_page_size(s, number(w[2]), number(w[3]))
+            sqlite.store.set_auto_vacuum(s, number(w[4]))?
+            sqlite.store.begin(s, sqlite.store.WRITE)?
+            sqlite.store.set_meta(s, sqlite.store.ENCODING_META, number(w[5]))?
+            sqlite.store.set_meta(s, sqlite.store.FORMAT_META, 4)?
+        }
+        "begin" => sqlite.store.begin(s, number(w[2]))?
+        "commit" => sqlite.store.commit(s, false)?
+        "rollback" => sqlite.store.rollback(s, false)
+        "points" => sqlite.store.open_savepoints(s, number(w[2]))?
+        "release" => sqlite.store.release_savepoint(s, number(w[2]))
+        "back" => sqlite.store.rollback_savepoint(s, number(w[2]))?
+        "mode" => b.out.push("${if w.len() == 2 { sqlite.store.journal_mode(s)? } else { sqlite.store.set_journal_mode(s, number(w[2]))? }}\n")
+        "checkpoint" => {
+            let c = sqlite.store.checkpoint(s, number(w[2]))?
+            b.out.push("${c.busy} ${c.frames} ${c.done}\n")
+        }
+        "table" => b.out.push("${sqlite.store.create_table_tree(s)?}\n")
+        "index" => b.out.push("${sqlite.store.create_index_tree(s)?}\n")
+        "drop" => b.out.push("${sqlite.store.drop_tree(s, number(w[2]))?}\n")
+        "clear" => b.out.push("${sqlite.store.clear_tree(s, number(w[2]))?}\n")
+        "schema" => sqlite.store.set_meta(s, sqlite.store.SCHEMA_META, sqlite.store.meta(s, sqlite.store.SCHEMA_META)? + 1)?
+        "row" => {
+            let c = sqlite.store.open_cursor(s, number(w[2]), 0, true)?
+            defer sqlite.store.close_cursor(c)
+            let (at, n) = encoded(s, w[4..])?
+            defer heap.free(at)
+            sqlite.store.insert_row(c, number(w[3]).to_i64(), at, n, 0)?
+        }
+        "rm" => {
+            let c = sqlite.store.open_cursor(s, number(w[2]), 0, true)?
+            defer sqlite.store.close_cursor(c)
+            if sqlite.store.find_row(c, number(w[3]).to_i64(), sqlite.store.EQUAL)? { sqlite.store.delete(c)? } else { b.out.push("no\n") }
+        }
+        "key" | "rmkey" => {
+            let o = order_of(s, w[3])?
+            defer heap.free(o)
+            let c = sqlite.store.open_cursor(s, number(w[2]), o, true)?
+            defer sqlite.store.close_cursor(c)
+            let (at, n) = encoded(s, w[4..])?
+            defer heap.free(at)
+            if w[0] == "key" { sqlite.store.insert_key(c, at, n)? } else if sqlite.store.find_key(c, at, n, sqlite.store.EQUAL)? { sqlite.store.delete(c)? } else { b.out.push("no\n") }
+        }
+        "rows" | "keys" => {
+            let o = if w[0] == "keys" { order_of(s, w[3])? } else { 0 }
+            defer heap.free(o)
+            let c = sqlite.store.open_cursor(s, number(w[2]), o, false)?
+            defer sqlite.store.close_cursor(c)
+            let back = w[w.len() - 1] == "back"
+            let more = if back { sqlite.store.last(c)? } else { sqlite.store.first(c)? }
+            let encoding = std.num.max(sqlite.store.meta(s, sqlite.store.ENCODING_META)?, 1)
+            let n: u64 = 0
+            while more {
+                if o == 0 { b.out.push("${sqlite.store.rowid(c)?}") } else { b.out.push("=") }
+                let r = sqlite.store.record(c)?
+                b.out.push(show(r.at, r.n, encoding))
+                b.out.push("\n")
+                n += 1
+                more = if back { sqlite.store.previous(c)? } else { sqlite.store.next(c)? }
+            }
+            if n != sqlite.store.count(c)? { b.out.push("count says ${sqlite.store.count(c)?}, not $n\n") }
+        }
+        "find" => {
+            let o = if w[3] == "-" { 0 } else { order_of(s, w[3])? }
+            defer heap.free(o)
+            let c = sqlite.store.open_cursor(s, number(w[2]), o, false)?
+            defer sqlite.store.close_cursor(c)
+            let encoding = std.num.max(sqlite.store.meta(s, sqlite.store.ENCODING_META)?, 1)
+            let found = if o == 0 { sqlite.store.find_row(c, number(w[5]).to_i64(), number(w[4]))? } else {
+                let v = values(w[5..])
+                defer drop_values(v, w.len() - 5)
+                sqlite.store.find_values(c, v, w.len() - 5, number(w[4]))?
+            }
+            if !found {
+                b.out.push("none\n")
+                return
+            }
+            if o == 0 { b.out.push("${sqlite.store.rowid(c)?}\n") } else {
+                let r = sqlite.store.record(c)?
+                b.out.push("=${show(r.at, r.n, encoding)}\n")
+            }
+        }
+        "vacuum" => b.out.push("${sqlite.store.incremental_vacuum(s, number(w[2]))?}\n")
+        "check" => {
+            let say = sqlite.store.check(s, [number(x) for x in w[2..]], 1000, false)?
+            b.out.push(if say.is_empty() { "ok\n" } else { "${std.text.join(say, "\n")}\n" })
+        }
+        "fill" => {
+            let c = sqlite.store.open_cursor(s, number(w[2]), 0, true)?
+            defer sqlite.store.close_cursor(c)
+            let v = heap.zalloc(96)
+            defer heap.free(v)
+            let room = heap.alloc(100)
+            defer heap.free(room)
+            for j in 0..number(w[4]) {
+                k.w8(v, 5)
+                k.w8(v + 32, 1)
+                k.w64(v + 40, j * 7919 % 100_003)
+                k.w8(v + 64, 3)
+                k.w32(v + 68, 20)
+                k.w64(v + 72, world.PART_ROOTS)
+                sqlite.store.insert_row(c, (number(w[3]) + j).to_i64(), room, sqlite.record.encode(v, 3, room, 1, true), 0)?
+            }
+        }
+        "seeks" => {
+            let c = sqlite.store.open_cursor(s, number(w[2]), 0, false)?
+            defer sqlite.store.close_cursor(c)
+            let n = number(w[3])
+            let hits: u64 = 0
+            let x: u64 = 1
+            for _ in 0..n * 10 {
+                x = (x * 1_103_515_245 + 12_345) & 0x7fff_ffff
+                if sqlite.store.find_row(c, (x % n).to_i64(), sqlite.store.EQUAL)? { hits += sqlite.store.record(c)?.n }
+            }
+            b.out.push("$hits\n")
+        }
+        _ => b.out.push("what is ${w[0]}?\n")
+    }
+}
+
+/// Follows the instructions as they come. What an instruction answers ends with a line with a dot;
+/// if it goes wrong, that is the answer.
+pub fn play() needs { guest.App, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = sched.enter_main()
+    let documents = "${foundation.home_folder()}/Documents"
+    let b = Bench { stores: Vec.filled<u64>(16, 0), out: "" }
+    let left: str = ""
+    while true {
+        let more: std.bytes.Bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut more)? == 0 { return }
+        left.push(more.to_str() ?? "")
+        let lines = left.split("\n")
+        for i in 0..lines.len() - 1 {
+            let w = [x.replace("~", documents) for x in lines[i].split(" ") if x.len() > 0]
+            if w.is_empty() { continue }
+            try { b.run(w)? } catch {
+                sqlite.store.Fault { code } => b.out.push("fault $code\n")
+                sqlite.names.BadName { code, message } => b.out.push("bad name $code: $message\n")
+            }
+            b.out.push(".\n")
+        }
+        left = lines[lines.len() - 1].clone()
+        std.sys.Stdio.write_out(b.out)?
+        b.out = ""
+    }
+}
