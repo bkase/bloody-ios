@@ -1,15 +1,840 @@
-/// `Set` and `Dictionary`: what an app calls of them, over the storage in [[swift.sets]].
+/// `Set` and `Dictionary`: what an app calls of them, over the storage in [[swift.sets]]. What they
+/// have because they are collections is in [[swift.collections]].
+///
+/// The app's own code looks into the storage without asking, and calls us for whatever changes it,
+/// also for single steps of a change: those are the functions of `_NativeSet` and
+/// `_NativeDictionary`, whose one word is the storage as well.
 namespace swift.hashes
 
 @derive(Copy, Eq, Show)
-pub enum Fn { Nothing }
+pub enum Fn {
+    ResumeNothing, ResumeValue,
+    // Of both
+    FromNative, Variant, WithCapacity, FromLiteral, Reserve, RemoveAll, PopFirst, RemoveAt, IndexOf, Filter,
+    // Sets
+    Contains, Insert, Update, Remove, RemoveFirst, Subset, StrictSubset, Superset, StrictSuperset, Disjoint, Union, Subtracting, Intersection,
+    SymmetricDifference, FormUnion, Subtract, FormIntersection, FormSymmetricDifference, FromSequence,
+    // Dictionaries
+    Lookup, LookupDefault, SetValue, SetDefault, ModifyValue, ModifyDefault, UpdateValue, RemoveValue, View, ModifyView, EntryAt, MapValues,
+    CompactMapValues, Merge, Merging, FromUnique, FromPairs, Group,
+    // Steps of a change
+    CopyStorage, ResizeStorage, EnsureUnique, Find, FindUnique, InsertAt, InsertNew, InsertUnsafe, Keys, Values, ClearStorage, DeleteAt, TakeAt,
+    CopyOf, ResizeOf, Allocate, HoleBefore, HoleFrom, FirstPlace, NextPlace,
+    // What no set of this machine is: one of Foundation's
+    Cocoa
+}
 
 pub fn name(i: u64) -> str { swift.hashes.names.TABLE[i].0.clone() }
 pub fn create() needs { std.Unsafe, k.Sys } { swift.parts.witnesses(api.HASHES, swift.hashes.names.TABLE) }
 pub fn symbols(mut out: Map<str, u64>) needs { guest.App } { swift.parts.export(mut out, api.HASHES, "", swift.hashes.names.TABLE) }
 
 pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
-    match swift.hashes.names.TABLE[i].1 {
-        .Nothing => f.ret(0)
+    let (name, what, n) = swift.hashes.names.TABLE[i]
+    let done = try { run(what, f, api.number(api.HASHES, i), name, n)? } catch { x => swift.args.leave(f, x) }
+    done
+}
+
+/// A set or dictionary in a word of memory, and what is in it. `value` is 0 for a set.
+@derive(Copy)
+struct Hashed {
+    at: u64
+    key: u64
+    value: u64
+}
+
+fn Hashed.table(h: Hashed) -> swift.sets.Table needs { guest.App } { swift.sets.open(k.r64(h.at), h.key, h.value) }
+/// The table before a change that adds up to `more` keys.
+fn Hashed.own(h: Hashed, more: u64) -> swift.sets.Table needs { guest.App } { swift.sets.writable(h.at, h.key, h.value, more) }
+
+/// A new word with a copy of a set or dictionary, to be changed and handed over.
+fn Hashed.duplicate(h: Hashed) -> Hashed needs { guest.App } {
+    let at = heap.alloc(8)
+    k.w64(at, objc.retain(k.r64(h.at)))
+    Hashed { at, key: h.key, value: h.value }
+}
+/// Hands over what is in a word made by [[Hashed.duplicate]] or [[empty]].
+fn Hashed.finish(h: Hashed) -> u64 needs { guest.App } {
+    let o = k.r64(h.at)
+    heap.free(h.at)
+    o
+}
+fn Hashed.drop(h: Hashed) needs { guest.App } { objc.release(h.finish()) }
+
+fn empty(key: u64, value: u64, capacity: u64) -> Hashed needs { guest.App } {
+    let at = heap.alloc(8)
+    k.w64(at, swift.sets.with_capacity(key, value, capacity))
+    Hashed { at, key, value }
+}
+
+/// Adds a copy of a member, unless it is there.
+fn Hashed.join(h: Hashed, e: u64) needs { guest.App } {
+    if h.table().find(e).1 { return }
+    let own = swift.values.room(h.key)
+    swift.values.copy(own, e, h.key)
+    h.own(1).add(own, 0)
+    heap.free(own)
+}
+
+/// Takes a key out; its value goes to `to`, or is destroyed if that is 0. The key itself goes to
+/// `old`, or is destroyed. False if there is no such key.
+fn Hashed.leave(h: Hashed, e: u64, old: u64, to: u64) -> bool needs { guest.App } {
+    if !h.table().find(e).1 { return false }
+    let t = h.own(0)
+    // Its place may have changed with the copy.
+    h.leave_at(t.find(e).0, old, to)
+    true
+}
+
+fn Hashed.leave_at(h: Hashed, b: u64, old: u64, to: u64) needs { guest.App } {
+    let t = h.table()
+    if old != 0 { swift.values.take(old, t.key_at(b), h.key) } else { swift.values.destroy(t.key_at(b), h.key) }
+    if h.value != 0 {
+        if to != 0 { swift.values.take(to, t.value_at(b), h.value) } else { swift.values.destroy(t.value_at(b), h.value) }
+    }
+    t.close(b)
+}
+
+/// Puts a value that is given away under a copy of a key.
+fn Hashed.put(h: Hashed, key: u64, value: u64) needs { guest.App } {
+    let t = h.own(0)
+    let (b, found) = t.find(key)
+    if found {
+        swift.values.assign_take(t.value_at(b), value, h.value)
+        return
+    }
+    let own = swift.values.room(h.key)
+    swift.values.copy(own, key, h.key)
+    h.own(1).add(own, value)
+    heap.free(own)
+}
+
+/// A set of what is in a sequence.
+fn members(s: swift.items.Facts, p: u64) -> Hashed needs { guest.App } {
+    let h = empty(s.element(), 0, s.least(p))
+    let w = s.walk(p)
+    while true {
+        let e = w.next()
+        if e == 0 { break }
+        h.join(e)
+    }
+    w.done()
+    h
+}
+
+// ---- arguments ----
+
+/// The other side of an operation between sets.
+struct Other {
+    s: swift.items.Facts
+    p: u64
+    given: bool
+}
+
+/// The number beside a name says whether the argument is a set in a register, and whether it is
+/// given away.
+const IN_REGISTER: u64 = 1
+const OWNED: u64 = 2
+
+fn other(c: swift.receiver.Call, mut a: swift.args.Args) -> Other needs { guest.App } {
+    let given = (c.code() & OWNED) != 0
+    if (c.code() & IN_REGISTER) != 0 { Other { s: swift.items.of(c.t), p: a.here(), given } } else { Other { s: swift.items.of(c.other(0)), p: a.next(), given } }
+}
+fn Other.done(o: Other) needs { guest.App } { if o.given { swift.values.destroy(o.p, o.s.type_()) } }
+
+/// The other side as a set, made if it is another sequence.
+fn Other.as_set(o: Other) -> Hashed needs { guest.App } {
+    if o.s.kind() == swift.kind.SET { return Hashed { at: o.p, key: o.s.element(), value: 0 }.duplicate() }
+    members(o.s, o.p)
+}
+
+/// The place that an index in three registers means.
+fn place(h: Hashed, mut a: swift.args.Args) -> u64 needs { guest.App } {
+    let b = a.next()
+    let age = (a.next() & 0xffff_ffff).to_u32()
+    let _ = a.next()
+    let o = k.r64(h.at)
+    if age != swift.sets.age(o) || !h.table().used(b) { swift.stops.fatal("Attempting to access ${if h.value == 0 { "Set" } else { "Dictionary" }} elements using an invalid index") }
+    b
+}
+
+/// Are all members of `x` in `y`?
+fn within(x: Hashed, y: Hashed) -> bool needs { guest.App } {
+    let t = x.table()
+    let u = y.table()
+    if t.count() > u.count() { return false }
+    let b = t.next(0)
+    while b <= t.mask {
+        if !u.find(t.key_at(b)).1 { return false }
+        b = t.next(b + 1)
+    }
+    true
+}
+
+// ---- the functions ----
+
+fn run(what: Fn, f: frame.Frame, number: u64, name: str, n: u64) needs { guest.App } fails { swift.args.Thrown } {
+    match what {
+        .ResumeNothing => return
+        .ResumeValue => {
+            end_change(k.r64(f.x(0)))
+            return
+        }
+        .Cocoa => {
+            swift.stops.fatal("a set or dictionary that still is one of Foundation's: $name")
+            return
+        }
+        .HoleBefore | .HoleFrom | .FirstPlace | .NextPlace => {
+            // Of a bare table: the place, then the bits and the mask.
+            f.ret(match what {
+                .HoleBefore => swift.sets.hole_before(f.x(1), f.x(2), f.x(0))
+                .HoleFrom => swift.sets.hole_from(f.x(1), f.x(2), f.x(0))
+                .FirstPlace => swift.sets.next_bit(f.x(0), f.x(1) + 1, 0)
+                _ => swift.sets.next_bit(f.x(1), f.x(2) + 1, f.x(0) + 1)
+            })
+            return
+        }
+        .CopyOf | .ResizeOf | .Allocate => {
+            // The storage's own class says what goes into it.
+            let cls = f.x20()
+            let key = swift.abi.argument(cls, 0)
+            let value = if name.starts_with("s18_Dict") { swift.abi.argument(cls, 1) } else { 0 }
+            f.ret(match what {
+                .CopyOf => swift.sets.copy(f.x(0), key, value)
+                .ResizeOf => swift.sets.resized(f.x(0), key, value, f.x(1), (f.x(2) & 1) != 0)
+                _ => swift.sets.with_capacity(key, value, f.x(0))
+            })
+            return
+        }
+        .FromNative => {
+            f.ret(f.x(0))
+            return
+        }
+        .Group => {
+            group(f)?
+            return
+        }
+        .WithCapacity | .FromLiteral | .FromSequence | .FromUnique | .FromPairs => {
+            make(what, f, n, swift.receiver.applied(f, number, name, n & 15))?
+            return
+        }
+        _ => {}
+    }
+    let c = swift.receiver.of(f, number, name, n)
+    let a = swift.args.of(f)
+    let h = Hashed { at: c.p, key: swift.abi.argument(c.t, 0), value: if swift.abi.generics(swift.abi.descriptor(c.t)).params == 2 { swift.abi.argument(c.t, 1) } else { 0 } }
+    let done = try { match what {
+        .Contains | .Insert | .Update | .Remove | .RemoveFirst | .Subset | .StrictSubset | .Superset | .StrictSuperset | .Disjoint | .Union | .Subtracting
+            | .Intersection | .SymmetricDifference | .FormUnion | .Subtract | .FormIntersection | .FormSymmetricDifference => sets(what, c, h, mut a)
+        .CopyStorage | .ResizeStorage | .EnsureUnique | .Find | .FindUnique | .InsertAt | .InsertNew | .InsertUnsafe | .Keys | .Values | .ClearStorage | .DeleteAt | .TakeAt
+            => steps(what, f, h, mut a)
+        .Lookup | .LookupDefault | .SetValue | .SetDefault | .ModifyValue | .ModifyDefault | .UpdateValue | .RemoveValue | .View | .ModifyView | .EntryAt | .MapValues
+            | .CompactMapValues | .Merge | .Merging => dictionaries(what, c, h, mut a)?
+        _ => both(what, c, h, mut a)?
+    } } catch { x => {
+        c.done()
+        fail x
+    } }
+    done
+    c.done()
+}
+
+/// Puts a key and its value, taken out of the table, where a tuple's parts go.
+fn Hashed.entry(h: Hashed, to: u64) -> u64 needs { guest.App } {
+    if h.value == 0 { 0 } else { to + swift.abi.align_up(swift.abi.size(h.key), swift.abi.align_mask(h.value)) }
+}
+/// The type of what the collection gives: a member, or a key with its value.
+fn Hashed.element(h: Hashed) -> u64 needs { guest.App } { if h.value == 0 { h.key } else { swift.meta.tuple([h.key, h.value], "key value ") } }
+
+fn both(what: Fn, c: swift.receiver.Call, h: Hashed, mut a: swift.args.Args) needs { guest.App } fails { swift.args.Thrown } {
+    let f = c.f
+    match what {
+        .Variant => f.ret(objc.retain(k.r64(h.at)))
+        .Reserve => {
+            let want = a.next()
+            let have = swift.sets.count(k.r64(h.at))
+            let _ = h.own(if want > have { want - have } else { 0 })
+        }
+        .RemoveAll => {
+            let keep = a.flag()
+            let o = k.r64(h.at)
+            if !keep {
+                k.w64(h.at, swift.sets.with_capacity(h.key, h.value, 0))
+                objc.release(o)
+            } else if swift.sets.count(o) != 0 { h.own(0).clear() }
+        }
+        .PopFirst => {
+            let maybe = swift.meta.optional(h.element())
+            let t = h.table()
+            if t.count() == 0 { swift.values.set_case(f.x(8), 1, maybe) } else {
+                let u = h.own(0)
+                h.leave_at(u.next(0), f.x(8), h.entry(f.x(8)))
+                swift.values.set_case(f.x(8), 0, maybe)
+            }
+        }
+        .RemoveAt => {
+            let old = if h.value == 0 { f.x(8) } else { a.next() }
+            let to = if h.value == 0 { 0 } else { a.next() }
+            let b = place(h, mut a)
+            let _ = h.own(0)
+            h.leave_at(b, old, to)
+        }
+        .IndexOf => {
+            let (b, found) = h.table().find(a.next())
+            let maybe = swift.meta.optional(if h.value == 0 { swift.meta.apply("Sh5IndexV", [h.key]) } else { swift.meta.apply("SD5IndexV", [h.key, h.value]) })
+            let to = c.out()
+            if found { swift.items.bucket_index(to, k.r64(h.at), b) }
+            swift.values.set_case(to, if found { 0 } else { 1 }, maybe)
+            c.give(maybe)
+        }
+        .Filter => {
+            let run = a.closure()
+            let out = empty(h.key, h.value, 0)
+            let done = try { filter(h, out, run)? } catch { x => {
+                run.done()
+                out.drop()
+                fail x
+            } }
+            done
+            run.done()
+            f.ret(out.finish())
+        }
+        _ => k.die("not written: $what")
+    }
+}
+
+/// Copies what a closure says yes to: it is asked about a member, or a key and its value.
+fn filter(h: Hashed, out: Hashed, run: swift.args.Closure) needs { guest.App } fails { swift.args.Thrown } {
+    let t = h.table()
+    let b = t.next(0)
+    while b <= t.mask {
+        let good = if h.value == 0 { run.test(t.key_at(b))? } else { run.test2(t.key_at(b), t.value_at(b))? }
+        if good { out.add_copy(t.key_at(b), t.value_at(b)) }
+        b = t.next(b + 1)
+    }
+}
+
+/// Adds copies of a key that is not there and its value.
+fn Hashed.add_copy(h: Hashed, key: u64, value: u64) needs { guest.App } {
+    let t = h.own(1)
+    let b = t.place(key)
+    swift.values.copy(t.key_at(b), key, h.key)
+    if h.value != 0 { swift.values.copy(t.value_at(b), value, h.value) }
+    t.filled(b)
+}
+
+fn sets(what: Fn, c: swift.receiver.Call, h: Hashed, mut a: swift.args.Args) needs { guest.App } {
+    let f = c.f
+    match what {
+        .Contains => f.ret_bool(h.table().find(a.next()).1)
+        .Insert => {
+            // The member that is there now goes out first; then the new one, which is given away.
+            let out = a.next()
+            let e = a.next()
+            let t = h.table()
+            let (b, found) = t.find(e)
+            if found {
+                swift.values.copy(out, t.key_at(b), h.key)
+                swift.values.destroy(e, h.key)
+            } else {
+                swift.values.copy(out, e, h.key)
+                h.own(1).add(e, 0)
+            }
+            f.ret_bool(!found)
+        }
+        .Update => {
+            let e = a.next()
+            let maybe = swift.meta.optional(h.key)
+            let found = h.table().find(e).1
+            if found {
+                let t = h.own(0)
+                let b = t.find(e).0
+                swift.values.take(f.x(8), t.key_at(b), h.key)
+                swift.values.take(t.key_at(b), e, h.key)
+            } else { h.own(1).add(e, 0) }
+            swift.values.set_case(f.x(8), if found { 0 } else { 1 }, maybe)
+        }
+        .Remove => swift.values.set_case(f.x(8), if h.leave(a.next(), f.x(8), 0) { 0 } else { 1 }, swift.meta.optional(h.key))
+        .RemoveFirst => {
+            if h.table().count() == 0 { swift.stops.fatal("Can't remove first element from an empty collection") }
+            let t = h.own(0)
+            h.leave_at(t.next(0), f.x(8), 0)
+        }
+        .Disjoint | .Superset => {
+            let o = other(c, mut a)
+            let w = o.s.walk(o.p)
+            let good = true
+            while good {
+                let e = w.next()
+                if e == 0 { break }
+                if h.table().find(e).1 == (what == .Disjoint) { good = false }
+            }
+            w.done()
+            o.done()
+            f.ret_bool(good)
+        }
+        .Subset | .StrictSubset | .StrictSuperset => {
+            let o = other(c, mut a)
+            let s = o.as_set()
+            let good = if what == .StrictSuperset { within(s, h) } else { within(h, s) }
+            f.ret_bool(good && (what == .Subset || s.table().count() != h.table().count()))
+            s.drop()
+            o.done()
+        }
+        .FormUnion | .Subtract | .FormIntersection | .FormSymmetricDifference => combine(what, h, other(c, mut a))
+        _ => {
+            let out = h.duplicate()
+            combine(match what {
+                .Union => .FormUnion
+                .Subtracting => .Subtract
+                .Intersection => .FormIntersection
+                _ => .FormSymmetricDifference
+            }, out, other(c, mut a))
+            f.ret(out.finish())
+        }
+    }
+}
+
+/// Changes a set by another sequence.
+fn combine(what: Fn, h: Hashed, o: Other) needs { guest.App } {
+    match what {
+        .FormUnion => {
+            let w = o.s.walk(o.p)
+            while true {
+                let e = w.next()
+                if e == 0 { break }
+                h.join(e)
+            }
+            w.done()
+        }
+        .Subtract => {
+            // Of itself nothing is left, and what is walked must not change meanwhile.
+            let w = o.s.walk(o.p)
+            while true {
+                let e = w.next()
+                if e == 0 { break }
+                let _ = h.leave(e, 0, 0)
+            }
+            w.done()
+        }
+        .FormIntersection => {
+            let s = o.as_set()
+            let u = s.table()
+            let out = empty(h.key, 0, 0)
+            let t = h.table()
+            let b = t.next(0)
+            while b <= t.mask {
+                if u.find(t.key_at(b)).1 { out.add_copy(t.key_at(b), 0) }
+                b = t.next(b + 1)
+            }
+            let old = k.r64(h.at)
+            k.w64(h.at, out.finish())
+            objc.release(old)
+            s.drop()
+        }
+        _ => {
+            let s = o.as_set()
+            let u = s.table()
+            let b = u.next(0)
+            while b <= u.mask {
+                if !h.leave(u.key_at(b), 0, 0) { h.add_copy(u.key_at(b), 0) }
+                b = u.next(b + 1)
+            }
+            s.drop()
+        }
+    }
+    o.done()
+}
+
+// ---- dictionaries ----
+
+// What a changing accessor remembers until the app is done with the value: the word of the
+// dictionary, its types, the key, room for the optional value, and the place it came from.
+const C_AT: u64 = 0
+const C_KEY: u64 = 8
+const C_VALUE: u64 = 16
+const C_KEY_AT: u64 = 24
+const C_ROOM: u64 = 32
+const C_PLACE: u64 = 40
+const C_BYTES: u64 = 48
+
+/// Lends the value under a key as an optional. Until it comes back, its place in the table is
+/// garbage; nobody else can look, as the app has the dictionary to itself.
+fn begin_change(f: frame.Frame, h: Hashed, buffer: u64, key: u64) needs { guest.App } {
+    let maybe = swift.meta.optional(h.value)
+    let w = heap.alloc(C_BYTES)
+    let room = swift.values.room(maybe)
+    let own = swift.values.room(h.key)
+    swift.values.copy(own, key, h.key)
+    let place = swift.sets.NONE
+    if h.table().find(key).1 {
+        let t = h.own(0)
+        place = t.find(key).0
+        swift.values.take(room, t.value_at(place), h.value)
+    }
+    swift.values.set_case(room, if place == swift.sets.NONE { 1 } else { 0 }, maybe)
+    k.w64(w + C_AT, h.at)
+    k.w64(w + C_KEY, h.key)
+    k.w64(w + C_VALUE, h.value)
+    k.w64(w + C_KEY_AT, own)
+    k.w64(w + C_ROOM, room)
+    k.w64(w + C_PLACE, place)
+    k.w64(buffer, w)
+    f.set(0, swift.parts.address(api.HASHES, swift.hashes.names.TABLE, .ResumeValue))
+    f.set(1, room)
+}
+
+fn end_change(w: u64) needs { guest.App } {
+    let h = Hashed { at: k.r64(w + C_AT), key: k.r64(w + C_KEY), value: k.r64(w + C_VALUE) }
+    let room = k.r64(w + C_ROOM)
+    let own = k.r64(w + C_KEY_AT)
+    let place = k.r64(w + C_PLACE)
+    let has = swift.values.case_of(room, swift.meta.optional(h.value)) == 0
+    if has { swift.values.project(room, swift.meta.optional(h.value)) }
+    if place != swift.sets.NONE {
+        let t = h.table()
+        if has { swift.values.take(t.value_at(place), room, h.value) } else {
+            swift.values.destroy(t.key_at(place), h.key)
+            t.close(place)
+        }
+        swift.values.destroy(own, h.key)
+    } else if has { h.own(1).add(own, room) } else { swift.values.destroy(own, h.key) }
+    heap.free(own)
+    heap.free(room)
+    heap.free(w)
+}
+
+fn dictionaries(what: Fn, c: swift.receiver.Call, h: Hashed, mut a: swift.args.Args) needs { guest.App } fails { swift.args.Thrown } {
+    let f = c.f
+    let maybe = swift.meta.optional(h.value)
+    match what {
+        .Lookup => {
+            let t = h.table()
+            let (b, found) = t.find(a.next())
+            if found { swift.values.copy(f.x(8), t.value_at(b), h.value) }
+            swift.values.set_case(f.x(8), if found { 0 } else { 1 }, maybe)
+        }
+        .LookupDefault => {
+            let t = h.table()
+            let (b, found) = t.find(a.next())
+            if found {
+                swift.values.copy(f.x(8), t.value_at(b), h.value)
+                return
+            }
+            let otherwise = a.closure()
+            otherwise.into(f.x(8), 0)?
+            otherwise.done()
+        }
+        // What is stored and its key are both given away.
+        .SetValue => {
+            let v = a.next()
+            let key = a.next()
+            if swift.values.case_of(v, maybe) == 0 {
+                swift.values.project(v, maybe)
+                h.put(key, v)
+            } else { let _ = h.leave(key, 0, 0) }
+            swift.values.destroy(key, h.key)
+        }
+        .SetDefault => {
+            let v = a.next()
+            let key = a.next()
+            h.put(key, v)
+            swift.values.destroy(key, h.key)
+        }
+        .ModifyValue => {
+            let buffer = a.next()
+            begin_change(f, h, buffer, a.next())
+        }
+        .ModifyDefault => {
+            let _ = a.next()
+            let key = a.next()
+            let t = h.own(0)
+            let (b, found) = t.find(key)
+            if !found {
+                let otherwise = a.closure()
+                let v = swift.values.room(h.value)
+                otherwise.into(v, 0) catch { x => {
+                    otherwise.done()
+                    heap.free(v)
+                    fail x
+                } }
+                otherwise.done()
+                h.put(key, v)
+                heap.free(v)
+                t = h.table()
+                b = t.find(key).0
+            }
+            f.set(0, swift.parts.address(api.HASHES, swift.hashes.names.TABLE, .ResumeNothing))
+            f.set(1, t.value_at(b))
+        }
+        .UpdateValue => {
+            let v = a.next()
+            let key = a.next()
+            let found = h.table().find(key).1
+            if found {
+                let t = h.own(0)
+                let b = t.find(key).0
+                swift.values.take(f.x(8), t.value_at(b), h.value)
+                swift.values.take(t.value_at(b), v, h.value)
+            } else { h.put(key, v) }
+            swift.values.set_case(f.x(8), if found { 0 } else { 1 }, maybe)
+        }
+        .RemoveValue => swift.values.set_case(f.x(8), if h.leave(a.next(), 0, f.x(8)) { 0 } else { 1 }, maybe)
+        // `keys` and `values` are the same storage, looked at in another way.
+        .View => f.ret(objc.retain(k.r64(h.at)))
+        .ModifyView => {
+            f.set(0, swift.parts.address(api.HASHES, swift.hashes.names.TABLE, .ResumeNothing))
+            f.set(1, h.at)
+        }
+        .EntryAt => {
+            let key = a.next()
+            let value = a.next()
+            let b = place(h, mut a)
+            let t = h.table()
+            swift.values.copy(key, t.key_at(b), h.key)
+            swift.values.copy(value, t.value_at(b), h.value)
+        }
+        .MapValues | .CompactMapValues => {
+            let run = a.closure()
+            let get = c.other(0)
+            let out = empty(h.key, get, if what == .MapValues { h.table().count() } else { 0 })
+            let done = try { map_values(h, out, run, what == .CompactMapValues)? } catch { x => {
+                run.done()
+                out.drop()
+                fail x
+            } }
+            done
+            run.done()
+            f.ret(out.finish())
+        }
+        .Merge | .Merging => {
+            let o = other(c, mut a)
+            let run = a.closure()
+            let out = if what == .Merging { h.duplicate() } else { h }
+            let done = try { merge(out, o.s, o.p, .Some(run))? } catch { x => {
+                run.done()
+                o.done()
+                if what == .Merging { out.drop() }
+                fail x
+            } }
+            done
+            run.done()
+            o.done()
+            if what == .Merging { f.ret(out.finish()) }
+        }
+        _ => k.die("not written: $what")
+    }
+}
+
+fn map_values(h: Hashed, out: Hashed, run: swift.args.Closure, compact: bool) needs { guest.App } fails { swift.args.Thrown } {
+    let maybe = swift.meta.optional(out.value)
+    let t = h.table()
+    let v = swift.values.room(maybe)
+    let b = t.next(0)
+    while b <= t.mask {
+        run.into(v, t.value_at(b)) catch { x => {
+            heap.free(v)
+            fail x
+        } }
+        if !compact || swift.values.case_of(v, maybe) == 0 {
+            if compact { swift.values.project(v, maybe) }
+            let key = swift.values.room(h.key)
+            swift.values.copy(key, t.key_at(b), h.key)
+            out.own(1).add(key, v)
+            heap.free(key)
+        }
+        b = t.next(b + 1)
+    }
+    heap.free(v)
+}
+
+/// Adds copies of all pairs of a sequence. A closure says what becomes of two values with the same
+/// key; without one there must be none.
+fn merge(h: Hashed, s: swift.items.Facts, p: u64, both: Option<swift.args.Closure>) needs { guest.App } fails { swift.args.Thrown } {
+    let second = swift.meta.tuple_offset(s.element(), 1)
+    let w = s.walk(p)
+    while true {
+        let e = w.next()
+        if e == 0 { break }
+        let t = h.own(0)
+        let (b, found) = t.find(e)
+        if !found {
+            h.add_copy(e, e + second)
+            continue
+        }
+        match both {
+            .None => swift.stops.fatal("Duplicate values for key: '${swift.show.describe(e, h.key, false)}'")
+            .Some(run) => {
+                let v = swift.values.room(h.value)
+                run.into2(v, t.value_at(b), e + second) catch { x => {
+                    heap.free(v)
+                    w.done()
+                    fail x
+                } }
+                swift.values.assign_take(t.value_at(b), v, h.value)
+                heap.free(v)
+            }
+        }
+    }
+    w.done()
+}
+
+/// Everything that makes a new set or dictionary. What it is made from is given away.
+fn make(what: Fn, f: frame.Frame, n: u64, t: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let a = swift.args.of(f)
+    let key = swift.abi.argument(t, 0)
+    let value = if swift.abi.generics(swift.abi.descriptor(t)).params == 2 { swift.abi.argument(t, 1) } else { 0 }
+    match what {
+        .WithCapacity => f.ret(swift.sets.with_capacity(key, value, a.next()))
+        .FromLiteral => {
+            let o = a.next()
+            let count = swift.arrays.count(o)
+            let h = empty(key, value, count)
+            let element = h.element()
+            let step = swift.abi.stride(element)
+            let at = o + swift.arrays.first(element)
+            for j in 0..count {
+                let e = at + j * step
+                if value == 0 { h.join(e) } else {
+                    if h.table().find(e).1 { swift.stops.fatal("Dictionary literal contains duplicate keys") }
+                    h.add_copy(e, h.entry(e))
+                }
+            }
+            objc.release(o)
+            f.ret(h.finish())
+        }
+        .FromSequence => {
+            let p = a.next()
+            let s = swift.items.of(swift.receiver.word(f, n >> 8 & 15))
+            let h = if s.kind() == swift.kind.SET { Hashed { at: p, key, value: 0 }.duplicate() } else { members(s, p) }
+            swift.values.destroy(p, s.type_())
+            f.ret(h.finish())
+        }
+        .FromUnique | .FromPairs => {
+            let p = a.next()
+            let s = swift.items.of(swift.receiver.word(f, n >> 8 & 15))
+            let h = empty(key, value, s.least(p))
+            if what == .FromUnique { merge(h, s, p, .None)? } else {
+                let run = a.closure()
+                let done = try { merge(h, s, p, .Some(run))? } catch { x => {
+                    run.done()
+                    h.drop()
+                    swift.values.destroy(p, s.type_())
+                    fail x
+                } }
+                done
+                run.done()
+            }
+            swift.values.destroy(p, s.type_())
+            f.ret(h.finish())
+        }
+        _ => {}
+    }
+}
+
+/// `Dictionary(grouping:by:)`: `x0` the sequence, `x1` and `x2` the closure, then the type of the
+/// keys and that of the sequence; the values are arrays of its elements.
+fn group(f: frame.Frame) needs { guest.App } fails { swift.args.Thrown } {
+    let p = f.x(0)
+    let key = f.x(3)
+    let s = swift.items.of(f.x(4))
+    let run = swift.args.Closure.of(f.x(1), f.x(2))
+    let list = swift.meta.array(s.element())
+    let h = empty(key, list, 0)
+    let slot = swift.values.room(key)
+    let v = heap.alloc(8)
+    let w = s.walk(p)
+    while true {
+        let e = w.next()
+        if e == 0 { break }
+        run.into(slot, e) catch { x => {
+            run.done()
+            w.done()
+            h.drop()
+            swift.values.destroy(p, s.type_())
+            fail x
+        } }
+        if !h.table().find(slot).1 {
+            k.w64(v, k.r64(swift.arrays.EMPTY))
+            h.put(slot, v)
+        }
+        let t = h.table()
+        let at = t.value_at(t.find(slot).0)
+        let o = swift.lists.own(at, s.element(), swift.arrays.count(k.r64(at)) + 1, true)
+        let count = swift.arrays.count(o)
+        swift.values.copy(swift.arrays.element(o, s.element(), count), e, s.element())
+        swift.lists.set_count(o, count + 1)
+        swift.values.destroy(slot, key)
+    }
+    w.done()
+    run.done()
+    heap.free(slot)
+    heap.free(v)
+    swift.values.destroy(p, s.type_())
+    f.ret(h.finish())
+}
+
+// ---- steps that the app's own copies of these functions take ----
+
+fn steps(what: Fn, f: frame.Frame, h: Hashed, mut a: swift.args.Args) needs { guest.App } {
+    let o = k.r64(h.at)
+    match what {
+        .CopyStorage => {
+            k.w64(h.at, swift.sets.copy(o, h.key, h.value))
+            if k.r64(h.at) != o { objc.release(o) }
+        }
+        // To another size, empty afterwards if nobody else has it.
+        .ResizeStorage => {
+            k.w64(h.at, swift.sets.resized(o, h.key, h.value, a.next(), heap.owns(o) && objc.references(o) == 1))
+            objc.release(o)
+        }
+        .EnsureUnique => {
+            let _ = a.next()
+            let want = a.next()
+            let have = swift.sets.count(o)
+            let _ = h.own(if want > have { want - have } else { 0 })
+            // Whether keys may have moved.
+            f.ret_bool(k.r64(h.at) != o)
+        }
+        .Find => {
+            let (b, found) = h.table().find(a.next())
+            f.set(0, b)
+            f.set(1, if found { 1 } else { 0 })
+        }
+        // Where the key is or will be, in a table that may be changed and has room for it.
+        .FindUnique => {
+            let key = a.next()
+            let found = h.table().find(key).1
+            let (b, _) = h.own(if found { 0 } else { 1 }).find(key)
+            f.set(0, b)
+            f.set(1, if found { 1 } else { 0 })
+        }
+        .InsertAt => {
+            let b = a.next()
+            let t = h.table()
+            swift.values.take(t.key_at(b), a.next(), h.key)
+            if h.value != 0 { swift.values.take(t.value_at(b), a.next(), h.value) }
+            t.filled(b)
+        }
+        .InsertNew => {
+            let key = a.next()
+            h.own(1).add(key, if h.value == 0 { 0 } else { a.next() })
+        }
+        .InsertUnsafe => {
+            let key = a.next()
+            h.table().add(key, if h.value == 0 { 0 } else { a.next() })
+        }
+        .Keys => f.ret(h.table().key_at(0))
+        .Values => f.ret(h.table().value_at(0))
+        .ClearStorage => { if swift.sets.count(o) != 0 { h.own(0).clear() } }
+        // What was there is garbage already.
+        .DeleteAt => h.table().close(a.next())
+        .TakeAt => {
+            let old = if h.value == 0 { f.x(8) } else { a.next() }
+            let to = if h.value == 0 { 0 } else { a.next() }
+            let b = a.next()
+            let _ = h.own(0)
+            h.leave_at(b, old, to)
+        }
+        _ => k.die("not written: $what")
     }
 }
