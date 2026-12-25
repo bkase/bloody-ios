@@ -709,6 +709,12 @@ Mistakes that cost time:
   `ToolbarSpacer` are accepted, `navigationDocument` draws nothing. When a stack, a split view or a
   tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
   once more; ours stay silent.
+- Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
+  any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
+  the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
+  takes nothing that is dropped on it. Indicators show how far a scroll view is and cannot be dragged.
+  iOS keeps a few rows above the screen that VoiceOver could read; ours are gone when they are out of
+  sight. A `ScrollTargetBehavior` of the app's is not asked for its iOS 18 `properties`.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
@@ -952,3 +958,71 @@ Rules that were measured, and that are easy to break:
 - A slider's track keeps the color it had at first when the phone turns dark.
 - Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
   `symbols.measure` works out other sizes and weights from those, within a pixel.
+
+## 21. Lists, forms and scrolling
+
+| what | where |
+|---|---|
+| `List`, `Form`: names, types, the styles, what a place in a list means for what is in it | `swiftui.lists` |
+| the rows under each other, sections, headers that stay at the top | `swiftui.listing`; where a header has to be is arithmetic, in there too |
+| one row: insets, the color behind it, lines, chevron, badge, fingers | `swiftui.cells`; what a row says about itself: `swiftui.rowtraits` |
+| what is selected; edit mode; `onDelete`, `onMove`; moving by hand | `swiftui.choosing`, `swiftui.editing`, `swiftui.edits`, `swiftui.moves` |
+| `swipeActions` | `swiftui.swipes` |
+| `refreshable` | `swiftui.pulls` |
+| `ForEach`; the inits of `List` and `OutlineGroup` that make one | `swiftui.each`, `swiftui.trees` |
+| which rows are made, and how long the others are | `swiftui.rows`, `swiftui.rulers` |
+| lazy stacks and grids; `Grid` | `swiftui.lazy`, `swiftui.grids` |
+| `ScrollView`: names and layout; how it moves; the modifiers around it; where it stops | `swiftui.scrolls`, `swiftui.scroller`, `swiftui.surroundings`, `swiftui.targets` |
+| `ScrollPosition`, `ScrollViewReader`; `scrollTransition`, `visualEffect` | `swiftui.positions`; `swiftui.visuals` |
+| `DisclosureGroup`, `Table`, `ContentUnavailableView` | `swiftui.disclosures`, `swiftui.tables`, `swiftui.empties` |
+| `Group(subviews:)` and its relatives, `containerValue`; `_VariadicView` | `swiftui.subviews`, `swiftui.variadic` |
+
+**Long lists.** A list with 10,000 rows starts 3 ms later than one with 10, and a frame of scrolling
+takes well under 1 ms whatever its length. That holds as long as nothing is done for each element:
+
+- `ForEach` keeps the elements' ids as 64-bit keys (`swiftui.each.key`), which it works out once for each
+  collection it is given, and finds again what it had by them. A row is a node only while it is in
+  sight: `swiftui.each.row(n, j)` makes it, `show(n, first, last)` says which are to stay.
+- A row whose modifiers are around the `ForEach` (`.onDelete`, `.padding()`) is still one row for each
+  element: `add_content` hands `LAZY` through whatever wraps a view without being a container.
+- `swiftui.rulers` knows how long each row is, or that nobody knows. Those count as long as the first
+  ones that were measured. So the end of the content moves while rows are seen for the first time, and
+  whoever scrolls corrects the offset, so that nothing jumps: `swiftui.scroller.shift`, `grow_around`.
+- `swiftui.items.outgrown(i)` has everything around an item laid out again; `forget_size(i)` only
+  has it measured again when somebody asks. The second is right for "the content is longer now".
+
+What other parts use of it:
+
+- `swiftui.lists.in_row(env)`: is the view in a row; `in_place(env, place)` an environment that says where
+  it is; `leave_row(env)` that of something shown over the row. `has_header_letters`, `is_prominent` for
+  text in headers; `beside_rows(env, footer)` is the environment of a header or footer.
+- `swiftui.rowtraits.item_color(i)`, `swiftui.cells.words(i)` (what the row is called), `cells.pin(i, on)`.
+- `swiftui.choosing.lead(n)`: a link in this list was followed; it shows its row gray until it is back.
+  `choosing.leave(n)` when the screen goes.
+- `swiftui.each.finish(out, type, closure, path, how)` makes a `ForEach` from Blood, as pickers and
+  tables do: the closure is a function of ours with a context.
+- `swiftui.scroller`: `around(i)` finds what scrolls around an item, `reveal(i, rect, outer)` shows part of
+  it, `go(i, point, animation)`, `ask(n, kind, …)` for after the next layout, `covered_top(i)` for how much a
+  bar hides right now, `margins(i)`. A focused field is revealed when the keyboard has come.
+- `swiftui.subviews.resolve(n, c, type, at, parts)` gives an app's closure the views or sections that
+  a view is made of.
+
+Rules that were measured, and that are easy to break:
+
+- A row is 44 points high at least, and has 11 above and below its text; but what is at most 36 high,
+  such as a switch, fits into the 44. Heights are rounded up to a pixel. `defaultMinListRowHeight`
+  changes the 44.
+- Lines between rows begin where the row's first text begins, `alignmentGuide(.listRowSeparatorLeading)`
+  moves them. Grouped lists have none above the first and below the last row of a section.
+- What a view says to its container (tag, badge, insets, background, container values) counts more than
+  what its section or a group around it says; among modifiers on one view the inner one.
+- A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+- Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
+- `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
+  bars do not cover; and a large title is out of the way by then.
+- Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
+  `animating` before it.
+- A row is deleted by a full swipe if the finger let go far enough across; in edit mode the red circle
+  only shows the button.
+- Coming back to a list, the row that was followed fades from gray; it is not selected.
