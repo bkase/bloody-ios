@@ -1038,9 +1038,8 @@ Rules that were measured, and that are easy to break:
 - What a view says to its container (tag, badge, insets, background, container values) counts more than
   what its section or a group around it says; among modifiers on one view the inner one.
 - A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
-  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so. It
-  starts where the last move of the finger was, one frame before the finger went up, with the mean speed
-  of the last four moves.
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+  How fast a finger was that has gone up is `scrolling.finger_speed`.
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
