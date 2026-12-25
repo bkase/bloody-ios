@@ -2,7 +2,8 @@
 # Turns a folder of Swift files into an app for the iOS Simulator.
 #   build.sh FOLDER OUT [Release] [Debug]
 # The app is named after the folder and lands in OUT/release/ and OUT/debug/ (both by default).
-# Only *.swift is taken from the folder. Compiler messages go to stdout. Exits 1 if a build
+# Only *.swift is taken from the folder. The app targets iOS 17.0, or 18.0 if the folder holds a
+# file TARGET18. Compiler messages go to stdout. Exits 1 if a build
 # fails; OUT then keeps what it had for that configuration.
 # Builds that run at the same time need a different BLOODY_SLOT each.
 set -u
@@ -36,6 +37,7 @@ SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;
 text=$(<"$here/app.pbxproj")
 text=${text//@NAME@/$name}
 text=${text//@TARGET@/$target}
+[ -f "$folder/TARGET18" ] && text=${text//DEPLOYMENT_TARGET = 17.0;/DEPLOYMENT_TARGET = 18.0;}
 pbx=$project/$name.xcodeproj/project.pbxproj
 [ -f "$pbx" ] && [ "$(<"$pbx")" = "$text" ] || printf '%s\n' "$text" >"$pbx"
 
