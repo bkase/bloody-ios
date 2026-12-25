@@ -3,7 +3,7 @@
 # simulator's WebSocket at /ws beside it.
 set -e
 cd "$(dirname "$0")/.."
-PATH="$HOME/.blood/bin:$PATH"
+PATH="${BLOOD_BIN:-$HOME/.blood/bin}:$PATH"
 out=build/web
 mkdir -p "$out/fonts"
 blood build page --emit cdylib --target wasm32-unknown-unknown -o "$out/viewer.wasm" </dev/null

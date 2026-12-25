@@ -38,6 +38,18 @@ priv struct Life {
     active: bool
     /// The app computes and has not come back yet.
     busy: bool
+    /// What an explorer wants of this node, in app time: events with their moments, and when to look
+    /// what has come of them. `FOREVER` if there is nothing.
+    todo: Vec<(u64, events.Event)>
+    look_at: u64
+    /// Without waiting for the clock.
+    fast: bool
+    /// When it began with that, how long the app has computed for it, and how many slices in a row
+    /// without an end.
+    spent: u64
+    slices: u64
+    /// The app's clock stands still: nobody has touched it since it was looked at.
+    still: bool
 }
 
 /// For [[last_words]], which gets no arguments: words 11 and 12 of the server's slot.
@@ -121,6 +133,12 @@ pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, s
         tidied: 0
         active: true
         busy: false
+        todo: []
+        look_at: world.FOREVER
+        fast: false
+        spent: 0
+        slices: 0
+        still: false
     }
     join(h, mut me, link.TEMPLATE, 0, "")
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -332,9 +350,9 @@ priv fn ended() -> Option<u8> needs { std.Unsafe } {
 }
 
 /// The node's main loop: run the app up to now, tell the server what changed, sleep.
-priv fn live(h: Home, mut me: Life) needs { std.Unsafe, k.Sys, k.Call } {
+priv fn live(h: Home, mut me: Life) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio } {
     while true {
-        let done = advance(mut me)
+        let done = if me.look_at != world.FOREVER { work(mut me) } else { advance(mut me) }
         report(mut me)
         let ns = if done { rest(mut me) } else { 0 }
         if socket.wait_one(me.fd, ns) && !listen(h, mut me) { return }
@@ -343,7 +361,7 @@ priv fn live(h: Home, mut me: Life) needs { std.Unsafe, k.Sys, k.Call } {
 
 /// Runs the app until its clock agrees with the real one. False if it needs longer than a slice.
 priv fn advance(mut me: Life) -> bool needs { std.Unsafe, k.Call } {
-    if ended() is .Some(_) { return true }
+    if me.still || ended() is .Some(_) { return true }
     let real = std.perf.now_ns()
     me.turned = real
     let to = real.wrapping_add(session.offset())
@@ -362,6 +380,92 @@ priv fn advance(mut me: Life) -> bool needs { std.Unsafe, k.Call } {
     me.busy = !done
     if k.r64(world.SWITCHES) != before { me.active = true }
     done
+}
+
+/// Does what an explorer asked for: runs the app to the next thing to do, does that, and in the end
+/// says what has come of it. False as long as there is more to do right now.
+priv fn work(mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if ended() is .Some(_) {
+        tell_found(mut me, false)
+        return true
+    }
+    let began = std.perf.now_ns()
+    me.turned = began
+    let then = if me.todo.len() > 0 { me.todo[0].0 } else { me.look_at }
+    let to = if me.fast { then } else { std.num.min(then, std.num.max(began.wrapping_add(session.offset()), session.reached())) }
+    session.reach(to)
+    let done = sched.run_for(to, SLICE)
+    me.active = true
+    me.spent += std.perf.now_ns() - began
+    if !done {
+        me.slices += 1
+        if me.slices < STUCK { return false }
+        // It will not stop by itself.
+        me.busy = true
+        sched.pass_time(to)
+        tell_found(mut me, true)
+        return true
+    }
+    me.slices = 0
+    if me.fast { session.set_offset(to.wrapping_sub(std.perf.now_ns())) }
+    if to < then { return true }
+    if me.todo.len() == 0 {
+        tell_found(mut me, false)
+        return true
+    }
+    let _ = session.give(me.todo[0].1)
+    me.todo = [me.todo[i] for i in 1..me.todo.len()]
+    false
+}
+
+/// Says what there is on the screen now, and stands still from then on.
+priv fn tell_found(mut me: Life, busy: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    me.look_at = world.FOREVER
+    me.todo = []
+    me.still = true
+    // Its reasons first.
+    report(mut me)
+    let state = ended() ?? wire.RUNNING
+    let began = std.perf.now_ns()
+    let look = if busy || state != wire.RUNNING { explore.Look { shape: 0, picture: 0, at: 0, acts: [] } } else { explore.look() }
+    me.spent += std.perf.now_ns() - began
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_byte(state)
+    body.push_byte(if busy { 1 } else { 0 })
+    body.push_u32_le((me.spent / 1000).to_u32())
+    body.push_bytes(explore.write(look))
+    say(me, link.FOUND, body)
+    me.spent = 0
+}
+
+/// Lets the clock of a node that stood still go on.
+priv fn wake(mut me: Life) needs { std.Unsafe } {
+    if !me.still { return }
+    me.still = false
+    session.set_offset(session.reached().wrapping_sub(std.perf.now_ns()))
+}
+
+/// Makes a copy that tries something. Returns in both.
+priv fn try_out(h: Home, mut me: Life, id: u32, fast: bool, line: str) needs { std.Unsafe, k.Sys } {
+    report(mut me)
+    let t0 = std.perf.now_ns()
+    let pid = snapshot.split_beside()
+    if pid < 0 {
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_u32_le(id)
+        body.push_u32_le(1)
+        say(me, link.SHORT, body)
+    }
+    if pid != 0 { return }
+    join(h, mut me, id, (std.perf.now_ns() - t0) / 1000, "")
+    wake(mut me)
+    let (list, length) = explore.events_of(line)
+    let from = session.reached()
+    me.todo = [(from + e.0, e.1) for e in list]
+    me.look_at = from + length + explore.SETTLES
+    me.fast = fast
+    me.spent = 0
+    me.slices = 0
 }
 
 /// Sends what the app printed, how it is doing, and its picture if that changed.
@@ -444,7 +548,11 @@ priv fn private_kb() -> u64 needs { std.Unsafe, k.Sys } {
 priv fn rest(mut me: Life) -> u64 needs { std.Unsafe, k.Sys } {
     let now = std.perf.now_ns()
     let until = world.FOREVER
-    let due = if ended() is .Some(_) { world.FOREVER } else { sched.next_deadline() }
+    let due = if me.still || ended() is .Some(_) { world.FOREVER } else { sched.next_deadline() }
+    if me.look_at != world.FOREVER {
+        if me.fast { return 0 }
+        due = std.num.min(due, if me.todo.len() > 0 { me.todo[0].0 } else { me.look_at })
+    }
     if due != world.FOREVER { until = std.num.max(due.wrapping_sub(session.offset()), me.turned + (if me.watched { REST } else { REST_UNSEEN })) }
     if me.active {
         if now >= me.measured + MEASURE_EVERY { send_state(mut me) } else { until = std.num.min(until, me.measured + MEASURE_EVERY) }
@@ -453,7 +561,7 @@ priv fn rest(mut me: Life) -> u64 needs { std.Unsafe, k.Sys } {
 }
 
 /// Does what the server says. False when it is gone.
-priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio } {
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     if socket.read(me.fd, mut raw) is .End { return false }
     me.inbox.feed(raw)
@@ -461,6 +569,10 @@ priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call 
         match m.kind {
             link.EVENT => {
                 if ended() is .None && wire.event(m.body) is .Some(e) {
+                    wake(mut me)
+                    // Whoever touches it takes it over.
+                    me.look_at = world.FOREVER
+                    me.todo = []
                     // First let the app catch up, so that the event has its proper place in time.
                     // One that hangs gets no turn for each: many events would take forever.
                     if !me.busy { let _ = advance(mut me) }
@@ -481,6 +593,20 @@ priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call 
                 if !me.busy { let _ = advance(mut me) }
                 report(mut me)
                 say(me, link.PAST, session.past())
+            }
+            link.LOOK => {
+                wake(mut me)
+                me.todo = []
+                // An app that has only just been launched may still show its first picture.
+                me.look_at = std.num.max(session.reached(), world.BOOT + 2 * explore.SETTLES)
+                me.fast = true
+                me.spent = 0
+                me.slices = 0
+            }
+            link.TRY => try_out(h, mut me, std.bytes.load_u32_le(m.body, 0), m.body[4] != 0, std.text.from_utf8_lossy(m.body.view_of()[5..]))
+            link.SHOOT => {
+                let _ = script.shoot(std.text.from_utf8_lossy(m.body))
+                say(me, link.SHOT, "")
             }
             link.LEAVE => crash.leave(0)
             _ => {}

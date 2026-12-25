@@ -13,7 +13,7 @@ running copy of the app; nodes form a tree, because each was forked from another
 | 4 outline | `node u32, json…` | The layer tree: `{id, name, label, hidden, frame: [x, y, w, h], children}`. |
 | 5 log | `node u32, text…` | Text the app printed. |
 | 6 image | `hash u64, file…` | Pixels for `Op.Image`, sent once per connection, before the first picture that needs it. |
-| 7 status | `json…` | `{app, version, reloads, reload_ms, nodes, private_kb, building, error}`. `reload_ms` is from the last write to the app until the first new picture; `building` is true while the build command runs; `error` is "" or text for the user, such as what the compiler said. |
+| 7 status | `json…` | `{app, version, reloads, reload_ms, nodes, private_kb, building, error, exploring, screens, tries, wrong, explore_ms}`. `reload_ms` is from the last write to the app until the first new picture; `building` is true while the build command runs; `error` is "" or text for the user, such as what the compiler said. The last five are about the explorer: whether it is at work, the screens it has found, the copies it has made for that, how many of those crashed or did not come to an end, and for how long it has been at it. |
 
 ## Browser to simulator
 
@@ -25,10 +25,21 @@ running copy of the app; nodes form a tree, because each was forked from another
 | 4 watch | `node u32, on u8` | Send pictures for this node. Nodes off the screen are not watched and send nothing. |
 | 5 outline | `node u32` | Ask for a layer tree. |
 | 6 restart | `node u32` | Start this node again from launch. |
+| 7 explore | `node u32, screens u32, fast u8` | Explore from this node until there are so many screens; 0 stops. Unless `fast`, copies keep to their clocks, and all of them are shown. |
 
 The server sends WebSocket pings between messages, which a browser answers by itself. From the
 answers it knows how far the browser is, and it sends no new picture while the browser has more
 than 64 KB left to read.
+
+## Exploring
+
+The explorer walks through an app without anybody. For everything there is to do on a node's screen
+it makes a copy, which does it and says what its own screen is like then. A copy whose screen is
+built like one that was seen before is closed; any other stays as a node, named after what was done,
+and the walk goes on from there. A copy that crashed or does not come to an end stays as well. What
+has been tried least often anywhere comes first. Nobody ever has to find a way back: the copy that
+everything began with is still where it was. Nodes it has found stand still, and cost nothing but
+their memory, until somebody touches them.
 
 ## Hot reload
 

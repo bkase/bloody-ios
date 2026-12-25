@@ -20,6 +20,14 @@ pub struct Options {
     /// Command that builds the app, run whenever something in `sources` changes.
     pub build: str = ""
     pub sources: str = ""
+    /// Explore the app until there are so many screens, see [[start_exploring]]; and write what was
+    /// found to a folder, unless that is "".
+    pub explore: u64 = 0
+    pub out: str = ""
+    /// So that one can look on.
+    pub slowly: bool = false
+    /// End when that is done.
+    pub once: bool = false
 }
 
 /// What the other end of a descriptor is.
@@ -93,6 +101,10 @@ priv struct Node {
     watchers: Vec<i32>
     /// The process waits to hear that its picture was taken.
     owed: bool
+    /// Nobody was told of it yet: an explorer made it, and it may lead nowhere.
+    quiet: bool
+    /// How an explorer got there.
+    way: Way
 }
 
 @derive(Copy, Eq)
@@ -179,6 +191,7 @@ priv struct Server {
     start_due: u64
     /// Since when a reload has been waiting for its first picture.
     timing: u64
+    tour: Explorer
     stop: bool
 }
 
@@ -236,6 +249,7 @@ pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std
     let port = socket.port_of(s.web_door())
     std.sys.Stdio.eprintln("bloody: ${s.status.app} is at http://${if o.address == "127.0.0.1" { "localhost" } else { o.address.clone() }}:$port/")
     let _ = add_node(mut s, wire.NOBODY)
+    if o.explore > 0 { start_exploring(mut s, 0, o.explore, !o.slowly) }
     if !o.build.is_empty() { build(mut s) }
     if (std.sys.Fs.exists(bundle.executable(o.app)) ?? false) {
         launch(mut s)
@@ -246,6 +260,7 @@ pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std
     while !s.stop {
         for r in s.poller.wait(time_left(s)) { ready(mut s, r) }
         timers(mut s)
+        explore_on(mut s)
         flush(mut s)
     }
     // Every node ends with us: see `node.launch`.
@@ -284,12 +299,13 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
         build_due: NEVER
         build_pid: 0
         build_text: std.bytes.Bytes.new()
-        status: wire.Status { app: bundle.title(o.app), version: 0, reloads: 0, reload_ms: 0, nodes: 0, private_kb: 0, building: false, error: "" }
+        status: wire.Status { app: bundle.title(o.app), version: 0, reloads: 0, reload_ms: 0, nodes: 0, private_kb: 0, building: false, error: "", exploring: false, screens: 0, tries: 0, wrong: 0, explore_ms: 0 }
         status_due: NEVER
         trouble: ""
         build_trouble: ""
         start_due: NEVER
         timing: 0
+        tour: nowhere()
         stop: false
     }
     let web = socket.listen_tcp(o.address, o.port)?
@@ -552,7 +568,7 @@ priv fn upgrade(mut s: Server, fd: i32, r: http.Request) -> bool needs { k.Sys, 
     s.browsers.push(fd)
     send(mut s, fd, wire.status(count(mut s)))
     for id in 0..s.nodes.len() {
-        if s.nodes[id].open { send(mut s, fd, describe(s, id.to_u32())) }
+        if s.nodes[id].open && !s.nodes[id].quiet { send(mut s, fd, describe(s, id.to_u32())) }
     }
     touch(mut s, fd)
     hear_canvas(mut s, fd)
@@ -611,10 +627,11 @@ priv fn send_all(mut s: Server, message: std.bytes.Bytes) {
 priv fn describe(s: Server, id: u32) -> std.bytes.Bytes {
     let title = s.status.app
     let n = s.nodes[id.to_u64()]
-    wire.node(id, n.parent, n.state, n.fork_us, n.private_kb, if id == 0 { title.clone() } else { "$title $id" })
+    wire.node(id, n.parent, n.state, n.fork_us, n.private_kb, if !n.way.name.is_empty() { n.way.name.clone() } else if id == 0 { title.clone() } else { "$title $id" })
 }
 
 priv fn announce(mut s: Server, id: u32) {
+    if s.nodes[id.to_u64()].quiet { return }
     send_all(mut s, describe(s, id))
     status_soon(mut s)
 }
@@ -659,7 +676,7 @@ priv fn count(mut s: Server) -> wire.Status {
     let nodes: u64 = 0
     let kb: u64 = 0
     for n in s.nodes {
-        if n.open {
+        if n.open && !n.quiet {
             nodes += 1
             kb += n.private_kb.to_u64()
         }
@@ -667,6 +684,11 @@ priv fn count(mut s: Server) -> wire.Status {
     s.status.nodes = nodes
     s.status.private_kb = kb
     s.status.building = s.build_pid != 0
+    s.status.exploring = s.tour.on
+    s.status.screens = s.tour.screens.len()
+    s.status.tries = s.tour.tries
+    s.status.wrong = s.tour.bad.len()
+    s.status.explore_ms = (if s.tour.on { std.perf.now_ns() - s.tour.began } else { s.tour.took }) / MS
     s.status.clone()
 }
 
@@ -772,7 +794,10 @@ priv fn tell(mut s: Server, id: u32, kind: u8, body: [u8]) {
 }
 
 /// Puts a new node on the canvas, whose process will follow.
-priv fn add_node(mut s: Server, parent: u32) -> u32 {
+priv fn add_node(mut s: Server, parent: u32) -> u32 { add_quietly(mut s, parent, false) }
+
+/// The same without telling anybody, if `quiet`.
+priv fn add_quietly(mut s: Server, parent: u32, quiet: bool) -> u32 {
     s.nodes.push(Node {
         open: true
         parent
@@ -789,6 +814,8 @@ priv fn add_node(mut s: Server, parent: u32) -> u32 {
         number: 0
         watchers: []
         owed: false
+        quiet
+        way: Way {}
     })
     let id = (s.nodes.len() - 1).to_u32()
     expect_process(mut s, id)
@@ -843,6 +870,12 @@ priv fn obey(mut s: Server, asked_by: u32, c: wire.Command) needs { k.Sys, std.s
                 s.nodes[id.to_u64()].past = []
                 expect_process(mut s, id)
                 grow(mut s, s.template, [session.fresh(id)])
+            }
+        }
+        .Explore { node: id, screens, fast } => {
+            if screens == 0 { stop_exploring(mut s) } else if is_open(s, id) {
+                stop_exploring(mut s)
+                start_exploring(mut s, id, screens.to_u64(), fast)
             }
         }
         .Watch { .. } => {}
@@ -944,6 +977,8 @@ priv fn close(mut s: Server, id: u32) needs { k.Sys } {
     s.nodes[at].picture = []
     s.nodes[at].past = []
     s.nodes[at].unsent = std.bytes.Bytes.new()
+    let _ = came_back(mut s, id)
+    if s.nodes[at].quiet { return }
     send_all(mut s, wire.gone(id))
     status_soon(mut s)
 }
@@ -982,6 +1017,7 @@ priv fn lose(mut s: Server, id: u32, why: str) needs { k.Sys, std.sys.Fs } {
     s.nodes[id.to_u64()].state = wire.CRASHED
     s.nodes[id.to_u64()].unsent = std.bytes.Bytes.new()
     log(mut s, id, "$why\n")
+    lost_try(mut s, id)
     announce(mut s, id)
     // Its last words were its past, if it had any.
     if s.next.stage == Stage.Asking { heard_past(mut s, id, s.nodes[id.to_u64()].past.clone()) }
@@ -1096,6 +1132,8 @@ priv fn hear_node(mut s: Server, id: u32, m: link.Message) needs { k.Sys, std.sy
             }
         }
         link.LOG => log(mut s, id, b)
+        link.FOUND => found(mut s, id, b)
+        link.SHOT => shot_done(mut s)
         link.STATE => {
             s.nodes[at].state = b[0]
             s.nodes[at].private_kb = std.bytes.load_u32_le(b, 1)
@@ -1331,6 +1369,8 @@ priv fn arrived(mut s: Server, a: Arrival) needs { k.Sys, std.sys.Fs } {
 
 /// Every node has its new process: swap them all at once.
 priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
+    // The copies of the old build that are still on their way will not come back.
+    if s.running != 0 { stop_exploring(mut s) }
     let next = std.mem.replace(mut s.next, no_reload())
     let old = s.running
     let old_template = s.template
