@@ -38,6 +38,7 @@ pub fn new_context(container: u64, saves: bool) -> u64 needs { guest.App } {
     o
 }
 pub fn set_up(o: u64, container: u64, saves: bool) needs { guest.App } {
+    for at in [C_UNDO, C_AUTHOR, C_AUTHOR + 8, C_TIMER] { k.w64(o + at, 0) }
     k.w64(o + C_CONTAINER, objc.retain(container))
     k.w64(o + C_AUTOSAVE, if saves { 1 } else { 0 })
     k.w64(o + C_CONTEXT, store.context.new_context(k.r64(container + M_STORES), o, store.context.FOLLOWS))
@@ -58,6 +59,7 @@ pub fn main_context(container: u64) -> u64 needs { guest.App } {
         let c = new_context(container, true)
         k.w64(container + M_MAIN, c)
         k.w64(c + C_CONTAINER, 0)
+        k.w64(engine(c) + store.context.X_FRONT, container)
         objc.release(container)
     }
     k.r64(container + M_MAIN)
@@ -67,12 +69,20 @@ pub fn container_of(context: u64) -> u64 needs { std.Unsafe } {
     if k.r64(context + C_CONTAINER) != 0 { return k.r64(context + C_CONTAINER) }
     k.r64(engine(context) + store.context.X_FRONT)
 }
+/// Whether contexts made here save by themselves: on the main thread they do.
+pub fn saves_here() -> bool needs { std.Unsafe } { sched.current() == world.THREADS }
 pub fn end_container(o: u64) needs { guest.App } {
     if k.r64(o + M_MAIN) != 0 { objc.release(k.r64(o + M_MAIN)) }
-    store.tables.drop_container(k.r64(o + M_STORES))
+    if k.r64(o + M_STORES) != 0 { store.tables.drop_container(k.r64(o + M_STORES)) }
     objc.release(k.r64(o + M_SCHEMA))
     objc.release(k.r64(o + M_CONFIGURATIONS))
     objc.free(o)
+}
+
+/// `autosaveEnabled`. What has already changed is saved soon.
+pub fn set_autosave(o: u64, on: bool) needs { guest.App } {
+    k.w64(o + C_AUTOSAVE, if on { 1 } else { 0 })
+    if on { changed(engine(o)) }
 }
 
 // ---- changes ----
@@ -81,24 +91,126 @@ pub fn end_container(o: u64) needs { guest.App } {
 pub fn changed(x: u64) needs { guest.App } {
     let o = store.context.owner(x)
     if k.r64(o + C_AUTOSAVE) == 0 || k.r64(o + C_TIMER) != 0 || !store.context.has_changes(x) { return }
-    k.w64(o + C_TIMER, runloop.after(PAUSE, runloop.FUNCTION, swift.parts.address(api.MODEL_CONTEXTS, swiftdata.names.CONTEXT_TABLE, .Autosave), o, 0))
+    k.w64(o + C_TIMER, runloop.after(PAUSE, runloop.FUNCTION, swift.parts.address(api.MODEL_CONTEXTS, swiftdata.names.CONTEXT_TABLE, swiftdata.names.Fn.Autosave), o, 0))
 }
 pub fn autosave(o: u64) needs { guest.App } {
     k.w64(o + C_TIMER, 0)
     save(o) catch { x => objc.release(x.error) }
 }
 
-/// `save()`.
+/// `save()`: tells who listens, checks what the classes ask for, and hands everything to the stores.
 pub fn save(o: u64) needs { guest.App } fails { swift.args.Thrown } {
     let x = engine(o)
+    foundation.post(name_of("ModelContextWillSave"), o, 0)
     if !store.context.has_changes(x) { return }
-    let _ = store.context.save(x)
+    let wrong = store.rules.problems(x)
+    if !wrong.is_empty() { fail swift.args.Thrown { error: store.rules.error(wrong) } }
+    for r in store.context.changes(x) {
+        let t = store.tables.table_for(store.context.container(x), store.current(store.context.id(r)))
+        if t != 0 && k.r64(store.tables.store_of(t) + store.tables.S_READ_ONLY) != 0 {
+            fail swift.args.Thrown { error: foundation.new_error("NSCocoaErrorDomain", 513, 0, "The file couldn\u{2019}t be saved because you don\u{2019}t have permission.") }
+        }
+    }
+    store.rules.upsert(x)
+    let news = store.context.save(x)
+    if k.r64(o + C_TIMER) != 0 {
+        runloop.cancel(k.r64(o + C_TIMER))
+        k.w64(o + C_TIMER, 0)
+    }
+    tell_saved(o, x, news)
+}
+pub fn name_of(text: str) -> u64 needs { guest.App } { foundation.string(text) }
+/// Posts what was saved: arrays of identifiers.
+fn tell_saved(o: u64, x: u64, news: store.context.Saved) needs { guest.App } {
+    let list = swift.meta.array(swift.meta.apply(swiftdata.names.IDENTIFIER, []))
+    let slot = heap.alloc(8)
+    let facts: Vec<(u64, u64)> = []
+    for (name, ids) in [("inserted", news.inserted.clone()), ("updated", news.updated.clone()), ("deleted", news.deleted.clone())] {
+        k.w64(slot, identifiers(x, ids))
+        facts.push((foundation.string(name), objc.autorelease(swift.bridging.to_object(slot, list))))
+        objc.release(k.r64(slot))
+    }
+    heap.free(slot)
+    foundation.post(name_of("ModelContextDidSave"), o, objc.autorelease(foundation.new_dictionary(facts)))
+}
+/// An array of `PersistentIdentifier`s, which the caller owns.
+pub fn identifiers(x: u64, ids: [u64]) -> u64 needs { guest.App } {
+    if ids.is_empty() { return swift.arrays.none() }
+    let t = swift.meta.apply(swiftdata.names.IDENTIFIER, [])
+    let a = swift.arrays.make(t, ids.len())
+    for i in 0..ids.len() { swiftdata.put_id(swift.arrays.element(a, t, i), x, ids[i]) }
+    a
 }
 
 pub fn insert(o: u64, model: u64) needs { guest.App } { store.links.insert(engine(o), swiftdata.record_of(model)) }
 pub fn delete(o: u64, model: u64) needs { guest.App } {
     let r = swiftdata.record_of(model)
     if store.context.of(r) == engine(o) { store.links.delete(r) }
+}
+/// `delete(model:where:)`, which does not wait for a save.
+pub fn delete_where(o: u64, model: u64, predicate: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let x = engine(o)
+    let had_changes = store.context.has_changes(x)
+    let rows = store.search.rows(x, swiftdata.kinds.need(model), true)
+    let wanted = swift.meta.optional(swift.meta.apply("10Foundation9PredicateV", [swift.packs.of([model])]))
+    if predicate != 0 && swift.values.case_of(predicate, wanted) == 0 { rows = store.search.filter(x, rows, predicate, swift.abi.argument(wanted, 0))? }
+    for row in rows {
+        let r = store.context.need_record(x, row.id)
+        if r == 0 { continue }
+        store.links.delete(r)
+        objc.release(r)
+    }
+    if !had_changes { let _ = store.context.save(x) }
+}
+/// Everything in all stores of a container is gone, at once.
+pub fn delete_all(container: u64) needs { guest.App } {
+    let o = main_context(container)
+    let x = engine(o)
+    store.context.rollback(x)
+    for kind in swiftdata.schema.kinds(k.r64(container + M_SCHEMA)) {
+        for row in store.search.rows(x, kind, true) {
+            let r = store.context.need_record(x, row.id)
+            if r == 0 { continue }
+            if !store.context.is(r, store.context.DELETED) { store.context.mark_deleted(r) }
+            objc.release(r)
+        }
+    }
+    let _ = store.context.save(x)
+}
+
+/// The changed things that have one of the states and none of the others, as an array of `any
+/// PersistentModel`.
+pub fn changed_models(o: u64, state: u64, not: u64) -> u64 needs { guest.App } {
+    let found = [r for r in store.context.changes(engine(o)) if store.context.is(r, state) && !store.context.is(r, not)]
+    if found.is_empty() { return swift.arrays.none() }
+    let a = swift.arrays.make(swiftdata.schema.named("9SwiftData15PersistentModel_p"), found.len())
+    for i in 0..found.len() {
+        k.w64(a + 32 + i * 16, store.context.need_thing(found[i]))
+        k.w64(a + 40 + i * 16, table_of(store.type_of(store.context.kind(found[i]))))
+    }
+    a
+}
+/// How a class is a `PersistentModel`.
+pub fn table_of(t: u64) -> u64 needs { guest.App } { swift.witness.find(t, swiftdata.kinds.protocol()) }
+
+/// The model with an identifier, held for the caller; one without a row if there is none.
+pub fn model_for(o: u64, identifier: u64) -> u64 needs { guest.App } {
+    let id = store.current(k.r64(identifier))
+    let r = store.context.need_record(engine(o), id)
+    if r == 0 {
+        let b = store.new_block(store.kind_of(id))
+        store.fill_missing(b)
+        r = store.context.new_record(store.kind_of(id), b, store.context.GONE)
+    }
+    let out = store.context.need_thing(r)
+    objc.release(r)
+    out
+}
+/// The same, but only if the context has it already and it is a `t`; or 0.
+pub fn registered(o: u64, identifier: u64, t: u64) -> u64 needs { guest.App } {
+    let r = store.context.record_with(engine(o), store.current(k.r64(identifier)))
+    if r == 0 || store.context.thing(r) == 0 || store.type_of(store.context.kind(r)) != t || store.context.is(r, store.context.GONE) { return 0 }
+    objc.retain(store.context.thing(r))
 }
 
 // ---- finding ----
@@ -115,6 +227,27 @@ pub const F_RELATIONSHIPS: u64 = 6
 pub fn descriptor_type(model: u64) -> u64 needs { guest.App } { swift.meta.apply("9SwiftData15FetchDescriptorV", [model]) }
 pub fn place(t: u64, i: u64) -> u64 needs { guest.App } { swift.meta.field(swift.meta.fields(t), i).offset }
 
+/// A descriptor with a predicate (the address of a `Predicate<T>?`) and an order (an array), which it
+/// takes over.
+pub fn put_descriptor(to: u64, model: u64, predicate: u64, sort: u64) needs { guest.App } {
+    let fields = swift.meta.fields(descriptor_type(model))
+    let wanted = swift.meta.field(fields, F_PREDICATE)
+    swift.values.take(to + wanted.offset, predicate, wanted.type_)
+    k.w64(to + swift.meta.field(fields, F_SORT).offset, sort)
+    for i in [F_LIMIT, F_OFFSET] {
+        let f = swift.meta.field(fields, i)
+        k.w64(to + f.offset, 0)
+        k.w8(to + f.offset + 8, 1)
+    }
+    k.w8(to + swift.meta.field(fields, F_PENDING).offset, 1)
+    k.w64(to + swift.meta.field(fields, F_PROPERTIES).offset, swift.arrays.none())
+    k.w64(to + swift.meta.field(fields, F_RELATIONSHIPS).offset, swift.arrays.none())
+}
+/// Fetching in batches is for what is saved: with changes in sight it is an error.
+pub fn check_batch(model: u64, p: u64) needs { guest.App } fails { swift.args.Thrown } {
+    if (k.r8(p + place(descriptor_type(model), F_PENDING)) & 1) != 0 { fail swiftdata.failure("includePendingChangesWithBatchSize") }
+}
+
 /// The rows a descriptor at `p` of the class `model` asks for.
 pub fn find(x: u64, model: u64, p: u64) -> Vec<store.search.Row> needs { guest.App } fails { swift.args.Thrown } {
     let t = descriptor_type(model)
@@ -126,16 +259,21 @@ pub fn find(x: u64, model: u64, p: u64) -> Vec<store.search.Row> needs { guest.A
     let by = k.r64(p + list.offset)
     let of = swift.abi.argument(list.type_, 0)
     rows = store.search.sort(x, rows, [swift.arrays.element(by, of, i) for i in 0..swift.arrays.count(by)])
-    let from = std.num.min(optional_int(p + place(t, F_OFFSET)) ?? 0, rows.len())
+    // What was not saved yet is no part of what is counted off.
+    let skip = optional_int(p + place(t, F_OFFSET)) ?? 0
+    if skip != 0 {
+        let left: Vec<store.search.Row> = []
+        for row in rows { if store.is_temporary(row.id) { left.push(row) } else if skip != 0 { skip -= 1 } else { left.push(row) } }
+        rows = left
+    }
     let most = optional_int(p + place(t, F_LIMIT)) ?? 0
-    let end = if most == 0 { rows.len() } else { std.num.min(from + most, rows.len()) }
-    if from == 0 && end == rows.len() { rows } else { rows[from..end].to_vec() }
+    if most == 0 || most >= rows.len() { rows } else { rows[..most].to_vec() }
 }
 fn optional_int(p: u64) -> Option<u64> needs { std.Unsafe } { if (k.r8(p + 8) & 1) != 0 { .None } else { .Some(k.r64(p)) } }
 
 /// Rows as an array of models, which the caller owns.
 pub fn models(x: u64, rows: [store.search.Row], model: u64) -> u64 needs { guest.App } {
-    if rows.is_empty() { return swift.arrays.EMPTY }
+    if rows.is_empty() { return swift.arrays.none() }
     let o = swift.arrays.make(model, rows.len())
     let to = swift.arrays.element(o, model, 0)
     for i in 0..rows.len() { k.w64(to + i * 8, store.context.thing_of_row(x, rows[i].id, rows[i].block)) }
