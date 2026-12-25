@@ -148,14 +148,38 @@ priv fn open_twin(st: u64, op: u64) needs { guest.App } fails { sqlite.store.Fau
 /// `CAST`: a blob of a text has the bytes that the text has in this database.
 priv fn cast_in(v: u64, affinity: u8, encoding: u64) needs { std.Unsafe, k.Sys } {
     let was = cell.kind(v)
+    if encoding != 1 && was == cell.BLOB && affinity != cell.A_BLOB {
+        cell.spell_zeros(v)
+        let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), encoding, 1)
+        cell.set_bytes(v, cell.TEXT, bytes, n)
+        heap.free(bytes)
+        was = cell.TEXT
+    }
     cell.cast(v, affinity)
     if encoding == 1 || was == cell.NULL { return }
-    let is = cell.kind(v)
-    if is == cell.BLOB && was != cell.BLOB || is == cell.TEXT && was == cell.BLOB {
-        let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), if is == cell.BLOB { 1 } else { encoding }, if is == cell.BLOB { encoding } else { 1 })
-        cell.set_bytes(v, is, bytes, n)
+    if cell.kind(v) == cell.BLOB && was != cell.BLOB {
+        let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), 1, encoding)
+        cell.set_bytes(v, cell.BLOB, bytes, n)
         heap.free(bytes)
     }
+}
+
+/// Spare cells of a statement: three for whoever needs one for a moment, two for [[seen]].
+const SPARES: u64 = 5
+/// A register as an operator sees it: a blob is read as a text in the encoding of the database. The
+/// text goes to one of two places, for the two sides of the operator.
+@inline
+priv fn seen(st: u64, v: u64, side: u64) -> u64 needs { std.Unsafe, k.Sys } { if cell.kind(v) == cell.BLOB { blob_as_text(st, v, side) } else { v } }
+priv fn blob_as_text(st: u64, v: u64, side: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let encoding = k.r64(k.r64(st + ST_DB) + DB_ENCODING)
+    // Bytes of UTF-8 are the same to all who read numbers.
+    if encoding == 1 { return v }
+    let to = k.r64(st + ST_SPARE) + (3 + side) * cell.BYTES
+    cell.spell_zeros(v)
+    let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), encoding, 1)
+    cell.set_bytes(to, cell.TEXT, bytes, n)
+    heap.free(bytes)
+    to
 }
 
 /// Tells all cursors of this one's database that records may lie elsewhere now.
@@ -571,10 +595,36 @@ priv fn bits(code: u16, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } {
     cell.set_int(to, if left { (x.to_u64() << y.to_u64()).to_i64() } else { x >> y })
 }
 
+/// `||` with a blob where texts are not UTF-8: the bytes one after the other, whatever that says.
+priv fn concat_bytes(a: u64, b: u64, to: u64, encoding: u64) needs { std.Unsafe, k.Sys } {
+    let (x, n) = bytes_in(a, encoding)
+    let (y, m) = bytes_in(b, encoding)
+    let both = heap.alloc(n + m + 1)
+    let _ = k.Sys.memcpy(both, x, n)
+    let _ = k.Sys.memcpy(both + n, y, m)
+    let (text, bytes) = sqlite.record.recode(both, n + m, encoding, 1)
+    cell.set_bytes(to, cell.TEXT, text, bytes)
+    for block in [x, y, both, text] { heap.free(block) }
+}
+/// What a value has in a database of this encoding, in a block of its own.
+priv fn bytes_in(v: u64, encoding: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) != cell.BLOB {
+        let (at, n) = cell.text(v)
+        return sqlite.record.recode(at, n, 1, encoding)
+    }
+    cell.spell_zeros(v)
+    let copy = heap.alloc(cell.length(v) + 1)
+    let _ = k.Sys.memcpy(copy, k.r64(v + cell.V_WORD), cell.length(v))
+    (copy, cell.length(v))
+}
 priv fn concat(st: u64, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
     if cell.is_null(a) || cell.is_null(b) {
         cell.set_null(to)
         return
+    }
+    if cell.kind(a) == cell.BLOB || cell.kind(b) == cell.BLOB {
+        let encoding = k.r64(k.r64(st + ST_DB) + DB_ENCODING)
+        if encoding != 1 { return concat_bytes(a, b, to, encoding) }
     }
     let (y, m) = cell.text(b)
     let (x, n) = cell.text(a)
@@ -653,7 +703,7 @@ priv fn call_app(st: u64, site: u64, code: u64, args: u64, n: u64, out: u64, gat
 /// A `sqlite3_context *` for one call whose answer goes to `out`. The site is 0 for a column of a
 /// virtual table.
 pub fn context_for(st: u64, site: u64, out: u64, gathered: u64) -> u64 needs { std.Unsafe } {
-    let context = k.r64(st + ST_SPARE) + 3 * cell.BYTES
+    let context = k.r64(st + ST_SPARE) + SPARES * cell.BYTES
     k.w64(context + CX_OUT, out)
     k.w64(context + CX_SITE, site)
     k.w64(context + CX_FUNCTION, if site == 0 { 0 } else { k.r64(site + CL_FUNCTION) })
@@ -1080,13 +1130,13 @@ priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault }
                 k.w64(st + ST_PC, pc)
                 return sqlite.codes.ROW
             }
-            O_ADD | O_SUBTRACT | O_MULTIPLY | O_DIVIDE | O_REMAINDER => arithmetic(k.r16(op), register(regs, p1), register(regs, k.r32(op + OP_P2).to_u64()), register(regs, k.r32(op + OP_P3).to_u64()))
+            O_ADD | O_SUBTRACT | O_MULTIPLY | O_DIVIDE | O_REMAINDER => arithmetic(k.r16(op), seen(st, register(regs, p1), 0), seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1), register(regs, k.r32(op + OP_P3).to_u64()))
             O_CONCAT => concat(st, register(regs, p1), register(regs, k.r32(op + OP_P2).to_u64()), register(regs, k.r32(op + OP_P3).to_u64()))?
-            O_BIT_AND | O_BIT_OR | O_SHIFT_LEFT | O_SHIFT_RIGHT => bits(k.r16(op), register(regs, p1), register(regs, k.r32(op + OP_P2).to_u64()), register(regs, k.r32(op + OP_P3).to_u64()))
+            O_BIT_AND | O_BIT_OR | O_SHIFT_LEFT | O_SHIFT_RIGHT => bits(k.r16(op), seen(st, register(regs, p1), 0), seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1), register(regs, k.r32(op + OP_P3).to_u64()))
             O_AND | O_OR => {
                 let and = k.r16(op) == O_AND
-                let a = register(regs, p1)
-                let b = register(regs, k.r32(op + OP_P2).to_u64())
+                let a = seen(st, register(regs, p1), 0)
+                let b = seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1)
                 let to = register(regs, k.r32(op + OP_P3).to_u64())
                 // One side may settle it, whatever the other is.
                 let x = cell.truth(a, and)
@@ -1094,17 +1144,17 @@ priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault }
                 if and && (!x || !y) { cell.set_int(to, 0) } else if !and && (x || y) { cell.set_int(to, 1) } else if cell.is_null(a) || cell.is_null(b) { cell.set_null(to) } else { cell.set_bool(to, and) }
             }
             O_NOT => {
-                let v = register(regs, p1)
+                let v = seen(st, register(regs, p1), 0)
                 let to = register(regs, k.r32(op + OP_P2).to_u64())
                 if cell.is_null(v) { cell.set_null(to) } else { cell.set_bool(to, !cell.truth(v, false)) }
             }
             O_BIT_NOT => {
-                let v = register(regs, p1)
+                let v = seen(st, register(regs, p1), 0)
                 let to = register(regs, k.r32(op + OP_P2).to_u64())
                 if cell.is_null(v) { cell.set_null(to) } else { cell.set_int(to, ~cell.to_int(v)) }
             }
             O_IS_TRUE => {
-                let v = register(regs, p1)
+                let v = seen(st, register(regs, p1), 0)
                 let how = k.r64(op + OP_P4)
                 let yes = if (how & 1) == 0 { !cell.truth(v, true) } else { cell.truth(v, false) }
                 cell.set_bool(register(regs, k.r32(op + OP_P2).to_u64()), yes != (how >= 2))
@@ -1176,8 +1226,8 @@ priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault }
                 let c = k.r64(st + ST_COMPARED).to_i64()
                 pc = if c < 0 { p1 } else if c == 0 { k.r32(op + OP_P2).to_u64() } else { k.r32(op + OP_P3).to_u64() }
             }
-            O_IF => if cell.truth(register(regs, p1), k.r32(op + OP_P3) != 0) { pc = k.r32(op + OP_P2).to_u64() }
-            O_IF_NOT => if !cell.truth(register(regs, p1), k.r32(op + OP_P3) == 0) { pc = k.r32(op + OP_P2).to_u64() }
+            O_IF => if cell.truth(seen(st, register(regs, p1), 0), k.r32(op + OP_P3) != 0) { pc = k.r32(op + OP_P2).to_u64() }
+            O_IF_NOT => if !cell.truth(seen(st, register(regs, p1), 0), k.r32(op + OP_P3) == 0) { pc = k.r32(op + OP_P2).to_u64() }
             O_IS_NULL => if cell.is_null(register(regs, p1)) { pc = k.r32(op + OP_P2).to_u64() }
             O_NOT_NULL => if !cell.is_null(register(regs, p1)) { pc = k.r32(op + OP_P2).to_u64() }
             O_ONCE => {
@@ -2129,8 +2179,8 @@ pub fn drop_wide(st: u64) needs { std.Unsafe, k.Sys } {
 pub fn new_statement(db: u64, program: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let st = heap.zalloc(ST_BYTES)
     k.w64(st + ST_DB, db)
-    k.w64(st + ST_SPARE, heap.zalloc(3 * cell.BYTES + CX_BYTES))
-    for i in 0..3u64 { cell.set_null(k.r64(st + ST_SPARE) + i * cell.BYTES) }
+    k.w64(st + ST_SPARE, heap.zalloc(SPARES * cell.BYTES + CX_BYTES))
+    for i in 0..SPARES { cell.set_null(k.r64(st + ST_SPARE) + i * cell.BYTES) }
     k.w64(st + ST_NEXT, k.r64(db + DB_STATEMENTS))
     if k.r64(db + DB_STATEMENTS) != 0 { k.w64(k.r64(db + DB_STATEMENTS) + ST_PREVIOUS, st) }
     k.w64(db + DB_STATEMENTS, st)
@@ -2188,7 +2238,7 @@ pub fn free_statement(st: u64) needs { guest.App } {
         heap.free(parameters)
     }
     drop_wide(st)
-    cell.release_all(k.r64(st + ST_SPARE), 3)
+    cell.release_all(k.r64(st + ST_SPARE), SPARES)
     for at in [ST_SPARE, ST_SQL, ST_EXPANDED, ST_NORMALIZED, ST_POINTERS] { if k.r64(st + at) != 0 { heap.free(k.r64(st + at)) } }
     let next = k.r64(st + ST_NEXT)
     let previous = k.r64(st + ST_PREVIOUS)
