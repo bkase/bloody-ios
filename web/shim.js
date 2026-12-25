@@ -38,6 +38,7 @@ const rounded = (x, y, w, h, r) => {
   else ink.rect(x, y, w, h)
 }
 
+let explored = false
 const env = {
   env_begin(rgba) {
     ink.setTransform(density, 0, 0, density, 0, 0)
@@ -107,9 +108,11 @@ const env = {
     socket.binaryType = 'arraybuffer'
     socket.onopen = () => {
       call('page_socket', page, true, performance.now())
-      // `?explore` in the address: the explorer starts by itself, after so many milliseconds.
+      // `?explore` in the address: the explorer starts by itself, after so many milliseconds. Once
+      // only: the key that starts it also ends it, and a page connects again when the server does.
       const wait = new URLSearchParams(location.search).get('explore')
-      if (wait !== null) setTimeout(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' })), Number(wait) || 1500)
+      if (wait !== null && !explored) setTimeout(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' })), Number(wait) || 1500)
+      explored = true
     }
     socket.onclose = () => call('page_socket', page, false, performance.now())
     socket.onmessage = (e) => { if (e.data instanceof ArrayBuffer) lend([new Uint8Array(e.data)], (data) => call('page_message', page, ...data, performance.now())) }
