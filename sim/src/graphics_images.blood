@@ -1,0 +1,494 @@
+/// Core Graphics' images: a picture file, known by the hash of its bytes, or operations recorded
+/// by a context. Sizes are in pixels.
+///
+/// Apps that work with pixels themselves have them in one of many layouts, which `Layout`
+/// translates to those of `draw`.
+namespace graphics
+
+pub const I_HASH: u64 = 8
+const I_OPS: u64 = 16
+const I_OPS_BYTES: u64 = 24
+pub const I_SIZE: u64 = 32
+/// Points across the recorded operations.
+const I_AREA: u64 = 48
+/// How the app sees the pixels: see `Layout`.
+const I_LAYOUT: u64 = 64
+/// Is the picture one the app made, that goes when the image does?
+const I_MADE: u64 = 64 + LAYOUT_BYTES
+const IMAGE_BYTES: u64 = 72 + LAYOUT_BYTES
+
+// ---- layouts ----
+
+/// How pixels lie in memory. Colors are of Core Graphics' numbers: `info` is a CGBitmapInfo.
+@derive(Copy)
+pub struct Layout {
+    pub w: u64
+    pub h: u64
+    /// Bits of one number and of one pixel, and bytes of a row.
+    pub bits: u64
+    pub pixel: u64
+    pub row: u64
+    pub space: u64
+    pub info: u32
+}
+const LAYOUT_BYTES: u64 = 56
+
+priv fn write_layout(at: u64, l: Layout) needs { std.Unsafe } {
+    let words = [l.w, l.h, l.bits, l.pixel, l.row, l.space, l.info.to_u64()]
+    for i in 0..7u64 { k.w64(at + i * 8, words[i]) }
+}
+priv fn read_layout(at: u64) -> Layout needs { std.Unsafe } {
+    Layout { w: k.r64(at), h: k.r64(at + 8), bits: k.r64(at + 16), pixel: k.r64(at + 24), row: k.r64(at + 32), space: k.r64(at + 40), info: k.r32(at + 48) }
+}
+
+/// Four bytes a pixel, red first, colors multiplied by opacity: how `draw` has them.
+priv fn usual_layout(w: u64, h: u64) -> Layout needs { std.Unsafe, k.Sys } { Layout { w, h, bits: 8, pixel: 32, row: w * 4, space: space("SRGB"), info: PREMULTIPLIED_LAST } }
+
+/// The CGBitmapInfo of what goes to the screen: blue first, opacity last, as words of 32 bits.
+const SCREEN_INFO: u32 = 0x2002
+
+// Where the opacity is: a CGImageAlphaInfo, the lowest bits of a layout's `info`.
+const NO_ALPHA: u32 = 0
+const PREMULTIPLIED_LAST: u32 = 1
+const PREMULTIPLIED_FIRST: u32 = 2
+const ALPHA_LAST: u32 = 3
+const ALPHA_FIRST: u32 = 4
+const SKIP_LAST: u32 = 5
+const SKIP_FIRST: u32 = 6
+const ALPHA_ONLY: u32 = 7
+
+pub fn Layout.alpha(l: Layout) -> u32 { l.info & 31 }
+/// Numbers with a point in them instead of whole ones.
+priv fn Layout.is_float(l: Layout) -> bool { (l.info & 0x100) != 0 }
+/// Is the first number of a pixel in its last bytes?
+priv fn Layout.is_backwards(l: Layout) -> bool { (l.info >> 12 & 7) == 2 && l.bits == 8 && l.pixel == 32 }
+/// Is the first byte of a number its lowest?
+priv fn Layout.is_low_first(l: Layout) -> bool { let order = l.info >> 12 & 7; order == 1 || (order == 2 && l.bits == 32) }
+
+/// Is this a layout we can read? Every number has whole bytes, except in black and white.
+pub fn Layout.is_known(l: Layout) -> bool needs { std.Unsafe } {
+    let count = l.numbers()
+    if l.w == 0 || l.h == 0 || l.w * l.h > draw.MOST_PIXELS || l.row * 8 < l.w * l.pixel || l.alpha() > ALPHA_ONLY { return false }
+    if l.bits < 8 { return count == 1 && l.pixel == l.bits && (l.bits == 1 || l.bits == 2 || l.bits == 4) }
+    (l.bits == 8 || l.bits == 16 || l.bits == 32) && l.pixel % 8 == 0 && l.pixel >= l.bits * count && (l.bits == 32) == l.is_float()
+}
+
+/// Numbers in a pixel that mean something or are only skipped.
+priv fn Layout.numbers(l: Layout) -> u64 needs { std.Unsafe } {
+    let a = l.alpha()
+    if a == ALPHA_ONLY { return 1 }
+    space_width(l.space) + if a == NO_ALPHA { 0 } else { 1 }
+}
+
+/// One number of a pixel, from 0 to 1. `at` is where the pixel starts.
+priv fn Layout.number(l: Layout, b: [u8], at: u64, i: u64) -> f64 {
+    let n = l.bits / 8
+    let p = at + if l.is_backwards() { 3 - i } else { i * n }
+    if n == 1 { return b[p].to_f64() / 255.0 }
+    let v: u64 = 0
+    for j in 0..n { v = v << 8 | b[p + if l.is_low_first() { n - 1 - j } else { j }].to_u64() }
+    if l.is_float() { return f32.from_bits(v.to_u32()).to_f64() }
+    v.to_f64() / 65535.0
+}
+
+/// Pixels of a layout as `draw` has them. A mask's numbers are how much it lets through.
+pub fn Layout.read(l: Layout, b: [u8]) -> draw.Image needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.filled(l.w * l.h * 4, 0)
+    let a = l.alpha()
+    let width = space_width(l.space)
+    let usual = l.bits == 8 && l.pixel == 32 && width == 3 && (l.space == 0 || SPACES[k.r64(l.space + S_INDEX)].2 == USUAL)
+    let first = a == PREMULTIPLIED_FIRST || a == ALPHA_FIRST || a == SKIP_FIRST
+    let whole = a == NO_ALPHA || a == SKIP_LAST || a == SKIP_FIRST
+    let multiplied = a == PREMULTIPLIED_FIRST || a == PREMULTIPLIED_LAST
+    // Where red, green, blue and opacity are in a pixel of four bytes.
+    let start: u64 = if first { 1 } else { 0 }
+    let order = [start, start + 1, start + 2, (start + 3) % 4]
+    if l.is_backwards() { for i in 0..4u64 { order[i] = 3 - order[i] } }
+    for y in 0..l.h {
+        for x in 0..l.w {
+            let to = (y * l.w + x) * 4
+            if usual {
+                let at = y * l.row + x * 4
+                let alpha = if whole { 255u32 } else { b[at + order[3]].to_u32() }
+                for i in 0..3u64 {
+                    let v = b[at + order[i]].to_u32()
+                    out[to + i] = (if whole { v } else if multiplied { std.num.min(v, alpha) } else { (v * alpha + 127) / 255 }).to_u8()
+                }
+                out[to + 3] = alpha.to_u8()
+                continue
+            }
+            if l.bits < 8 {
+                let bit = x * l.bits
+                let v = b[y * l.row + bit / 8].to_u32() >> (8 - l.bits - bit % 8).to_u32() & ((1u32 << l.bits.to_u32()) - 1)
+                put_pixel(mut out, to, seen(l.space, [v.to_f64() / ((1u32 << l.bits.to_u32()) - 1).to_f64(), 1.0, 0.0, 0.0, 0.0]), false)
+                continue
+            }
+            let at = y * l.row + x * l.pixel / 8
+            if a == ALPHA_ONLY {
+                put_pixel(mut out, to, color.Color { a: l.number(b, at, 0), ..color.BLACK }, false)
+                continue
+            }
+            let n: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0..width { n[i] = l.number(b, at, i + start) }
+            n[width] = if whole { 1.0 } else { l.number(b, at, if first { 0 } else { width }) }
+            // The curve of a space is for colors that are not multiplied.
+            if multiplied && n[width] > 0.0 { for i in 0..width { n[i] /= n[width] } }
+            put_pixel(mut out, to, seen(l.space, n), false)
+        }
+    }
+    draw.Image { w: l.w, h: l.h, pixels: out }
+}
+
+priv fn put_pixel(mut out: Vec<u8>, at: u64, c: color.Color, multiplied: bool) {
+    let by = if multiplied { 1.0 } else { c.a }
+    let parts = [c.r * by, c.g * by, c.b * by, c.a]
+    for i in 0..4u64 { out[at + i] = (std.num.clamp(parts[i], 0.0, 1.0) * 255.0).round().to_u8() }
+}
+
+/// The other way around: a picture in this layout, the bytes at the end of a row left at zero.
+pub fn Layout.write(l: Layout, m: draw.Image) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.filled(l.row * l.h, 0)
+    let a = l.alpha()
+    let width = space_width(l.space)
+    let usual = l.bits == 8 && l.pixel == 32 && width == 3 && (l.space == 0 || SPACES[k.r64(l.space + S_INDEX)].2 == USUAL)
+    let first = a == PREMULTIPLIED_FIRST || a == ALPHA_FIRST || a == SKIP_FIRST
+    let whole = a == NO_ALPHA || a == SKIP_LAST || a == SKIP_FIRST
+    let multiplied = whole || a == PREMULTIPLIED_FIRST || a == PREMULTIPLIED_LAST
+    let start: u64 = if first { 1 } else { 0 }
+    for y in 0..l.h {
+        for x in 0..l.w {
+            let from = (y * l.w + x) * 4
+            let at = y * l.row + x * l.pixel / 8
+            let alpha = m.pixels[from + 3].to_f64() / 255.0
+            if a == ALPHA_ONLY {
+                out[at] = m.pixels[from + 3]
+                continue
+            }
+            if usual && multiplied {
+                for i in 0..4u64 {
+                    let place = (start + i) % 4
+                    let v = if i == 3 && whole { 255u8 } else { m.pixels[from + i] }
+                    out[at + if l.is_backwards() { 3 - place } else { place }] = v
+                }
+                continue
+            }
+            let by = if alpha > 0.0 { 1.0 / (alpha * 255.0) } else { 0.0 }
+            let c = color.Color { r: m.pixels[from].to_f64() * by, g: m.pixels[from + 1].to_f64() * by, b: m.pixels[from + 2].to_f64() * by, a: alpha }
+            let n = numbers_in(l.space, c)
+            for i in 0..width { l.put(mut out, at, i + start, if multiplied { n[i] * alpha } else { n[i] }) }
+            if a != NO_ALPHA { l.put(mut out, at, if first { 0 } else { width }, if whole { 1.0 } else { alpha }) }
+        }
+    }
+    out
+}
+
+priv fn Layout.put(l: Layout, mut out: Vec<u8>, at: u64, i: u64, v: f64) {
+    let n = l.bits / 8
+    let p = at + if l.is_backwards() { 3 - i } else { i * n }
+    if n == 1 {
+        out[p] = (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u8()
+        return
+    }
+    let bits: u64 = if l.is_float() { v.to_f32().to_bits().to_u64() } else { (std.num.clamp(v, 0.0, 1.0) * 65535.0).round().to_u64() }
+    for j in 0..n { out[p + if l.is_low_first() { j } else { n - 1 - j }] = (bits >> (j * 8)).to_u8() }
+}
+
+// ---- images ----
+
+/// The picture a context has drawn so far.
+pub fn context_image(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if is_bitmap(c) {
+        settle(c)
+        let l = bitmap_layout(c)
+        return made_image(l.read(k.bytes(pixels_at(c), l.row * l.h)), l)
+    }
+    let s = geo.read_size(c + X_SIZE)
+    let scale = k.rf64(c + X_SCALE)
+    let o = part.new("CGImage")
+    let size = geo.size(s.w * scale, s.h * scale)
+    geo.write_size(o + I_SIZE, size)
+    geo.write_size(o + I_AREA, s)
+    write_layout(o + I_LAYOUT, Layout { info: SCREEN_INFO, ..usual_layout(size.w.to_u64(), size.h.to_u64()) })
+    let ops = drawn(c)
+    for hash in draw.pictures(ops) { images.keep(hash) }
+    let b = (draw.List { width: 0.0, height: 0.0, ops }).encode()
+    k.w64(o + I_OPS, heap.alloc(b.len()))
+    k.w64(o + I_OPS_BYTES, b.len())
+    k.put_bytes(k.r64(o + I_OPS), b)
+    o
+}
+
+/// The operations of a recorded image.
+priv fn recorded(o: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let list = draw.decode(k.bytes(k.r64(o + I_OPS), k.r64(o + I_OPS_BYTES))) catch { _ => return [] }
+    list.ops
+}
+
+priv fn free_image(o: u64) needs { std.Unsafe, k.Sys } {
+    if is_recorded(o) { for hash in draw.pictures(recorded(o)) { images.let_go(hash) } }
+    heap.free(k.r64(o + I_OPS))
+    if k.r64(o + I_MADE) != 0 { images.let_go(k.r64(o + I_HASH)) }
+}
+
+/// What draws an image into a rectangle.
+pub fn image_ops(o: u64, r: geo.Rect) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    if o == 0 { return [] }
+    if !is_recorded(o) { return [.Image { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), hash: k.r64(o + I_HASH) }] }
+    place_ops(recorded(o), geo.read_size(o + I_AREA), r)
+}
+
+/// Remembers the pixels of a recorded image under its hash, for what shows them larger than they
+/// are, in parts or without smoothing; drawn as operations they would be too sharp.
+pub fn keep_pixels(o: u64) needs { std.Unsafe, k.Sys } {
+    if o == 0 || k.r64(o + I_HASH) != 0 { return }
+    let s = geo.read_size(o + I_SIZE)
+    let (w, h) = (s.w / ui.SCALE, s.h / ui.SCALE)
+    k.w64(o + I_HASH, images.add((draw.List { width: w.to_f32(), height: h.to_f32(), ops: image_ops(o, geo.rect(0.0, 0.0, w, h)) }).encode()))
+}
+
+/// Remembers a picture file and returns a CGImage of it, or 0 if it is not one.
+pub fn new_picture(b: Vec<u8>) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = picture_size(b) ?? return 0
+    let o = part.new("CGImage")
+    k.w64(o + I_HASH, images.add(b))
+    geo.write_size(o + I_SIZE, s)
+    write_layout(o + I_LAYOUT, usual_layout(s.w.to_u64(), s.h.to_u64()))
+    o
+}
+
+/// An image of pixels that something worked out, to be asked for again in a layout.
+priv fn made_image(m: draw.Image, l: Layout) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = part.new("CGImage")
+    geo.write_size(o + I_SIZE, geo.size(m.w.to_f64(), m.h.to_f64()))
+    write_layout(o + I_LAYOUT, l)
+    k.w64(o + I_HASH, images.add_made(draw.write_plain(m)))
+    k.w64(o + I_MADE, 1)
+    o
+}
+
+/// Is the image operations recorded by a context, not a file?
+pub fn is_recorded(o: u64) -> bool needs { std.Unsafe } { k.r64(o + I_OPS) != 0 }
+
+/// Draws operations over pixels, one to a point times `scale`.
+priv fn draw_onto(mut m: draw.Image, move ops: Vec<draw.Op>, scale: f64) needs { std.Unsafe, k.Sys } {
+    let files = images.shown(ops)
+    // The fonts are only read for pictures that may have letters.
+    let letters = ops.any({ op => op is .Text { .. } }) || files.any({ file => draw.is_list(file.1) })
+    let r = if letters { fonts.own_renderer() } else { draw.Renderer.new() }
+    for file in files { let _ = (try r.add_image(file.0, file.1)).is_ok() }
+    let list = draw.List { width: (m.w.to_f64() / scale).to_f32(), height: (m.h.to_f64() / scale).to_f32(), ops }
+    r.render_over(list, scale.to_f32(), mut m.pixels)
+}
+
+/// The pixels of an image; none if its file is broken.
+pub fn image_pixels(o: u64) -> Option<draw.Image> needs { std.Unsafe, k.Sys } {
+    if o == 0 { return .None }
+    let s = geo.read_size(o + I_SIZE)
+    let (w, h) = (s.w.round().to_u64(), s.h.round().to_u64())
+    if w == 0 || h == 0 || w * h > draw.MOST_PIXELS { return .None }
+    if !is_recorded(o) {
+        let file = images.find(k.r64(o + I_HASH)) ?? return .None
+        if !draw.is_list(file) { return .Some(draw.read_picture(file) catch { _ => return .None }) }
+    }
+    let m = draw.Image { w, h, pixels: Vec.filled(w * h * 4, 0) }
+    draw_onto(mut m, move image_ops(o, geo.rect(0.0, 0.0, s.w, s.h)), 1.0)
+    .Some(m)
+}
+
+/// The pixels an app gets when it asks for them.
+priv fn image_bytes(o: u64) -> Vec<u8> needs { std.Unsafe, k.Sys } {
+    let l = read_layout(o + I_LAYOUT)
+    let m = image_pixels(o) ?? return []
+    l.write(m)
+}
+
+/// Width and height in pixels from the header of a picture file.
+pub fn picture_size(b: [u8]) -> Option<geo.Size> {
+    if draw.is_list(b) {
+        let list = draw.decode(b) catch { _ => return .None }
+        return .Some(geo.size(list.width.to_f64() * ui.SCALE, list.height.to_f64() * ui.SCALE))
+    }
+    if b.len() > 24 && b[0] == 0x89 && b[1] == 'P' { return .Some(geo.size(big(b, 16, 4).to_f64(), big(b, 20, 4).to_f64())) }
+    let (w, h) = (if draw.catalog.is_one(b) { draw.catalog.size(b) } else if draw.is_plain(b) { draw.plain_size(b) } else { draw.jpeg.size(b) }) ?? return .None
+    .Some(geo.size(w.to_f64(), h.to_f64()))
+}
+priv fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | b[at + i].to_u64() }
+    v
+}
+
+/// The part of an image inside a rectangle in its pixels, 0 if there is none.
+priv fn cropped(o: u64, r: geo.Rect) -> u64 needs { std.Unsafe, k.Sys } {
+    let m = image_pixels(o) ?? return 0
+    let within = r.standard().integral().intersect(geo.rect(0.0, 0.0, m.w.to_f64(), m.h.to_f64()))
+    if within.is_empty() { return 0 }
+    let l = read_layout(o + I_LAYOUT)
+    let (w, h) = (within.w.to_u64(), within.h.to_u64())
+    made_image(m.part(within.x.to_u64(), within.y.to_u64(), w, h), Layout { w, h, row: (w * l.pixel + 7) / 8, ..l })
+}
+
+/// An image that shows only where another lets it: a mask, whose dark parts do, or the bright
+/// parts of a gray picture.
+priv fn masked(o: u64, by: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let m = image_pixels(o) ?? return 0
+    let cover = image_pixels(by) ?? return 0
+    let dark = k.r64(by + I_MADE) == MASK
+    for y in 0..m.h {
+        for x in 0..m.w {
+            let from = (y * cover.h / m.h * cover.w + x * cover.w / m.w) * 4
+            let v = if dark { 255 - cover.pixels[from].to_u32() } else { cover.pixels[from].to_u32() }
+            for i in 0..4u64 {
+                let at = (y * m.w + x) * 4 + i
+                m.pixels[at] = ((m.pixels[at].to_u32() * v + 127) / 255).to_u8()
+            }
+        }
+    }
+    let (w, h) = (m.w, m.h)
+    made_image(m, usual_layout(w, h))
+}
+/// An image as opaque as another one lets things through: gray ones where they are bright, masks
+/// where they are dark, and any others where they are opaque. The caller owns it.
+priv fn stencil(o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let dark = k.r64(o + I_MADE) == MASK
+    if !dark && !is_gray_space(read_layout(o + I_LAYOUT).space) { return objc.retain(o) }
+    let m = image_pixels(o) ?? return objc.retain(o)
+    for i in 0..(m.w * m.h) {
+        let v = if dark { 255 - m.pixels[i * 4] } else { m.pixels[i * 4] }
+        for j in 0..3u64 { m.pixels[i * 4 + j] = 0 }
+        m.pixels[i * 4 + 3] = v
+    }
+    let (w, h) = (m.w, m.h)
+    made_image(m, usual_layout(w, h))
+}
+
+/// The mark of an image that is a mask, in place of the 1 of other made ones.
+const MASK: u64 = 2
+
+/// What an image in Core Graphics' own way becomes on the way to a context: the bottom of the
+/// picture lies where y is smallest.
+pub fn draw_image(c: u64, o: u64, r: geo.Rect) needs { std.Unsafe, k.Sys } {
+    let r = r.standard()
+    if o == 0 || r.is_empty() { return }
+    let t = (geo.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: r.x, ty: r.y + r.h }).then(ctm(c))
+    if t.b == 0.0 && t.c == 0.0 && t.a > 0.0 && t.d > 0.0 {
+        lay_all(c, picture_ops(c, o, geo.rect(t.tx, t.ty, r.w * t.a, r.h * t.d)))
+        return
+    }
+    let ops: Vec<draw.Op> = [turned(t, geo.size(r.w, r.h))]
+    for op in picture_ops(c, o, geo.rect(0.0, 0.0, r.w, r.h)) { ops.push(op.clone()) }
+    ops.push(.Pop)
+    lay_all(c, ops)
+}
+
+/// The start of a layer of a size that lies as `t` says. Lists turn a layer around its center.
+priv fn turned(t: geo.Affine, s: geo.Size) -> draw.Op {
+    let middle = t.apply(geo.point(s.w / 2.0, s.h / 2.0))
+    .Push { id: 0, x: (middle.x - s.w / 2.0).to_f32(), y: (middle.y - s.h / 2.0).to_f32(), w: s.w.to_f32(), h: s.h.to_f32(), a: t.a.to_f32(), b: t.b.to_f32(), c: t.c.to_f32(), d: t.d.to_f32(), opacity: 1.0, clip: false, radius: 0.0 }
+}
+
+/// An image smooth or in hard squares, as the context wants its pictures enlarged.
+priv fn picture_ops(c: u64, o: u64, r: geo.Rect) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    if k.r32(c + X_ROUGH) == 0 { return image_ops(o, r) }
+    keep_pixels(o)
+    let whole: Vec<f32> = []
+    draw.add_rounded(mut whole, r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(), 0.0, false)
+    [.Fill { path: whole, even_odd: false, paint: picture_paint(o, geo.Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, tx: r.x, ty: r.y }, false, false) }]
+}
+
+priv fn picture_paint(o: u64, place: geo.Affine, tile: bool, smooth: bool) -> draw.Paint needs { std.Unsafe } {
+    .Picture { hash: k.r64(o + I_HASH), place: matrix(place), tile, smooth, tint: 0, part: draw.Bounds { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 } }
+}
+
+/// Fills what the clip leaves with an image, again and again in all directions.
+priv fn draw_tiles(c: u64, o: u64, r: geo.Rect) needs { std.Unsafe, k.Sys } {
+    if o == 0 || r.is_empty() { return }
+    keep_pixels(o)
+    let place = (geo.Affine { a: r.w, b: 0.0, c: 0.0, d: -r.h, tx: r.x, ty: r.y + r.h }).then(ctm(c))
+    flood(c, move picture_paint(o, place, true, k.r32(c + X_ROUGH) == 0), path.new())
+}
+
+// ---- where an app's bytes come from ----
+
+// A CGDataProvider: an NSData, or the image whose pixels it stands for.
+const D_DATA: u64 = 8
+const D_IMAGE: u64 = 16
+const PROVIDER_BYTES: u64 = 24
+
+/// The bytes a provider has as an NSData, autoreleased; 0 for none.
+priv fn provided(o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { return 0 }
+    if k.r64(o + D_DATA) == 0 && k.r64(o + D_IMAGE) != 0 { k.w64(o + D_DATA, foundation.new_data(image_bytes(k.r64(o + D_IMAGE)))) }
+    k.r64(o + D_DATA)
+}
+
+priv fn new_provider(data: u64, image: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = part.new("CGDataProvider")
+    k.w64(o + D_DATA, objc.retain(data))
+    k.w64(o + D_IMAGE, objc.retain(image))
+    o
+}
+
+/// An image of the app's own pixels, 0 if we cannot read them.
+priv fn image_of(l: Layout, provider: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let data = provided(provider)
+    if data == 0 { return 0 }
+    if !l.is_known() {
+        api.report("an image of ${l.bits} bits a number and ${l.pixel} a pixel, with the CGBitmapInfo ${l.info}")
+        return 0
+    }
+    let b = foundation.data_bytes(data)
+    // What is missing at the end is empty.
+    if b.len() < l.row * l.h { b.resize_u8(l.row * l.h, 0) }
+    made_image(l.read(b), l)
+}
+
+/// The functions about images and where their bytes come from.
+priv fn image_call(what: Fn, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    match what {
+        .ImageNew => f.ret(image_of(Layout { w: o, h: f.x(1), bits: f.x(2), pixel: f.x(3), row: f.x(4), space: f.x(5), info: f.w(6).to_u32() }, f.x(7)))
+        .MaskNew => {
+            // Always gray, and the marks it makes are those of a stencil.
+            let made = image_of(Layout { w: o, h: f.x(1), bits: f.x(2), pixel: f.x(3), row: f.x(4), space: space("DeviceGray"), info: 0 }, f.x(5))
+            if made != 0 { k.w64(made + I_MADE, MASK) }
+            f.ret(made)
+        }
+        .ProviderOfFile => {
+            let b = k.file(k.cstr(o))
+            f.ret(if b is .Some(b) { provider_of(b) } else { 0 })
+        }
+        .ProviderOfUrl => f.ret(if foundation.contents(o) is .Some(b) { provider_of(b) } else { 0 })
+        .ProviderOfData => f.ret(if o == 0 { 0 } else { new_provider(o, 0) })
+        .ProviderOfBytes => {
+            // Bytes the app owns: copied now, so that it can have them back at once.
+            f.ret(provider_of(k.bytes(f.x(1), f.x(2))))
+            if f.x(3) != 0 { let _ = guest.call(f.x(3), o, f.x(1), f.x(2), 0) }
+        }
+        .ProviderData => f.ret(objc.retain(provided(o)))
+        .ImageOfFile => f.ret(if o == 0 || provided(o) == 0 { 0 } else { new_picture(foundation.data_bytes(provided(o))) })
+        _ if o == 0 => f.ret(0)
+        .ImageWidth => f.ret(k.rf64(o + I_SIZE).to_u64())
+        .ImageHeight => f.ret(k.rf64(o + I_SIZE + 8).to_u64())
+        .ImageBits => f.ret(read_layout(o + I_LAYOUT).bits)
+        .ImagePixelBits => f.ret(read_layout(o + I_LAYOUT).pixel)
+        .ImageRow => f.ret(read_layout(o + I_LAYOUT).row)
+        .ImageInfo => f.ret(read_layout(o + I_LAYOUT).info.to_u64())
+        .ImageAlpha => f.ret(read_layout(o + I_LAYOUT).alpha().to_u64())
+        .ImageOrder => f.ret((read_layout(o + I_LAYOUT).info & 0x7000).to_u64())
+        .ImageSpace => f.ret(read_layout(o + I_LAYOUT).space)
+        .ImageIsMask => f.ret_bool(k.r64(o + I_MADE) == MASK)
+        .ImageProvider => f.ret(objc.autorelease(new_provider(0, o)))
+        .ImagePart => f.ret(cropped(o, geo.arg_rect(f, 0)))
+        .ImageMasked => f.ret(if f.x(1) == 0 { 0 } else { masked(o, f.x(1)) })
+        // In another color space the picture looks the same, and it never changes.
+        _ => f.ret(objc.retain(o))
+    }
+}
+
+priv fn provider_of(b: [u8]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let data = foundation.new_data(b)
+    let o = new_provider(data, 0)
+    objc.release(data)
+    o
+}

@@ -2,6 +2,9 @@
 ///
 /// The operations gather as encoded bytes in the app's memory, because the app draws one call at
 /// a time and may be frozen in between. Outlines are kept in the context's outer coordinates.
+///
+/// A context for a bitmap also has pixels. What gathers is drawn onto them when somebody looks:
+/// see [[settle]].
 namespace graphics
 
 // A CGContext: the operations so far, then what `CGContextSaveGState` saves.
@@ -13,7 +16,18 @@ const X_PATH: u64 = 40
 const X_SAVED: u64 = 48
 const X_SIZE: u64 = 56
 const X_SCALE: u64 = 72
-const X_STATE: u64 = 80
+/// The pixels of a bitmap in the app's memory, 0 until they are needed, and how they lie there.
+const X_PIXELS: u64 = 80
+const X_LAYOUT: u64 = 88
+/// See the constants from [[RECORDED]] on.
+const X_KIND: u64 = 88 + LAYOUT_BYTES
+/// Does the app know where the pixels are? Then it may look after every call.
+const X_WATCHED: u64 = X_KIND + 4
+/// Are the pixels ours to free?
+const X_OWNED: u64 = X_KIND + 8
+/// Has something been drawn that depends on what is behind it?
+const X_ISOLATED: u64 = X_KIND + 12
+const X_STATE: u64 = X_KIND + 16
 const X_CTM: u64 = X_STATE
 const X_FILL: u64 = X_STATE + 48
 const X_STROKE: u64 = X_STATE + 52
@@ -36,8 +50,24 @@ const X_JOIN: u64 = X_STATE + 220
 const X_MITER: u64 = X_STATE + 224
 /// A CGBlendMode.
 const X_BLEND: u64 = X_STATE + 232
-const STATE_BYTES: u64 = 240
+/// Are pictures enlarged as hard squares?
+const X_ROUGH: u64 = X_STATE + 240
+/// The spaces for colors given as mere numbers.
+const X_FILL_SPACE: u64 = X_STATE + 248
+const X_STROKE_SPACE: u64 = X_STATE + 256
+/// The image that covers what is drawn from here on, how many clips were open before it, and what
+/// takes the picture to its place. It is applied when the clips close.
+const X_MASK: u64 = X_STATE + 264
+const X_MASK_AT: u64 = X_STATE + 272
+const X_MASK_PLACE: u64 = X_STATE + 280
+const STATE_BYTES: u64 = 328
 const CONTEXT_BYTES: u64 = X_STATE + STATE_BYTES
+
+/// A context whose operations become part of a layer or an image.
+const RECORDED: u32 = 0
+/// The same for operations that go into another drawing, and see what is behind them there.
+const PART: u32 = 1
+const BITMAP: u32 = 2
 
 /// The header `draw.List.encode` puts before the operations.
 const LIST_HEADER: u64 = 16
@@ -64,15 +94,28 @@ pub fn new_context(s: geo.Size) -> u64 needs { std.Unsafe, k.Sys } {
     c
 }
 
+/// Says that what is drawn goes into another drawing, where it can mix with what is there.
+pub fn make_part(c: u64) needs { std.Unsafe } { k.w32(c + X_KIND, PART) }
+
 pub fn free_context(c: u64) needs { guest.App } {
     heap.free(k.r64(c + X_OPS))
+    if k.r32(c + X_OWNED) != 0 { heap.free(k.r64(c + X_PIXELS)) }
     objc.release(k.r64(c + X_PATH))
-    for s in seq.items(c + X_SAVED) { heap.free(s) }
+    objc.release(k.r64(c + X_MASK))
+    for s in seq.items(c + X_SAVED) {
+        objc.release(k.r64(s + X_MASK - X_STATE))
+        heap.free(s)
+    }
     seq.clear(c + X_SAVED)
 }
 
 /// Adds one operation, in the context's outer coordinates.
 pub fn emit(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
+    put_op(c, op)
+    if k.r32(c + X_WATCHED) != 0 && !draw.opens(op) { settle(c) }
+}
+
+priv fn put_op(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
     let b = (draw.List { width: 0.0, height: 0.0, ops: [op.clone()] }).encode()
     let n = b.len() - LIST_HEADER
     let len = k.r64(c + X_LEN)
@@ -88,16 +131,124 @@ pub fn emit(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
 
 /// Everything drawn so far, with every open clip closed.
 pub fn drawn(c: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let ops = gathered(c)
+    for op in closing(c + X_STATE) { ops.push(op.clone()) }
+    let saved = seq.items(c + X_SAVED)
+    for i in 0..saved.len() { for op in closing(saved[saved.len() - 1 - i]) { ops.push(op.clone()) } }
+    if k.r32(c + X_ISOLATED) == 0 || k.r32(c + X_KIND) == PART { return ops }
+    let alone: Vec<draw.Op> = [.Group { opacity: 1.0, blend: draw.NORMAL, filters: [] }]
+    for op in ops { alone.push(op.clone()) }
+    alone.push(.Pop)
+    alone
+}
+
+/// What closes the clips of a state, which may be a saved one.
+priv fn closing(state: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let out: Vec<draw.Op> = []
+    let n = k.r32(state + X_CLIPS - X_STATE).to_u64()
+    let mask = k.r64(state + X_MASK - X_STATE)
+    for i in 0..n {
+        if mask != 0 && n - 1 - i == k.r64(state + X_MASK_AT - X_STATE) {
+            out.push(.Group { opacity: 1.0, blend: draw.DESTINATION_IN, filters: [] })
+            out.push(turned(geo.read_affine(state + X_MASK_PLACE - X_STATE), geo.size(1.0, 1.0)))
+            for op in image_ops(mask, geo.rect(0.0, 0.0, 1.0, 1.0)) { out.push(op.clone()) }
+            out.push(.Pop)
+            out.push(.Pop)
+        }
+        out.push(.Pop)
+    }
+    out
+}
+
+/// The operations as they came in.
+priv fn gathered(c: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
     let head = (draw.List { width: 0.0, height: 0.0, ops: [] }).encode()
     let all: Vec<u8> = head.view_of()[..12].to_vec()
     let n = k.r64(c + X_COUNT).to_u32()
     for i in 0..4u32 { all.push((n >> (i * 8)).to_u8()) }
     all.append_copy(k.bytes(k.r64(c + X_OPS), k.r64(c + X_LEN)))
     let list = draw.decode(all) catch { _ => return [] }
-    let open = k.r32(c + X_CLIPS)
-    for s in seq.items(c + X_SAVED) { open += k.r32(s + X_CLIPS - X_STATE) }
-    for _ in 0..open { list.ops.push(.Pop) }
     list.ops
+}
+
+// ---- bitmaps ----
+
+/// `CGBitmapContextCreate`: a context that ends up as pixels, the app's own if it has some; 0 for
+/// layouts that iOS cannot draw into either.
+priv fn new_bitmap(pixels: u64, l: Layout) -> u64 needs { std.Unsafe, k.Sys } {
+    let a = l.alpha()
+    let gray = is_gray_space(l.space)
+    let good = if a == ALPHA_ONLY { l.pixel == 8 } else if gray { a == NO_ALPHA } else { l.space != 0 && (a == PREMULTIPLIED_LAST || a == PREMULTIPLIED_FIRST || a == SKIP_LAST || a == SKIP_FIRST) }
+    if !good || !l.is_known() || l.bits < 8 { return 0 }
+    let c = new_context(geo.size(l.w.to_f64(), l.h.to_f64()))
+    set_scale(c, 1.0)
+    write_layout(c + X_LAYOUT, l)
+    k.w32(c + X_KIND, BITMAP)
+    k.w64(c + X_PIXELS, pixels)
+    if pixels != 0 { k.w32(c + X_WATCHED, 1) }
+    // Bitmaps count from the bottom left.
+    concat(c, geo.Affine { d: -1.0, ty: l.h.to_f64(), ..geo.IDENTITY })
+    c
+}
+
+pub fn is_bitmap(c: u64) -> bool needs { std.Unsafe } { k.r32(c + X_KIND) == BITMAP }
+
+priv fn bitmap_layout(c: u64) -> Layout needs { std.Unsafe } { read_layout(c + X_LAYOUT) }
+
+/// Where a bitmap's pixels are. They start out empty.
+priv fn pixels_at(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(c + X_PIXELS) == 0 {
+        let l = bitmap_layout(c)
+        k.w64(c + X_PIXELS, heap.zalloc(l.row * l.h))
+        k.w32(c + X_OWNED, 1)
+    }
+    k.r64(c + X_PIXELS)
+}
+
+/// Draws what has gathered onto the pixels of a bitmap, and forgets it but for the clips that are
+/// still open. A transparency layer that is not finished keeps everything waiting.
+priv fn settle(c: u64) needs { std.Unsafe, k.Sys } {
+    let ops = gathered(c)
+    let open: Vec<draw.Op> = []
+    let painted = false
+    for op in ops {
+        if op is .Pop { let _ = (try open.pop()).is_ok() } else if draw.opens(op) { open.push(op.clone()) } else { painted = true }
+    }
+    if !painted || open.any({ op => op is .Group { .. } }) { return }
+    for _ in open { ops.push(.Pop) }
+    let l = bitmap_layout(c)
+    let at = pixels_at(c)
+    let m = l.read(k.bytes(at, l.row * l.h))
+    draw_onto(mut m, move ops, 1.0)
+    k.put_bytes(at, l.write(m))
+    k.w64(c + X_LEN, 0)
+    k.w64(c + X_COUNT, 0)
+    for op in open { put_op(c, op) }
+}
+
+/// Looks for the pixels of a bitmap to give them to the app; 0 for other contexts.
+priv fn show_pixels(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if !is_bitmap(c) {
+        api.report("the pixels of a context that is not a bitmap")
+        return 0
+    }
+    settle(c)
+    k.w32(c + X_WATCHED, 1)
+    pixels_at(c)
+}
+
+/// Makes a rectangle empty again.
+priv fn clear_rect(c: u64, r: geo.Rect) needs { std.Unsafe, k.Sys } {
+    let was = (k.r32(c + X_FILL), k.r32(c + X_SHADE), k.r64(c + X_BLEND), k.rf64(c + X_ALPHA))
+    k.w32(c + X_FILL, 0xff)
+    k.w32(c + X_SHADE, 0)
+    k.w64(c + X_BLEND, draw.CLEAR.to_u64())
+    k.wf64(c + X_ALPHA, 1.0)
+    fill_rect(c, r)
+    k.w32(c + X_FILL, was.0)
+    k.w32(c + X_SHADE, was.1)
+    k.w64(c + X_BLEND, was.2)
+    k.wf64(c + X_ALPHA, was.3)
 }
 
 /// The context `UIGraphicsGetCurrentContext` answers, or 0.
@@ -115,21 +266,50 @@ pub fn save(c: u64) needs { std.Unsafe, k.Sys } {
     let _ = k.Sys.memcpy(s, c + X_STATE, STATE_BYTES)
     seq.push(c + X_SAVED, s)
     k.w32(c + X_CLIPS, 0)
+    k.w64(c + X_MASK, 0)
 }
 
-pub fn restore(c: u64) needs { std.Unsafe, k.Sys } {
+pub fn restore(c: u64) needs { guest.App } {
     let n = seq.len(c + X_SAVED)
     if n == 0 { return }
-    for _ in 0..k.r32(c + X_CLIPS) { emit(c, .Pop) }
+    for op in closing(c + X_STATE) { put_op(c, op) }
+    if k.r32(c + X_WATCHED) != 0 { settle(c) }
+    let mask = k.r64(c + X_MASK)
     let s = seq.last(c + X_SAVED)
     seq.remove_at(c + X_SAVED, n - 1)
     let _ = k.Sys.memcpy(c + X_STATE, s, STATE_BYTES)
     heap.free(s)
+    objc.release(mask)
 }
 
 pub fn ctm(c: u64) -> geo.Affine needs { std.Unsafe } { geo.read_affine(c + X_CTM) }
 /// Puts `t` between what is drawn from now on and the coordinates used so far.
 pub fn concat(c: u64, t: geo.Affine) needs { std.Unsafe } { geo.write_affine(c + X_CTM, t.then(ctm(c))) }
+
+/// From the coordinates an app draws in to pixels, counted from the bottom left as Core Graphics
+/// does: what it says its transform is.
+priv fn device(c: u64) -> geo.Affine needs { std.Unsafe } {
+    let scale = k.rf64(c + X_SCALE)
+    ctm(c).then(geo.Affine { a: scale, b: 0.0, c: 0.0, d: -scale, tx: 0.0, ty: k.rf64(c + X_SIZE + 8) * scale })
+}
+
+/// The current outline in the coordinates the app draws in.
+priv fn own_outline(c: u64) -> path.Path needs { std.Unsafe } { path_of(k.r64(c + X_PATH)).transformed(ctm(c).inverse()) }
+
+/// Limits drawing to where an image lets it through, until the state is restored.
+priv fn clip_mask(c: u64, r: geo.Rect, image: u64) needs { std.Unsafe, k.Sys } {
+    if image == 0 { return }
+    if k.r64(c + X_MASK) != 0 {
+        api.report("two calls of CGContextClipToMask without CGContextSaveGState in between")
+        return
+    }
+    emit(c, .Group { opacity: 1.0, blend: draw.NORMAL, filters: [] })
+    k.w64(c + X_MASK, stencil(image))
+    k.w64(c + X_MASK_AT, k.r32(c + X_CLIPS).to_u64())
+    geo.write_affine(c + X_MASK_PLACE, (geo.Affine { a: r.w, b: 0.0, c: 0.0, d: -r.h, tx: r.x, ty: r.y + r.h }).then(ctm(c)))
+    k.w32(c + X_CLIPS, k.r32(c + X_CLIPS) + 1)
+    limit(c, ctm(c).apply_rect(r))
+}
 
 pub fn fill_word(c: u64) -> u32 needs { std.Unsafe } { color.fade(k.r32(c + X_FILL), k.rf64(c + X_ALPHA)) }
 pub fn stroke_word(c: u64) -> u32 needs { std.Unsafe } { color.fade(k.r32(c + X_STROKE), k.rf64(c + X_ALPHA)) }
@@ -154,35 +334,44 @@ pub fn stroke(c: u64) needs { std.Unsafe, k.Sys } {
     clear_path(k.r64(c + X_PATH))
 }
 
-/// Adds an operation with the shadow and the blend mode now in force.
-priv fn lay(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
-    let shade = k.r32(c + X_SHADE)
+/// Adds an operation with the shadow and the blend mode now in force. The opacity is already in
+/// its color.
+priv fn lay(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } { lay_faded(c, [op.clone()], 1.0) }
+
+/// The same for operations that make up one thing, and do not have the opacity in them.
+priv fn lay_all(c: u64, ops: [draw.Op]) needs { std.Unsafe, k.Sys } { lay_faded(c, ops, k.rf64(c + X_ALPHA)) }
+
+priv fn lay_faded(c: u64, ops: [draw.Op], opacity: f64) needs { std.Unsafe, k.Sys } {
+    let filters = shade_filters(c)
     let blend = k.r64(c + X_BLEND).to_u32()
-    if (shade & 0xff) == 0 && blend == draw.NORMAL {
-        emit(c, op)
-        return
-    }
-    let filters: Vec<draw.Filter> = []
-    if (shade & 0xff) != 0 { filters.push(.Shadow { x: k.rf64(c + X_SHADE_X).to_f32(), y: k.rf64(c + X_SHADE_Y).to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade }) }
-    emit(c, .Group { opacity: 1.0, blend, filters })
-    emit(c, op)
-    emit(c, .Pop)
+    let plain = filters.is_empty() && blend == draw.NORMAL && opacity == 1.0
+    if blend != draw.NORMAL { k.w32(c + X_ISOLATED, 1) }
+    if !plain { put_op(c, .Group { opacity: opacity.to_f32(), blend, filters }) }
+    for op in ops { put_op(c, op) }
+    if !plain { put_op(c, .Pop) }
+    if k.r32(c + X_WATCHED) != 0 { settle(c) }
+}
+
+/// The shadow now in force, if there is one.
+priv fn shade_filters(c: u64) -> Vec<draw.Filter> needs { std.Unsafe } {
+    let shade = k.r32(c + X_SHADE)
+    if (shade & 0xff) == 0 { return [] }
+    [.Shadow { x: k.rf64(c + X_SHADE_X).to_f32(), y: k.rf64(c + X_SHADE_Y).to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade }]
 }
 
 /// Everything until the matching [[end_layer]] is one thing for shadow, opacity and blend mode.
 pub fn begin_layer(c: u64) needs { std.Unsafe, k.Sys } {
-    let shade = k.r32(c + X_SHADE)
-    let filters: Vec<draw.Filter> = []
-    if (shade & 0xff) != 0 { filters.push(.Shadow { x: k.rf64(c + X_SHADE_X).to_f32(), y: k.rf64(c + X_SHADE_Y).to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade }) }
+    let filters = shade_filters(c)
     let opacity = k.rf64(c + X_ALPHA).to_f32()
     save(c)
+    if k.r64(c + X_BLEND) != draw.NORMAL.to_u64() { k.w32(c + X_ISOLATED, 1) }
     emit(c, .Group { opacity, blend: k.r64(c + X_BLEND).to_u32(), filters })
     k.w32(c + X_CLIPS, 1)
     k.w32(c + X_SHADE, 0)
     k.w64(c + X_BLEND, draw.NORMAL.to_u64())
     k.wf64(c + X_ALPHA, 1.0)
 }
-pub fn end_layer(c: u64) needs { std.Unsafe, k.Sys } { restore(c) }
+pub fn end_layer(c: u64) needs { guest.App } { restore(c) }
 
 /// The rounded rectangle a CGPath object is and the radius lists give it, where they have one:
 /// for iOS' own corners, sharp ones and circles.
