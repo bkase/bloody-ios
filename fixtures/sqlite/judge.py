@@ -4,6 +4,9 @@ errors, changes() and last_insert_rowid().
     python3 -I fixtures/sqlite/judge.py run FILE.sql...        statements of files, see corpus/
     python3 -I fixtures/sqlite/judge.py random [--from N] [--count N] [--steps N]
     python3 -I fixtures/sqlite/judge.py show FILE.sql          what the real one says, as it is compared
+    python3 -I fixtures/sqlite/judge.py lines FILE.sql...      the statements as `bloody sql` and fixtures/swift/DbfSql read them
+    python3 -I fixtures/sqlite/judge.py lines --from N --count N    the same of random ones
+    python3 -I fixtures/sqlite/judge.py apple FILE.txt...      against what DbfSql wrote on Apple's simulator, see apple/
 
 The real one is the system's libsqlite3, called as an app would call it. Ours is `bloody sql`. When
 random statements differ, those that do not matter are left out, and the rest is printed: the same
@@ -92,6 +95,11 @@ class Real:
         return ("b" if t == 4 else "t") + ctypes.string_at(p or 0, l.sqlite3_column_bytes(st, i) if p else 0).hex()
 
 
+def escaped(text):
+    """A text of statements as one line."""
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
 def quoted(b):
     return "-" if b is None else "'" + b.decode(errors="replace").replace("\n", "\\n") + "'"
 
@@ -115,7 +123,7 @@ class Ours:
         out = []
         signal.alarm(20)
         try:
-            self.p.stdin.write(text.replace("\\", "\\\\").replace("\n", "\\n") + "\n")
+            self.p.stdin.write(escaped(text) + "\n")
             self.p.stdin.flush()
             while True:
                 l = self.p.stdout.readline()
@@ -241,16 +249,55 @@ def run_file(a, path, bad):
     real.close()
 
 
+def run_apple(a, path, bad):
+    """A transcript: `> ` and the statements, then the answer, as far as the next one."""
+    ours = Ours(a.bloody)
+    count, name = 0, os.path.basename(path)
+    for part in open(path).read().split("\n> ")[1:]:
+        s, *want = part.rstrip("\n").split("\n")
+        if s.startswith("."):
+            ours.close()
+            ours = Ours(a.bloody)
+            continue
+        s = s.replace("\\\\", "\0").replace("\\n", "\n").replace("\0", "\\")
+        count += 1
+        try:
+            got = ours.run(s)
+        except Lost as e:
+            got = [str(e)]
+            ours = Ours(a.bloody)
+        if not alike(s, want, got):
+            bad.append(s)
+            if len(bad) <= a.most:
+                print(f"{name}: {s}\n{difference(want, got)}")
+    print(f"{name}: {count} statements")
+    ours.close()
+
+
 # ---- random statements ----
 
-def random_test(a, seed):
-    """Statements until one differs; what is left of them then, or nothing."""
+def random_lines(a, seed):
+    real = Real()
+    m = maker_for(seed, real)
+    for _ in range(a.steps):
+        for s in m.next():
+            real.run(s)
+            print(escaped(s))
+    real.close()
+
+
+def maker_for(seed, real):
     sys.path.insert(0, HERE)
     import statements as maker
 
+    return maker.Maker(random.Random(seed), lambda s: [l for l in real.run(s)])
+
+
+def random_test(a, seed):
+    """Statements until one differs; what is left of them then, or nothing."""
     real, ours = Real(), Ours(a.bloody)
     made = []
-    m = maker.Maker(random.Random(seed), lambda s: [l for l in real.run(s)])
+    m = maker_for(seed, real)
     failed = None
     for _ in range(a.steps):
         for s in m.next():
@@ -308,7 +355,7 @@ def shrink(a, made):
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
-    a.add_argument("command", choices=["run", "show", "random"])
+    a.add_argument("command", choices=["run", "show", "random", "lines", "apple"])
     a.add_argument("files", nargs="*")
     a.add_argument("--from", type=int, default=1, dest="first")
     a.add_argument("--count", type=int, default=100)
@@ -317,6 +364,21 @@ if __name__ == "__main__":
     a.add_argument("--most", type=int, default=10, help="stop after so many differences")
     a.add_argument("--bloody", default=os.path.join(HERE, "../../build/bloody"))
     a = a.parse_args()
+    if a.command == "lines":
+        for f in a.files:
+            print(".new " + os.path.basename(f))
+            for s in statements(open(f).read()):
+                print(escaped(s))
+        for seed in range(a.first, a.first + a.count) if not a.files else []:
+            print(f".new random {seed}")
+            random_lines(a, seed)
+        sys.exit()
+    if a.command == "apple":
+        bad = []
+        for f in a.files or sorted(os.path.join(HERE, "apple", x) for x in os.listdir(os.path.join(HERE, "apple"))):
+            run_apple(a, f, bad)
+        print(f"{len(bad)} statements differ")
+        sys.exit(bool(bad))
     if a.command != "random":
         bad = []
         for f in a.files or sorted(os.path.join(HERE, "corpus", x) for x in os.listdir(os.path.join(HERE, "corpus"))):
