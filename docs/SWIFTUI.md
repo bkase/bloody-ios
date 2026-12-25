@@ -691,9 +691,7 @@ Mistakes that cost time:
 
 ## 16. What is not there
 
-- Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
-  serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
-  system's. Plurals from a string catalog are not chosen.
+- Letters and words: [LETTERS.md](LETTERS.md) has its own list.
 - Right to left: `layoutDirection` is there, but nothing is mirrored.
 - Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings.
   `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
