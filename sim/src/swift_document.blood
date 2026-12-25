@@ -1,0 +1,569 @@
+/// Documents that Swift's encoders write and its decoders read, as a tree in the app's memory.
+///
+/// Encoding and decoding go back and forth between our code and the app's, so the tree must be
+/// where everything the app can see is: a fork in the middle of it has its own copy. All of it is
+/// in a few chunks that go together when the document does.
+namespace swift.document
+
+// A document: its chunks and how much of the newest is used.
+const CHUNK: u64 = 0
+const USED: u64 = 8
+const SIZE: u64 = 16
+/// The outermost value.
+pub const TOP: u64 = 24
+const HEAD: u64 = 24 + NODE
+const FIRST_CHUNK: u64 = 960
+
+// A value, 64 bytes. Values in a list or dictionary are chained.
+const NODE: u64 = 64
+pub const KIND: u64 = 0
+/// The value's bits, the address of its bytes, or the first of its children.
+pub const A: u64 = 8
+/// How many bytes, or the last of its children.
+pub const B: u64 = 16
+/// How many children.
+pub const COUNT: u64 = 24
+pub const NEXT: u64 = 32
+/// In a dictionary: the name the value has there.
+pub const KEY: u64 = 40
+pub const KEY_BYTES: u64 = 48
+/// A dictionary's own table to find children by name, once there are many: the number of slots,
+/// then the children.
+const TABLE: u64 = 56
+
+// Kinds of value.
+/// Room for a value that nobody has put there yet.
+pub const NOTHING: u64 = 0
+pub const NULL: u64 = 1
+pub const FALSE: u64 = 2
+pub const TRUE: u64 = 3
+pub const INT: u64 = 4
+pub const UINT: u64 = 5
+pub const DOUBLE: u64 = 6
+pub const FLOAT: u64 = 7
+/// A number as it is written in the document, or is to be.
+pub const NUMBER: u64 = 8
+pub const TEXT: u64 = 9
+pub const DATA: u64 = 10
+pub const DATE: u64 = 11
+pub const LIST: u64 = 12
+pub const DICT: u64 = 13
+
+/// Children a dictionary may have before it gets a table.
+const FEW: u64 = 8
+/// Deeper nesting than this is an attack or a mistake.
+const DEEPEST: u64 = 512
+
+/// A new document, whose outermost value is still to come.
+pub fn make() -> u64 needs { std.Unsafe, k.Sys } {
+    let d = heap.zalloc(HEAD)
+    k.w64(d + CHUNK, 0)
+    d
+}
+
+pub fn free(d: u64) needs { std.Unsafe, k.Sys } {
+    let c = k.r64(d + CHUNK)
+    while c != 0 {
+        let next = k.r64(c)
+        heap.free(c)
+        c = next
+    }
+    heap.free(d)
+}
+
+/// Memory that lives as long as the document.
+pub fn take(d: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = k.round_up(n, 8)
+    if k.r64(d + CHUNK) == 0 || k.r64(d + USED) + n > k.r64(d + SIZE) {
+        let size = std.num.max(std.num.max(k.r64(d + SIZE) * 2, FIRST_CHUNK), n + 8)
+        let c = heap.alloc(size)
+        k.w64(c, k.r64(d + CHUNK))
+        k.w64(d + CHUNK, c)
+        k.w64(d + USED, 8)
+        k.w64(d + SIZE, size)
+    }
+    let at = k.r64(d + CHUNK) + k.r64(d + USED)
+    k.w64(d + USED, k.r64(d + USED) + n)
+    at
+}
+
+fn node(d: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = take(d, NODE)
+    let _ = k.Sys.memset(n, 0, NODE)
+    n
+}
+
+pub fn kind(n: u64) -> u64 needs { std.Unsafe } { k.r64(n + KIND) }
+
+pub fn set(n: u64, kind: u64, a: u64) needs { std.Unsafe } {
+    k.w64(n + KIND, kind)
+    k.w64(n + A, a)
+}
+
+/// Copies bytes into the document and makes them the value.
+pub fn set_bytes(d: u64, n: u64, kind: u64, b: [u8]) needs { std.Unsafe, k.Sys } {
+    let at = take(d, b.len())
+    let _ = k.Sys.copy_in(at, b, b.len())
+    set(n, kind, at)
+    k.w64(n + B, b.len())
+}
+
+pub fn text(n: u64) -> str needs { std.Unsafe, k.Sys } { std.text.from_utf8_lossy(k.bytes(k.r64(n + A), k.r64(n + B))) }
+pub fn key(n: u64) -> str needs { std.Unsafe, k.Sys } { std.text.from_utf8_lossy(k.bytes(k.r64(n + KEY), k.r64(n + KEY_BYTES))) }
+
+/// Adds a child to a list or, for [[child]], a dictionary.
+pub fn append(d: u64, parent: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = node(d)
+    let last = k.r64(parent + B)
+    k.w64(if last == 0 { parent + A } else { last + NEXT }, n)
+    k.w64(parent + B, n)
+    k.w64(parent + COUNT, k.r64(parent + COUNT) + 1)
+    n
+}
+
+priv fn slot(table: u64, at: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let slots = k.r64(table)
+    let i = hash(at, bytes) % slots
+    loop {
+        let s = table + 8 + i * 8
+        let n = k.r64(s)
+        if n == 0 || is_named(n, at, bytes) { return s }
+        i = (i + 1) % slots
+    }
+}
+
+priv fn hash(at: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..bytes { h = (h ^ k.r8(at + i).to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h ^ (h >> 32)
+}
+
+priv fn is_named(n: u64, at: u64, bytes: u64) -> bool needs { std.Unsafe, k.Sys } {
+    k.r64(n + KEY_BYTES) == bytes && k.Sys.memcmp(k.r64(n + KEY), at, bytes) == 0
+}
+
+/// Gives a dictionary with many children a table, or a larger one.
+priv fn make_table(d: u64, parent: u64) needs { std.Unsafe, k.Sys } {
+    let slots = k.r64(parent + COUNT) * 4 + 1
+    let table = take(d, 8 + slots * 8)
+    let _ = k.Sys.memset(table, 0, 8 + slots * 8)
+    k.w64(table, slots)
+    let n = k.r64(parent + A)
+    while n != 0 {
+        let s = slot(table, k.r64(n + KEY), k.r64(n + KEY_BYTES))
+        if k.r64(s) == 0 { k.w64(s, n) }
+        n = k.r64(n + NEXT)
+    }
+    k.w64(parent + TABLE, table)
+}
+
+/// The child with this name, or 0.
+pub fn find(parent: u64, at: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let table = k.r64(parent + TABLE)
+    if table != 0 { return k.r64(slot(table, at, bytes)) }
+    let n = k.r64(parent + A)
+    while n != 0 {
+        if is_named(n, at, bytes) { return n }
+        n = k.r64(n + NEXT)
+    }
+    0
+}
+
+/// The child with this name, made if need be. The name's bytes must belong to the document.
+priv fn child_at(d: u64, parent: u64, at: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let have = find(parent, at, bytes)
+    if have != 0 { return have }
+    let n = append(d, parent)
+    k.w64(n + KEY, at)
+    k.w64(n + KEY_BYTES, bytes)
+    let count = k.r64(parent + COUNT)
+    let table = k.r64(parent + TABLE)
+    if table != 0 && count * 2 < k.r64(table) { k.w64(slot(table, at, bytes), n) } else if count > FEW { make_table(d, parent) }
+    n
+}
+
+pub fn child(d: u64, parent: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let b: [u8] = name
+    let at = take(d, b.len())
+    let _ = k.Sys.copy_in(at, b, b.len())
+    child_at(d, parent, at, b.len())
+}
+
+/// Gives every child of a dictionary another name. Of two that get the same one the first stays.
+pub fn rename(d: u64, parent: u64, names: [str]) needs { std.Unsafe, k.Sys } {
+    let n = k.r64(parent + A)
+    k.w64(parent + A, 0)
+    k.w64(parent + B, 0)
+    k.w64(parent + COUNT, 0)
+    k.w64(parent + TABLE, 0)
+    for name in names {
+        let next = k.r64(n + NEXT)
+        let to = child(d, parent, name)
+        if k.r64(to + KIND) == NOTHING {
+            for w in [KIND, A, B, COUNT, TABLE] { k.w64(to + w, k.r64(n + w)) }
+        }
+        n = next
+    }
+}
+
+// ---- reading JSON ----
+
+priv struct Source {
+    d: u64
+    at: u64
+    end: u64
+}
+
+/// The document is not JSON.
+pub struct NotJson {}
+
+/// Reads JSON in UTF-8 at `at`. The document keeps no reference to that memory.
+pub fn read_json(at: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } fails { NotJson } {
+    let d = make()
+    // Text without escapes and numbers stay where they are, in a copy the document owns.
+    let copy = take(d, bytes + 1)
+    let _ = k.Sys.memcpy(copy, at, bytes)
+    k.w8(copy + bytes, 0)
+    let s = Source { d, at: copy, end: copy + bytes }
+    read_top(mut s, d + TOP) catch { e =>
+        free(d)
+        fail e
+    }
+    d
+}
+
+priv fn read_top(mut s: Source, n: u64) needs { std.Unsafe, k.Sys } fails { NotJson } {
+    read_value(mut s, n, 0)?
+    skip(mut s)
+    if s.at < s.end { fail NotJson {} }
+}
+
+priv fn skip(mut s: Source) needs { std.Unsafe } {
+    while s.at < s.end {
+        let c = k.r8(s.at)
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return }
+        s.at += 1
+    }
+}
+
+/// The byte after any space, which is not passed; 0 at the end.
+priv fn peek(mut s: Source) -> u8 needs { std.Unsafe } {
+    skip(mut s)
+    if s.at < s.end { k.r8(s.at) } else { 0 }
+}
+
+priv fn word(mut s: Source, want: str) needs { std.Unsafe } fails { NotJson } {
+    if s.at + want.len() > s.end { fail NotJson {} }
+    for i in 0..want.len() { if k.r8(s.at + i) != want.byte(i) { fail NotJson {} } }
+    s.at += want.len()
+}
+
+priv fn read_value(mut s: Source, n: u64, depth: u64) needs { std.Unsafe, k.Sys } fails { NotJson } {
+    if depth > DEEPEST { fail NotJson {} }
+    match peek(mut s) {
+        '{' => {
+            s.at += 1
+            k.w64(n + KIND, DICT)
+            while peek(mut s) != '}' {
+                if k.r8(s.at) != '"' { fail NotJson {} }
+                let (at, bytes) = read_text(mut s)?
+                if peek(mut s) != ':' { fail NotJson {} }
+                s.at += 1
+                let before = k.r64(n + COUNT)
+                let c = child_at(s.d, n, at, bytes)
+                // The first of two values with the same name counts, but both have to be JSON.
+                read_value(mut s, if k.r64(n + COUNT) == before { node(s.d) } else { c }, depth + 1)?
+                // Apple lets a comma stand before the end.
+                if peek(mut s) == ',' { s.at += 1 } else if peek(mut s) != '}' { fail NotJson {} }
+            }
+            s.at += 1
+        }
+        '[' => {
+            s.at += 1
+            k.w64(n + KIND, LIST)
+            while peek(mut s) != ']' {
+                read_value(mut s, append(s.d, n), depth + 1)?
+                if peek(mut s) == ',' { s.at += 1 } else if peek(mut s) != ']' { fail NotJson {} }
+            }
+            s.at += 1
+        }
+        '"' => {
+            let (at, bytes) = read_text(mut s)?
+            set(n, TEXT, at)
+            k.w64(n + B, bytes)
+        }
+        't' => {
+            word(mut s, "true")?
+            k.w64(n + KIND, TRUE)
+        }
+        'f' => {
+            word(mut s, "false")?
+            k.w64(n + KIND, FALSE)
+        }
+        'n' => {
+            word(mut s, "null")?
+            k.w64(n + KIND, NULL)
+        }
+        _ => read_number(mut s, n)?
+    }
+}
+
+priv fn digits(mut s: Source) needs { std.Unsafe } fails { NotJson } {
+    let from = s.at
+    while s.at < s.end && k.r8(s.at) >= '0' && k.r8(s.at) <= '9' { s.at += 1 }
+    if s.at == from { fail NotJson {} }
+}
+
+priv fn read_number(mut s: Source, n: u64) needs { std.Unsafe } fails { NotJson } {
+    let from = s.at
+    if s.at < s.end && k.r8(s.at) == '-' { s.at += 1 }
+    let first = s.at
+    digits(mut s)?
+    if k.r8(first) == '0' && s.at > first + 1 { fail NotJson {} }
+    // There is a zero behind the text, so looking one byte ahead is safe.
+    if k.r8(s.at) == '.' {
+        s.at += 1
+        digits(mut s)?
+    }
+    if k.r8(s.at) == 'e' || k.r8(s.at) == 'E' {
+        s.at += 1
+        if k.r8(s.at) == '+' || k.r8(s.at) == '-' { s.at += 1 }
+        digits(mut s)?
+    }
+    set(n, NUMBER, from)
+    k.w64(n + B, s.at - from)
+}
+
+/// Text in quotes: where its characters are, and how many bytes. Escapes are resolved in place,
+/// as what they stand for is never longer.
+priv fn read_text(mut s: Source) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { NotJson } {
+    s.at += 1
+    let from = s.at
+    let to = from
+    loop {
+        if s.at >= s.end { fail NotJson {} }
+        let c = k.r8(s.at)
+        s.at += 1
+        if c == '"' { break }
+        if c < 0x20 { fail NotJson {} }
+        if c != '\\' {
+            k.w8(to, c)
+            to += 1
+            continue
+        }
+        let e = k.r8(s.at)
+        s.at += 1
+        let plain: u8 = match e {
+            '"' | '\\' | '/' => e
+            'b' => 8
+            'f' => 12
+            'n' => '\n'
+            'r' => '\r'
+            't' => '\t'
+            'u' => 0
+            _ => fail NotJson {}
+        }
+        if plain != 0 {
+            k.w8(to, plain)
+            to += 1
+            continue
+        }
+        let unit = hex(mut s)?
+        if unit >= 0xdc00 && unit < 0xe000 { fail NotJson {} }
+        if unit >= 0xd800 && unit < 0xdc00 {
+            if k.r8(s.at) != '\\' || k.r8(s.at + 1) != 'u' { fail NotJson {} }
+            s.at += 2
+            let low = hex(mut s)?
+            if low < 0xdc00 || low >= 0xe000 { fail NotJson {} }
+            unit = 0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+        }
+        to += put_char(to, unit)
+    }
+    if !is_utf8(from, to) { fail NotJson {} }
+    (from, to - from)
+}
+
+priv fn hex(mut s: Source) -> u32 needs { std.Unsafe } fails { NotJson } {
+    let v: u32 = 0
+    for _ in 0..4u64 {
+        if s.at >= s.end { fail NotJson {} }
+        let .Some(d) = std.enc.hex_nibble(k.r8(s.at)) else { fail NotJson {} }
+        s.at += 1
+        v = v << 4 | d.to_u32()
+    }
+    v
+}
+
+/// Writes a character as UTF-8 and returns how many bytes that took.
+priv fn put_char(at: u64, c: u32) -> u64 needs { std.Unsafe } {
+    let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+    if n == 1 {
+        k.w8(at, c.to_u8())
+        return 1
+    }
+    for i in 1..n { k.w8(at + i, (0x80 | (c >> ((n - 1 - i) * 6).to_u32() & 0x3f)).to_u8()) }
+    let lead: u32 = if n == 2 { 0xc0 } else if n == 3 { 0xe0 } else { 0xf0 }
+    k.w8(at, (lead | c >> ((n - 1) * 6).to_u32()).to_u8())
+    n
+}
+
+priv fn is_utf8(from: u64, to: u64) -> bool needs { std.Unsafe } {
+    let i = from
+    while i < to {
+        let c = k.r8(i)
+        i += 1
+        if c < 0x80 { continue }
+        let more: u64 = if c >= 0xc2 && c < 0xe0 { 1 } else if c >= 0xe0 && c < 0xf0 { 2 } else if c >= 0xf0 && c < 0xf5 { 3 } else { return false }
+        if i + more > to { return false }
+        let second = k.r8(i)
+        if (c == 0xe0 && second < 0xa0) || (c == 0xed && second >= 0xa0) || (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90) { return false }
+        for _ in 0..more {
+            if (k.r8(i) & 0xc0) != 0x80 { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+// ---- writing JSON ----
+
+pub const PRETTY: u64 = 1
+pub const SORTED: u64 = 2
+pub const PLAIN_SLASHES: u64 = 8
+
+/// Writes a value the way Apple lays JSON out. `options` are those of `JSONEncoder.OutputFormatting`.
+pub fn write_json(mut out: std.bytes.Bytes, n: u64, options: u64, depth: u64) needs { std.Unsafe, k.Sys } {
+    let pretty = (options & PRETTY) != 0
+    match kind(n) {
+        NULL => out.push_str("null")
+        TRUE => out.push_str("true")
+        FALSE => out.push_str("false")
+        INT => out.push_i64(k.r64(n + A).to_i64())
+        UINT => out.push_u64(k.r64(n + A))
+        DOUBLE => out.push_str(shortest(swift.text.double(k.rf64(n + A))))
+        FLOAT => out.push_str(shortest(swift.text.float(k.rf32(n + A))))
+        NUMBER => out.push_str(text(n))
+        TEXT => foundation.quote_json(mut out, text(n), (options & PLAIN_SLASHES) == 0)
+        LIST => {
+            out.push_byte('[')
+            let c = k.r64(n + A)
+            let first = true
+            while c != 0 {
+                if !first { out.push_byte(',') }
+                first = false
+                if pretty { foundation.new_line(mut out, depth + 1) }
+                write_json(mut out, c, options, depth + 1)
+                c = k.r64(c + NEXT)
+            }
+            if pretty {
+                if first { out.push_byte('\n') }
+                foundation.new_line(mut out, depth)
+            }
+            out.push_byte(']')
+        }
+        // Nothing at all inside of something is an empty object.
+        _ => {
+            out.push_byte('{')
+            let children = if kind(n) == DICT { children_of(n, (options & SORTED) != 0) } else { [] }
+            for i in 0..children.len() {
+                if i > 0 { out.push_byte(',') }
+                if pretty { foundation.new_line(mut out, depth + 1) }
+                foundation.quote_json(mut out, key(children[i]), (options & PLAIN_SLASHES) == 0)
+                out.push_str(if pretty { " : " } else { ":" })
+                write_json(mut out, children[i], options, depth + 1)
+            }
+            if pretty {
+                if children.is_empty() { out.push_byte('\n') }
+                foundation.new_line(mut out, depth)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Whole numbers are written without a fraction.
+priv fn shortest(s: str) -> str { if s.ends_with(".0") { s[0..(s.len() - 2)].clone() } else { s.clone() } }
+
+priv fn children_of(n: u64, sorted: bool) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let out: Vec<u64> = []
+    let c = k.r64(n + A)
+    while c != 0 {
+        out.push(c)
+        c = k.r64(c + NEXT)
+    }
+    if sorted {
+        let keys = [key(c) for c in out]
+        let order: Vec<u64> = [i for i in 0..out.len()]
+        order.sort_by { a, b => foundation.compare_keys(keys[a], keys[b]) }
+        return [out[i] for i in order]
+    }
+    out
+}
+
+// ---- property lists ----
+
+/// Reads a property list of any kind. Returns the document and which kind it was, as
+/// `PropertyListSerialization` numbers them.
+pub fn read_plist(b: [u8]) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { foundation.BadDocument } {
+    let t = foundation.parse_plist(b)?
+    let d = make()
+    plant(d, d + TOP, t)
+    let binary = b.len() >= 8 && std.text.from_utf8_lossy(b[0..6]) == "bplist"
+    let at: u64 = 0
+    while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r' || b[at] >= 0x80) { at += 1 }
+    (d, if binary { 200 } else if at < b.len() && b[at] == '<' { 100 } else { 1 })
+}
+
+priv fn plant(d: u64, n: u64, t: foundation.Tree) needs { std.Unsafe, k.Sys } {
+    match t {
+        .Null => set(n, NULL, 0)
+        .Bool(v) => set(n, if v { TRUE } else { FALSE }, 0)
+        .Int(v) => set(n, INT, v.to_u64())
+        .Big(v) => set(n, UINT, v)
+        .Real(v) => set(n, DOUBLE, v.to_bits())
+        .Text(s) => set_bytes(d, n, TEXT, s)
+        .Data(b) => set_bytes(d, n, DATA, b)
+        .Date(v) => set(n, DATE, v.to_bits())
+        .List(list) => {
+            k.w64(n + KIND, LIST)
+            for x in list { plant(d, append(d, n), x) }
+        }
+        .Dict(entries) => {
+            k.w64(n + KIND, DICT)
+            for e in entries { plant(d, child(d, n, e.key), e.value) }
+        }
+    }
+}
+
+/// The value as the tree Foundation writes property lists from.
+pub fn tree(n: u64) -> foundation.Tree needs { std.Unsafe, k.Sys } {
+    match kind(n) {
+        // A property list has no word for nothing; Apple writes this text instead.
+        NULL => .Text("$$null")
+        TRUE => .Bool(true)
+        FALSE => .Bool(false)
+        INT => .Int(k.r64(n + A).to_i64())
+        UINT => .Big(k.r64(n + A))
+        DOUBLE => .Real(k.rf64(n + A))
+        FLOAT => .Real(k.rf32(n + A).to_f64())
+        DATE => .Date(k.rf64(n + A))
+        NUMBER | TEXT => .Text(text(n))
+        DATA => .Data(k.bytes(k.r64(n + A), k.r64(n + B)))
+        LIST => .List([tree(c) for c in children_of(n, false)])
+        _ => .Dict([foundation.Entry { key: key(c), value: tree(c) } for c in children_of(n, false)])
+    }
+}
+
+/// What the value is, for messages about something else being expected.
+pub fn sort_name(n: u64) -> str needs { std.Unsafe } {
+    match kind(n) {
+        NULL => "null"
+        TRUE | FALSE => "bool"
+        INT | UINT | DOUBLE | FLOAT | NUMBER => "number"
+        TEXT => "a string"
+        DATA => "a data value"
+        DATE => "a date"
+        LIST => "an array"
+        _ => "a dictionary"
+    }
+}

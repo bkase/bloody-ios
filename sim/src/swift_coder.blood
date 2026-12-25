@@ -1,0 +1,1560 @@
+/// Encoding and decoding: what happens between a type's `encode(to:)` or `init(from:)` and an
+/// encoder or decoder, whichever of the two is ours.
+///
+/// Our own coders (JSON and property lists) work on a tree in the app's memory (`swift_document`).
+/// One object of theirs, a *coder*, stands for one value of the tree and knows the way to it; it
+/// serves as `Encoder` or `Decoder` and as each of their containers. The standard library's types
+/// are written and read here directly when the coder is ours, and through the protocols' witness
+/// tables when the app brought its own.
+namespace swift.coder
+
+// ---- what types are encoded as ----
+
+// The fourteen types containers have methods of their own for, in the protocols' order.
+pub const BOOL: u64 = 0
+pub const STRING: u64 = 1
+pub const DOUBLE: u64 = 2
+pub const FLOAT: u64 = 3
+pub const INT: u64 = 4
+pub const PRIMITIVES: u64 = 14
+const PRIMITIVE: [str; 14] = ["Sb", "SS", "Sd", "Sf", "Si", "s4Int8V", "s5Int16V", "s5Int32V", "s5Int64V", "Su", "s5UInt8V", "s6UInt16V", "s6UInt32V", "s6UInt64V"]
+/// Bytes of each of them.
+const BYTES: [u64; 14] = [1, 16, 8, 4, 8, 1, 2, 4, 8, 8, 1, 2, 4, 8]
+
+// The others. Everything not listed encodes itself through its witness table.
+pub const OPTIONAL: u64 = 14
+pub const LIST: u64 = 15
+pub const SET: u64 = 16
+pub const DICTIONARY: u64 = 17
+/// Two values of one type: the ends of a range.
+pub const PAIR: u64 = 18
+/// A struct that is written as its only field.
+pub const WRAPPER: u64 = 19
+/// Several numbers in a row, such as a point.
+pub const NUMBERS: u64 = 20
+/// A range with one end.
+pub const HALF: u64 = 21
+/// Foundation's own, in `swift_overlay`, from here on.
+pub const DATE: u64 = 32
+pub const DATA: u64 = 33
+pub const URL: u64 = 34
+pub const DECIMAL: u64 = 35
+
+const SORTS: [(str, u64); 18] = [
+    ("Sq", OPTIONAL), ("Sa", LIST), ("s15ContiguousArrayV", LIST), ("Sh", SET), ("SD", DICTIONARY),
+    ("Sn", PAIR), ("SN", PAIR), ("12CoreGraphics7CGFloatV", WRAPPER), ("So7CGPointV", NUMBERS),
+    ("So6CGSizeV", NUMBERS), ("So8CGVectorV", NUMBERS), ("So6CGRectV", PAIR), ("So17CGAffineTransformV", NUMBERS),
+    ("10Foundation4DateV", DATE), ("10Foundation4DataV", DATA), ("10Foundation3URLV", URL), ("So9NSDecimala", DECIMAL),
+    ("s16PartialRangeFromV", HALF)
+]
+
+/// How a type is encoded: a primitive's number, one of the constants above, or 0xffff.
+pub const OTHER: u64 = 0xffff
+
+/// This part's words in the world.
+const ROOT: u64 = world.PART_ROOTS + (api.CODING - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// Types and witness tables that are needed all the time, each looked up at its first use.
+const KNOWN: u64 = ROOT
+const N_KNOWN: u64 = 64
+
+const T_KEY: u64 = 16
+const T_CODER: u64 = 17
+const T_SESSION: u64 = 18
+const T_READER: u64 = 19
+const T_INDEX_KEY: u64 = 20
+const T_NAME_KEY: u64 = 21
+const T_ENCODER: u64 = 22
+const T_DECODER: u64 = 23
+const T_LIST_ENCODER: u64 = 24
+const T_LIST_DECODER: u64 = 25
+const T_ANY: u64 = 26
+const T_KEYED_ANY: u64 = 27
+const T_LIST_ANY: u64 = 28
+const T_ONE_ENCODER: u64 = 29
+const T_ONE_DECODER: u64 = 30
+const T_ERROR: u64 = 31
+const W_CODER_ENCODER: u64 = 32
+const W_CODER_LIST_ENCODER: u64 = 33
+const W_CODER_ONE_ENCODER: u64 = 34
+const W_CODER_DECODER: u64 = 35
+const W_READER: u64 = 36
+const W_CODER_ONE_DECODER: u64 = 37
+const W_INDEX_KEY: u64 = 38
+const W_NAME_KEY: u64 = 39
+const W_DECODING_ERROR: u64 = 40
+const W_ENCODING_ERROR: u64 = 41
+const T_DECODING_ERROR: u64 = 42
+const T_ENCODING_ERROR: u64 = 43
+const T_KEYED_BOX: u64 = 44
+const P_ENCODABLE: u64 = 45
+const P_DECODABLE: u64 = 46
+const P_KEY: u64 = 47
+
+pub fn create() needs { std.Unsafe, k.Sys } {
+    k.w64(KNOWN, world.statics(N_KNOWN * 8))
+    for i in 0..PRIMITIVES { let _ = swift.table.add(swift.table.CODED, [swift.types.find(PRIMITIVE[i])], i + 1) }
+    for (name, sort) in SORTS {
+        let d = swift.types.find(name)
+        if d != 0 { let _ = swift.table.add(swift.table.CODED, [d], sort + 1) }
+    }
+}
+
+pub fn sort_of(t: u64) -> u64 needs { std.Unsafe } {
+    let have = swift.table.get(swift.table.CODED, [swift.abi.descriptor(t)])
+    if have == 0 { OTHER } else { have - 1 }
+}
+
+/// The metadata of primitive number `i`.
+pub fn primitive(i: u64) -> u64 needs { guest.App } { known(i) }
+
+fn known(i: u64) -> u64 needs { guest.App } {
+    let at = k.r64(KNOWN) + i * 8
+    if k.r64(at) != 0 { return k.r64(at) }
+    let v = if i < PRIMITIVES { swift.meta.apply(PRIMITIVE[i], []) } else { match i {
+        T_KEY => any_of("s9CodingKeyP")
+        T_ENCODER => any_of("s7EncoderP")
+        T_DECODER => any_of("s7DecoderP")
+        T_LIST_ENCODER => any_of("s24UnkeyedEncodingContainerP")
+        T_LIST_DECODER => any_of("s24UnkeyedDecodingContainerP")
+        T_ONE_ENCODER => any_of("s28SingleValueEncodingContainerP")
+        T_ONE_DECODER => any_of("s28SingleValueDecodingContainerP")
+        T_ERROR => swift.meta.existential([swift.types.find("s5ErrorP")], false, 0)
+        T_ANY => swift.meta.existential([], false, 0)
+        T_KEYED_ANY => swift.meta.apply("SD", [known(STRING), known(T_ANY)])
+        T_LIST_ANY => swift.meta.array(known(T_ANY))
+        T_CODER => swift.meta.apply("10Foundation6_CoderC", [])
+        T_SESSION => swift.meta.apply("10Foundation8_SessionC", [])
+        T_KEYED_BOX => swift.meta.apply("s12_KeyedBoxC", [])
+        T_READER => swift.meta.apply("10Foundation11_ListReaderV", [])
+        T_INDEX_KEY => swift.meta.apply("10Foundation10_CodingKeyV", [])
+        T_NAME_KEY => swift.meta.apply("s20_DictionaryCodingKeyV", [])
+        T_DECODING_ERROR => swift.meta.apply("s13DecodingErrorO", [])
+        T_ENCODING_ERROR => swift.meta.apply("s13EncodingErrorO", [])
+        W_CODER_ENCODER => table_of(T_CODER, "s7EncoderP")
+        W_CODER_LIST_ENCODER => table_of(T_CODER, "s24UnkeyedEncodingContainerP")
+        W_CODER_ONE_ENCODER => table_of(T_CODER, "s28SingleValueEncodingContainerP")
+        W_CODER_DECODER => table_of(T_CODER, "s7DecoderP")
+        W_READER => table_of(T_READER, "s24UnkeyedDecodingContainerP")
+        W_CODER_ONE_DECODER => table_of(T_CODER, "s28SingleValueDecodingContainerP")
+        W_INDEX_KEY => table_of(T_INDEX_KEY, "s9CodingKeyP")
+        W_NAME_KEY => table_of(T_NAME_KEY, "s9CodingKeyP")
+        W_DECODING_ERROR => table_of(T_DECODING_ERROR, "s5ErrorP")
+        W_ENCODING_ERROR => table_of(T_ENCODING_ERROR, "s5ErrorP")
+        P_ENCODABLE => swift.types.find("SE")
+        P_DECODABLE => swift.types.find("Se")
+        P_KEY => swift.types.find("s9CodingKeyP")
+        _ => 0
+    } }
+    if v == 0 { k.die("coding needs something undeclared: $i") }
+    k.w64(at, v)
+    v
+}
+
+priv fn any_of(protocol: str) -> u64 needs { guest.App } { swift.meta.existential([swift.types.find(protocol)], false, 0) }
+priv fn table_of(t: u64, protocol: str) -> u64 needs { guest.App } { swift.witness.find(known(t), swift.types.find(protocol)) }
+
+/// How a type encodes or decodes itself, or 0.
+pub fn encodable(t: u64) -> u64 needs { guest.App } { swift.witness.find(t, known(P_ENCODABLE)) }
+pub fn decodable(t: u64) -> u64 needs { guest.App } { swift.witness.find(t, known(P_DECODABLE)) }
+
+// ---- where things are in the protocols' witness tables ----
+
+pub const KEY_STRING: u64 = 3
+pub const KEY_FROM_STRING: u64 = 4
+pub const KEY_INT: u64 = 5
+pub const KEY_FROM_INT: u64 = 6
+
+// `Encoder` and `Decoder`.
+const CODER_PATH: u64 = 1
+const CODER_INFO: u64 = 2
+const CODER_KEYED: u64 = 3
+const CODER_LIST: u64 = 4
+const CODER_ONE: u64 = 5
+
+const ONE_NIL: u64 = 2
+const ONE_PRIMITIVE: u64 = 3
+const ONE_VALUE: u64 = 17
+
+const PUT_LIST_NIL: u64 = 3
+const PUT_LIST_PRIMITIVE: u64 = 4
+const PUT_LIST_VALUE: u64 = 18
+
+const GET_LIST_COUNT: u64 = 2
+const GET_LIST_END: u64 = 3
+const GET_LIST_NIL: u64 = 5
+const GET_LIST_PRIMITIVE: u64 = 6
+const GET_LIST_VALUE: u64 = 20
+
+// The same for a keyed container that is written to and one that is read from.
+pub const PUT_KEYED_PATH: u64 = 3
+pub const PUT_KEYED_NIL: u64 = 4
+pub const PUT_KEYED_PRIMITIVE: u64 = 5
+pub const PUT_KEYED_VALUE: u64 = 19
+pub const PUT_KEYED_CONDITIONAL: u64 = 20
+pub const PUT_KEYED_IF_PRIMITIVE: u64 = 21
+pub const PUT_KEYED_IF_VALUE: u64 = 35
+pub const PUT_KEYED_NESTED: u64 = 36
+pub const PUT_KEYED_LIST: u64 = 37
+pub const PUT_KEYED_SUPER: u64 = 38
+pub const PUT_KEYED_SUPER_AT: u64 = 39
+
+pub const GET_KEYED_PATH: u64 = 3
+pub const GET_KEYED_KEYS: u64 = 4
+pub const GET_KEYED_HAS: u64 = 5
+pub const GET_KEYED_NIL: u64 = 6
+pub const GET_KEYED_PRIMITIVE: u64 = 7
+pub const GET_KEYED_VALUE: u64 = 21
+pub const GET_KEYED_IF_PRIMITIVE: u64 = 22
+pub const GET_KEYED_IF_VALUE: u64 = 36
+pub const GET_KEYED_NESTED: u64 = 37
+pub const GET_KEYED_LIST: u64 = 38
+pub const GET_KEYED_SUPER: u64 = 39
+pub const GET_KEYED_SUPER_AT: u64 = 40
+
+// ---- calling a method of an existential ----
+
+/// Something the app's code threw, or that we throw to it.
+pub struct Thrown { pub error: u64 }
+
+/// A call of requirement `slot` on the value in an existential. The caller adds the arguments.
+pub fn method(ex: u64, slot: u64) -> swift.code.Call needs { guest.App } {
+    let c = swift.code.Call.to(k.r64(k.r64(ex + 32) + slot * 8))
+    c.self_(swift.values.any_value(ex))
+    c
+}
+
+/// Runs such a call; the type and its witness table go behind the first `n` arguments.
+pub fn send(c: swift.code.Call, ex: u64, n: u64) needs { guest.App } fails { Thrown } {
+    c.x(n, k.r64(ex + 24))
+    c.x(n + 1, k.r64(ex + 32))
+    c.run()
+    let error = c.thrown()
+    if error != 0 {
+        c.done()
+        fail Thrown { error }
+    }
+}
+
+/// Room for an existential with one protocol.
+const EXISTENTIAL: u64 = 40
+
+/// Ends an existential and gives its room back.
+pub fn drop_existential(ex: u64, t: u64) needs { guest.App } { swift.values.drop(ex, known(t)) }
+
+pub fn drop_encoder(ex: u64) needs { guest.App } { swift.values.destroy(ex, known(T_ENCODER)) }
+pub fn drop_decoder(ex: u64) needs { guest.App } { swift.values.destroy(ex, known(T_DECODER)) }
+
+/// Copies an argument that came in registers from `at` on to memory, where `i` counts the general
+/// and `0` the floating point registers.
+pub fn spill(f: frame.Frame, i: u64, sort: u64, to: u64) -> u64 needs { std.Unsafe } {
+    match sort {
+        DOUBLE => k.wf64(to, f.d(0))
+        FLOAT => k.wf32(to, f.s(0))
+        STRING => {
+            k.w64(to, f.x(i))
+            k.w64(to + 8, f.x(i + 1))
+            return i + 2
+        }
+        _ => {
+            k.w64(to, f.x(i))
+            return i + 1
+        }
+    }
+    i
+}
+
+/// Puts a primitive value in the registers of a call, and returns the next free one.
+priv fn load_into(c: swift.code.Call, i: u64, sort: u64, from: u64) -> u64 needs { std.Unsafe } {
+    match sort {
+        DOUBLE => c.d(0, k.rf64(from))
+        // The register's low half is the number.
+        FLOAT => c.d(0, f64.from_bits(k.r32(from).to_u64()))
+        STRING => {
+            c.x(i, k.r64(from))
+            c.x(i + 1, k.r64(from + 8))
+            return i + 2
+        }
+        _ => {
+            c.x(i, word_at(from, sort))
+            return i + 1
+        }
+    }
+    i
+}
+
+/// Stores what a call returned as a primitive value.
+priv fn store_from(c: swift.code.Call, sort: u64, to: u64) needs { std.Unsafe } {
+    match sort {
+        DOUBLE => k.wf64(to, c.got_d(0))
+        FLOAT => k.w32(to, c.got_d(0).to_bits().to_u32_wrapping())
+        STRING => {
+            k.w64(to, c.got(0))
+            k.w64(to + 8, c.got(1))
+        }
+        _ => put_word(to, sort, c.got(0))
+    }
+}
+
+/// An integer or Bool of `sort`, extended to a word.
+priv fn word_at(from: u64, sort: u64) -> u64 needs { std.Unsafe } {
+    let n = BYTES[sort]
+    if is_signed(sort) { swift.show.signed(from, n).to_u64() } else { swift.show.integer(from, n) }
+}
+priv fn is_signed(sort: u64) -> bool { sort >= INT && sort < INT + 5 }
+priv fn put_word(to: u64, sort: u64, v: u64) needs { std.Unsafe } {
+    match BYTES[sort] {
+        1 => k.w8(to, (v & 0xff).to_u8())
+        2 => k.w16(to, (v & 0xffff).to_u16())
+        4 => k.w32(to, (v & 0xffff_ffff).to_u32())
+        _ => k.w64(to, v)
+    }
+}
+
+// ---- keys ----
+
+/// The next step on the way to a value.
+pub enum Step {
+    /// The coder's own value.
+    Here
+    Index(u64)
+    /// A `CodingKey`: its address, type and witness table.
+    Key(u64, u64, u64)
+    Named(str)
+}
+
+/// The name of a `CodingKey`.
+pub fn key_text(p: u64, t: u64, w: u64) -> str needs { guest.App } {
+    if t == known(T_INDEX_KEY) || t == known(T_NAME_KEY) { return swift.text.at(p) }
+    let c = swift.code.Call.to(k.r64(w + KEY_STRING * 8))
+    c.self_(p)
+    c.x(0, t)
+    c.x(1, w)
+    c.run()
+    let s = swift.text.read(c.got(0), c.got(1))
+    swift.text.drop(c.got(1))
+    c.done()
+    s
+}
+
+priv fn step_text(s: Step) -> str needs { guest.App } {
+    match s {
+        .Here => ""
+        .Index(i) => "Index $i"
+        .Key(p, t, w) => key_text(p, t, w)
+        .Named(name) => name.clone()
+    }
+}
+
+/// Writes one of our own keys: a name and perhaps a number.
+pub fn put_key(to: u64, name: str, number: Option<u64>) needs { guest.App } {
+    swift.text.put(to, name)
+    k.w64(to + 16, number ?? 0)
+    k.w64(to + 24, if number is .Some(_) { 0 } else { 1 })
+}
+
+/// Writes a step as `any CodingKey`.
+priv fn put_step(to: u64, s: Step) needs { guest.App } {
+    match s {
+        .Key(p, t, w) => {
+            swift.values.put_any(to, p, t)
+            k.w64(to + 32, w)
+        }
+        _ => {
+            let at = heap.alloc(32)
+            put_key(at, step_text(s), if s is .Index(i) { .Some(i) } else { .None })
+            swift.values.put_any(to, at, known(T_INDEX_KEY))
+            k.w64(to + 32, known(W_INDEX_KEY))
+            swift.values.drop(at, known(T_INDEX_KEY))
+        }
+    }
+}
+
+/// Makes a `CodingKey` of type `t` from a name (and a number, if it is one), at `out`. False if
+/// there is no such key.
+pub fn make_key(out: u64, t: u64, w: u64, name: str) -> bool needs { guest.App } {
+    if t == known(T_INDEX_KEY) || t == known(T_NAME_KEY) {
+        put_key(out, name, (try std.num.parse_u64(name)).ok())
+        return true
+    }
+    let maybe = swift.meta.optional(t)
+    let room = swift.values.room(maybe)
+    let (a, b) = swift.text.make(name)
+    let c = swift.code.Call.to(k.r64(w + KEY_FROM_STRING * 8))
+    c.result_at(room)
+    c.self_(t)
+    c.x(0, a)
+    c.x(1, b)
+    c.x(2, t)
+    c.x(3, w)
+    c.run()
+    c.done()
+    let good = swift.values.case_of(room, maybe) == 0
+    if good { swift.values.take(out, room, t) }
+    heap.free(room)
+    good
+}
+
+// ---- our coders ----
+
+// A session: one call of `encode` or `decode`.
+pub const DOCUMENT: u64 = 16
+/// The app's `JSONEncoder` or whatever it is, and what kind of document.
+pub const OPTIONS: u64 = 24
+pub const FORMAT: u64 = 32
+const SESSION_BYTES: u64 = 40
+pub const JSON: u64 = 0
+pub const PLIST: u64 = 1
+
+// A coder: one value of the document and the way there.
+pub const SESSION: u64 = 16
+const PARENT: u64 = 24
+/// The step from the parent, as `any CodingKey`; no type if it is a number or nothing.
+const KEY_HERE: u64 = 32
+const INDEX_HERE: u64 = 72
+pub const NODE: u64 = 80
+const CODER_BYTES: u64 = 88
+const NO_INDEX: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn session(document: u64, options: u64, format: u64) -> u64 needs { guest.App } {
+    let o = swift.classes.alloc(known(T_SESSION), SESSION_BYTES, 15)
+    k.w64(o + DOCUMENT, document)
+    k.w64(o + OPTIONS, objc.retain(options))
+    k.w64(o + FORMAT, format)
+    o
+}
+
+pub fn end_session(o: u64) needs { guest.App } {
+    swift.document.free(k.r64(o + DOCUMENT))
+    objc.release(k.r64(o + OPTIONS))
+    objc.free(o)
+}
+
+/// The coder for the outermost value.
+pub fn top(session: u64) -> u64 needs { guest.App } {
+    let o = swift.classes.alloc(known(T_CODER), CODER_BYTES, 15)
+    k.w64(o + SESSION, objc.retain(session))
+    k.w64(o + PARENT, 0)
+    k.w64(o + KEY_HERE + 24, 0)
+    k.w64(o + INDEX_HERE, NO_INDEX)
+    k.w64(o + NODE, k.r64(session + DOCUMENT) + swift.document.TOP)
+    o
+}
+
+/// A coder for the value one step further.
+pub fn inner(parent: u64, s: Step, node: u64) -> u64 needs { guest.App } {
+    if s is .Here { return objc.retain(parent) }
+    let o = swift.classes.alloc(known(T_CODER), CODER_BYTES, 15)
+    k.w64(o + SESSION, objc.retain(k.r64(parent + SESSION)))
+    k.w64(o + PARENT, objc.retain(parent))
+    k.w64(o + KEY_HERE + 24, 0)
+    k.w64(o + INDEX_HERE, NO_INDEX)
+    k.w64(o + NODE, node)
+    if s is .Index(i) { k.w64(o + INDEX_HERE, i) } else { put_step(o + KEY_HERE, s) }
+    o
+}
+
+pub fn end_coder(o: u64) needs { guest.App } {
+    if k.r64(o + KEY_HERE + 24) != 0 { swift.values.destroy(o + KEY_HERE, known(T_KEY)) }
+    objc.release(k.r64(o + PARENT))
+    objc.release(k.r64(o + SESSION))
+    objc.free(o)
+}
+
+fn document_of(o: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(o + SESSION) + DOCUMENT) }
+pub fn options_of(o: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(o + SESSION) + OPTIONS) }
+fn is_json(o: u64) -> bool needs { std.Unsafe } { k.r64(k.r64(o + SESSION) + FORMAT) == JSON }
+fn kind_of(n: u64) -> u64 needs { std.Unsafe } { swift.document.kind(n) }
+
+/// Whether an existential holds a coder of ours, and which.
+pub fn ours(ex: u64) -> u64 needs { guest.App } {
+    let t = k.r64(ex + 24)
+    if t == known(T_CODER) || t == known(T_READER) { k.r64(ex) } else { 0 }
+}
+
+/// Writes a coder into an existential for one of its protocols, whose table is `w`. The reference
+/// goes with it.
+priv fn put_coder(ex: u64, o: u64, w: u64) needs { guest.App } {
+    k.w64(ex, o)
+    k.w64(ex + 24, known(T_CODER))
+    k.w64(ex + 32, known(w))
+}
+pub fn put_encoder(ex: u64, o: u64) needs { guest.App } { put_coder(ex, o, W_CODER_ENCODER) }
+pub fn put_decoder(ex: u64, o: u64) needs { guest.App } { put_coder(ex, o, W_CODER_DECODER) }
+pub fn put_list_encoder(ex: u64, o: u64) needs { guest.App } { put_coder(ex, o, W_CODER_LIST_ENCODER) }
+pub fn put_one_encoder(ex: u64, o: u64) needs { guest.App } { put_coder(ex, o, W_CODER_ONE_ENCODER) }
+pub fn put_one_decoder(ex: u64, o: u64) needs { guest.App } { put_coder(ex, o, W_CODER_ONE_DECODER) }
+
+/// The way to a value as a new `[any CodingKey]`.
+pub fn path(o: u64, last: Step) -> u64 needs { guest.App } {
+    let steps: u64 = if last is .Here { 0 } else { 1 }
+    let at = o
+    while at != 0 && k.r64(at + PARENT) != 0 {
+        steps += 1
+        at = k.r64(at + PARENT)
+    }
+    let t = known(T_KEY)
+    let out = swift.arrays.make(t, steps)
+    if !(last is .Here) {
+        steps -= 1
+        put_step(swift.arrays.element(out, t, steps), last)
+    }
+    at = o
+    while steps > 0 {
+        steps -= 1
+        let to = swift.arrays.element(out, t, steps)
+        if k.r64(at + INDEX_HERE) != NO_INDEX { put_step(to, .Index(k.r64(at + INDEX_HERE))) } else { swift.values.copy(to, at + KEY_HERE, t) }
+        at = k.r64(at + PARENT)
+    }
+    out
+}
+
+// ---- errors ----
+
+// Cases of `DecodingError`.
+pub const TYPE_MISMATCH: u64 = 0
+pub const VALUE_NOT_FOUND: u64 = 1
+pub const KEY_NOT_FOUND: u64 = 2
+pub const CORRUPTED: u64 = 3
+
+/// Fills in the context of a `DecodingError` or `EncodingError`. Path and cause go with it.
+pub fn put_context(to: u64, path: u64, what: str, cause: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(to, path)
+    swift.text.put(to + 8, what)
+    k.w64(to + 24, cause)
+}
+
+/// An error about a type: one of the first two cases.
+pub fn type_error(which: u64, t: u64, path: u64, what: str) -> Thrown needs { guest.App } {
+    let (error, at) = swift.errors.make(known(T_DECODING_ERROR), known(W_DECODING_ERROR))
+    k.w64(at, t)
+    put_context(at + 8, path, what, 0)
+    swift.values.set_case(at, which, known(T_DECODING_ERROR))
+    Thrown { error }
+}
+
+pub fn corrupted(path: u64, what: str, cause: u64) -> Thrown needs { guest.App } {
+    let (error, at) = swift.errors.make(known(T_DECODING_ERROR), known(W_DECODING_ERROR))
+    put_context(at, path, what, cause)
+    swift.values.set_case(at, CORRUPTED, known(T_DECODING_ERROR))
+    Thrown { error }
+}
+
+priv fn key_missing(o: u64, s: Step) -> Thrown needs { guest.App } {
+    let (error, at) = swift.errors.make(known(T_DECODING_ERROR), known(W_DECODING_ERROR))
+    put_step(at, s)
+    put_context(at + EXISTENTIAL, path(o, .Here), "No value associated with key ${key_shown(at)} (\"${step_text(s)}\").", 0)
+    swift.values.set_case(at, KEY_NOT_FOUND, known(T_DECODING_ERROR))
+    Thrown { error }
+}
+
+/// How a key in an existential prints itself.
+priv fn key_shown(ex: u64) -> str needs { guest.App } { swift.show.describe(swift.values.any_value(ex), k.r64(ex + 24), false) }
+
+/// `EncodingError.invalidValue`.
+pub fn invalid(p: u64, t: u64, path: u64, what: str, cause: u64) -> Thrown needs { guest.App } {
+    let (error, at) = swift.errors.make(known(T_ENCODING_ERROR), known(W_ENCODING_ERROR))
+    swift.values.put_any(at, p, t)
+    put_context(at + 32, path, what, cause)
+    Thrown { error }
+}
+
+/// What was found is not what was asked for.
+priv fn mismatch(o: u64, s: Step, n: u64, t: u64) -> Thrown needs { guest.App } {
+    if kind_of(n) == swift.document.NULL {
+        return type_error(VALUE_NOT_FOUND, t, path(o, s), "Cannot get value of type ${swift.show.type_name(t)} -- found null value instead")
+    }
+    type_error(TYPE_MISMATCH, t, path(o, s), "Expected to decode ${swift.show.type_name(t)} but found ${swift.document.sort_name(n)} instead.")
+}
+
+/// A container was asked for where something else is.
+priv fn no_container(o: u64, s: Step, n: u64, keyed: bool) -> Thrown needs { guest.App } {
+    let t = known(if keyed { T_KEYED_ANY } else { T_LIST_ANY })
+    if kind_of(n) == swift.document.NULL {
+        return type_error(VALUE_NOT_FOUND, t, path(o, s), "Cannot get ${if keyed { "keyed" } else { "unkeyed" }} decoding container -- found null value instead")
+    }
+    type_error(TYPE_MISMATCH, t, path(o, s), "Expected to decode ${swift.show.type_name(t)} but found ${swift.document.sort_name(n)} instead.")
+}
+
+// ---- encoding into our own document ----
+
+/// Puts a value of type `t` into `n`, one step from the coder `o`. `w` says how the type encodes
+/// itself, if we do not know that better.
+pub fn fill(o: u64, s: Step, n: u64, p: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    let sort = sort_of(t)
+    if sort < PRIMITIVES { return fill_primitive(o, s, n, p, sort) }
+    if swift.coders.fill_special(o, s, n, p, t, sort)? { return }
+    let i = inner(o, s, n)
+    let failed: u64 = 0
+    if sort == OTHER {
+        let ex = heap.alloc(EXISTENTIAL)
+        put_encoder(ex, i)
+        let c = swift.code.Call.to(k.r64(w + 8))
+        c.self_(p)
+        c.x(0, ex)
+        c.x(1, t)
+        c.x(2, w)
+        c.run()
+        failed = c.thrown()
+        c.done()
+        heap.free(ex)
+    } else {
+        encode_known(Sink { coder: i, ex: 0 }, p, t, sort) catch { e => { failed = e.error } }
+    }
+    objc.release(i)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+fn fill_primitive(o: u64, s: Step, n: u64, p: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    match sort {
+        BOOL => swift.document.set(n, if (k.r8(p) & 1) != 0 { swift.document.TRUE } else { swift.document.FALSE }, 0)
+        STRING => swift.document.set_bytes(document_of(o), n, swift.document.TEXT, swift.text.bytes(k.r64(p), k.r64(p + 8)))
+        DOUBLE | FLOAT => {
+            let v = if sort == DOUBLE { k.rf64(p) } else { k.rf32(p).to_f64() }
+            // Infinity minus itself is no number either.
+            if v - v != 0.0 && is_json(o) {
+                let word = swift.coders.unusual(o, v)
+                if word is .Some(x) { return swift.document.set_bytes(document_of(o), n, swift.document.TEXT, x) }
+                let name = swift.show.type_name(primitive(sort))
+                let shown = if v != v { "nan" } else if v < 0.0 { "-inf" } else { "inf" }
+                fail invalid(p, primitive(sort), path(o, s), "Unable to encode $name.$shown directly in JSON.", 0)
+            }
+            swift.document.set(n, if sort == DOUBLE { swift.document.DOUBLE } else { swift.document.FLOAT }, if sort == DOUBLE { k.r64(p) } else { k.r32(p).to_u64() })
+        }
+        _ => swift.document.set(n, if is_signed(sort) { swift.document.INT } else { swift.document.UINT }, word_at(p, sort))
+    }
+}
+
+/// The dictionary a keyed container writes to.
+pub fn open_dictionary(o: u64) needs { std.Unsafe, k.Sys } {
+    let n = k.r64(o + NODE)
+    if kind_of(n) == swift.document.NOTHING { k.w64(n + swift.document.KIND, swift.document.DICT) }
+    if kind_of(n) != swift.document.DICT { k.die("Attempt to push new keyed encoding container when already previously encoded at this path.") }
+}
+pub fn open_list(o: u64) needs { std.Unsafe, k.Sys } {
+    let n = k.r64(o + NODE)
+    if kind_of(n) == swift.document.NOTHING { k.w64(n + swift.document.KIND, swift.document.LIST) }
+    if kind_of(n) != swift.document.LIST { k.die("Attempt to push new unkeyed encoding container when already previously encoded at this path.") }
+}
+
+/// Where a keyed container of ours puts the value for a key.
+pub fn place_for(o: u64, s: Step) -> u64 needs { guest.App } {
+    let name = step_text(s)
+    let n = swift.document.child(document_of(o), k.r64(o + NODE), if is_json(o) { swift.coders.written_key(o, s, name) } else { name })
+    // What was there before is replaced.
+    k.w64(n + swift.document.KIND, swift.document.NOTHING)
+    n
+}
+
+/// The step to a list's next element, and the place for it.
+pub fn next_place(o: u64) -> (Step, u64) needs { guest.App } {
+    let i = k.r64(k.r64(o + NODE) + swift.document.COUNT)
+    (.Index(i), swift.document.append(document_of(o), k.r64(o + NODE)))
+}
+
+// ---- encoding types we know, into anything ----
+
+/// Where a value goes: a coder of ours, or the app's `Encoder` in an existential.
+pub struct Sink {
+    pub coder: u64
+    pub ex: u64
+}
+
+/// Somebody calls `encode(to:)` of a type of ours.
+pub fn encode(ex: u64, p: u64, t: u64) needs { guest.App } fails { Thrown } {
+    let o = ours(ex)
+    let sort = sort_of(t)
+    if o != 0 {
+        if sort < PRIMITIVES { return fill_primitive(o, .Here, k.r64(o + NODE), p, sort) }
+        if swift.coders.fill_special(o, .Here, k.r64(o + NODE), p, t, sort)? { return }
+    }
+    encode_known(Sink { coder: o, ex }, p, t, sort)
+}
+
+pub fn encode_known(s: Sink, p: u64, t: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    if sort < PRIMITIVES { return s.primitive(p, sort) }
+    match sort {
+        OPTIONAL => {
+            let of = swift.abi.argument(t, 0)
+            if swift.values.case_of(p, t) != 0 { s.null()? } else { s.value(p, of)? }
+        }
+        LIST | SET => {
+            let of = swift.abi.argument(t, 0)
+            let w = encodable(of)
+            let l = s.list()?
+            defer { l.end() }
+            if sort == LIST {
+                let a = k.r64(p)
+                for i in 0..swift.arrays.count(a) { l.add(swift.arrays.element(a, of, i), of, w)? }
+            } else {
+                let at = swift.hashed.next(k.r64(p), 0)
+                while at != 0 {
+                    l.add(swift.hashed.key(k.r64(p), of, at), of, w)?
+                    at = swift.hashed.next(k.r64(p), at)
+                }
+            }
+        }
+        DICTIONARY => encode_dictionary(s, k.r64(p), swift.abi.argument(t, 0), swift.abi.argument(t, 1))?
+        PAIR => {
+            let of = part(t, 0)
+            let w = encodable(of)
+            let l = s.list()?
+            defer { l.end() }
+            l.add(p, of, w)?
+            l.add(p + swift.abi.stride(of), of, w)?
+        }
+        HALF => {
+            let of = part(t, 0)
+            let l = s.list()?
+            defer { l.end() }
+            l.add(p, of, encodable(of))?
+        }
+        NUMBERS => {
+            let l = s.list()?
+            defer { l.end() }
+            for i in 0..(swift.abi.size(t) / 8) { l.add(p + i * 8, primitive(DOUBLE), encodable(primitive(DOUBLE)))? }
+        }
+        WRAPPER => s.primitive(p, DOUBLE)?
+        _ => if !(swift.coders.encode_foundation(s, p, t, sort)?) { k.die("nobody encodes ${swift.show.type_name(t)}") }
+    }
+}
+
+/// The type of a pair's parts: the parameter of a range, or a rectangle's points, which are
+/// written like its size.
+priv fn part(t: u64, i: u64) -> u64 needs { guest.App } {
+    if swift.abi.is_generic(swift.abi.descriptor(t)) { swift.abi.argument(t, i) } else { swift.meta.apply("So7CGPointV", []) }
+}
+
+/// A dictionary with text or numbers for keys, or keys that say what key they are, is written
+/// with names; any other as a list of keys and values in turn.
+priv fn encode_dictionary(s: Sink, d: u64, kt: u64, vt: u64) needs { guest.App } fails { Thrown } {
+    let sort = sort_of(kt)
+    let w = encodable(vt)
+    let at = swift.hashed.next(d, 0)
+    let named = swift.witness.find(kt, swift.types.find("s24CodingKeyRepresentableP"))
+    if sort != STRING && sort != INT && named == 0 {
+        let l = s.list()?
+        defer { l.end() }
+        let kw = encodable(kt)
+        while at != 0 {
+            l.add(swift.hashed.key(d, kt, at), kt, kw)?
+            l.add(swift.hashed.value(d, vt, at), vt, w)?
+            at = swift.hashed.next(d, at)
+        }
+        return
+    }
+    let into = s.dictionary()?
+    defer { into.end() }
+    while at != 0 {
+        let p = swift.hashed.key(d, kt, at)
+        if sort == STRING { into.add(swift.text.at(p), .None, swift.hashed.value(d, vt, at), vt, w)? } else if sort == INT {
+            into.add("${k.r64(p).to_i64()}", .Some(k.r64(p)), swift.hashed.value(d, vt, at), vt, w)?
+        } else {
+            let ex = heap.alloc(EXISTENTIAL)
+            let c = swift.code.Call.to(k.r64(named + 8))
+            c.result_at(ex)
+            c.self_(p)
+            c.x(0, kt)
+            c.x(1, named)
+            c.run()
+            c.done()
+            let name = key_text(swift.values.any_value(ex), k.r64(ex + 24), k.r64(ex + 32))
+            drop_existential(ex, T_KEY)
+            into.add(name, .None, swift.hashed.value(d, vt, at), vt, w)?
+        }
+        at = swift.hashed.next(d, at)
+    }
+}
+
+pub fn Sink.primitive(s: Sink, p: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    if s.coder != 0 { return fill_primitive(s.coder, .Here, k.r64(s.coder + NODE), p, sort) }
+    let box = s.one()?
+    let c = method(box, ONE_PRIMITIVE + sort)
+    let i = load_into(c, 0, sort, p)
+    let failed = finish(c, box, i)
+    drop_existential(box, T_ONE_ENCODER)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+/// Runs a call like [[send]] and ends it; returns what it threw, or 0.
+priv fn finish(c: swift.code.Call, ex: u64, n: u64) -> u64 needs { guest.App } {
+    let failed: u64 = 0
+    send(c, ex, n) catch { e => { return e.error } }
+    c.done()
+    failed
+}
+
+/// The app's container for a single value.
+priv fn Sink.one(s: Sink) -> u64 needs { guest.App } fails { Thrown } {
+    let box = heap.alloc(EXISTENTIAL)
+    let c = method(s.ex, CODER_ONE)
+    c.result_at(box)
+    let failed = finish(c, s.ex, 0)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    box
+}
+
+pub fn Sink.null(s: Sink) needs { guest.App } fails { Thrown } {
+    if s.coder != 0 { return swift.document.set(k.r64(s.coder + NODE), swift.document.NULL, 0) }
+    let box = s.one()?
+    let failed = finish(method(box, ONE_NIL), box, 0)
+    drop_existential(box, T_ONE_ENCODER)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+/// A value inside of another that has no container of its own, such as an optional's.
+pub fn Sink.value(s: Sink, p: u64, t: u64) needs { guest.App } fails { Thrown } {
+    let w = encodable(t)
+    if s.coder != 0 { return fill(s.coder, .Here, k.r64(s.coder + NODE), p, t, w) }
+    let sort = sort_of(t)
+    if sort < PRIMITIVES { return s.primitive(p, sort) }
+    let box = s.one()?
+    let c = method(box, ONE_VALUE)
+    c.x(0, p)
+    c.x(1, t)
+    c.x(2, w)
+    let failed = finish(c, box, 3)
+    drop_existential(box, T_ONE_ENCODER)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+/// A list being written. `box` holds the app's container.
+pub struct ListSink {
+    coder: u64
+    box: u64
+}
+
+pub fn Sink.list(s: Sink) -> ListSink needs { guest.App } fails { Thrown } {
+    if s.coder != 0 {
+        open_list(s.coder)
+        return ListSink { coder: s.coder, box: 0 }
+    }
+    let box = heap.alloc(EXISTENTIAL)
+    let c = method(s.ex, CODER_LIST)
+    c.result_at(box)
+    let failed = finish(c, s.ex, 0)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    ListSink { coder: 0, box }
+}
+
+pub fn ListSink.add(l: ListSink, p: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    if l.coder != 0 {
+        let (s, n) = next_place(l.coder)
+        return fill(l.coder, s, n, p, t, w)
+    }
+    let sort = sort_of(t)
+    let c = method(l.box, if sort < PRIMITIVES { PUT_LIST_PRIMITIVE + sort } else { PUT_LIST_VALUE })
+    let n = if sort < PRIMITIVES { load_into(c, 0, sort, p) } else {
+        c.x(0, p)
+        c.x(1, t)
+        c.x(2, w)
+        3
+    }
+    let failed = finish(c, l.box, n)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+pub fn ListSink.end(l: ListSink) needs { guest.App } { if l.box != 0 { drop_existential(l.box, T_LIST_ENCODER) } }
+
+/// A dictionary being written. `box` holds the app's `KeyedEncodingContainer`, with keys of ours.
+pub struct DictionarySink {
+    coder: u64
+    box: u64
+}
+
+pub fn Sink.dictionary(s: Sink) -> DictionarySink needs { guest.App } fails { Thrown } {
+    if s.coder != 0 {
+        open_dictionary(s.coder)
+        return DictionarySink { coder: s.coder, box: 0 }
+    }
+    let box = heap.alloc(8)
+    let c = method(s.ex, CODER_KEYED)
+    c.result_at(box)
+    c.x(0, known(T_NAME_KEY))
+    c.x(1, known(T_NAME_KEY))
+    c.x(2, known(W_NAME_KEY))
+    let failed = finish(c, s.ex, 3)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    DictionarySink { coder: 0, box }
+}
+
+pub fn DictionarySink.add(d: DictionarySink, name: str, number: Option<u64>, p: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    if d.coder != 0 { return fill(d.coder, .Named(name), place_for(d.coder, .Named(name)), p, t, w) }
+    let key = heap.alloc(32)
+    put_key(key, name, number)
+    let failed: u64 = 0
+    put_keyed(k.r64(d.box), .Key(key, known(T_NAME_KEY), known(W_NAME_KEY)), p, t, w) catch { e => { failed = e.error } }
+    swift.values.drop(key, known(T_NAME_KEY))
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+pub fn DictionarySink.end(d: DictionarySink) needs { guest.App } {
+    if d.box != 0 {
+        objc.release(k.r64(d.box))
+        heap.free(d.box)
+    }
+}
+
+// ---- keyed containers ----
+
+// `KeyedEncodingContainer` and `KeyedDecodingContainer` are one reference: to a coder of ours, or
+// to a box with the app's own container, as an existential whose table is for the `…Protocol`.
+pub const BOXED: u64 = 16
+pub const BOX_BYTES: u64 = 56
+
+/// Puts a container of the app's into a box. The value goes with it.
+pub fn box_container(p: u64, t: u64, w: u64) -> u64 needs { guest.App } {
+    let o = swift.classes.alloc(known(T_KEYED_BOX), BOX_BYTES, 15)
+    swift.values.put_any(o + BOXED, p, t)
+    swift.values.destroy(p, t)
+    k.w64(o + BOXED + 32, w)
+    o
+}
+
+pub fn end_box(o: u64) needs { guest.App } {
+    swift.values.destroy(o + BOXED, known(T_ANY))
+    objc.free(o)
+}
+
+/// Whether the reference in a keyed container is to a coder of ours.
+pub fn is_coder(o: u64) -> bool needs { guest.App } { k.r64(o) == known(T_CODER) }
+
+/// Adds a value to a keyed container.
+pub fn put_keyed(o: u64, s: Step, p: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    if is_coder(o) { return fill(o, s, place_for(o, s), p, t, w) }
+    let .Key(key, _, _) = s else { k.die("a key of ours in a container of the app's") }
+    let sort = sort_of(t)
+    let ex = o + BOXED
+    let c = method(ex, if sort < PRIMITIVES { PUT_KEYED_PRIMITIVE + sort } else { PUT_KEYED_VALUE })
+    let n: u64 = 0
+    if sort < PRIMITIVES { n = load_into(c, 0, sort, p) } else {
+        c.x(0, p)
+        n = 1
+    }
+    c.x(n, key)
+    n += 1
+    if sort >= PRIMITIVES {
+        c.x(n, t)
+        c.x(n + 1, w)
+        n += 2
+    }
+    let failed = finish(c, ex, n)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+// ---- decoding from our own document ----
+
+/// Reads the value in `n`, one step from the coder `o`, as a `t` into the room at `out`.
+pub fn get(o: u64, s: Step, n: u64, out: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    let sort = sort_of(t)
+    if sort < PRIMITIVES { return get_primitive(o, s, n, out, sort) }
+    if swift.coders.get_special(o, s, n, out, t, sort)? { return }
+    let i = inner(o, s, n)
+    let failed: u64 = 0
+    if sort == OTHER { failed = call_decode(i, out, t, w) } else {
+        decode_known(Source { coder: i, ex: 0 }, out, t, sort) catch { e => { failed = e.error } }
+    }
+    objc.release(i)
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+/// Runs a type's `init(from:)` with a coder of ours; returns what it threw, or 0.
+priv fn call_decode(o: u64, out: u64, t: u64, w: u64) -> u64 needs { guest.App } {
+    let ex = heap.alloc(EXISTENTIAL)
+    // The initializer owns its decoder.
+    put_decoder(ex, objc.retain(o))
+    let c = swift.code.Call.to(k.r64(w + 8))
+    c.result_at(out)
+    c.self_(t)
+    c.x(0, ex)
+    c.x(1, t)
+    c.x(2, w)
+    c.run()
+    let failed = c.thrown()
+    c.done()
+    heap.free(ex)
+    failed
+}
+
+fn get_primitive(o: u64, s: Step, n: u64, out: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    let kind = kind_of(n)
+    match sort {
+        BOOL => {
+            if kind != swift.document.TRUE && kind != swift.document.FALSE { fail mismatch(o, s, n, primitive(sort)) }
+            k.w8(out, if kind == swift.document.TRUE { 1 } else { 0 })
+        }
+        STRING => {
+            if kind != swift.document.TEXT { fail mismatch(o, s, n, primitive(sort)) }
+            swift.text.put(out, swift.document.text(n))
+        }
+        DOUBLE | FLOAT => {
+            let v = number(n) ?? {
+                let special = if kind == swift.document.TEXT && is_json(o) { swift.coders.unusual_value(o, swift.document.text(n)) } else { .None }
+                special ?? fail mismatch(o, s, n, primitive(sort))
+            }
+            if sort == DOUBLE { k.wf64(out, v) } else { k.wf32(out, v.to_f32()) }
+        }
+        _ => {
+            if !is_number(kind) { fail mismatch(o, s, n, primitive(sort)) }
+            let v = whole(n, sort) ?? {
+                if is_json(o) { fail corrupted(path(o, .Here), "Number ${swift.document.text(n)} is not representable in Swift.", 0) }
+                fail corrupted(path(o, s), "Parsed property list number <${shown_number(n)}> does not fit in ${swift.show.type_name(primitive(sort))}.", 0)
+            }
+            put_word(out, sort, v)
+        }
+    }
+}
+
+priv fn is_number(kind: u64) -> bool { kind >= swift.document.INT && kind <= swift.document.NUMBER }
+
+pub fn number(n: u64) -> Option<f64> needs { std.Unsafe, k.Sys } {
+    let a = n + swift.document.A
+    match kind_of(n) {
+        swift.document.INT => .Some(k.r64(a).to_i64().to_f64())
+        swift.document.UINT => .Some(k.r64(a).to_f64())
+        swift.document.DOUBLE => .Some(k.rf64(a))
+        swift.document.FLOAT => .Some(k.rf32(a).to_f64())
+        swift.document.NUMBER => (try std.num.parse_f64(swift.document.text(n))).ok()
+        _ => .None
+    }
+}
+
+priv fn shown_number(n: u64) -> str needs { std.Unsafe, k.Sys } {
+    let v = number(n) ?? 0.0
+    if v == v.trunc() && v > -9.0e18 && v < 9.0e18 { "${v.to_i64()}" } else { swift.text.double(v) }
+}
+
+/// The number as an integer of `sort`, if it is one.
+priv fn whole(n: u64, sort: u64) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let bits = BYTES[sort] * 8
+    let v: i64 = 0
+    match kind_of(n) {
+        swift.document.INT => { v = k.r64(n + swift.document.A).to_i64() }
+        swift.document.UINT => {
+            let u = k.r64(n + swift.document.A)
+            if u >> 63 != 0 { return if bits == 64 && !is_signed(sort) { .Some(u) } else { .None } }
+            v = u.to_i64()
+        }
+        _ => {
+            let text = if kind_of(n) == swift.document.NUMBER { swift.document.text(n) } else { "" }
+            if (try std.num.parse_i64(text)).ok() is .Some(i) { v = i } else if (try std.num.parse_u64(text)).ok() is .Some(u) {
+                return if bits == 64 && !is_signed(sort) { .Some(u) } else { .None }
+            } else {
+                let d = number(n) ?? return .None
+                if d != d.trunc() || d < -9.2e18 || d > 9.2e18 { return .None }
+                v = d.to_i64()
+            }
+        }
+    }
+    if is_signed(sort) {
+        if bits < 64 && (v < -(1i64 << (bits - 1).to_i64()) || v >= 1i64 << (bits - 1).to_i64()) { return .None }
+    } else if v < 0 || (bits < 64 && v >= 1i64 << bits.to_i64()) { return .None }
+    .Some(v.to_u64())
+}
+
+/// The value for a key in a keyed container of ours.
+pub fn value_for(o: u64, s: Step) -> u64 needs { guest.App } {
+    let name = std.bytes.of_str(step_text(s))
+    let at = heap.alloc(std.num.max(name.len(), 1))
+    let _ = k.Sys.copy_in(at, name.view_of(), name.len())
+    let n = swift.document.find(k.r64(o + NODE), at, name.len())
+    heap.free(at)
+    n
+}
+
+pub fn must_have(o: u64, s: Step) -> u64 needs { guest.App } fails { Thrown } {
+    let n = value_for(o, s)
+    if n == 0 { fail key_missing(o, s) }
+    n
+}
+
+/// Makes sure there is a dictionary where a keyed container was asked for.
+pub fn need_dictionary(o: u64, s: Step, n: u64) needs { guest.App } fails { Thrown } {
+    if kind_of(n) != swift.document.DICT { fail no_container(o, s, n, true) }
+    if is_json(o) { swift.coders.read_keys(o, s, n) }
+}
+pub fn need_list(o: u64, s: Step, n: u64) needs { guest.App } fails { Thrown } {
+    if kind_of(n) != swift.document.LIST { fail no_container(o, s, n, false) }
+}
+
+// A list being read, as the app holds it: the coder, the next value, and its number.
+pub const READER_NODE: u64 = 8
+pub const READER_INDEX: u64 = 16
+
+/// Writes `any UnkeyedDecodingContainer` for a coder at a list. The reference goes with it.
+pub fn put_reader(ex: u64, o: u64) needs { guest.App } {
+    k.w64(ex, o)
+    k.w64(ex + READER_NODE, k.r64(k.r64(o + NODE) + swift.document.A))
+    k.w64(ex + READER_INDEX, 0)
+    k.w64(ex + 24, known(T_READER))
+    k.w64(ex + 32, known(W_READER))
+}
+
+/// The next value of a list, which must have one; `t` is what the app wants it to be.
+pub fn reader_next(r: u64, t: u64, what: str) -> u64 needs { guest.App } fails { Thrown } {
+    let n = k.r64(r + READER_NODE)
+    if n == 0 { fail type_error(VALUE_NOT_FOUND, t, path(k.r64(r), .Index(k.r64(r + READER_INDEX))), what) }
+    n
+}
+
+pub fn reader_advance(r: u64) needs { std.Unsafe } {
+    let n = k.r64(r + READER_NODE)
+    k.w64(r + READER_INDEX, k.r64(r + READER_INDEX) + 1)
+    if n != 0 { k.w64(r + READER_NODE, k.r64(n + swift.document.NEXT)) }
+}
+
+// ---- decoding types we know, from anything ----
+
+/// Where a value comes from: a coder of ours, or the app's `Decoder` in an existential.
+pub struct Source {
+    pub coder: u64
+    pub ex: u64
+}
+
+/// Somebody calls `init(from:)` of a type of ours. The decoder is ours to end.
+pub fn decode(ex: u64, out: u64, t: u64) needs { guest.App } fails { Thrown } {
+    defer { drop_decoder(ex) }
+    let o = ours(ex)
+    let sort = sort_of(t)
+    if o != 0 {
+        if sort < PRIMITIVES { return get_primitive(o, .Here, k.r64(o + NODE), out, sort) }
+        if swift.coders.get_special(o, .Here, k.r64(o + NODE), out, t, sort)? { return }
+    }
+    decode_known(Source { coder: o, ex }, out, t, sort)
+}
+
+pub fn decode_known(s: Source, out: u64, t: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    if sort < PRIMITIVES { return s.primitive(out, sort) }
+    match sort {
+        OPTIONAL => {
+            let none = s.is_null()?
+            if !none { s.value(out, swift.abi.argument(t, 0))? }
+            swift.values.set_case(out, if none { 1 } else { 0 }, t)
+        }
+        LIST | SET => {
+            let of = swift.abi.argument(t, 0)
+            let l = s.list()?
+            defer { l.end() }
+            let all = collect(l, of)?
+            if sort == LIST {
+                let a = swift.arrays.make(of, all.n)
+                all.move_to(if all.n == 0 { 0 } else { swift.arrays.element(a, of, 0) })
+                k.w64(out, a)
+            } else {
+                k.w64(out, swift.hashed.set_of(of, all.at, all.n))
+                heap.free(all.at)
+            }
+        }
+        DICTIONARY => decode_dictionary(s, out, swift.abi.argument(t, 0), swift.abi.argument(t, 1))?
+        PAIR => {
+            let of = part(t, 0)
+            let w = decodable(of)
+            let l = s.list()?
+            defer { l.end() }
+            l.next(out, of, w)?
+            let second = out + swift.abi.stride(of)
+            l.next(second, of, w) catch { e =>
+                swift.values.destroy(out, of)
+                fail e
+            }
+            if swift.abi.is_generic(swift.abi.descriptor(t)) && swift.hashing.order(second, out, of).0 {
+                fail corrupted(s.path(), "Cannot initialize ${swift.show.type_name(t)} with a lowerBound (${swift.show.describe(out, of, false)}) greater than upperBound (${swift.show.describe(second, of, false)})", 0)
+            }
+        }
+        HALF => {
+            let l = s.list()?
+            defer { l.end() }
+            l.next(out, part(t, 0), decodable(part(t, 0)))?
+        }
+        NUMBERS => {
+            let l = s.list()?
+            defer { l.end() }
+            for i in 0..(swift.abi.size(t) / 8) { l.next(out + i * 8, primitive(DOUBLE), decodable(primitive(DOUBLE)))? }
+        }
+        WRAPPER => s.primitive(out, DOUBLE)?
+        _ => if !(swift.coders.decode_foundation(s, out, t, sort)?) { k.die("nobody decodes ${swift.show.type_name(t)}") }
+    }
+}
+
+/// Values of one type in a row, in memory that grows.
+struct Row {
+    of: u64
+    at: u64 = 0
+    n: u64 = 0
+    room: u64 = 0
+}
+
+/// Room for one more value.
+fn Row.next(mut r: Row) -> u64 needs { guest.App } {
+    if r.n == r.room {
+        let more = std.num.max(r.room * 2, 4)
+        let to = heap.alloc_aligned(swift.abi.align_mask(r.of) + 1, more * std.num.max(swift.abi.stride(r.of), 1))
+        r.move_to(to)
+        r.at = to
+        r.room = more
+    }
+    r.at + r.n * swift.abi.stride(r.of)
+}
+
+/// Moves all values to `to` and gives up the row's memory.
+fn Row.move_to(r: Row, to: u64) needs { guest.App } {
+    if r.at == 0 { return }
+    let stride = swift.abi.stride(r.of)
+    for i in 0..r.n { swift.values.take(to + i * stride, r.at + i * stride, r.of) }
+    heap.free(r.at)
+}
+
+fn Row.end(r: Row) needs { guest.App } {
+    for i in 0..r.n { swift.values.destroy(r.at + i * swift.abi.stride(r.of), r.of) }
+    if r.at != 0 { heap.free(r.at) }
+}
+
+/// Reads all values of a list.
+priv fn collect(l: ListSource, of: u64) -> Row needs { guest.App } fails { Thrown } {
+    let w = decodable(of)
+    let row = Row { of }
+    while !l.at_end() {
+        let to = row.next()
+        l.next(to, of, w) catch { e =>
+            row.end()
+            fail e
+        }
+        row.n += 1
+    }
+    row
+}
+
+priv fn decode_dictionary(s: Source, out: u64, kt: u64, vt: u64) needs { guest.App } fails { Thrown } {
+    let sort = sort_of(kt)
+    let w = decodable(vt)
+    let keys = Row { of: kt }
+    let values = Row { of: vt }
+    let named = swift.witness.find(kt, swift.types.find("s24CodingKeyRepresentableP"))
+    if sort != STRING && sort != INT && named == 0 {
+        let l = s.list()?
+        defer { l.end() }
+        let kw = decodable(kt)
+        while !l.at_end() {
+            l.next(keys.next(), kt, kw) catch { e =>
+                keys.end()
+                values.end()
+                fail e
+            }
+            keys.n += 1
+            if l.at_end() {
+                keys.end()
+                values.end()
+                fail corrupted(s.path(), "Unkeyed container reached end before value in key-value pair.", 0)
+            }
+            l.next(values.next(), vt, w) catch { e =>
+                keys.end()
+                values.end()
+                fail e
+            }
+            values.n += 1
+        }
+    } else {
+        let d = s.dictionary()?
+        defer { d.end() }
+        for name in d.names() {
+            let at = keys.next()
+            if sort == STRING { swift.text.put(at, name) } else if sort == INT {
+                let v = (try std.num.parse_i64(name)).ok() ?? {
+                    keys.end()
+                    values.end()
+                    fail d.not_a_number(name, kt)
+                }
+                k.w64(at, v.to_u64())
+            } else if !(represented(at, kt, named, name)) {
+                keys.end()
+                values.end()
+                fail corrupted(s.path(), "Invalid key type '${swift.show.type_name(kt)}' for key '$name'", 0)
+            }
+            keys.n += 1
+            d.take(name, values.next(), vt, w) catch { e =>
+                keys.end()
+                values.end()
+                fail e
+            }
+            values.n += 1
+        }
+    }
+    k.w64(out, swift.hashed.dictionary_of(kt, vt, keys.at, values.at, keys.n))
+    if keys.at != 0 { heap.free(keys.at) }
+    if values.at != 0 { heap.free(values.at) }
+}
+
+/// Makes a `CodingKeyRepresentable` from a name.
+priv fn represented(out: u64, t: u64, w: u64, name: str) -> bool needs { guest.App } {
+    let maybe = swift.meta.optional(t)
+    let room = swift.values.room(maybe)
+    let key = heap.alloc(32)
+    put_key(key, name, (try std.num.parse_u64(name)).ok())
+    let c = swift.code.Call.to(k.r64(w + 16))
+    c.result_at(room)
+    c.self_(t)
+    c.x(0, key)
+    c.x(1, known(T_NAME_KEY))
+    c.x(2, known(W_NAME_KEY))
+    c.x(3, t)
+    c.x(4, w)
+    c.run()
+    c.done()
+    // The initializer took the key.
+    heap.free(key)
+    let good = swift.values.case_of(room, maybe) == 0
+    if good { swift.values.take(out, room, t) }
+    heap.free(room)
+    good
+}
+
+/// The way to where the source is, as a new array.
+pub fn Source.path(s: Source) -> u64 needs { guest.App } {
+    if s.coder != 0 { return path(s.coder, .Here) }
+    let c = method(s.ex, CODER_PATH)
+    let failed = send(c, s.ex, 0) catch { _ => { return swift.arrays.make(known(T_KEY), 0) } }
+    let _ = failed
+    let out = c.got(0)
+    c.done()
+    out
+}
+
+/// The app's container for a single value.
+priv fn Source.one(s: Source) -> u64 needs { guest.App } fails { Thrown } {
+    let box = heap.alloc(EXISTENTIAL)
+    let c = method(s.ex, CODER_ONE)
+    c.result_at(box)
+    let failed = finish(c, s.ex, 0)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    box
+}
+
+pub fn Source.primitive(s: Source, out: u64, sort: u64) needs { guest.App } fails { Thrown } {
+    if s.coder != 0 { return get_primitive(s.coder, .Here, k.r64(s.coder + NODE), out, sort) }
+    let box = s.one()?
+    defer { drop_existential(box, T_ONE_DECODER) }
+    let c = method(box, ONE_PRIMITIVE + sort)
+    send(c, box, 0)?
+    store_from(c, sort, out)
+    c.done()
+}
+
+pub fn Source.is_null(s: Source) -> bool needs { guest.App } fails { Thrown } {
+    if s.coder != 0 { return kind_of(k.r64(s.coder + NODE)) == swift.document.NULL }
+    let box = s.one()?
+    defer { drop_existential(box, T_ONE_DECODER) }
+    let c = method(box, ONE_NIL)
+    send(c, box, 0)?
+    let yes = (c.got(0) & 1) != 0
+    c.done()
+    yes
+}
+
+pub fn Source.value(s: Source, out: u64, t: u64) needs { guest.App } fails { Thrown } {
+    let w = decodable(t)
+    if s.coder != 0 { return get(s.coder, .Here, k.r64(s.coder + NODE), out, t, w) }
+    let sort = sort_of(t)
+    if sort < PRIMITIVES { return s.primitive(out, sort) }
+    let box = s.one()?
+    defer { drop_existential(box, T_ONE_DECODER) }
+    let c = method(box, ONE_VALUE)
+    c.result_at(out)
+    c.x(0, t)
+    c.x(1, t)
+    c.x(2, w)
+    send(c, box, 3)?
+    c.done()
+}
+
+/// A list being read. `box` holds the container, ours or the app's.
+pub struct ListSource { box: u64 }
+
+pub fn Source.list(s: Source) -> ListSource needs { guest.App } fails { Thrown } {
+    let box = heap.alloc(EXISTENTIAL)
+    if s.coder != 0 {
+        need_list(s.coder, .Here, k.r64(s.coder + NODE)) catch { e =>
+            heap.free(box)
+            fail e
+        }
+        put_reader(box, objc.retain(s.coder))
+        return ListSource { box }
+    }
+    let c = method(s.ex, CODER_LIST)
+    c.result_at(box)
+    let failed = finish(c, s.ex, 0)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    ListSource { box }
+}
+
+pub fn ListSource.at_end(l: ListSource) -> bool needs { guest.App } {
+    if ours(l.box) != 0 { return k.r64(l.box + READER_NODE) == 0 }
+    let c = method(l.box, GET_LIST_END)
+    c.x(0, k.r64(l.box + 24))
+    c.x(1, k.r64(l.box + 32))
+    c.run()
+    let yes = (c.got(0) & 1) != 0
+    c.done()
+    yes
+}
+
+pub fn ListSource.next(l: ListSource, out: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    let o = ours(l.box)
+    if o != 0 {
+        let n = reader_next(l.box, t, "Unkeyed container is at end.")?
+        get(o, .Index(k.r64(l.box + READER_INDEX)), n, out, t, w)?
+        reader_advance(l.box)
+        return
+    }
+    let sort = sort_of(t)
+    if sort < PRIMITIVES {
+        let c = method(l.box, GET_LIST_PRIMITIVE + sort)
+        send(c, l.box, 0)?
+        store_from(c, sort, out)
+        c.done()
+        return
+    }
+    let c = method(l.box, GET_LIST_VALUE)
+    c.result_at(out)
+    c.x(0, t)
+    c.x(1, t)
+    c.x(2, w)
+    send(c, l.box, 3)?
+    c.done()
+}
+
+pub fn ListSource.end(l: ListSource) needs { guest.App } { drop_existential(l.box, T_LIST_DECODER) }
+
+/// A dictionary being read: a coder of ours, or the app's `KeyedDecodingContainer` with keys of ours.
+pub struct DictionarySource {
+    coder: u64
+    box: u64
+}
+
+pub fn Source.dictionary(s: Source) -> DictionarySource needs { guest.App } fails { Thrown } {
+    if s.coder != 0 {
+        // A dictionary's names are data, not the names of properties: no strategy changes them.
+        if kind_of(k.r64(s.coder + NODE)) != swift.document.DICT { fail no_container(s.coder, .Here, k.r64(s.coder + NODE), true) }
+        return DictionarySource { coder: s.coder, box: 0 }
+    }
+    let box = heap.alloc(8)
+    let c = method(s.ex, CODER_KEYED)
+    c.result_at(box)
+    c.x(0, known(T_NAME_KEY))
+    c.x(1, known(T_NAME_KEY))
+    c.x(2, known(W_NAME_KEY))
+    let failed = finish(c, s.ex, 3)
+    if failed != 0 {
+        heap.free(box)
+        fail Thrown { error: failed }
+    }
+    let o = k.r64(box)
+    heap.free(box)
+    DictionarySource { coder: if is_coder(o) { o } else { 0 }, box: o }
+}
+
+pub fn DictionarySource.names(d: DictionarySource) -> Vec<str> needs { guest.App } {
+    let out: Vec<str> = []
+    if d.coder != 0 {
+        let c = k.r64(k.r64(d.coder + NODE) + swift.document.A)
+        while c != 0 {
+            out.push(swift.document.key(c))
+            c = k.r64(c + swift.document.NEXT)
+        }
+        return out
+    }
+    let c = method(d.box + BOXED, GET_KEYED_KEYS)
+    c.x(0, k.r64(d.box + BOXED + 24))
+    c.x(1, k.r64(d.box + BOXED + 32))
+    c.run()
+    let keys = c.got(0)
+    c.done()
+    for i in 0..swift.arrays.count(keys) { out.push(swift.text.at(swift.arrays.element(keys, known(T_NAME_KEY), i))) }
+    objc.release(keys)
+    out
+}
+
+/// Reads the value with this name, which must be there.
+pub fn DictionarySource.take(d: DictionarySource, name: str, out: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    if d.coder != 0 { return get(d.coder, .Named(name), must_have(d.coder, .Named(name))?, out, t, w) }
+    let key = heap.alloc(32)
+    put_key(key, name, (try std.num.parse_u64(name)).ok())
+    let failed: u64 = 0
+    get_keyed(d.box, .Key(key, known(T_NAME_KEY), known(W_NAME_KEY)), out, t, w) catch { e => { failed = e.error } }
+    swift.values.drop(key, known(T_NAME_KEY))
+    if failed != 0 { fail Thrown { error: failed } }
+}
+
+/// Whether there is a value with this name that is not null.
+pub fn DictionarySource.has(d: DictionarySource, name: str) -> bool needs { guest.App } {
+    if d.coder != 0 {
+        let n = value_for(d.coder, .Named(name))
+        return n != 0 && kind_of(n) != swift.document.NULL
+    }
+    let key = heap.alloc(32)
+    put_key(key, name, .None)
+    let ex = d.box + BOXED
+    let c = method(ex, GET_KEYED_HAS)
+    c.x(0, key)
+    c.x(1, k.r64(ex + 24))
+    c.x(2, k.r64(ex + 32))
+    c.run()
+    let yes = (c.got(0) & 1) != 0
+    c.done()
+    if yes {
+        let c = method(ex, GET_KEYED_NIL)
+        c.x(0, key)
+        c.x(1, k.r64(ex + 24))
+        c.x(2, k.r64(ex + 32))
+        c.run()
+        yes = c.thrown() == 0 && (c.got(0) & 1) == 0
+        if c.thrown() != 0 { objc.release(c.thrown()) }
+        c.done()
+    }
+    swift.values.drop(key, known(T_NAME_KEY))
+    yes
+}
+
+priv fn DictionarySource.not_a_number(d: DictionarySource, name: str, t: u64) -> Thrown needs { guest.App } {
+    let keys = if d.coder != 0 { path(d.coder, .Named(name)) } else { swift.arrays.make(known(T_KEY), 0) }
+    type_error(TYPE_MISMATCH, t, keys, "Expected ${swift.show.type_name(t)} key but found String key instead.")
+}
+
+pub fn DictionarySource.end(d: DictionarySource) needs { guest.App } { if d.box != 0 { objc.release(d.box) } }
+
+/// Reads a value from a keyed container.
+pub fn get_keyed(o: u64, s: Step, out: u64, t: u64, w: u64) needs { guest.App } fails { Thrown } {
+    if is_coder(o) { return get(o, s, must_have(o, s)?, out, t, w) }
+    let .Key(key, _, _) = s else { k.die("a key of ours in a container of the app's") }
+    let sort = sort_of(t)
+    let ex = o + BOXED
+    if sort < PRIMITIVES {
+        let c = method(ex, GET_KEYED_PRIMITIVE + sort)
+        c.x(0, key)
+        send(c, ex, 1)?
+        store_from(c, sort, out)
+        c.done()
+        return
+    }
+    let c = method(ex, GET_KEYED_VALUE)
+    c.result_at(out)
+    c.x(0, t)
+    c.x(1, key)
+    c.x(2, t)
+    c.x(3, w)
+    send(c, ex, 4)?
+    c.done()
+}
