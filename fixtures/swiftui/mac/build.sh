@@ -34,6 +34,10 @@ LD_RUNPATH_SEARCH_PATHS = (\"\$(inherited)\", \"@executable_path/Frameworks\");
 PRODUCT_BUNDLE_IDENTIFIER = dev.bloody.$(low "$name"); PRODUCT_NAME = \"\$(TARGET_NAME)\";
 SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;
 "
+# A UIKit app that makes its window without a scene is only seen if it does not claim to have scenes.
+if grep -rqs 'UIWindow(frame' "$project/Sources" && ! grep -rqsE 'WindowGroup|UIWindowScene|UISceneConfiguration' "$project/Sources"; then
+	target=${target/INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;/}
+fi
 text=$(<"$here/app.pbxproj")
 text=${text//@NAME@/$name}
 text=${text//@TARGET@/$target}

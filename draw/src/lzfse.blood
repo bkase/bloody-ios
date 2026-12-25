@@ -1,0 +1,303 @@
+/// LZFSE and LZVN, the two ways Apple's tools press the pictures of an asset catalog together. Only
+/// unpacking is here. The formats are those of https://github.com/lzfse/lzfse, which Apple
+/// published.
+///
+/// Both say "so many new bytes, then so many bytes again from so far back". LZVN has these numbers in
+/// bytes; LZFSE has them, and the new bytes too, as codes that take parts of a bit on average: a
+/// state, which is a row of a table, gives a value and how many bits to read for the next state.
+/// The bits are read from the end of the data to its start.
+namespace draw.lzfse
+
+/// How many states each of the four tables has: for new bytes, copied bytes, distances, and what
+/// the new bytes are.
+const STATES: [u64; 4] = [64, 64, 256, 1024]
+/// How many different values each of them tells apart.
+const SYMBOLS: [u64; 4] = [20, 20, 64, 256]
+
+/// The unpacked bytes. `most` is how many the caller can use at the utmost; more is an error, so
+/// that a broken file cannot ask for all memory. A stream without a header is taken as bare LZVN.
+pub fn unpack(b: [u8], most: u64) -> Vec<u8> fails { draw.Malformed } {
+    let out: Vec<u8> = []
+    if b.len() < 4 || b[0] != 'b' || b[1] != 'v' || b[2] != 'x' {
+        plain_vn(b, most, mut out)?
+        return out
+    }
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        if b[at] != 'b' || b[at + 1] != 'v' || b[at + 2] != 'x' { fail draw.Malformed {} }
+        match b[at + 3] {
+            '$' => { return out }
+            '-' => {
+                let n = word(b, at + 4)?
+                let body = part(b, at + 8, n)?
+                if out.len() + n > most { fail draw.Malformed {} }
+                out.push_bytes(body)
+                at += 8 + n
+            }
+            'n' => {
+                let n = word(b, at + 8)?
+                let body = part(b, at + 12, n)?
+                let before = out.len()
+                plain_vn(body, most, mut out)?
+                if out.len() - before != word(b, at + 4)? { fail draw.Malformed {} }
+                at += 12 + n
+            }
+            // A block whose tables are not packed exists only between two calls of Apple's own code.
+            '2' => { at += block(b[at..], most, mut out)? }
+            _ => fail draw.Malformed {}
+        }
+    }
+    fail draw.Malformed {}
+}
+
+priv fn part(b: [u8], at: u64, n: u64) -> [u8] from b fails { draw.Malformed } {
+    if at > b.len() || n > b.len() - at { fail draw.Malformed {} }
+    b[at..(at + n)]
+}
+priv fn word(b: [u8], at: u64) -> u64 fails { draw.Malformed } {
+    if at + 4 > b.len() { fail draw.Malformed {} }
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+priv fn long(b: [u8], at: u64) -> u64 fails { draw.Malformed } { word(b, at)? | word(b, at + 4)? << 32 }
+
+/// `n` bytes again that were written `back` bytes ago. They may overlap themselves: 5 bytes from 1
+/// back are one byte five times.
+priv fn again(mut out: Vec<u8>, n: u64, back: u64, most: u64) fails { draw.Malformed } {
+    if back == 0 || back > out.len() || out.len() + n > most { fail draw.Malformed {} }
+    let from = out.len() - back
+    for i in 0..n { out.push(out[from + i]) }
+}
+
+// ---- LZVN ----
+
+priv fn plain_vn(b: [u8], most: u64, mut out: Vec<u8>) fails { draw.Malformed } {
+    let at: u64 = 0
+    let back: u64 = 0
+    while at < b.len() {
+        let c = b[at].to_u64()
+        let next: u64 = if at + 1 < b.len() { b[at + 1].to_u64() } else { 0 }
+        let after: u64 = if at + 2 < b.len() { b[at + 2].to_u64() } else { 0 }
+        // How long the order is, how many new bytes follow, how many are copied then.
+        let long: u64 = 1
+        let new: u64 = 0
+        let copied: u64 = 0
+        if c >= 0xf0 {
+            copied = c & 15
+            if copied == 0 {
+                copied = next + 16
+                long = 2
+            }
+        } else if c >= 0xe0 {
+            new = c & 15
+            if new == 0 {
+                new = next + 16
+                long = 2
+            }
+        } else if c >= 0xa0 && c < 0xc0 {
+            new = c >> 3 & 3
+            copied = ((c & 7) << 2 | next & 3) + 3
+            back = next >> 2 | after << 6
+            long = 3
+        } else if c >= 0xd0 || (c >= 0x70 && c < 0x80) { fail draw.Malformed {} } else if c == 6 { return } else if c == 14 || c == 22 {
+            at += 1
+            continue
+        } else {
+            new = c >> 6
+            copied = (c >> 3 & 7) + 3
+            match c & 7 {
+                7 => {
+                    back = next | after << 8
+                    long = 3
+                }
+                // As far back as last time; without new bytes that would be the same order again.
+                6 => { if c < 0x40 { fail draw.Malformed {} } }
+                _ => {
+                    back = (c & 7) << 8 | next
+                    long = 2
+                }
+            }
+        }
+        if new > 0 {
+            if out.len() + new > most { fail draw.Malformed {} }
+            out.push_bytes(part(b, at + long, new)?)
+        }
+        at += long + new
+        if copied > 0 { again(mut out, copied, back, most)? }
+    }
+}
+
+// ---- LZFSE ----
+
+/// The bits of a part of a block, last first.
+priv struct Bits {
+    at: u64
+    held: u64
+    count: u64
+}
+
+/// The bits in front of byte `end`, of which the last byte may use only some: `spare` says how many
+/// it does not, plus 7.
+priv fn Bits.before(b: [u8], end: u64, spare: u64) -> Bits fails { draw.Malformed } {
+    let r = Bits { at: end, held: 0, count: 0 }
+    r.fill(b)
+    let unused = 7 - spare
+    if r.count < unused || unused > 7 || r.held >> (r.count - unused) != 0 { fail draw.Malformed {} }
+    r.count -= unused
+    r
+}
+
+/// Now at least 56 bits can be taken. In front of the data there are only zeros.
+priv fn Bits.fill(mut r: Bits, b: [u8]) {
+    while r.count < 56 {
+        let byte: u64 = if r.at > 0 { b[r.at - 1].to_u64() } else { 0 }
+        r.held = r.held << 8 | byte
+        r.at = if r.at > 0 { r.at - 1 } else { 0 }
+        r.count += 8
+    }
+}
+
+priv fn Bits.take(mut r: Bits, n: u64) -> u64 {
+    r.count -= n
+    let v = r.held >> r.count
+    r.held &= (1u64 << r.count) - 1
+    v
+}
+
+/// What a state means: its symbol, how many bits to read for the next state, what to add to them.
+@derive(Copy)
+priv struct Row {
+    symbol: u16
+    bits: u16
+    add: u16
+}
+
+/// A symbol that is seen `f` times among the states has `f` states of its own. From them all states
+/// must be reachable, so the first few read one bit more than the rest.
+priv fn table(often: [u16], states: u64) -> Vec<Row> fails { draw.Malformed } {
+    let out: Vec<Row> = []
+    for i in 0..often.len() {
+        let f = often[i].to_u64()
+        if f == 0 { continue }
+        if out.len() + f > states { fail draw.Malformed {} }
+        let more: u64 = 0
+        while f << more < states { more += 1 }
+        // The number of states that read `more` bits.
+        let first = (2 * states >> more) - f
+        for j in 0..f {
+            if j < first { out.push(Row { symbol: i.to_u16(), bits: more.to_u16(), add: ((f + j << more) - states).to_u16() }) } else { out.push(Row { symbol: i.to_u16(), bits: (more - 1).to_u16(), add: (j - first << more - 1).to_u16() }) }
+        }
+    }
+    // States without a meaning are only in blocks that do not use the table.
+    while out.len() < states { out.push(Row { symbol: 0, bits: 0, add: 0 }) }
+    out
+}
+
+/// How often a symbol is there is itself a code, shorter for small numbers: the number, and how many
+/// bits it took.
+priv fn how_often(v: u64) -> (u64, u64) {
+    if v & 1 == 0 { return (v >> 1 & 1, 2) }
+    if v & 2 == 0 { return (2 + (v >> 2 & 1), 3) }
+    if v & 4 == 0 { return (4 + (v >> 3 & 3), 5) }
+    if v & 8 == 0 { return (8 + (v >> 4 & 15), 8) }
+    (24 + (v >> 4 & 1023), 14)
+}
+
+/// Large numbers share a symbol and differ in the bits after it: the smallest number of each symbol,
+/// and how many bits follow. Up to 15 every length has its own.
+priv fn extra_length(symbol: u64, copied: bool) -> (u64, u64) {
+    if symbol < 16 { return (symbol, 0) }
+    match (symbol, copied) {
+        (16, false) => (16, 2)
+        (17, false) => (20, 3)
+        (18, false) => (28, 5)
+        (_, false) => (60, 8)
+        (16, true) => (16, 3)
+        (17, true) => (24, 5)
+        (18, true) => (56, 8)
+        (_, true) => (312, 11)
+    }
+}
+/// Four symbols for each number of bits, and none is skipped.
+priv fn extra_distance(symbol: u64) -> (u64, u64) {
+    let bits = symbol >> 2
+    ((((4 + (symbol & 3)) << bits) - 4), bits)
+}
+
+/// Unpacks one block and returns how long it was.
+priv fn block(b: [u8], most: u64, mut out: Vec<u8>) -> u64 fails { draw.Malformed } {
+    let size = word(b, 4)?
+    let (one, two, three) = (long(b, 8)?, long(b, 16)?, long(b, 24)?)
+    let literals = one & 0xf_ffff
+    let literal_bytes = one >> 20 & 0xf_ffff
+    let matches = one >> 40 & 0xf_ffff
+    let match_bytes = two >> 40 & 0xf_ffff
+    let head = three & 0xffff_ffff
+    if head < 32 || head > b.len() || head + literal_bytes + match_bytes > b.len() || out.len() + size > most { fail draw.Malformed {} }
+
+    // The tables.
+    let often: Vec<u16> = []
+    let at: u64 = 32
+    let held: u64 = 0
+    let count: u64 = 0
+    while often.len() < 360 {
+        while count < 14 && at < head {
+            held |= b[at].to_u64() << count
+            count += 8
+            at += 1
+        }
+        let (v, bits) = how_often(held)
+        // A header of 32 bytes has no tables, and then nothing below may need one.
+        if head > 32 && bits > count { fail draw.Malformed {} }
+        often.push(v.to_u16())
+        held = held >> bits
+        count = if count > bits { count - bits } else { 0 }
+    }
+    let new = table(often[0..20], 64)?
+    let copied = table(often[20..40], 64)?
+    let distance = table(often[40..104], 256)?
+    let literal = table(often[104..360], 1024)?
+
+    // All new bytes of the block, then where they go.
+    let end = head + literal_bytes
+    let bits = Bits.before(b[0..end], end, one >> 60 & 7)?
+    let state: [u64; 4] = [two & 1023, two >> 10 & 1023, two >> 20 & 1023, two >> 30 & 1023]
+    let bytes: Vec<u8> = Vec.with_capacity(literals + 4)
+    while bytes.len() < literals {
+        bits.fill(b)
+        for s in mut state {
+            let r = literal[s]
+            bytes.push(r.symbol.to_u8())
+            s = r.add.to_u64() + bits.take(r.bits.to_u64())
+        }
+    }
+    let end = end + match_bytes
+    let bits = Bits.before(b[0..end], end, two >> 60 & 7)?
+    let (l, m, d) = (three >> 32 & 1023, three >> 42 & 1023, three >> 52 & 1023)
+    if l >= 64 || m >= 64 || d >= 256 { fail draw.Malformed {} }
+    let start = out.len()
+    let taken: u64 = 0
+    let back: u64 = 0
+    for _ in 0..matches {
+        bits.fill(b)
+        let r = new[l]
+        l = r.add.to_u64() + bits.take(r.bits.to_u64())
+        let (base, more) = extra_length(r.symbol.to_u64(), false)
+        let fresh = base + bits.take(more)
+        let r = copied[m]
+        m = r.add.to_u64() + bits.take(r.bits.to_u64())
+        let (base, more) = extra_length(r.symbol.to_u64(), true)
+        let n = base + bits.take(more)
+        let r = distance[d]
+        d = r.add.to_u64() + bits.take(r.bits.to_u64())
+        let (base, more) = extra_distance(r.symbol.to_u64())
+        let far = base + bits.take(more)
+        // 0 means as far as last time.
+        if far != 0 { back = far }
+        if taken + fresh > bytes.len() || out.len() + fresh > most { fail draw.Malformed {} }
+        out.push_bytes(bytes[taken..(taken + fresh)])
+        taken += fresh
+        if n > 0 { again(mut out, n, back, most)? }
+    }
+    if out.len() - start != size { fail draw.Malformed {} }
+    head + literal_bytes + match_bytes
+}
