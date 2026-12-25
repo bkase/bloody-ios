@@ -1,0 +1,297 @@
+/// NSUndoManager: what an app would have to do to take its changes back.
+///
+/// Every registered step names a target and either a selector with an object or a block. Steps
+/// stand in groups, and one `undo` takes a whole group back, the last step first. While it does,
+/// what the app registers goes into a group of the other list, for `redo`.
+///
+///     manager   +8 groups to undo  +16 groups to redo  +24 open groups, the innermost last
+///               +32 modes of the run loop  +40 what it does now  +48 how often registering was
+///               switched off  +56 levels  +64 groups by event  +72 a group of its own is open
+///     group     an NSMutableArray: its name first, then its steps
+///     step      +8 object or block  +16 target, which is not kept alive  +24 selector, 0 for a block
+namespace foundation
+
+const TO_UNDO: u64 = 1
+const TO_REDO: u64 = 2
+const OPEN_GROUPS: u64 = 3
+const UNDO_MODES: u64 = 4
+const UNDO_NOW: u64 = 5
+const UNDO_OFF: u64 = 6
+const UNDO_LEVELS: u64 = 7
+const BY_EVENT: u64 = 8
+const OWN_GROUP: u64 = 9
+
+/// Values of `UNDO_NOW`.
+const UNDOING: u64 = 1
+const REDOING: u64 = 2
+
+const STEP_OBJECT: u64 = 1
+const STEP_TARGET: u64 = 2
+const STEP_SELECTOR: u64 = 3
+
+@derive(Copy, Eq)
+priv enum UndoRun {
+    Init, Begin, End, Level, Disable, Enable, Enabled, ByEvent, SetByEvent, Levels, SetLevels, Modes, SetModes, Undo, UndoNested, Redo, CanUndo,
+    CanRedo, IsUndoing, IsRedoing, Clear, ClearTarget, Register, RegisterBlock, Prepare, NameUndo, NameRedo, SetName, TitleUndo, TitleRedo, TitleFor,
+    EndTurn, SetDiscardable, Discardable, Count
+}
+
+const UNDO_TABLE: [(str, UndoRun, u64); 38] = [
+    ("-[NSUndoManager init]", .Init, 0)
+    ("-[NSUndoManager beginUndoGrouping]", .Begin, 0)
+    ("-[NSUndoManager endUndoGrouping]", .End, 0)
+    ("-[NSUndoManager groupingLevel]", .Level, 0)
+    ("-[NSUndoManager disableUndoRegistration]", .Disable, 0)
+    ("-[NSUndoManager enableUndoRegistration]", .Enable, 0)
+    ("-[NSUndoManager isUndoRegistrationEnabled]", .Enabled, 0)
+    ("-[NSUndoManager groupsByEvent]", .ByEvent, 0)
+    ("-[NSUndoManager setGroupsByEvent:]", .SetByEvent, 0)
+    ("-[NSUndoManager levelsOfUndo]", .Levels, 0)
+    ("-[NSUndoManager setLevelsOfUndo:]", .SetLevels, 0)
+    ("-[NSUndoManager runLoopModes]", .Modes, 0)
+    ("-[NSUndoManager setRunLoopModes:]", .SetModes, 0)
+    ("-[NSUndoManager undo]", .Undo, 0)
+    ("-[NSUndoManager undoNestedGroup]", .UndoNested, 0)
+    ("-[NSUndoManager redo]", .Redo, 0)
+    ("-[NSUndoManager canUndo]", .CanUndo, 0)
+    ("-[NSUndoManager canRedo]", .CanRedo, 0)
+    ("-[NSUndoManager isUndoing]", .IsUndoing, 0)
+    ("-[NSUndoManager isRedoing]", .IsRedoing, 0)
+    ("-[NSUndoManager removeAllActions]", .Clear, 0)
+    ("-[NSUndoManager removeAllActionsWithTarget:]", .ClearTarget, 0)
+    ("-[NSUndoManager registerUndoWithTarget:selector:object:]", .Register, 0)
+    ("-[NSUndoManager registerUndoWithTarget:handler:]", .RegisterBlock, 0)
+    ("-[NSUndoManager prepareWithInvocationTarget:]", .Prepare, 0)
+    ("-[NSUndoManager undoActionName]", .NameUndo, 0)
+    ("-[NSUndoManager redoActionName]", .NameRedo, 0)
+    ("-[NSUndoManager setActionName:]", .SetName, 0)
+    ("-[NSUndoManager undoMenuItemTitle]", .TitleUndo, 0)
+    ("-[NSUndoManager redoMenuItemTitle]", .TitleRedo, 0)
+    ("-[NSUndoManager undoMenuTitleForUndoActionName:]", .TitleFor, 0)
+    ("-[NSUndoManager redoMenuTitleForUndoActionName:]", .TitleFor, 1)
+    ("-[NSUndoManager __endTurn]", .EndTurn, 0)
+    ("-[NSUndoManager setActionIsDiscardable:]", .SetDiscardable, 0)
+    ("-[NSUndoManager undoActionIsDiscardable]", .Discardable, 0)
+    ("-[NSUndoManager redoActionIsDiscardable]", .Discardable, 1)
+    ("-[NSUndoManager undoCount]", .Count, 0)
+    ("-[NSUndoManager redoCount]", .Count, 1)
+]
+
+priv fn undo_name(i: u64) -> str { UNDO_TABLE[i].0.clone() }
+
+priv fn push_on(list: u64, o: u64) needs { std.Unsafe, k.Sys, k.Call } { let _ = guest.send(list, objc.sel("addObject:"), o, 0) }
+priv fn take_last(list: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let o = objc.retain(guest.send(list, objc.sel("lastObject"), 0, 0))
+    let _ = guest.send(list, objc.sel("removeLastObject"), 0, 0)
+    o
+}
+/// The innermost open group, or 0.
+priv fn open_group(m: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { guest.send(slot(m, OPEN_GROUPS), objc.sel("lastObject"), 0, 0) }
+
+priv fn tell_undo(m: u64, name: str) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = new_string("NSUndoManager${name}Notification")
+    post(n, m, 0)
+    objc.release(n)
+}
+
+/// Groups in one of the lists, an open one with steps in it included.
+priv fn groups_in(m: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let n = items(slot(m, list)).len()
+    if list == TO_UNDO && slot(m, UNDO_NOW) == 0 { for g in items(slot(m, OPEN_GROUPS)) { if items(g).len() > 1 { return n + 1 } } }
+    n
+}
+
+priv fn begin_group(m: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    tell_undo(m, "Checkpoint")
+    let g = new(ARRAY_M)
+    push_on(g, single(EMPTY_STRING))
+    push_on(slot(m, OPEN_GROUPS), g)
+    objc.release(g)
+    tell_undo(m, "DidOpenUndoGroup")
+}
+
+/// Closes the innermost group. The outermost goes to its list, the others into the one around.
+priv fn end_group(m: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if items(slot(m, OPEN_GROUPS)).is_empty() { return raise("NSInternalInconsistencyException", "endUndoGrouping called with no matching begin") }
+    tell_undo(m, "Checkpoint")
+    tell_undo(m, "WillCloseUndoGroup")
+    let g = take_last(slot(m, OPEN_GROUPS))
+    let steps = items(g)
+    let around = open_group(m)
+    if around != 0 {
+        if text(items(around)[0]).is_empty() { let _ = guest.send(around, objc.sel("replaceObjectAtIndex:withObject:"), 0, steps[0]) }
+        for i in 1..steps.len() { push_on(around, steps[i]) }
+    } else if steps.len() > 1 {
+        let to = slot(m, if slot(m, UNDO_NOW) == UNDOING { TO_REDO } else { TO_UNDO })
+        push_on(to, g)
+        if slot(m, UNDO_LEVELS) != 0 && items(to).len() > slot(m, UNDO_LEVELS) { let _ = guest.send(to, objc.sel("removeObjectAtIndex:"), 0, 0) }
+    }
+    objc.release(g)
+    tell_undo(m, "DidCloseUndoGroup")
+}
+
+/// Ends the group that was opened for everything registered in one turn of the run loop.
+priv fn end_own_group(m: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(m, OWN_GROUP) == 0 { return }
+    put(m, OWN_GROUP, 0)
+    if items(slot(m, OPEN_GROUPS)).len() == 1 { end_group(m) }
+}
+
+/// Adds a step, which the group owns from now on.
+priv fn register(m: u64, target: u64, selector: u64, object: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if target == 0 { return raise("NSInvalidArgumentException", "must have a target") }
+    if slot(m, UNDO_OFF) != 0 { return }
+    if open_group(m) == 0 {
+        if slot(m, BY_EVENT) == 0 { return raise("NSInternalInconsistencyException", "must begin a group before registering undo") }
+        begin_group(m)
+        put(m, OWN_GROUP, 1)
+        let _ = runloop.after(0, runloop.MESSAGE, objc.sel("__endTurn"), objc.retain(m), 0)
+    }
+    // Something new was done: what was undone before cannot come back.
+    if slot(m, UNDO_NOW) == 0 { let _ = guest.send(slot(m, TO_REDO), objc.sel("removeAllObjects"), 0, 0) }
+    let s = new(UNDO_STEP)
+    put(s, STEP_OBJECT, objc.retain(object))
+    put(s, STEP_TARGET, target)
+    put(s, STEP_SELECTOR, selector)
+    push_on(open_group(m), s)
+    objc.release(s)
+}
+
+/// Runs the last group of a list backwards.
+priv fn go_back(m: u64, now: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let list = slot(m, if now == UNDOING { TO_UNDO } else { TO_REDO })
+    tell_undo(m, "Checkpoint")
+    if items(list).is_empty() { return }
+    tell_undo(m, if now == UNDOING { "WillUndoChange" } else { "WillRedoChange" })
+    put(m, UNDO_NOW, now)
+    begin_group(m)
+    let g = take_last(list)
+    let steps = items(g)
+    let _ = guest.send(open_group(m), objc.sel("replaceObjectAtIndex:withObject:"), 0, steps[0])
+    let i = steps.len()
+    while i > 1 {
+        i -= 1
+        let s = steps[i]
+        let target = slot(s, STEP_TARGET)
+        if slot(s, STEP_SELECTOR) != 0 { let _ = guest.send(target, slot(s, STEP_SELECTOR), slot(s, STEP_OBJECT), 0) } else {
+            let block = slot(s, STEP_OBJECT)
+            let _ = guest.call(k.r64(block + 16), block, target, 0, 0)
+        }
+    }
+    end_group(m)
+    objc.release(g)
+    put(m, UNDO_NOW, 0)
+    tell_undo(m, if now == UNDOING { "DidUndoChange" } else { "DidRedoChange" })
+}
+
+priv fn name_of_last(m: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let open = open_group(m)
+    if open != 0 && list == TO_UNDO && items(open).len() > 1 { return items(open)[0] }
+    let g = guest.send(slot(m, list), objc.sel("lastObject"), 0, 0)
+    if g == 0 { single(EMPTY_STRING) } else { items(g)[0] }
+}
+
+priv fn title(what: str, name: str) -> u64 needs { std.Unsafe, k.Sys } { if name.is_empty() { string(what) } else { string("$what $name") } }
+
+/// Takes the steps for a target out of the groups of a list, and groups with none left.
+priv fn forget_target(list: u64, target: u64, all: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let i = items(list).len()
+    while i > 0 {
+        i -= 1
+        let g = items(list)[i]
+        let j = items(g).len()
+        while j > 1 {
+            j -= 1
+            if slot(items(g)[j], STEP_TARGET) == target { let _ = guest.send(g, objc.sel("removeObjectAtIndex:"), j, 0) }
+        }
+        if all && items(g).len() == 1 { let _ = guest.send(list, objc.sel("removeObjectAtIndex:"), i, 0) }
+    }
+}
+
+priv fn call_undo(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let (_, run, n) = UNDO_TABLE[index]
+    let me = f.x(0)
+    match run {
+        .Init => {
+            for i in [TO_UNDO, TO_REDO, OPEN_GROUPS] { put(me, i, new(ARRAY_M)) }
+            put(me, BY_EVENT, 1)
+            let mode = string("kCFRunLoopDefaultMode")
+            put(me, UNDO_MODES, new_array([mode]))
+        }
+        .Begin => begin_group(me)
+        .End => {
+            // An app that ends more than it began ends the group of the turn, too.
+            if items(slot(me, OPEN_GROUPS)).len() == 1 { put(me, OWN_GROUP, 0) }
+            end_group(me)
+        }
+        .Level => f.ret(items(slot(me, OPEN_GROUPS)).len())
+        .Disable => put(me, UNDO_OFF, slot(me, UNDO_OFF) + 1)
+        .Enable => if slot(me, UNDO_OFF) == 0 { raise("NSInternalInconsistencyException", "enableUndoRegistration may only be invoked with matching call to disableUndoRegistration") } else { put(me, UNDO_OFF, slot(me, UNDO_OFF) - 1) }
+        .Enabled => f.ret_bool(slot(me, UNDO_OFF) == 0)
+        .ByEvent => f.ret(slot(me, BY_EVENT))
+        .SetByEvent => put(me, BY_EVENT, f.x(2) & 1)
+        .Levels => f.ret(slot(me, UNDO_LEVELS))
+        .SetLevels => {
+            put(me, UNDO_LEVELS, f.x(2))
+            if f.x(2) != 0 {
+                for list in [slot(me, TO_UNDO), slot(me, TO_REDO)] { while items(list).len() > f.x(2) { let _ = guest.send(list, objc.sel("removeObjectAtIndex:"), 0, 0) } }
+            }
+        }
+        .Modes => f.ret(slot(me, UNDO_MODES))
+        .SetModes => keep(me, UNDO_MODES, f.x(2))
+        .Undo => {
+            end_own_group(me)
+            if items(slot(me, OPEN_GROUPS)).len() == 1 && slot(me, UNDO_NOW) == 0 { end_group(me) }
+            if !items(slot(me, OPEN_GROUPS)).is_empty() { return raise("NSInternalInconsistencyException", "undo was called with too many nested undo groups") }
+            go_back(me, UNDOING)
+        }
+        .UndoNested => {
+            end_own_group(me)
+            go_back(me, UNDOING)
+        }
+        .Redo => {
+            end_own_group(me)
+            if !items(slot(me, OPEN_GROUPS)).is_empty() { return raise("NSInternalInconsistencyException", "redo was called with open undo groups") }
+            go_back(me, REDOING)
+        }
+        .CanUndo => f.ret_bool(groups_in(me, TO_UNDO) != 0)
+        .CanRedo => f.ret_bool(groups_in(me, TO_REDO) != 0)
+        .Count => f.ret(groups_in(me, if n == 0 { TO_UNDO } else { TO_REDO }))
+        .IsUndoing => f.ret_bool(slot(me, UNDO_NOW) == UNDOING)
+        .IsRedoing => f.ret_bool(slot(me, UNDO_NOW) == REDOING)
+        .Clear => {
+            for list in [TO_UNDO, TO_REDO, OPEN_GROUPS] { let _ = guest.send(slot(me, list), objc.sel("removeAllObjects"), 0, 0) }
+            put(me, OWN_GROUP, 0)
+            put(me, UNDO_OFF, 0)
+        }
+        .ClearTarget => {
+            for list in [TO_UNDO, TO_REDO] { forget_target(slot(me, list), f.x(2), true) }
+            forget_target(slot(me, OPEN_GROUPS), f.x(2), false)
+        }
+        .Register => register(me, f.x(2), f.x(3), f.x(4))
+        .RegisterBlock => {
+            let block = objc_api.block_copy(f.x(3))
+            register(me, f.x(2), 0, block)
+            objc_api.block_release(block)
+        }
+        .Prepare => api.report("-[NSUndoManager prepareWithInvocationTarget:]")
+        .NameUndo => f.ret(name_of_last(me, TO_UNDO))
+        .NameRedo => f.ret(name_of_last(me, TO_REDO))
+        .SetName => {
+            let g = if open_group(me) != 0 { open_group(me) } else { guest.send(slot(me, TO_UNDO), objc.sel("lastObject"), 0, 0) }
+            if g == 0 { return }
+            let name = copy_of(f.x(2))
+            let _ = guest.send(g, objc.sel("replaceObjectAtIndex:withObject:"), 0, name)
+            objc.release(name)
+        }
+        .TitleUndo => f.ret(title("Undo", text(name_of_last(me, TO_UNDO))))
+        .TitleRedo => f.ret(title("Redo", text(name_of_last(me, TO_REDO))))
+        .TitleFor => f.ret(title(if n == 0 { "Undo" } else { "Redo" }, text(f.x(2))))
+        .EndTurn => {
+            end_own_group(me)
+            objc.release(me)
+        }
+        .SetDiscardable => {}
+        .Discardable => f.ret_bool(false)
+    }
+}

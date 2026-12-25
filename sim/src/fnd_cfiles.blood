@@ -1,0 +1,724 @@
+/// Files as C knows them: numbers (`open`, `read`, `pipe`) and streams (`fopen`, `fgets`).
+///
+/// A number stands for an `NSFileHandle`, so C, `FileManager` and `FileHandle` see the same files
+/// and pipes. Two numbers may share a handle, as `dup` wants it, and with it the place in the file.
+/// Streams have no buffer: what is written is in the file at once, and `fflush` has nothing to do.
+///
+///     a stream   +0 number of its file   +8 has it met the end, or an error?   +16 a byte given back, plus 1
+///     a folder   +0 its names, an NSArray   +8 which is next   +16 room for the entry it answers with
+namespace foundation
+
+// The table of numbers: handle, flags it was opened with, path as an NSString or 0.
+const N_HANDLE: u64 = 0
+const N_FLAGS: u64 = 8
+const N_PATH: u64 = 16
+const N_ROW: u64 = 24
+const MOST_FILES: u64 = 256
+
+const F_NUMBER: u64 = 0
+const F_STATE: u64 = 8
+const F_BACK: u64 = 16
+const F_BYTES: u64 = 24
+const AT_END: u64 = 1
+const HAS_FAILED: u64 = 2
+
+const Y_NAMES: u64 = 0
+const Y_NEXT: u64 = 8
+const Y_ENTRY: u64 = 16
+/// A `struct dirent`: inode, place, length of the entry and the name, kind, name.
+const ENTRY_BYTES: u64 = 1048
+
+// Flags of `open`.
+const OPEN_ACCESS: u64 = 3
+const OPEN_WRITE: u64 = 1
+const OPEN_BOTH: u64 = 2
+const OPEN_APPEND: u64 = 8
+const OPEN_CREATE: u64 = 0x200
+const OPEN_EMPTY: u64 = 0x400
+const OPEN_NEW: u64 = 0x800
+
+// What can go wrong, as `errno` says it.
+const NO_ENTRY: u64 = 2
+const BAD_NUMBER: u64 = 9
+const NOT_ALLOWED: u64 = 13
+const ALREADY_THERE: u64 = 17
+const NOT_A_FOLDER: u64 = 20
+const A_FOLDER: u64 = 21
+const BAD_ARGUMENT: u64 = 22
+const TOO_MANY: u64 = 24
+const NO_TERMINAL: u64 = 25
+const NO_PLACES: u64 = 29
+const NOT_EMPTY: u64 = 66
+
+// ---- numbers ----
+
+priv fn file_row(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if single(C_FILES) == 0 { let _ = set_single(C_FILES, world.statics(MOST_FILES * N_ROW)) }
+    single(C_FILES) + n * N_ROW
+}
+
+/// The handle behind a number, or 0. The first three have one from the start.
+pub fn handle_numbered(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if n >= MOST_FILES { return 0 }
+    let h = k.r64(file_row(n) + N_HANDLE)
+    if h == 0 && n < FIRST_NUMBER { standard_handle(n) } else { h }
+}
+
+/// Gives a handle, which the table keeps from now on, the lowest number that is free from `from`
+/// on; 0 if there is none.
+priv fn number_for(h: u64, flags: u64, path: u64, from: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    for n in std.num.max(from, FIRST_NUMBER)..MOST_FILES {
+        let row = file_row(n)
+        if k.r64(row + N_HANDLE) != 0 { continue }
+        k.w64(row + N_HANDLE, h)
+        k.w64(row + N_FLAGS, flags)
+        k.w64(row + N_PATH, path)
+        return n
+    }
+    0
+}
+
+priv fn close_number(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if n >= MOST_FILES { return false }
+    let row = file_row(n)
+    let h = k.r64(row + N_HANDLE)
+    if h == 0 { return n < FIRST_NUMBER }
+    objc.release(k.r64(row + N_PATH))
+    for w in [N_HANDLE, N_FLAGS, N_PATH] { k.w64(row + w, 0) }
+    let shared = false
+    for i in 0..MOST_FILES { if k.r64(file_row(i) + N_HANDLE) == h { shared = true } }
+    if !shared { close_handle(h) }
+    objc.release(h)
+    true
+}
+
+/// `open`: a number, or what is wrong.
+priv fn open_number(path: str, flags: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    let access = flags & OPEN_ACCESS
+    let writes = access != 0
+    let there = exists(p)
+    if there && (flags & OPEN_CREATE) != 0 && (flags & OPEN_NEW) != 0 { return .Err(ALREADY_THERE) }
+    if !there && (flags & OPEN_CREATE) == 0 { return .Err(NO_ENTRY) }
+    if is_folder(p) { return if writes { .Err(A_FOLDER) } else { numbered(new_handle(0, ON_NOTHING, 0), flags, p) } }
+    if on_host(p) && writes { return .Err(NOT_ALLOWED) }
+    if !there || (writes && (flags & OPEN_EMPTY) != 0) {
+        if on_host(p) { return .Err(NOT_ALLOWED) }
+        if !is_folder(without_last(p)) { return .Err(NO_ENTRY) }
+        // Who has it open already has the same contents, which are emptied and not replaced.
+        if there {
+            let old = contents_of(p)
+            splice_data(old, 0, slot(old, 1), 0, 0)
+            objc.release(old)
+        } else if !write_file(p, [], 0) { return .Err(NOT_ALLOWED) }
+    }
+    let may = if access == OPEN_WRITE { MAY_WRITE } else if access == OPEN_BOTH { MAY_READ | MAY_WRITE } else { MAY_READ }
+    let h = open_file(p, if (flags & OPEN_APPEND) != 0 { may | AT_THE_END } else { may }, 0)
+    if h == 0 { .Err(NO_ENTRY) } else { numbered(h, flags, p) }
+}
+priv fn numbered(h: u64, flags: u64, path: str) -> Result<u64, u64> needs { std.Unsafe, k.Sys } {
+    let n = number_for(h, flags, new_string(path), 0)
+    if n == 0 { .Err(TOO_MANY) } else { .Ok(n) }
+}
+
+/// Reads into memory like `read`; `from` says where, if not where the handle is.
+priv fn read_number(n: u64, to: u64, most: u64, from: Option<u64>) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let h = handle_numbered(n)
+    if h == 0 || !can_read(h) { return .Err(BAD_NUMBER) }
+    let was = slot(h, 3)
+    if from is .Some(at) { if !seek(h, at) { return .Err(NO_PLACES) } }
+    let got: u64 = 0
+    if slot(h, 2) == ON_FILE {
+        // The usual case, without an object for every byte that `fgetc` asks for.
+        let d = slot(h, 1)
+        let at = std.num.min(slot(h, 3), slot(d, 1))
+        got = std.num.min(slot(d, 1) - at, most)
+        let _ = k.Sys.memcpy(to, slot(d, 2) + at, got)
+        put(h, 3, slot(h, 3) + got)
+    } else {
+        let d = read_some(h, most)
+        got = slot(d, 1)
+        let _ = k.Sys.memcpy(to, slot(d, 2), got)
+        objc.release(d)
+    }
+    if from is .Some(_) { put(h, 3, was) }
+    .Ok(got)
+}
+
+priv fn write_number(n: u64, at: u64, count: u64, from: Option<u64>) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let h = handle_numbered(n)
+    if h == 0 || !can_write(h) { return .Err(BAD_NUMBER) }
+    let was = slot(h, 3)
+    if from is .Some(to) { if !seek(h, to) { return .Err(NO_PLACES) } }
+    write_bytes(h, at, count)
+    if from is .Some(_) { put(h, 3, was) }
+    .Ok(count)
+}
+
+/// `lseek`: from the start (0), from where it is (1), or from the end (2).
+priv fn move_number(n: u64, by: i64, whence: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let h = handle_numbered(n)
+    if h == 0 { return .Err(BAD_NUMBER) }
+    let now = offset_of(h) ?? return .Err(NO_PLACES)
+    let from = match whence {
+        0 => 0u64
+        1 => now
+        2 => slot(slot(h, 1), 1)
+        _ => return .Err(BAD_ARGUMENT)
+    }
+    if from.to_i64() + by < 0 { return .Err(BAD_ARGUMENT) }
+    put(h, 3, (from.to_i64() + by).to_u64())
+    .Ok(slot(h, 3))
+}
+
+/// Fills in a `struct stat`.
+priv fn put_status(to: u64, folder: bool, size: u64, inode: u64, pipe: bool) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.memset(to, 0, 144)
+    k.w16(to + 4, if folder { 0o40755 } else if pipe { 0o10600 } else { 0o100644 })
+    k.w16(to + 6, 1)
+    k.w64(to + 8, inode)
+    k.w32(to + 16, 501)
+    k.w32(to + 20, 501)
+    let at = world.WALL + world.BOOT
+    for i in 0..4 {
+        k.w64(to + 32 + i * 16, at / 1_000_000_000)
+        k.w64(to + 40 + i * 16, at % 1_000_000_000)
+    }
+    k.w64(to + 96, size)
+    k.w64(to + 104, (size + 511) / 512)
+    k.w32(to + 112, 4096)
+}
+
+priv fn status_of_path(path: str, to: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if !exists(p) { return .Err(NO_ENTRY) }
+    let folder = is_folder(p)
+    let size = if folder { 64 } else if on_host(p) { (read_file(p) ?? []).len() } else { slot(get_text(disk(), p), 1) }
+    let name = objc.autorelease(new_string(p))
+    put_status(to, folder, size, hash_of(name), false)
+    .Ok(0)
+}
+
+priv fn status_of_number(n: u64, to: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let h = handle_numbered(n)
+    if h == 0 { return .Err(BAD_NUMBER) }
+    let path = k.r64(file_row(n) + N_PATH)
+    if path != 0 && is_folder(text(path)) { return status_of_path(text(path), to) }
+    put_status(to, false, if slot(h, 2) == ON_FILE { slot(slot(h, 1), 1) } else { 0 }, if path != 0 { hash_of(path) } else { h }, slot(h, 2) == ON_CHANNEL)
+    .Ok(0)
+}
+
+/// `unlink`, `rmdir` and `remove`: takes a file away, an empty folder, or whichever it is.
+priv fn take_away(path: str, folders: bool, files: bool) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if !exists(p) { return .Err(NO_ENTRY) }
+    if on_host(p) { return .Err(NOT_ALLOWED) }
+    let folder = is_folder(p)
+    if folder && !folders { return .Err(1) }
+    if !folder && !files { return .Err(NOT_A_FOLDER) }
+    if folder && !list_folder(p).is_empty() { return .Err(NOT_EMPTY) }
+    remove_below(p)
+    tell_folder(p)
+    .Ok(0)
+}
+
+/// `rename`, which puts the file in the place of another one. The contents stay the same object,
+/// so whoever has the file open still has it.
+priv fn rename(from: str, to: str) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let (a, b) = (real_path(from), real_path(to))
+    if !exists(a) || !is_folder(without_last(b)) { return .Err(NO_ENTRY) }
+    if on_host(a) || on_host(b) { return .Err(NOT_ALLOWED) }
+    if a == b { return .Ok(0) }
+    if is_folder(b) != is_folder(a) && exists(b) { return .Err(if is_folder(b) { A_FOLDER } else { NOT_A_FOLDER }) }
+    if is_folder(b) && !list_folder(b).is_empty() { return .Err(NOT_EMPTY) }
+    let names: Vec<str> = [""]
+    for n in list_below(a) { names.push(n.clone()) }
+    for n in names {
+        let tail = if n.is_empty() { "" } else { "/$n" }
+        put_text(disk(), "$b$tail", get_text(disk(), "$a$tail"))
+        copy_facts("$a$tail", "$b$tail")
+    }
+    tell_file(a, WAS_RENAMED)
+    remove_quietly(a)
+    tell_folder(a)
+    tell_folder(b)
+    .Ok(0)
+}
+
+/// Copies a part of a file to memory that is zeros so far, for `mmap`.
+pub fn fill_from_number(n: u64, to: u64, count: u64, from: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { read_number(n, to, count, .Some(from)) is .Ok(_) }
+
+// ---- sources ----
+
+/// How much there is to read behind a number, now.
+pub fn waiting_at(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let h = handle_numbered(n)
+    if h == 0 { return 0 }
+    match slot(h, 2) {
+        ON_FILE => slot(slot(h, 1), 1).saturating_sub(slot(h, 3))
+        ON_CHANNEL => slot(slot(slot(h, 1), 1), 1)
+        _ => 0
+    }
+}
+
+/// Calls `run(me)` once as soon as a read from this number would not wait. False if there is no
+/// such file.
+pub fn when_number_readable(n: u64, run: u64, me: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let h = handle_numbered(n)
+    if h == 0 { return false }
+    when_readable(h, run, me)
+    true
+}
+
+pub fn is_plain_file(n: u64) -> bool needs { std.Unsafe, k.Sys } { handle_numbered(n) != 0 && slot(handle_numbered(n), 2) == ON_FILE }
+
+/// Is the file behind a number the one at this path, or the one with these contents?
+pub fn is_file(n: u64, path: str, contents: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let h = handle_numbered(n)
+    if h == 0 { return false }
+    if contents != 0 && slot(h, 1) == contents { return true }
+    let own = k.r64(file_row(n) + N_PATH)
+    !path.is_empty() && own != 0 && text(own) == path
+}
+
+// What happened to a file, as `DispatchSource.FileSystemEvent` has it.
+const WAS_DELETED: u64 = 1
+const WAS_WRITTEN: u64 = 2
+const HAS_GROWN: u64 = 4
+const WAS_RENAMED: u64 = 0x20
+
+/// A name came into a folder or left it, which changes the folder.
+priv fn tell_folder(path: str) needs { std.Unsafe, k.Sys, k.Call } { if dispatch.watches_files() { dispatch.tell_file(without_last(path), 0, WAS_WRITTEN) } }
+priv fn tell_file(path: str, what: u64) needs { std.Unsafe, k.Sys, k.Call } { if dispatch.watches_files() { dispatch.tell_file(path, 0, what) } }
+
+// ---- streams ----
+
+priv fn new_stream(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = heap.zalloc(F_BYTES)
+    k.w64(s + F_NUMBER, n)
+    s
+}
+
+/// `stdin`, `stdout` or `stderr`.
+pub fn standard_stream(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if single(C_STREAMS) == 0 {
+        let at = set_single(C_STREAMS, world.statics(FIRST_NUMBER * F_BYTES))
+        for i in 0..FIRST_NUMBER { k.w64(at + i * F_BYTES + F_NUMBER, i) }
+    }
+    single(C_STREAMS) + n * F_BYTES
+}
+
+/// The flags for `open` that a mode of `fopen` means: `r+`, `wb`, `ax`.
+pub fn flags_of_mode(mode: str) -> Option<u64> {
+    let both = mode.contains("+")
+    let extra = if mode.contains("x") { OPEN_NEW } else { 0 }
+    if mode.starts_with("r") { return .Some(if both { OPEN_BOTH } else { 0 }) }
+    if mode.starts_with("w") { return .Some((if both { OPEN_BOTH } else { OPEN_WRITE }) | OPEN_CREATE | OPEN_EMPTY | extra) }
+    if mode.starts_with("a") { return .Some((if both { OPEN_BOTH } else { OPEN_WRITE }) | OPEN_CREATE | OPEN_APPEND | extra) }
+    .None
+}
+
+/// Reads up to `n` bytes from a stream, fewer only at the end.
+priv fn read_stream(s: u64, to: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let got: u64 = 0
+    if n > 0 && k.r64(s + F_BACK) != 0 {
+        k.w8(to, (k.r64(s + F_BACK) - 1).to_u8())
+        k.w64(s + F_BACK, 0)
+        got = 1
+    }
+    while got < n {
+        match read_number(k.r64(s + F_NUMBER), to + got, n - got, .None) {
+            .Ok(0) => {
+                k.w64(s + F_STATE, k.r64(s + F_STATE) | AT_END)
+                break
+            }
+            .Ok(m) => { got += m }
+            .Err(e) => {
+                set_errno(e)
+                k.w64(s + F_STATE, k.r64(s + F_STATE) | HAS_FAILED)
+                break
+            }
+        }
+    }
+    got
+}
+
+/// Writes to a stream; how many bytes went.
+pub fn write_stream(s: u64, at: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match write_number(k.r64(s + F_NUMBER), at, n, .None) {
+        .Ok(m) => m
+        .Err(e) => {
+            set_errno(e)
+            k.w64(s + F_STATE, k.r64(s + F_STATE) | HAS_FAILED)
+            0
+        }
+    }
+}
+
+/// `getdelim`: a line into memory that grows with it. -1 at the end.
+priv fn read_until(line: u64, room: u64, stop: u8, s: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let one = heap.alloc(1)
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    while read_stream(s, one, 1) == 1 {
+        all.push_byte(k.r8(one))
+        if k.r8(one) == stop { break }
+    }
+    heap.free(one)
+    if all.len() == 0 { return world.FOREVER }
+    if k.r64(line) == 0 || k.r64(room) < all.len() + 1 {
+        heap.free(k.r64(line))
+        k.w64(room, std.num.max(all.len() + 1, 120))
+        k.w64(line, heap.alloc(k.r64(room)))
+    }
+    k.put_bytes(k.r64(line), all)
+    k.w8(k.r64(line) + all.len(), 0)
+    all.len()
+}
+
+// ---- folders ----
+
+priv fn open_folder(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if !is_folder(path) {
+        set_errno(if exists(path) { NOT_A_FOLDER } else { NO_ENTRY })
+        return 0
+    }
+    let names: Vec<str> = [".", ".."]
+    for n in list_folder(path) { names.push(n.clone()) }
+    // The kinds are asked for now: the folder may be gone when its last entry is read.
+    let y = heap.zalloc(Y_ENTRY + ENTRY_BYTES)
+    let list = new_mutable_array(names.len() * 2)
+    for n in names {
+        push_owned(list, new_string(n))
+        push(list, boolean(n == "." || n == ".." || is_folder(join_path(path, n))))
+    }
+    k.w64(y + Y_NAMES, list)
+    y
+}
+
+/// The next entry of a folder at `to`; false at its end.
+priv fn next_entry(y: u64, to: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let i = k.r64(y + Y_NEXT)
+    let list = k.r64(y + Y_NAMES)
+    if i == count_of(list) { return false }
+    let name = text(items(list)[i])
+    k.w64(to, i / 2 + 1)
+    k.w64(to + 8, i / 2)
+    k.w16(to + 16, ENTRY_BYTES.to_u16())
+    k.w16(to + 18, name.len().to_u16())
+    k.w8(to + 20, if items(list)[i + 1] == boolean(true) { 4 } else { 8 })
+    k.put_cstr(to + 21, name)
+    k.w64(y + Y_NEXT, i + 2)
+    true
+}
+
+/// `mkstemp` and `mkdtemp`: the last six letters of a pattern become ones no file has.
+priv fn fill_pattern(at: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = k.cstr_len(at)
+    let id = objc.autorelease(new_uuid())
+    let count = std.num.min(n, 6)
+    k.put_cstr(at + n - count, uuid_text(id + 8)[0..count])
+}
+
+// ---- functions ----
+
+@derive(Copy, Eq, Show)
+priv enum CFileFn {
+    Open, Close, Read, ReadAt, ReadMany, Write, WriteAt, WriteMany, Move, Cut, CutPath, Copy, CopyTo, Control, Status, StatusOf, Access, Unlink, RemoveFolder, RemoveAny, MakeFolder,
+    Rename, Pipe, Nothing, FolderNow, MakeTemporary, MakeTemporaryFolder, RealPath, Terminal,
+    OpenFolder, NextEntry, NextEntryTo, FirstEntry, CloseFolder,
+    StreamOpen, StreamReopen, StreamOf, StreamClose, StreamRead, StreamWrite, StreamPut, StreamPutByte, StreamLine, StreamGrowing, StreamByte, KeyboardByte, StreamBack,
+    StreamAtEnd, StreamFailed, StreamClear, StreamMove, StreamPlace, StreamStart, StreamNumber, Complain,
+    ControlSwift, Standard(u64)
+}
+
+/// C's names, and those of the Swift functions that stand for what Swift cannot call itself: macros,
+/// and functions with a varying number of arguments.
+const C_TABLE: [(str, CFileFn); 81] = [
+    ("_open", .Open), ("_close", .Close), ("_read", .Read), ("_pread", .ReadAt), ("_readv", .ReadMany)
+    ("_write", .Write), ("_pwrite", .WriteAt), ("_writev", .WriteMany), ("_lseek", .Move), ("_ftruncate", .Cut)
+    ("_truncate", .CutPath), ("_dup", .Copy), ("_dup2", .CopyTo), ("_fcntl", .Control), ("_stat", .Status)
+    ("_lstat", .Status), ("_fstat", .StatusOf), ("_access", .Access), ("_unlink", .Unlink), ("_rmdir", .RemoveFolder)
+    ("_remove", .RemoveAny), ("_mkdir", .MakeFolder), ("_rename", .Rename), ("_pipe", .Pipe), ("_fsync", .Nothing)
+    ("_fchmod", .Nothing), ("_flock", .Nothing), ("_futimes", .Nothing), ("_getcwd", .FolderNow), ("_mkstemp", .MakeTemporary)
+    ("_mkdtemp", .MakeTemporaryFolder), ("_realpath$$DARWIN_EXTSN", .RealPath), ("_isatty", .Terminal), ("_opendir", .OpenFolder), ("_readdir", .NextEntry)
+    ("_readdir_r", .NextEntryTo), ("_rewinddir", .FirstEntry), ("_closedir", .CloseFolder), ("_fopen", .StreamOpen), ("_freopen", .StreamReopen)
+    ("_fdopen", .StreamOf), ("_fclose", .StreamClose), ("_fread", .StreamRead), ("_fwrite", .StreamWrite), ("_fputs", .StreamPut)
+    ("_fputc", .StreamPutByte), ("_putc", .StreamPutByte), ("_fgets", .StreamLine), ("_getline", .StreamGrowing), ("_getdelim", .StreamGrowing)
+    ("_fgetc", .StreamByte), ("_getc", .StreamByte), ("_getchar", .KeyboardByte), ("_ungetc", .StreamBack), ("_feof", .StreamAtEnd)
+    ("_ferror", .StreamFailed), ("_clearerr", .StreamClear), ("_fseek", .StreamMove), ("_fseeko", .StreamMove), ("_ftell", .StreamPlace)
+    ("_ftello", .StreamPlace), ("_rewind", .StreamStart), ("_fileno", .StreamNumber), ("_fflush", .Nothing), ("_setvbuf", .Nothing)
+    ("_setbuf", .Nothing), ("_setlinebuf", .Nothing), ("_perror", .Complain), ("_sync", .Nothing), ("_flockfile", .Nothing)
+    ("_funlockfile", .Nothing), ("_open_dprotected_np", .Open), ("_fdatasync", .Nothing)
+    ("_$$s6Darwin4openys5Int32VSPys4Int8VG_ADtF", .Open), ("_$$s6Darwin4openys5Int32VSPys4Int8VG_ADs6UInt16VtF", .Open)
+    ("_$$s6Darwin5fcntlys5Int32VAD_ADtF", .ControlSwift), ("_$$s6Darwin5fcntlys5Int32VAD_A2DtF", .ControlSwift), ("_$$s6Darwin5fcntlys5Int32VAD_ADSvtF", .ControlSwift)
+    ("_$$s6Darwin5stdinSpySo7__sFILEVGvg", .Standard(0)), ("_$$s6Darwin6stdoutSpySo7__sFILEVGvg", .Standard(1)), ("_$$s6Darwin6stderrSpySo7__sFILEVGvg", .Standard(2))
+]
+priv fn c_name(i: u64) -> str { C_TABLE[i].0.clone() }
+
+priv fn set_errno(code: u64) needs { std.Unsafe } { k.w32(sched.current() + sched.ERRNO, code.to_u32()) }
+
+/// Answers as C does: a number, or -1 with the reason in `errno`.
+priv fn answer(f: frame.Frame, r: Result<u64, u64>) needs { std.Unsafe } {
+    match r {
+        .Ok(v) => f.ret(v)
+        .Err(e) => {
+            set_errno(e)
+            f.ret(world.FOREVER)
+        }
+    }
+}
+
+/// Reads or writes the pieces of an `iovec` until one is not full.
+priv fn many_pieces(f: frame.Frame, write: bool) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let total: u64 = 0
+    for i in 0..(f.x(2) & 0xffff_ffff) {
+        let (at, n) = (k.r64(f.x(1) + i * 16), k.r64(f.x(1) + i * 16 + 8))
+        match if write { write_number(file_arg(f), at, n, .None) } else { read_number(file_arg(f), at, n, .None) } {
+            .Ok(m) => {
+                total += m
+                if m < n { break }
+            }
+            .Err(e) => return if total > 0 { .Ok(total) } else { .Err(e) }
+        }
+    }
+    .Ok(total)
+}
+
+/// The number of a file as the first argument: an `int`, of which only the lower half counts.
+priv fn file_arg(f: frame.Frame) -> u64 needs { std.Unsafe } { f.x(0) & 0xffff_ffff }
+
+priv fn call_cfile(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    match C_TABLE[index].1 {
+        .Nothing => f.ret(0)
+        .Open => answer(f, open_number(k.cstr(me), f.x(1) & 0xffff_ffff))
+        .Close => answer(f, if close_number(file_arg(f)) { .Ok(0) } else { .Err(BAD_NUMBER) })
+        .Read => answer(f, read_number(file_arg(f), f.x(1), f.x(2), .None))
+        .ReadAt => answer(f, read_number(file_arg(f), f.x(1), f.x(2), .Some(f.x(3))))
+        .ReadMany => answer(f, many_pieces(f, false))
+        .Write => answer(f, write_number(file_arg(f), f.x(1), f.x(2), .None))
+        .WriteAt => answer(f, write_number(file_arg(f), f.x(1), f.x(2), .Some(f.x(3))))
+        .WriteMany => answer(f, many_pieces(f, true))
+        .Move => answer(f, move_number(file_arg(f), f.i(1), f.x(2) & 0xffff_ffff))
+        .Cut => {
+            let h = handle_numbered(file_arg(f))
+            let was = if h == 0 { 0 } else { slot(h, 3) }
+            let ok = h != 0 && cut(h, f.x(1))
+            if ok { put(h, 3, was) }
+            answer(f, if ok { .Ok(0) } else { .Err(BAD_ARGUMENT) })
+        }
+        .CutPath => {
+            match open_number(k.cstr(me), OPEN_BOTH) {
+                .Ok(n) => {
+                    let _ = cut(handle_numbered(n), f.x(1))
+                    let _ = close_number(n)
+                    f.ret(0)
+                }
+                .Err(e) => answer(f, .Err(e))
+            }
+        }
+        .Copy | .CopyTo => {
+            let n = file_arg(f)
+            let h = handle_numbered(n)
+            let to = f.x(1) & 0xffff_ffff
+            let targeted = C_TABLE[index].1 == CFileFn.CopyTo
+            if h == 0 || (targeted && to >= MOST_FILES) { return answer(f, .Err(BAD_NUMBER)) }
+            if targeted && to == n { return f.ret(n) }
+            if targeted { let _ = close_number(to) }
+            let row = file_row(n)
+            if targeted {
+                k.w64(file_row(to) + N_HANDLE, objc.retain(h))
+                k.w64(file_row(to) + N_FLAGS, k.r64(row + N_FLAGS))
+                k.w64(file_row(to) + N_PATH, objc.retain(k.r64(row + N_PATH)))
+                f.ret(to)
+            } else { f.ret(number_for(objc.retain(h), k.r64(row + N_FLAGS), objc.retain(k.r64(row + N_PATH)), 0)) }
+        }
+        .Standard(n) => f.ret(standard_stream(n))
+        .Control | .ControlSwift => {
+            let n = file_arg(f)
+            let h = handle_numbered(n)
+            if h == 0 { return answer(f, .Err(BAD_NUMBER)) }
+            // C puts arguments that may be missing on the stack.
+            let value = if C_TABLE[index].1 == CFileFn.Control { k.r64(f.stack()) } else { f.x(2) }
+            match f.x(1) & 0xffff_ffff {
+                // F_DUPFD, F_GETFL and F_GETPATH; what else there is concerns locks, caches and what
+                // becomes of the file in a program this one starts.
+                0 | 67 => f.ret(number_for(objc.retain(h), k.r64(file_row(n) + N_FLAGS), objc.retain(k.r64(file_row(n) + N_PATH)), value & 0xffff_ffff))
+                3 => f.ret(if n < FIRST_NUMBER { OPEN_BOTH } else { k.r64(file_row(n) + N_FLAGS) & (OPEN_ACCESS | OPEN_APPEND) })
+                50 => {
+                    if k.r64(file_row(n) + N_PATH) == 0 { return answer(f, .Err(BAD_NUMBER)) }
+                    k.put_cstr(value, text(k.r64(file_row(n) + N_PATH)))
+                    f.ret(0)
+                }
+                _ => f.ret(0)
+            }
+        }
+        .Status => answer(f, status_of_path(k.cstr(me), f.x(1)))
+        .StatusOf => answer(f, status_of_number(file_arg(f), f.x(1)))
+        .Access => {
+            let p = real_path(k.cstr(me))
+            answer(f, if !exists(p) { .Err(NO_ENTRY) } else if (f.x(1) & 2) != 0 && on_host(p) { .Err(NOT_ALLOWED) } else { .Ok(0) })
+        }
+        .Unlink => answer(f, take_away(k.cstr(me), false, true))
+        .RemoveFolder => answer(f, take_away(k.cstr(me), true, false))
+        .RemoveAny => answer(f, take_away(k.cstr(me), true, true))
+        .MakeFolder => {
+            let p = real_path(k.cstr(me))
+            answer(f, if exists(p) { .Err(ALREADY_THERE) } else if on_host(p) { .Err(NOT_ALLOWED) } else if make_folder(p, false, 0) { .Ok(0) } else { .Err(NO_ENTRY) })
+        }
+        .Rename => answer(f, rename(k.cstr(me), k.cstr(f.x(1))))
+        .Pipe => {
+            let p = new(PIPE)
+            fill_pipe(p)
+            let ends = [number_for(objc.retain(slot(p, 1)), 0, 0, 0), number_for(objc.retain(slot(p, 2)), OPEN_WRITE, 0, 0)]
+            for i in 0..2u64 { k.w32(me + i * 4, ends[i].to_u32()) }
+            objc.release(p)
+            f.ret(0)
+        }
+        .FolderNow => {
+            let to = if me == 0 { heap.alloc(1024) } else { me }
+            k.put_cstr(to, folder_now())
+            f.ret(to)
+        }
+        .MakeTemporary => {
+            fill_pattern(me)
+            answer(f, open_number(k.cstr(me), OPEN_BOTH | OPEN_CREATE | OPEN_NEW))
+        }
+        .MakeTemporaryFolder => {
+            fill_pattern(me)
+            if !make_folder(k.cstr(me), false, 0) {
+                set_errno(NO_ENTRY)
+                f.ret(0)
+            }
+        }
+        .RealPath => {
+            let p = real_path(k.cstr(me))
+            if !exists(p) {
+                set_errno(NO_ENTRY)
+                return f.ret(0)
+            }
+            let to = if f.x(1) == 0 { heap.alloc(1024) } else { f.x(1) }
+            k.put_cstr(to, p)
+            f.ret(to)
+        }
+        .Terminal => {
+            set_errno(NO_TERMINAL)
+            f.ret(0)
+        }
+
+        .OpenFolder => f.ret(open_folder(k.cstr(me)))
+        .NextEntry => f.ret(if next_entry(me, me + Y_ENTRY) { me + Y_ENTRY } else { 0 })
+        .NextEntryTo => {
+            k.w64(f.x(2), if next_entry(me, f.x(1)) { f.x(1) } else { 0 })
+            f.ret(0)
+        }
+        .FirstEntry => k.w64(me + Y_NEXT, 0)
+        .CloseFolder => {
+            objc.release(k.r64(me + Y_NAMES))
+            heap.free(me)
+            f.ret(0)
+        }
+
+        .StreamOpen | .StreamReopen => {
+            let flags = flags_of_mode(k.cstr(f.x(1)))
+            let opened: Result<u64, u64> = if flags is .Some(x) { open_number(k.cstr(me), x) } else { .Err(BAD_ARGUMENT) }
+            let again = C_TABLE[index].1 == CFileFn.StreamReopen
+            match opened {
+                .Ok(n) => {
+                    let s = if again { f.x(2) } else { new_stream(n) }
+                    if again {
+                        // The number stays what it was, as for `stdout` sent into a file.
+                        let old = k.r64(s + F_NUMBER)
+                        let _ = close_number(old)
+                        for w in [N_HANDLE, N_FLAGS, N_PATH] {
+                            k.w64(file_row(old) + w, k.r64(file_row(n) + w))
+                            k.w64(file_row(n) + w, 0)
+                        }
+                        k.w64(s + F_STATE, 0)
+                        k.w64(s + F_BACK, 0)
+                    }
+                    f.ret(s)
+                }
+                .Err(e) => {
+                    set_errno(e)
+                    f.ret(0)
+                }
+            }
+        }
+        .StreamOf => {
+            if handle_numbered(file_arg(f)) == 0 {
+                set_errno(BAD_NUMBER)
+                f.ret(0)
+            } else { f.ret(new_stream(file_arg(f))) }
+        }
+        .StreamClose => {
+            let _ = close_number(k.r64(me + F_NUMBER))
+            if me < standard_stream(0) || me >= standard_stream(FIRST_NUMBER) { heap.free(me) }
+            f.ret(0)
+        }
+        .StreamRead => {
+            let size = f.x(1)
+            f.ret(if size == 0 { 0 } else { read_stream(f.x(3), me, size * f.x(2)) / size })
+        }
+        .StreamWrite => {
+            let size = f.x(1)
+            f.ret(if size == 0 { 0 } else { write_stream(f.x(3), me, size * f.x(2)) / size })
+        }
+        .StreamPut => {
+            let n = k.cstr_len(me)
+            f.ret(if write_stream(f.x(1), me, n) == n { 0 } else { world.FOREVER })
+        }
+        .StreamPutByte => {
+            let c = me & 0xff
+            k.w64(f.address_of(0), c)
+            f.ret(if write_stream(f.x(1), f.address_of(0), 1) == 1 { c } else { world.FOREVER })
+        }
+        .StreamLine => {
+            let room = f.x(1) & 0xffff_ffff
+            let n: u64 = 0
+            while n + 1 < room {
+                if read_stream(f.x(2), me + n, 1) == 0 { break }
+                n += 1
+                if k.r8(me + n - 1) == '\n' { break }
+            }
+            if n == 0 { f.ret(0) } else { k.w8(me + n, 0) }
+        }
+        .StreamGrowing => {
+            let any = c_name(index) == "_getdelim"
+            f.ret(read_until(me, f.x(1), if any { (f.x(2) & 0xff).to_u8() } else { '\n' }, f.x(if any { 3 } else { 2 })))
+        }
+        .StreamByte | .KeyboardByte => {
+            let s = if C_TABLE[index].1 == CFileFn.KeyboardByte { standard_stream(0) } else { me }
+            let got = read_stream(s, f.address_of(1), 1)
+            f.ret(if got == 1 { k.r8(f.address_of(1)).to_u64() } else { world.FOREVER })
+        }
+        .StreamBack => {
+            if (me & 0xffff_ffff) == 0xffff_ffff { return f.ret(world.FOREVER) }
+            k.w64(f.x(1) + F_BACK, (me & 0xff) + 1)
+            k.w64(f.x(1) + F_STATE, k.r64(f.x(1) + F_STATE) & ~AT_END)
+        }
+        .StreamAtEnd => f.ret_bool((k.r64(me + F_STATE) & AT_END) != 0)
+        .StreamFailed => f.ret_bool((k.r64(me + F_STATE) & HAS_FAILED) != 0)
+        .StreamClear => k.w64(me + F_STATE, 0)
+        .StreamMove | .StreamStart => {
+            let start = C_TABLE[index].1 == CFileFn.StreamStart
+            // A byte given back is in front of where the file is.
+            let back = if !start && k.r64(me + F_BACK) != 0 && (f.x(2) & 0xffff_ffff) == 1 { 1 } else { 0 }
+            let moved = if start { move_number(k.r64(me + F_NUMBER), 0, 0) } else { move_number(k.r64(me + F_NUMBER), f.i(1) - back, f.x(2) & 0xffff_ffff) }
+            if moved is .Ok(_) {
+                k.w64(me + F_BACK, 0)
+                k.w64(me + F_STATE, k.r64(me + F_STATE) & ~AT_END)
+            }
+            answer(f, if moved is .Err(e) { .Err(e) } else { .Ok(0) })
+        }
+        .StreamPlace => {
+            let at = move_number(k.r64(me + F_NUMBER), 0, 1)
+            answer(f, if at is .Ok(n) { .Ok(if k.r64(me + F_BACK) != 0 && n > 0 { n - 1 } else { n }) } else { at })
+        }
+        .StreamNumber => f.ret(k.r64(me + F_NUMBER))
+        .Complain => {
+            let what = libsystem.error_text(k.r32(sched.current() + sched.ERRNO).to_u64())
+            libsystem.emit_bytes(2, if me == 0 || k.cstr_len(me) == 0 { "$what\n" } else { "${k.cstr(me)}: $what\n" })
+        }
+    }
+}
