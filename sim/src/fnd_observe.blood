@@ -1,0 +1,237 @@
+/// Key-value observing: telling others when a property changes.
+///
+/// The first time somebody observes an object, it gets a class of its own on top of the one it
+/// has, as on Apple's systems: `NSKVONotifying_Name` answers the setters of observed keys, calls
+/// the real ones, and says what changed around that. Swift classes keep theirs, since a Swift
+/// class is more than we could copy; they announce changes of `dynamic` properties themselves.
+///
+///     an observation   +8 key path   +16 the value before the change   +24 what it waits on inside
+///                      +32 who is told (not retained)   +40 context   +48 options
+///                      +56 the object   +64 the observation this one is a step of
+namespace foundation
+
+// NSKeyValueObservingOptions.
+const TELL_NEW: u64 = 1
+const TELL_OLD: u64 = 2
+const TELL_NOW: u64 = 4
+const TELL_BEFORE: u64 = 8
+
+const NOTIFYING: str = "NSKVONotifying_"
+
+/// The observations of an object are kept as an associated value under this address.
+priv fn watch_key() -> u64 needs { std.Unsafe } { k.r64(CLASSES_AT) }
+
+priv fn observations(o: u64) -> u64 needs { std.Unsafe } { objc.associated(o, watch_key()) }
+
+/// First step of a key path, and what follows.
+priv fn first_step(path: str) -> (str, str) {
+    let dot = path.find(".") ?? path.len()
+    (path[0..dot].clone(), if dot < path.len() { path[(dot + 1)..].clone() } else { "" })
+}
+
+/// The class an object claims to have: without the one observing put on top.
+priv fn plain_class(o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = objc.isa(o)
+    if c != 0 && c < world.IMAGES && k.cstr(objc.name_at(c)).starts_with(NOTIFYING) { objc.superclass(c) } else { c }
+}
+
+/// Swift marks its classes with a bit in the pointer to their data.
+priv fn is_swift(c: u64) -> bool needs { std.Unsafe } { c >= world.IMAGES && (k.r64(c + 32) & 3) != 0 }
+
+/// Makes the object's class announce changes of `key`, if it has a setter.
+priv fn announce(o: u64, key: str) needs { std.Unsafe, k.Sys } {
+    let c = plain_class(o)
+    let setter = "set${capital(key)}:"
+    if is_swift(c) || objc.method(c, objc.sel(setter)) == 0 { return }
+    let name = "$NOTIFYING${objc.name(c)}"
+    let top = objc.isa(o)
+    if top == c {
+        top = objc.find(name)
+        if top == 0 || objc.superclass(top) != c {
+            top = objc.define(name, c, objc.instance_size(c))
+            objc.set_tag(top, objc.tag(c))
+            objc.bind(top, "-class", observe_number(.ClassOf))
+        }
+        k.w64(o, top)
+    }
+    if objc.own_method(top, objc.sel(setter)) == 0 { objc.bind(top, "-$setter", observe_number(.Set)) }
+}
+
+/// Starts an observation. `up` is the one it is a part of, or 0.
+priv fn observe(o: u64, who: u64, path: str, options: u64, context: u64, up: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let r = new(KEY_OBSERVATION)
+    put(r, 1, new_string(path))
+    put(r, 3, new_mutable_array(1))
+    put(r, 4, who)
+    put(r, 5, context)
+    put(r, 6, options)
+    put(r, 7, o)
+    put(r, 8, up)
+    let list = observations(o)
+    if list == 0 {
+        list = new_mutable_array(2)
+        objc.set_associated(o, watch_key(), list, 1)
+        objc.release(list)
+    }
+    push_owned(list, r)
+    let (key, rest) = first_step(path)
+    announce(o, key)
+    // A key may be computed from others: a change of theirs is a change of this one.
+    let from = guest.send(plain_class(o), objc.sel("keyPathsForValuesAffectingValueForKey:"), string(key), 0)
+    for p in members(from) { push(slot(r, 3), observe(o, 0, text(p), 0, 0, r)) }
+    follow(r, rest)
+    r
+}
+
+/// Observes the rest of a key path on the object the first step leads to now.
+priv fn follow(r: u64, rest: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if rest.is_empty() { return }
+    let next = value_for(slot(r, 7), first_step(text(slot(r, 1))).0)
+    if next != 0 && !is_a(next, NULL) { push(slot(r, 3), observe(next, 0, rest, 0, 0, r)) }
+}
+
+/// Ends an observation and all it waits on.
+priv fn forget_observation(r: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let _ = objc.retain(r)
+    for inner in items(slot(r, 3)) { forget_observation(inner) }
+    splice_array(slot(r, 3), 0, count_of(slot(r, 3)), [])
+    let list = observations(slot(r, 7))
+    if list != 0 && index_of(list, r, true, 0, count_of(list)) is .Some(i) { splice_array(list, i, 1, []) }
+    objc.release(r)
+}
+
+/// Finds the observation to end: the latest that fits.
+priv fn observation_of(o: u64, who: u64, path: u64, context: u64, any_context: bool) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let list = items(observations(o))
+    list.reverse()
+    for r in list { if slot(r, 8) == 0 && slot(r, 4) == who && equal(slot(r, 1), path) && (any_context || slot(r, 5) == context) { return r } }
+    0
+}
+
+/// The observations a change of `key` concerns.
+priv fn concerned(o: u64, key: str) -> Vec<u64> needs { std.Unsafe, k.Sys } { [objc.autorelease(objc.retain(r)) for r in items(observations(o)) if first_step(text(slot(r, 1))).0 == key] }
+
+/// The observation an app started, of which `r` may be a step.
+priv fn outermost(r: u64) -> u64 needs { std.Unsafe } {
+    let at = r
+    while slot(at, 8) != 0 { at = slot(at, 8) }
+    at
+}
+
+priv fn value_now(r: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let v = value_at_path(slot(r, 7), text(slot(r, 1)))
+    if v == 0 { single(THE_NULL) } else { v }
+}
+
+/// `observeValueForKeyPath:ofObject:change:context:`.
+priv fn tell(r: u64, before: bool, old: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(r, 4) == 0 { return }
+    let change = objc.autorelease(new(DICTIONARY_M))
+    put_text(change, "kind", objc.autorelease(new_int(1)))
+    if before { put_text(change, "notificationIsPrior", boolean(true)) }
+    if (slot(r, 6) & TELL_OLD) != 0 && old { put_text(change, "old", if slot(r, 2) == 0 { single(THE_NULL) } else { slot(r, 2) }) }
+    if (slot(r, 6) & TELL_NEW) != 0 && !before { put_text(change, "new", value_now(r)) }
+    let _ = guest.call8(stubs.MSG_SEND, [slot(r, 4), objc.sel("observeValueForKeyPath:ofObject:change:context:"), slot(r, 1), slot(r, 7), change, slot(r, 5), 0, 0])
+}
+
+/// `-willChangeValueForKey:`.
+priv fn will_change(o: u64, key: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if observations(o) == 0 { return }
+    for step in concerned(o, key) {
+        let r = outermost(step)
+        if (slot(r, 6) & (TELL_OLD | TELL_BEFORE)) != 0 { keep(r, 2, value_now(r)) }
+        if (slot(r, 6) & TELL_BEFORE) != 0 { tell(r, true, true) }
+    }
+}
+
+/// `-didChangeValueForKey:`.
+priv fn did_change(o: u64, key: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if observations(o) == 0 { return }
+    for step in concerned(o, key) {
+        let rest = first_step(text(slot(step, 1))).1
+        if !rest.is_empty() {
+            // The path leads through another object now.
+            for inner in items(slot(step, 3)) { forget_observation(inner) }
+            splice_array(slot(step, 3), 0, count_of(slot(step, 3)), [])
+            follow(step, rest)
+        }
+        tell(outermost(step), false, true)
+    }
+}
+
+/// A setter of an observed object: the real one, between two announcements.
+priv fn set_observed(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let o = objc.retain(f.x(0))
+    let name = k.cstr(f.x(1))
+    let bare = name[3..(name.len() - 1)].clone()
+    // `setURL:` belongs to "URL" if that is what somebody observes, else to "uRL".
+    let lower = "${std.text.ascii_lower_str(bare[0..1].clone())}${bare[1..].clone()}"
+    let key = if concerned(o, bare).is_empty() { lower } else { bare }
+    let automatic = yes(guest.send(plain_class(o), objc.sel("automaticallyNotifiesObserversForKey:"), string(key), 0))
+    let real = objc.method(plain_class(o), f.x(1))
+    if automatic { will_change(o, key) }
+    // Points, sizes and rectangles come in floating-point registers, everything else in x2.
+    k.w64(world.IN_HOST, 0)
+    let _ = k.Call.call_f4(real, o, f.x(1), f.x(2), f.x(3), f.d(0), f.d(1), f.d(2), f.d(3))
+    k.w64(world.IN_HOST, 1)
+    if automatic { did_change(o, key) }
+    objc.release(o)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ObserveFn { None, Set, ClassOf, Add, Remove, RemoveContext, Received, Will, Did, Automatic, Affecting }
+
+const OBSERVE_TABLE: [(str, ObserveFn); 16] = [
+    ("", .None)
+    ("", .Set)
+    ("", .ClassOf)
+    ("-[NSObject addObserver:forKeyPath:options:context:]", .Add)
+    ("-[NSObject removeObserver:forKeyPath:]", .Remove)
+    ("-[NSObject removeObserver:forKeyPath:context:]", .RemoveContext)
+    ("-[NSObject observeValueForKeyPath:ofObject:change:context:]", .Received)
+    ("-[NSObject willChangeValueForKey:]", .Will)
+    ("-[NSObject didChangeValueForKey:]", .Did)
+    ("-[NSObject willChange:valuesAtIndexes:forKey:]", .Will)
+    ("-[NSObject didChange:valuesAtIndexes:forKey:]", .Did)
+    ("+[NSObject automaticallyNotifiesObserversForKey:]", .Automatic)
+    ("+[NSObject keyPathsForValuesAffectingValueForKey:]", .Affecting)
+    ("-[NSObject observationInfo]", .None)
+    ("-[NSObject classForCoder]", .ClassOf)
+    ("-[NSObject classForKeyedArchiver]", .ClassOf)
+]
+
+pub fn observe_name(i: u64) -> str { if OBSERVE_TABLE[i].0.is_empty() { "KVO ${OBSERVE_TABLE[i].1}" } else { OBSERVE_TABLE[i].0.clone() } }
+
+priv fn observe_number(run: ObserveFn) -> u64 {
+    for i in 0..OBSERVE_TABLE.len() { if OBSERVE_TABLE[i].1 == run { return api.number(OBSERVING, i) } }
+    0
+}
+
+pub fn call_observe(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    match OBSERVE_TABLE[index].1 {
+        .None => f.ret(0)
+        .Set => set_observed(f)
+        .ClassOf => f.ret(plain_class(me))
+        .Add => {
+            let r = observe(me, f.x(2), text(f.x(3)), f.x(4), f.x(5), 0)
+            if (f.x(4) & TELL_NOW) != 0 { tell(r, false, false) }
+        }
+        .Remove | .RemoveContext => {
+            let r = observation_of(me, f.x(2), f.x(3), f.x(4), OBSERVE_TABLE[index].1 == ObserveFn.Remove)
+            if r == 0 {
+                raise("NSRangeException", "Cannot remove an observer <${objc.name(plain_class(f.x(2)))} 0x${hex(f.x(2))}> for the key path \"${text(f.x(3))}\" from <${objc.name(plain_class(me))} 0x${hex(me)}> because it is not registered as an observer.")
+            }
+            forget_observation(r)
+        }
+        .Received => raise("NSInternalInconsistencyException", "${describe_plain(me)}: An -observeValueForKeyPath:ofObject:change:context: message was received but not handled.\nKey path: ${text(f.x(2))}")
+        .Will => will_change(me, text(f.x(if index == 9 { 4 } else { 2 })))
+        .Did => did_change(me, text(f.x(if index == 10 { 4 } else { 2 })))
+        .Automatic => f.ret(1)
+        .Affecting => {
+            // A class may have a method per key: +keyPathsForValuesAffectingFullName.
+            let s = objc.sel("keyPathsForValuesAffecting${capital(text(f.x(2)))}")
+            f.ret(if objc.responds(me, s) { guest.send(me, s, 0, 0) } else { objc.autorelease(new_set([])) })
+        }
+    }
+}

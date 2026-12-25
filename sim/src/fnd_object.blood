@@ -1,0 +1,744 @@
+/// What every object can do beyond the runtime's basics: values by name, delayed messages; and
+/// NSError, NSException, NSNotificationCenter, NSLog, and the `NSStringFrom…` functions.
+///
+///     NSError           +8 domain   +16 user info   +24 message of ours   +32 code
+///     NSException       +8 name     +16 reason      +24 user info
+///     NSNotification    +8 name     +16 object      +24 user info
+///     an observer       +8 name     +16 block       +24 queue   +32 observer (weak)
+///                       +40 selector   +48 object it listens to   +56 stopped
+///                       +64 C function   +72 the observer it was added with
+///     delayed message   +8 target   +16 argument    +24 selector   +32 number in the run loop
+namespace foundation
+
+// ---- errors ----
+
+/// A new NSError. `message` is what it says of itself when `info` has no better description.
+pub fn new_error(domain: str, code: i64, info: u64, message: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let e = new(ERROR)
+    put(e, 1, new_string(domain))
+    put(e, 2, if info == 0 { new(DICTIONARY_I) } else { copy_of(info) })
+    put(e, 3, if message.is_empty() { 0 } else { new_string(message) })
+    put(e, 4, code.to_u64())
+    e
+}
+
+/// Fills in a method's error argument, if the caller passed one. `path` is the file it is about.
+pub fn put_error(at: u64, domain: str, code: i64, message: str, path: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if at == 0 { return }
+    let info = new(DICTIONARY_M)
+    if !path.is_empty() { put_text(info, "NSFilePath", string(path)) }
+    k.w64(at, objc.autorelease(new_error(domain, code, info, message)))
+    objc.release(info)
+}
+
+priv fn error_message(e: u64) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    let own = get_text(slot(e, 2), "NSLocalizedDescription")
+    if own != 0 { return text(own) }
+    if slot(e, 3) != 0 { return text(slot(e, 3)) }
+    let reason = get_text(slot(e, 2), "NSLocalizedFailureReason")
+    if reason != 0 { return "The operation couldn’t be completed. ${text(reason)}" }
+    "The operation couldn’t be completed. (${text(slot(e, 1))} error ${slot(e, 4).to_i64()}.)"
+}
+
+priv fn describe_error(mut out: std.bytes.Bytes, e: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let own = get_text(slot(e, 2), "NSLocalizedDescription")
+    let message = if own != 0 { text(own) } else if slot(e, 3) != 0 { text(slot(e, 3)) } else { "(null)" }
+    out.push_str("Error Domain=${text(slot(e, 1))} Code=${slot(e, 4).to_i64()} \"$message\"")
+    let pairs = pairs_of(slot(e, 2))
+    if pairs.is_empty() { return }
+    out.push_str(" UserInfo={")
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_str(", ") }
+        describe(mut out, pairs[i].0)
+        out.push_byte('=')
+        describe(mut out, pairs[i].1)
+    }
+    out.push_byte('}')
+}
+
+// ---- exceptions ----
+
+/// Ends the app because of an exception. There is no unwinding: a `@catch` never runs.
+priv fn throw(e: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let handler = single(UNCAUGHT)
+    if handler != 0 {
+        let _ = set_single(UNCAUGHT, 0)
+        let _ = guest.call(handler, e, 0, 0, 0)
+    }
+    if !is_a(e, EXCEPTION) {
+        libsystem.emit_bytes(2, "libc++abi: terminating due to uncaught exception of type ${objc.name(objc.isa(e))}\n")
+        sched.exit(134)
+    }
+    crash(text(slot(e, 1)), text(slot(e, 2)))
+}
+
+/// Ends the app the way an exception nobody catches does.
+pub fn raise(name: str, reason: str) needs { std.Unsafe, k.Sys, k.Call } {
+    let e = new(EXCEPTION)
+    put(e, 1, new_string(name))
+    put(e, 2, new_string(reason))
+    throw(e)
+}
+
+priv fn crash(name: str, reason: str) needs { std.Unsafe, k.Sys, k.Call } {
+    libsystem.emit_bytes(2, "*** Terminating app due to uncaught exception '$name', reason: '$reason'\n")
+    libsystem.emit_bytes(2, "libc++abi: terminating due to uncaught exception of type NSException\n")
+    sched.exit(134)
+}
+
+// ---- notifications ----
+
+pub fn default_center() -> u64 needs { std.Unsafe, k.Sys } { if single(THE_CENTER) != 0 { single(THE_CENTER) } else { set_single(THE_CENTER, new(CENTER)) } }
+
+/// `[[NSNotificationCenter defaultCenter] postNotificationName:object:userInfo:]`.
+pub fn post(name: u64, object: u64, info: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    // Most notifications have no listeners: find out before making anything.
+    let c = default_center()
+    if !any_listener(c, name, object) { return }
+    let n = new_notification(name, object, info)
+    deliver(c, n)
+    objc.release(n)
+}
+
+priv fn new_notification(name: u64, object: u64, info: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let n = new(NOTIFICATION)
+    put(n, 1, copy_of(name))
+    put(n, 2, objc.retain(object))
+    put(n, 3, objc.retain(info))
+    n
+}
+
+priv fn listens(o: u64, name: u64, object: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { (slot(o, 1) == 0 || equal(slot(o, 1), name)) && (slot(o, 6) == 0 || slot(o, 6) == object) }
+
+priv fn any_listener(c: u64, name: u64, object: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    for o in items(slot(c, 1)) { if listens(o, name, object) { return true } }
+    false
+}
+
+/// Calls everybody who listens. Who starts to listen while this runs is not called; who stops
+/// listening is not either.
+priv fn deliver(c: u64, n: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(c, 1) == 0 { return }
+    let all = array(items(slot(c, 1)))
+    for o in items(all) {
+        if !listens(o, slot(n, 1), slot(n, 2)) || slot(o, 7) != 0 { continue }
+        if slot(o, 2) != 0 {
+            if slot(o, 3) != 0 && !(slot(o, 3) == single(MAIN_OPERATIONS) && sched.current() == world.THREADS) { add_call(slot(o, 3), slot(o, 2), n) } else { let _ = guest.call(k.r64(slot(o, 2) + 16), slot(o, 2), n, 0, 0) }
+        } else if slot(o, 8) != 0 { let _ = guest.call8(slot(o, 8), [c, slot(o, 9), slot(n, 1), slot(n, 2), slot(n, 3), 0, 0, 0]) } else if slot(o, 4) != 0 {
+            let who = objc.retain(slot(o, 4))
+            let _ = guest.send(who, slot(o, 5), n, 0)
+            objc.release(who)
+        }
+    }
+    forget_dead(c)
+}
+
+/// Observers may be destroyed without a word; then their place is taken out here.
+priv fn forget_dead(c: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let list = slot(c, 1)
+    let i: u64 = 0
+    while i < count_of(list) { if slot(item(list, i), 2) == 0 && slot(item(list, i), 4) == 0 && slot(item(list, i), 8) == 0 { splice_array(list, i, 1, []) } else { i += 1 } }
+}
+
+priv fn listen(c: u64, name: u64, object: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(c, 1) == 0 { put(c, 1, new_mutable_array(8)) }
+    let o = new(OBSERVATION)
+    put(o, 1, copy_of(name))
+    put(o, 6, object)
+    push_owned(slot(c, 1), o)
+    o
+}
+
+/// Takes out every place of `who`, or only those for a name and an object.
+priv fn stop_listening(c: u64, who: u64, name: u64, object: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let list = slot(c, 1)
+    let i: u64 = 0
+    while i < count_of(list) {
+        let o = item(list, i)
+        let his = o == who || (who != 0 && (slot(o, 4) == who || slot(o, 9) == who))
+        if his && (name == 0 || (slot(o, 1) != 0 && equal(slot(o, 1), name))) && (object == 0 || slot(o, 6) == object) {
+            put(o, 7, 1)
+            splice_array(list, i, 1, [])
+        } else { i += 1 }
+    }
+}
+
+// ---- values by name ----
+
+/// Methods of our own classes that answer a plain number. The app's carry their types with them.
+const PLAIN_ANSWERS: [(str, u8); 14] = [
+    ("length", 'Q'), ("count", 'Q'), ("hash", 'Q'), ("integerValue", 'q'), ("longLongValue", 'q'), ("intValue", 'i'), ("unsignedIntegerValue", 'Q')
+    ("doubleValue", 'd'), ("floatValue", 'f'), ("boolValue", 'B'), ("timeIntervalSince1970", 'd'), ("timeIntervalSinceReferenceDate", 'd'), ("isFileURL", 'B'), ("code", 'q')
+]
+
+/// An NSNumber or object from the value a method with this return type left behind, or that lies
+/// at an address. 0 for types that have no object form here.
+priv fn box(letter: u8, bits: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    match letter {
+        '@' | '#' => bits
+        'B' => boolean((bits & 0xff) != 0)
+        'c' => objc.autorelease(number_of('c', signed(bits, 8)))
+        'C' => objc.autorelease(number_of('s', unsigned(bits, 8)))
+        's' => objc.autorelease(number_of('s', signed(bits, 16)))
+        'S' => objc.autorelease(number_of('i', unsigned(bits, 16)))
+        'i' => objc.autorelease(number_of('i', signed(bits, 32)))
+        'I' => objc.autorelease(number_of('q', unsigned(bits, 32)))
+        'q' | 'l' => objc.autorelease(number_of('q', bits))
+        'Q' | 'L' => objc.autorelease(new_unsigned(bits))
+        'f' => objc.autorelease(new_float(f32.from_bits((bits & 0xffff_ffff).to_u32())))
+        'd' => objc.autorelease(new_double(f64.from_bits(bits)))
+        _ => 0
+    }
+}
+
+/// The type of a method's result: from its encoding, or what we know of our own.
+priv fn answer_type(o: u64, selector: u64) -> u8 needs { std.Unsafe, k.Sys } {
+    let types = objc.types_of(plain_class(o), selector)
+    if types != 0 {
+        let at = types
+        while k.r8(at) == 'r' || k.r8(at) == 'n' || k.r8(at) == 'V' { at += 1 }
+        return k.r8(at)
+    }
+    let name = k.cstr(selector)
+    for p in PLAIN_ANSWERS { if p.0 == name { return p.1 } }
+    '@'
+}
+
+priv fn capital(key: str) -> str { if key.is_empty() { "" } else { "${std.text.ascii_upper_str(key[0..1].clone())}${key[1..].clone()}" } }
+
+/// The type that starts here, without the names of fields that types of variables carry.
+priv fn bare_type(at: u64) -> str needs { std.Unsafe, k.Sys } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end = measure(at).2
+    let p = at
+    while p < end {
+        if k.r8(p) == '"' { p = after(p + 1, '"') } else {
+            out.push_byte(k.r8(p))
+            p += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// `[o valueForKey:key]` as NSObject does it: a method, then an instance variable.
+priv fn read_key(o: u64, key: str) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    for name in ["get${capital(key)}", key.clone(), "is${capital(key)}", "_$key"] {
+        let s = objc.sel(name)
+        if !objc.responds(o, s) { continue }
+        let t = answer_type(o, s)
+        // Structs come back in ways that differ by their make-up; the variable behind one is easier.
+        if t == '{' { break }
+        let bits = if t == 'd' || t == 'f' { answer_f64(o, s).to_bits() } else { guest.send(o, s, 0, 0) }
+        return .Some(box(t, bits))
+    }
+    for name in ["_$key", "_is${capital(key)}", key.clone(), "is${capital(key)}"] {
+        let .Some((offset, types)) = objc.variable(objc.isa(o), name) else { continue }
+        if k.r8(types) == '{' {
+            let v = blank_value(objc.sel(bare_type(types)), type_size(types))
+            let _ = k.Sys.memcpy(value_bytes(v), o + offset, type_size(types))
+            return .Some(objc.autorelease(v))
+        }
+        return .Some(box(k.r8(types), k.r64(o + offset)))
+    }
+    .None
+}
+
+/// Sends a message that answers in a floating-point register.
+priv fn answer_f64(o: u64, selector: u64) -> f64 needs { std.Unsafe, k.Call } {
+    k.w64(world.IN_HOST, 0)
+    let v = k.Call.call_ret_f(stubs.MSG_SEND, o, selector, 0, 0)
+    k.w64(world.IN_HOST, 1)
+    v
+}
+
+/// `[o setValue:value forKey:key]` as NSObject does it. False if there is no such key.
+priv fn write_key(o: u64, key: str, value: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    for name in ["set${capital(key)}:", "_set${capital(key)}:"] {
+        let s = objc.sel(name)
+        if !objc.responds(o, s) { continue }
+        let t = argument_type(objc.types_of(plain_class(o), s))
+        match t {
+            '@' | '#' | 0 => { let _ = guest.send(o, s, value, 0) }
+            'd' => { let _ = guest.send_f4(o, s, 0, 0, [as_double(value), 0.0, 0.0, 0.0]) }
+            'f' => { let _ = guest.send_f4(o, s, 0, 0, [f64.from_bits(as_double(value).to_f32().to_bits().to_u64()), 0.0, 0.0, 0.0]) }
+            '{' => {
+                // Points, sizes and rectangles travel in the same registers as four numbers.
+                let _ = guest.send_f4(o, s, k.r64(value_bytes(value)), 0, [coordinate(value, 0), coordinate(value, 1), coordinate(value, 2), coordinate(value, 3)])
+            }
+            _ => { let _ = guest.send(o, s, as_int(value).to_u64(), 0) }
+        }
+        return true
+    }
+    for name in ["_$key", "_is${capital(key)}", key.clone(), "is${capital(key)}"] {
+        let .Some((offset, types)) = objc.variable(objc.isa(o), name) else { continue }
+        let at = o + offset
+        will_change(o, key)
+        defer did_change(o, key)
+        match k.r8(types) {
+            '@' | '#' => {
+                let old = k.r64(at)
+                k.w64(at, objc.retain(value))
+                objc.release(old)
+            }
+            'd' => k.wf64(at, as_double(value))
+            'f' => k.wf32(at, as_double(value).to_f32())
+            'B' | 'c' | 'C' => k.w8(at, (as_int(value).to_u64() & 0xff).to_u8())
+            's' | 'S' => k.w16(at, (as_int(value).to_u64() & 0xffff).to_u16())
+            'i' | 'I' => k.w32(at, (as_int(value).to_u64() & 0xffff_ffff).to_u32())
+            _ => k.w64(at, as_int(value).to_u64())
+        }
+        return true
+    }
+    false
+}
+
+/// The first argument's type letter in a method encoding such as `v24@0:8d16`; 0 if unknown.
+priv fn argument_type(types: u64) -> u8 needs { std.Unsafe } {
+    if types == 0 { return 0 }
+    let at = types
+    for _ in 0..3u64 {
+        at = measure(at).2
+        while k.r8(at) >= '0' && k.r8(at) <= '9' { at += 1 }
+    }
+    while k.r8(at) == 'r' || k.r8(at) == 'n' || k.r8(at) == 'V' { at += 1 }
+    k.r8(at)
+}
+
+/// `[o valueForKey:key]`.
+pub fn value_for(o: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { return 0 }
+    if family(o) == DICTIONARY && !key.starts_with("@") { return get_text(o, key) }
+    guest.send(o, hot(S_VALUE_FOR), string(key), 0)
+}
+
+pub fn set_value(o: u64, key: str, value: u64) needs { std.Unsafe, k.Sys, k.Call } { let _ = guest.send(o, hot(S_SET_VALUE), value, string(key)) }
+
+/// `[o valueForKeyPath:path]`, `@sum` and its like included.
+pub fn value_at_path(o: u64, path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 || path.is_empty() { return o }
+    let dot = path.find(".") ?? path.len()
+    let key = path[0..dot].clone()
+    let rest = if dot < path.len() { path[(dot + 1)..].clone() } else { "" }
+    if !key.starts_with("@") { return value_at_path(if key == "self" { o } else { value_for(o, key) }, rest) }
+    let list = members(o)
+    if key == "@count" { return objc.autorelease(new_unsigned(list.len())) }
+    let values: Vec<u64> = []
+    for x in list {
+        let v = value_at_path(x, if rest == "self" { "" } else { rest })
+        if v != 0 && v != single(THE_NULL) { values.push(v) }
+    }
+    match key {
+        "@sum" | "@avg" => {
+            let sum: f64 = 0.0
+            for v in values { sum += as_double(v) }
+            objc.autorelease(new_double(if key == "@sum" { sum } else if values.is_empty() { 0.0 } else { sum / values.len().to_f64() }))
+        }
+        "@max" | "@min" => {
+            let best: u64 = 0
+            for v in values {
+                let r = if best == 0 { 1i64 } else { guest.send(v, hot(S_COMPARE), best, 0).to_i64() }
+                if best == 0 || (key == "@max" && r > 0) || (key == "@min" && r < 0) { best = v }
+            }
+            best
+        }
+        "@distinctUnionOfObjects" => {
+            let s = objc.autorelease(new_set(values))
+            array(keys_of(s))
+        }
+        "@unionOfObjects" => array(values)
+        "@unionOfArrays" => {
+            let all: Vec<u64> = []
+            for v in values { for x in members(v) { all.push(x) } }
+            array(all)
+        }
+        _ => 0
+    }
+}
+
+priv fn unknown_key(o: u64, what: str, key: str) needs { std.Unsafe, k.Sys, k.Call } {
+    raise("NSUnknownKeyException", "[${describe_plain(o)} $what]: this class is not key value coding-compliant for the key $key.")
+}
+
+// ---- messages later ----
+
+/// Sends a message on a thread's run loop after a while.
+priv fn send_later(o: u64, selector: u64, argument: u64, seconds: f64, thread: u64) needs { std.Unsafe, k.Sys } {
+    let d = new(DELAYED)
+    put(d, 1, objc.retain(o))
+    put(d, 2, objc.retain(argument))
+    put(d, 3, selector)
+    put(d, 4, runloop.after_on(thread, nanoseconds(seconds), runloop.FUNCTION, stubs.import(number(.SendDelayed)), d, 0))
+}
+
+pub fn nanoseconds(seconds: f64) -> u64 { if !(seconds > 0.0) { 0 } else if seconds > 1e9 { 1_000_000_000_000_000_000 } else { (seconds * 1e9 + 0.5).to_u64() } }
+
+priv fn cancel_later(o: u64, selector: u64, argument: u64, all: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    for p in runloop.pending(stubs.import(number(.SendDelayed))) {
+        let d = p.1
+        if slot(d, 1) != o { continue }
+        if !all && (slot(d, 3) != selector || !(slot(d, 2) == argument || equal(slot(d, 2), argument))) { continue }
+        runloop.cancel(p.0)
+        objc.release(d)
+    }
+}
+
+/// Sends a message on another thread, and waits for it if asked to.
+priv fn send_on(thread: u64, o: u64, selector: u64, argument: u64, wait: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    if wait && thread == sched.current() {
+        let _ = guest.send(o, selector, argument, 0)
+        return
+    }
+    let d = new(DELAYED)
+    put(d, 1, objc.retain(o))
+    put(d, 2, objc.retain(argument))
+    put(d, 3, selector)
+    if wait { let _ = objc.retain(d) }
+    let _ = runloop.after_on(thread, 0, runloop.FUNCTION, stubs.import(number(.SendDelayed)), d, 0)
+    if wait {
+        while slot(d, 3) != 0 { let _ = sched.block(d, world.FOREVER) }
+        objc.release(d)
+    }
+}
+
+// ---- NSLog ----
+
+priv fn log(format: u64, args: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let m = moment_at(right_now(), 0)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("${padded(m.year, 4)}-${padded(m.month, 2)}-${padded(m.day, 2)} ${padded(m.hour, 2)}:${padded(m.minute, 2)}:${padded(m.second, 2)}.${padded(m.nanosecond / 1_000_000, 3)} ")
+    b.push_str("${last_component(k.cstr(loader.image_path(0)))}[$PID:${sched.number(sched.current()) + 1}] ")
+    printf.format_text(mut b, std.bytes.of_str(text(format)), args)
+    if !b.is_empty() && b.view_of()[b.len() - 1] != '\n' { b.push_byte('\n') }
+    libsystem.emit_bytes(2, b)
+}
+
+/// The numbers in text such as `{{0, 0}, {10, 20}}`, for the functions that read it back.
+priv fn numbers_in(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for piece in s.replace("{", " ").replace("}", " ").split(",") { out.push(std.num.parse_f64(piece.trim()) ?? 0.0) }
+    while out.len() < 6 { out.push(0.0) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum ObjectFn {
+    None, Describe, SendDelayed, AfterDelay, CancelAll, CancelOne, OnMain, Background, BackgroundMain, OnThread, Implementation, ClassImplementation,
+    ValueFor, SetValueFor, AtPath, SetAtPath, Undefined, SetUndefined, ManyValues, SetMany, Unrecognized, Yes, Nothing, Itself,
+    ENew, EInit, EDomain, ECode, EInfo, EMessage, EReason, ERecovery, EUnderlying, ESame, EOptions,
+    XNew, XInit, XRaise, XRaiseFormat, XRaiseArgs, XName, XReason, XInfo, XSymbols, XDescribe, Throw, Rethrow, SetUncaught, GetUncaught, Unwind,
+    Assertion, AssertMethod, AssertFunction,
+    CDefault, CAdd, CAddBlock, CRemove, CRemoveSome, CPost, CPostName, CPostInfo, NNew, NNewInfo, NInit, NName, NObject, NInfo, NDescribe, ODealloc,
+    Log, LogV, FromClass, FromSelector, FromProtocol, ToClass, ToSelector, ToProtocol, FromRange, ToRange, FromPair, FromRect, FromAffine, FromInsets, ToPair, ToRect,
+    BlockCopy, BlockDealloc, Zone
+}
+
+const OBJECT_TABLE: [(str, ObjectFn); 111] = [
+    ("", .None)
+    ("", .SendDelayed)
+    ("", .BackgroundMain)
+    ("-[NSObject description]", .Describe)
+    ("-[NSObject debugDescription]", .Describe)
+    ("+[NSObject description]", .Describe)
+    ("+[NSObject debugDescription]", .Describe)
+    ("-[NSObject performSelector:withObject:afterDelay:]", .AfterDelay)
+    ("-[NSObject performSelector:withObject:afterDelay:inModes:]", .AfterDelay)
+    ("+[NSObject cancelPreviousPerformRequestsWithTarget:]", .CancelAll)
+    ("+[NSObject cancelPreviousPerformRequestsWithTarget:selector:object:]", .CancelOne)
+    ("-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:]", .OnMain)
+    ("-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:modes:]", .OnMain)
+    ("-[NSObject performSelectorInBackground:withObject:]", .Background)
+    ("-[NSObject performSelector:onThread:withObject:waitUntilDone:]", .OnThread)
+    ("-[NSObject performSelector:onThread:withObject:waitUntilDone:modes:]", .OnThread)
+    ("-[NSObject methodForSelector:]", .Implementation)
+    ("+[NSObject instanceMethodForSelector:]", .ClassImplementation)
+    ("-[NSObject doesNotRecognizeSelector:]", .Unrecognized)
+    ("-[NSObject valueForKey:]", .ValueFor)
+    ("-[NSObject setValue:forKey:]", .SetValueFor)
+    ("-[NSObject valueForKeyPath:]", .AtPath)
+    ("-[NSObject setValue:forKeyPath:]", .SetAtPath)
+    ("-[NSObject valueForUndefinedKey:]", .Undefined)
+    ("-[NSObject setValue:forUndefinedKey:]", .SetUndefined)
+    ("-[NSObject dictionaryWithValuesForKeys:]", .ManyValues)
+    ("-[NSObject setValuesForKeysWithDictionary:]", .SetMany)
+    ("+[NSObject accessInstanceVariablesDirectly]", .Yes)
+
+    ("+[NSError errorWithDomain:code:userInfo:]", .ENew)
+    ("-[NSError initWithDomain:code:userInfo:]", .EInit)
+    ("+[NSError setUserInfoValueProviderForDomain:provider:]", .Nothing)
+    ("-[NSError domain]", .EDomain)
+    ("-[NSError code]", .ECode)
+    ("-[NSError userInfo]", .EInfo)
+    ("-[NSError localizedDescription]", .EMessage)
+    ("-[NSError localizedFailureReason]", .EReason)
+    ("-[NSError localizedRecoverySuggestion]", .ERecovery)
+    ("-[NSError localizedRecoveryOptions]", .EOptions)
+    ("-[NSError underlyingErrors]", .EUnderlying)
+    ("-[NSError isEqual:]", .ESame)
+    ("-[NSError copyWithZone:]", .Itself)
+    ("-[NSError description]", .Describe)
+
+    ("+[NSException exceptionWithName:reason:userInfo:]", .XNew)
+    ("-[NSException initWithName:reason:userInfo:]", .XInit)
+    ("-[NSException raise]", .XRaise)
+    ("+[NSException raise:format:]", .XRaiseFormat)
+    ("+[NSException raise:format:arguments:]", .XRaiseArgs)
+    ("-[NSException name]", .XName)
+    ("-[NSException reason]", .XReason)
+    ("-[NSException userInfo]", .XInfo)
+    ("-[NSException callStackSymbols]", .XSymbols)
+    ("-[NSException callStackReturnAddresses]", .XSymbols)
+    ("-[NSException description]", .XDescribe)
+    ("-[NSException copyWithZone:]", .Itself)
+    ("_objc_exception_throw", .Throw)
+    ("_objc_exception_rethrow", .Rethrow)
+    ("_objc_terminate", .Rethrow)
+    ("__Unwind_Resume", .Rethrow)
+    ("_objc_begin_catch", .Unwind)
+    ("_objc_end_catch", .Nothing)
+    ("___objc_personality_v0", .Unwind)
+    ("_NSSetUncaughtExceptionHandler", .SetUncaught)
+    ("_NSGetUncaughtExceptionHandler", .GetUncaught)
+    ("+[NSAssertionHandler currentHandler]", .Assertion)
+    ("-[NSAssertionHandler handleFailureInMethod:object:file:lineNumber:description:]", .AssertMethod)
+    ("-[NSAssertionHandler handleFailureInFunction:file:lineNumber:description:]", .AssertFunction)
+
+    ("+[NSNotificationCenter defaultCenter]", .CDefault)
+    ("-[NSNotificationCenter addObserver:selector:name:object:]", .CAdd)
+    ("-[NSNotificationCenter addObserverForName:object:queue:usingBlock:]", .CAddBlock)
+    ("-[NSNotificationCenter removeObserver:]", .CRemove)
+    ("-[NSNotificationCenter removeObserver:name:object:]", .CRemoveSome)
+    ("-[NSNotificationCenter postNotification:]", .CPost)
+    ("-[NSNotificationCenter postNotificationName:object:]", .CPostName)
+    ("-[NSNotificationCenter postNotificationName:object:userInfo:]", .CPostInfo)
+    ("+[NSNotification notificationWithName:object:]", .NNew)
+    ("+[NSNotification notificationWithName:object:userInfo:]", .NNewInfo)
+    ("-[NSNotification initWithName:object:userInfo:]", .NInit)
+    ("-[NSNotification name]", .NName)
+    ("-[NSNotification object]", .NObject)
+    ("-[NSNotification userInfo]", .NInfo)
+    ("-[NSNotification description]", .NDescribe)
+    ("-[NSNotification copyWithZone:]", .Itself)
+    ("-[__NSObserver dealloc]", .ODealloc)
+
+    ("_NSLog", .Log)
+    ("_NSLogv", .LogV)
+    ("_NSStringFromClass", .FromClass)
+    ("_NSStringFromSelector", .FromSelector)
+    ("_NSStringFromProtocol", .FromProtocol)
+    ("_NSClassFromString", .ToClass)
+    ("_NSSelectorFromString", .ToSelector)
+    ("_NSProtocolFromString", .ToProtocol)
+    ("_NSStringFromRange", .FromRange)
+    ("_NSRangeFromString", .ToRange)
+    ("_NSStringFromCGPoint", .FromPair)
+    ("_NSStringFromCGSize", .FromPair)
+    ("_NSStringFromCGVector", .FromPair)
+    ("_NSStringFromUIOffset", .FromPair)
+    ("_NSStringFromCGRect", .FromRect)
+    ("_NSStringFromCGAffineTransform", .FromAffine)
+    ("_NSStringFromUIEdgeInsets", .FromInsets)
+    ("_NSStringFromDirectionalEdgeInsets", .FromInsets)
+    ("_CGPointFromString", .ToPair)
+    ("_CGSizeFromString", .ToPair)
+    ("_CGVectorFromString", .ToPair)
+    ("_CGRectFromString", .ToRect)
+    ("_UIEdgeInsetsFromString", .ToRect)
+    ("_NSDefaultMallocZone", .Zone)
+
+    ("-[NSBlock copy]", .BlockCopy)
+    ("-[NSBlock copyWithZone:]", .BlockCopy)
+    ("-[NSBlock dealloc]", .BlockDealloc)
+    ("-[NSProxy description]", .Describe)
+]
+
+pub fn object_name(i: u64) -> str { if OBJECT_TABLE[i].0.is_empty() { "NSObject ${OBJECT_TABLE[i].1}" } else { OBJECT_TABLE[i].0.clone() } }
+
+/// The number of one of the functions above, for those that only our own code calls.
+priv fn number(run: ObjectFn) -> u64 {
+    for i in 0..OBJECT_TABLE.len() { if OBJECT_TABLE[i].1 == run { return api.number(OBJECTS, i) } }
+    0
+}
+
+priv fn fill_exception(e: u64, name: u64, reason: u64, info: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    put(e, 1, copy_of(name))
+    put(e, 2, copy_of(reason))
+    put(e, 3, objc.retain(info))
+    e
+}
+
+pub fn call_object(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = OBJECT_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Describe => f.ret(string(described(me)))
+        .SendDelayed => {
+            // It must be out of the way before the message runs, which may cancel or repeat it.
+            let _ = guest.send(slot(me, 1), slot(me, 3), slot(me, 2), 0)
+            put(me, 3, 0)
+            let _ = sched.wake(me, world.FOREVER)
+            objc.release(me)
+        }
+        .AfterDelay => send_later(me, f.x(2), f.x(3), f.d(0), sched.current())
+        .CancelAll => cancel_later(f.x(2), 0, 0, true)
+        .CancelOne => cancel_later(f.x(2), f.x(3), f.x(4), false)
+        .OnMain => send_on(world.THREADS, me, f.x(2), f.x(3), yes(f.x(4)))
+        .OnThread => send_on(slot(f.x(3), 7), me, f.x(2), f.x(4), yes(f.x(5)))
+        .Background => {
+            let d = new(DELAYED)
+            put(d, 1, objc.retain(me))
+            put(d, 2, objc.retain(f.x(3)))
+            put(d, 3, f.x(2))
+            let t = sched.spawn(stubs.import(number(.BackgroundMain)), d, 0, 0, 0, libsystem.number(.ThreadExited), 0)
+            if t != 0 { k.w64(t + sched.DETACHED, 1) }
+        }
+        .BackgroundMain => {
+            let _ = guest.send(slot(me, 1), slot(me, 3), slot(me, 2), 0)
+            objc.release(me)
+        }
+        .Implementation => f.ret(objc.method(objc.isa(me), f.x(2)))
+        .ClassImplementation => f.ret(objc.method(me, f.x(2)))
+        .Unrecognized => raise("NSInvalidArgumentException", "-[${objc.name(objc.isa(me))} ${k.cstr(f.x(2))}]: unrecognized selector sent to instance 0x${hex(me)}")
+
+        .ValueFor => f.ret(if read_key(me, text(f.x(2))) is .Some(v) { v } else { guest.send(me, objc.sel("valueForUndefinedKey:"), f.x(2), 0) })
+        .SetValueFor => { if !write_key(me, text(f.x(3)), f.x(2)) { let _ = guest.send(me, objc.sel("setValue:forUndefinedKey:"), f.x(2), f.x(3)) } }
+        .AtPath => f.ret(value_at_path(me, text(f.x(2))))
+        .SetAtPath => {
+            let path = text(f.x(3))
+            let dot = path.rfind(".") catch { _ => NOT_FOUND }
+            if dot == NOT_FOUND { set_value(me, path, f.x(2)) } else { set_value(value_at_path(me, path[0..dot]), path[(dot + 1)..], f.x(2)) }
+        }
+        .Undefined => unknown_key(me, "valueForUndefinedKey:", text(f.x(2)))
+        .SetUndefined => unknown_key(me, "setValue:forUndefinedKey:", text(f.x(3)))
+        .ManyValues => {
+            let out = new(DICTIONARY_M)
+            for key in members(f.x(2)) {
+                let v = value_for(me, text(key))
+                table_put(out, key, if v == 0 { single(THE_NULL) } else { v })
+            }
+            answer_new(f, out)
+        }
+        .SetMany => { for p in pairs_of(f.x(2)) { set_value(me, text(p.0), if p.1 == single(THE_NULL) { 0 } else { p.1 }) } }
+        .Yes => f.ret(1)
+        .Nothing => {}
+        .Itself => f.ret(objc.retain(me))
+
+        .ENew | .EInit => {
+            let e = if run == ObjectFn.ENew { new(ERROR) } else { me }
+            put(e, 1, copy_of(f.x(2)))
+            put(e, 2, if f.x(4) == 0 { new(DICTIONARY_I) } else { copy_of(f.x(4)) })
+            put(e, 4, f.x(3))
+            f.ret(if run == ObjectFn.ENew { objc.autorelease(e) } else { e })
+        }
+        .EDomain | .XName | .NName => f.ret(slot(me, 1))
+        .ECode => f.ret(slot(me, 4))
+        .EInfo | .XReason | .NObject => f.ret(slot(me, 2))
+        .EMessage => f.ret(string(error_message(me)))
+        .EReason => f.ret(get_text(slot(me, 2), "NSLocalizedFailureReason"))
+        .ERecovery => f.ret(get_text(slot(me, 2), "NSLocalizedRecoverySuggestion"))
+        .EOptions => f.ret(get_text(slot(me, 2), "NSLocalizedRecoveryOptions"))
+        .EUnderlying => {
+            let one = get_text(slot(me, 2), "NSUnderlyingError")
+            f.ret(if one == 0 { array([]) } else { array([one]) })
+        }
+        .ESame => f.ret_bool(me == f.x(2) || (kind(f.x(2)) == ERROR && slot(me, 4) == slot(f.x(2), 4) && equal(slot(me, 1), slot(f.x(2), 1)) && equal(slot(me, 2), slot(f.x(2), 2))))
+
+        .XNew => answer_new(f, fill_exception(new(EXCEPTION), f.x(2), f.x(3), f.x(4)))
+        .XInit => { let _ = fill_exception(me, f.x(2), f.x(3), f.x(4)) }
+        .XRaise | .Throw => throw(me)
+        .XRaiseFormat | .XRaiseArgs => throw(fill_exception(new(EXCEPTION), f.x(2), objc.autorelease(formatted(f.x(3), if run == ObjectFn.XRaiseFormat { f.stack() } else { f.x(4) })), 0))
+        .XInfo | .NInfo => f.ret(slot(me, 3))
+        .XSymbols => f.ret(array([]))
+        .XDescribe => f.ret(slot(me, 2))
+        // Only code that runs while an exception is on its way calls these, and none ever is.
+        .Rethrow | .Unwind => crash("NSInternalInconsistencyException", "unwinding without an exception")
+        .SetUncaught => { let _ = set_single(UNCAUGHT, me) }
+        .GetUncaught => f.ret(single(UNCAUGHT))
+        .Assertion => f.ret(objc.autorelease(objc.create(me, 0)))
+        .AssertMethod | .AssertFunction => {
+            let args = if run == ObjectFn.AssertMethod { f.x(6) } else { f.x(5) }
+            throw(fill_exception(new(EXCEPTION), string("NSInternalInconsistencyException"), objc.autorelease(formatted(args, f.stack())), 0))
+        }
+
+        .CDefault => f.ret(default_center())
+        .CAdd => {
+            let o = listen(me, f.x(4), f.x(5))
+            let _ = objc.store_weak(o + 32, f.x(2))
+            put(o, 5, f.x(3))
+        }
+        .CAddBlock => {
+            let o = listen(me, f.x(2), f.x(3))
+            put(o, 3, objc.retain(f.x(4)))
+            put(o, 2, objc_api.block_copy(f.x(5)))
+            f.ret(o)
+        }
+        .CRemove => stop_listening(me, f.x(2), 0, 0)
+        .CRemoveSome => stop_listening(me, f.x(2), f.x(3), f.x(4))
+        .CPost => deliver(me, f.x(2))
+        .CPostName | .CPostInfo => {
+            if any_listener(me, f.x(2), f.x(3)) {
+                let n = new_notification(f.x(2), f.x(3), if run == ObjectFn.CPostInfo { f.x(4) } else { 0 })
+                deliver(me, n)
+                objc.release(n)
+            }
+        }
+        .NNew | .NNewInfo => answer_new(f, new_notification(f.x(2), f.x(3), if run == ObjectFn.NNewInfo { f.x(4) } else { 0 }))
+        .NInit => {
+            put(me, 1, copy_of(f.x(2)))
+            put(me, 2, objc.retain(f.x(3)))
+            put(me, 3, objc.retain(f.x(4)))
+        }
+        .NDescribe => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("NSConcreteNotification 0x${hex(me)} {name = ${text(slot(me, 1))}")
+            if slot(me, 2) != 0 {
+                b.push_str("; object = ")
+                describe(mut b, slot(me, 2))
+            }
+            if slot(me, 3) != 0 {
+                b.push_str("; userInfo = ")
+                describe(mut b, slot(me, 3))
+            }
+            b.push_byte('}')
+            f.ret(string(b.into_str_lossy()))
+        }
+        .ODealloc => {
+            let _ = objc.store_weak(me + 32, 0)
+            drop(me)
+        }
+
+        .Log => log(me, f.stack())
+        .LogV => log(me, f.x(1))
+        .FromClass => f.ret(if me == 0 { 0 } else { string(objc.name(me)) })
+        .FromSelector => f.ret(if me == 0 { 0 } else { string(k.cstr(me)) })
+        // A protocol's name is its second word.
+        .FromProtocol => f.ret(if me == 0 { 0 } else { string(k.cstr(k.r64(me + 8))) })
+        .ToClass => f.ret(if me == 0 { 0 } else { objc.find(text(me)) })
+        .ToSelector => f.ret(if me == 0 { 0 } else { objc.sel(text(me)) })
+        .ToProtocol => f.ret(0)
+        .FromRange => f.ret(string("{${f.x(0)}, ${f.x(1)}}"))
+        .ToRange => {
+            let v = numbers_in(text(me))
+            f.ret(whole(v[0]).to_u64())
+            f.set(1, whole(v[1]).to_u64())
+        }
+        .FromPair => f.ret(string(braces([f.d(0), f.d(1)], false)))
+        .FromRect => f.ret(string(braces([f.d(0), f.d(1), f.d(2), f.d(3)], true)))
+        .FromInsets => f.ret(string(braces([f.d(0), f.d(1), f.d(2), f.d(3)], false)))
+        .FromAffine => {
+            let s = braces([k.rf64(me + i * 8) for i in 0..6u64], false)
+            f.ret(string("[${s[1..(s.len() - 1)]}]"))
+        }
+        .ToPair | .ToRect => {
+            let v = numbers_in(text(me))
+            for i in 0..(if run == ObjectFn.ToPair { 2u64 } else { 4u64 }) { f.set_d(i, v[i]) }
+        }
+        .Zone => f.ret(0)
+
+        .BlockCopy => f.ret(objc_api.block_copy(me))
+        .BlockDealloc => {
+            if (k.r32(me + 8) & (1 << 25)) != 0 { let _ = guest.call(k.r64(k.r64(me + 24) + 24), me, 0, 0, 0) }
+            objc.free(me)
+        }
+    }
+}

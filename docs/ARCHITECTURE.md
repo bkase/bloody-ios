@@ -61,6 +61,24 @@ arguments from x2. Compare selectors with `objc.sel("name")`. Instance variables
 are plain offsets into the object, after the 8-byte isa. App classes that inherit from ours are
 moved up automatically, so our classes can be any size.
 
+## Foundation (`foundation.blood`, `fnd_*.blood`) and dispatch (`dispatch.blood`, `runloop.blood`)
+
+`foundation.blood` has the table of classes, comparing, hashing and describing; each `fnd_` file has
+one kind of object: its layout in the first comment, a `TABLE` of methods, and one `match`. Every
+file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
+
+- A class of ours carries its family in a tag, so `foundation.family(o)` tells a string from an
+  array with one load. It is 0 for the app's own subclasses: those are asked by message.
+- `new_…` answers an object the caller owns, the plain name (`string`, `array`) an autoreleased one.
+- CoreFoundation's functions work on the same objects.
+- The app reads its own folder from the host; everything it writes stays in its memory, so a fork
+  has its own files. There is no network.
+- Queues other than the main one run on a few app threads that are used again. The main queue,
+  timers and delayed messages are work in the main thread's run loop.
+
+`sh fixtures/guests/check.sh` runs the Foundation test apps and compares what they print with what
+an iPhone prints.
+
 ## The screen (`layer.blood`, `draw/src/list.blood`)
 
 Frameworks keep one tree of layers. `layer.picture()` turns it into a display list; whoever wants
@@ -96,6 +114,7 @@ layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images
 ```sh
 blood check && blood test && blood build bloody.main -o build/bloody
 sh fixtures/guests/build.sh workers                    # compile a test app on Linux
+sh fixtures/guests/check.sh                            # run test apps with known output
 printf 'tree\ntap Tap me\nexpect Count: 1\n' | timeout 20 ./build/bloody script APP
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
 BLOODY_TRACE=1 …    # print every call the app makes

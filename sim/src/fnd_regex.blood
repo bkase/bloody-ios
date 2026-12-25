@@ -1,0 +1,246 @@
+/// NSRegularExpression and NSTextCheckingResult. The matching itself is `pkg/regex`; here text
+/// changes from UTF-16 to UTF-8 and places in it back again. A pattern is compiled whenever it is
+/// used: nothing may stay behind in our own memory between two calls from the app.
+///
+///     NSRegularExpression    +8 pattern   +24 options
+///     NSTextCheckingResult   +8 its expression   +16 how many ranges   +24 the ranges
+namespace foundation
+
+// NSRegularExpressionOptions.
+const R_CASELESS: u64 = 1
+const R_SPACED: u64 = 2
+const R_PLAIN: u64 = 4
+const R_DOT_ALL: u64 = 8
+const R_LINES: u64 = 16
+
+/// NSRegularExpressionSearch, an option of NSString's own searches.
+const BY_REGEX: u64 = 1024
+
+priv fn compile_regex(pattern: str, options: u64) -> regex.PcreMatcher fails { regex.Refused } {
+    let source = if (options & R_PLAIN) != 0 { escaped_pattern(pattern) } else if (options & R_SPACED) != 0 { "(?x)$pattern" } else { pattern.clone() }
+    regex.compile_pcre_with(source, regex.PcreOptions { case_insensitive: (options & R_CASELESS) != 0, multi_line: (options & R_LINES) != 0, dot_all: (options & R_DOT_ALL) != 0 })?
+}
+
+/// Every match in [from, from + n): the ranges of the whole and of each group, in UTF-16 units.
+/// A group that took no part is at NSNotFound. An unusable pattern matches nothing.
+priv fn regex_matches(pattern: str, options: u64, u: Units, from: u64, n: u64, most: u64) -> Vec<Vec<(u64, u64)>> needs { std.Unsafe, k.Sys } {
+    let out: Vec<Vec<(u64, u64)>> = []
+    let m = compile_regex(pattern, options) catch { _ => return out }
+    let hay = std.bytes.of_str(text_of(part(u, from, n)))
+    let at: u64 = 0
+    while at <= hay.len() && out.len() < most {
+        let .Some(groups) = m.captures_at(hay, at) else { break }
+        let found: Vec<(u64, u64)> = []
+        let end = at
+        for i in 0..groups.len() {
+            if groups[i] is .Some(s) {
+                if i == 0 { end = if s.hi > s.lo { s.hi } else { next_scalar(hay, s.hi) } }
+                let start = from + units_before(hay, s.lo, u.wide)
+                found.push((start, from + units_before(hay, s.hi, u.wide) - start))
+            } else { found.push((NOT_FOUND, 0)) }
+        }
+        out.push(found)
+        at = end
+    }
+    out
+}
+
+/// Where the character after the one at `at` starts.
+priv fn next_scalar(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && (b[i] & 0xc0) == 0x80 { i += 1 }
+    i
+}
+
+/// How many UTF-16 units the first `at` bytes of some UTF-8 are.
+priv fn units_before(b: [u8], at: u64, wide: bool) -> u64 {
+    if !wide { return at }
+    let n: u64 = 0
+    for i in 0..std.num.min(at, b.len()) { if (b[i] & 0xc0) != 0x80 { n += if b[i] >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+/// `SELF MATCHES`: does the pattern fit the whole text?
+priv fn matches_whole(pattern: str, s: str, caseless: bool) -> bool {
+    let m = compile_regex("^(?:$pattern)$$", if caseless { R_CASELESS } else { 0 }) catch { _ => return false }
+    m.is_match(std.bytes.of_str(s))
+}
+
+/// The pattern that matches exactly this text.
+priv fn escaped_pattern(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c < 0x80 && !((c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' || c == ' ' || c == '\n') { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+/// A replacement template with `$1` and its like filled in from one match.
+priv fn expand(template: str, u: Units, groups: [(u64, u64)]) -> str needs { std.Unsafe, k.Sys } {
+    let out: str = ""
+    let b = std.bytes.of_str(template)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            plain.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if b[i] == '$' && i + 1 < b.len() && b[i + 1] >= '0' && b[i + 1] <= '9' {
+            let g = (b[i + 1] - '0').to_u64()
+            i += 2
+            // A second digit counts only if there are that many groups.
+            if i < b.len() && b[i] >= '0' && b[i] <= '9' && g * 10 + (b[i] - '0').to_u64() < groups.len() {
+                g = g * 10 + (b[i] - '0').to_u64()
+                i += 1
+            }
+            if g < groups.len() && groups[g].0 != NOT_FOUND { plain.push_str(text_of(part(u, groups[g].0, groups[g].1))) }
+            continue
+        }
+        plain.push_byte(b[i])
+        i += 1
+    }
+    out.push(plain.into_str_lossy())
+    out
+}
+
+/// `u` with every match in a range replaced, and how many there were.
+priv fn replace_matches(pattern: str, options: u64, u: Units, from: u64, n: u64, template: str) -> (Vec<u16>, u64) needs { std.Unsafe, k.Sys } {
+    let out: Vec<u16> = []
+    let at: u64 = 0
+    let found = regex_matches(pattern, options, u, from, n, NOT_FOUND)
+    for groups in found {
+        push_units(mut out, part(u, at, groups[0].0 - at))
+        for c in std.utf16.utf8_to_utf16(expand(template, u, groups)) { out.push(c) }
+        at = groups[0].0 + groups[0].1
+    }
+    push_units(mut out, part(u, at, u.n - at))
+    (out, found.len())
+}
+
+/// The first match of a pattern as NSString's searches report it.
+priv fn find_regex(u: Units, want: Units, options: u64, from: u64, n: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let found = regex_matches(text_of(want), if (options & CASE_INSENSITIVE) != 0 { R_CASELESS } else { 0 }, u, from, n, if (options & BACKWARDS) != 0 { NOT_FOUND } else { 1 })
+    if found.is_empty() || ((options & ANCHORED) != 0 && found[0][0].0 != from) { return (NOT_FOUND, 0) }
+    found[found.len() - 1][0]
+}
+
+priv fn new_result(expression: u64, groups: [(u64, u64)]) -> u64 needs { std.Unsafe, k.Sys } {
+    let r = objc.create(cls(TEXT_RESULT), groups.len() * 16)
+    put(r, 1, objc.retain(expression))
+    put(r, 2, groups.len())
+    for i in 0..groups.len() {
+        put(r, 3 + i * 2, groups[i].0)
+        put(r, 4 + i * 2, groups[i].1)
+    }
+    objc.autorelease(r)
+}
+
+@derive(Copy, Eq, Show)
+priv enum RegexFn { None, Itself, New, Init, Pattern_, Options, Groups, All, First, Count, FirstRange, Each, Replace, ReplaceIn, Escape, EscapeTemplate, Describe, Range_, RangeAt, Ranges, Kind, Expression, Named }
+
+const REGEX_TABLE: [(str, RegexFn); 25] = [
+    ("", .None)
+    ("+[NSRegularExpression regularExpressionWithPattern:options:error:]", .New)
+    ("-[NSRegularExpression initWithPattern:options:error:]", .Init)
+    ("-[NSRegularExpression pattern]", .Pattern_)
+    ("-[NSRegularExpression options]", .Options)
+    ("-[NSRegularExpression numberOfCaptureGroups]", .Groups)
+    ("-[NSRegularExpression matchesInString:options:range:]", .All)
+    ("-[NSRegularExpression firstMatchInString:options:range:]", .First)
+    ("-[NSRegularExpression numberOfMatchesInString:options:range:]", .Count)
+    ("-[NSRegularExpression rangeOfFirstMatchInString:options:range:]", .FirstRange)
+    ("-[NSRegularExpression enumerateMatchesInString:options:range:usingBlock:]", .Each)
+    ("-[NSRegularExpression stringByReplacingMatchesInString:options:range:withTemplate:]", .Replace)
+    ("-[NSRegularExpression replaceMatchesInString:options:range:withTemplate:]", .ReplaceIn)
+    ("+[NSRegularExpression escapedPatternForString:]", .Escape)
+    ("+[NSRegularExpression escapedTemplateForString:]", .EscapeTemplate)
+    ("-[NSRegularExpression description]", .Describe)
+    ("-[NSRegularExpression copyWithZone:]", .Itself)
+    ("-[NSTextCheckingResult range]", .Range_)
+    ("-[NSTextCheckingResult rangeAtIndex:]", .RangeAt)
+    ("-[NSTextCheckingResult rangeWithName:]", .Named)
+    ("-[NSTextCheckingResult numberOfRanges]", .Ranges)
+    ("-[NSTextCheckingResult resultType]", .Kind)
+    ("-[NSTextCheckingResult regularExpression]", .Expression)
+    ("-[NSTextCheckingResult copyWithZone:]", .Itself)
+    ("-[NSTextCheckingResult init]", .None)
+]
+
+pub fn regex_name(i: u64) -> str { if REGEX_TABLE[i].0.is_empty() { "NSRegularExpression" } else { REGEX_TABLE[i].0.clone() } }
+
+pub fn call_regex(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = REGEX_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Itself => f.ret(objc.retain(me))
+        .New | .Init => {
+            let pattern = text(f.x(2))
+            let ok = (try compile_regex(pattern, f.x(3))).is_ok()
+            if !ok { put_error(f.x(4), "NSCocoaErrorDomain", 2048, "The value “$pattern” is invalid.", "") }
+            let e = if run == RegexFn.New { new(REGEX) } else { me }
+            if !ok {
+                objc.release(e)
+                f.ret(0)
+                return
+            }
+            put(e, 1, copy_of(f.x(2)))
+            put(e, 3, f.x(3))
+            f.ret(if run == RegexFn.New { objc.autorelease(e) } else { e })
+        }
+        .Pattern_ | .Expression => f.ret(slot(me, 1))
+        .Options => f.ret(slot(me, 3))
+        .Groups => f.ret(if (try compile_regex(text(slot(me, 1)), slot(me, 3))).ok() is .Some(m) { m.capture_names().len() - 1 } else { 0 })
+        .All | .First | .Count | .FirstRange | .Each => {
+            let one = run == RegexFn.First || run == RegexFn.FirstRange
+            let found = regex_matches(text(slot(me, 1)), slot(me, 3), units(f.x(2)), f.x(4), f.x(5), if one { 1 } else { NOT_FOUND })
+            match run {
+                .All => f.ret(array([new_result(me, g) for g in found]))
+                .First => f.ret(if found.is_empty() { 0 } else { new_result(me, found[0]) })
+                .Count => f.ret(found.len())
+                .FirstRange => {
+                    f.ret(if found.is_empty() { NOT_FOUND } else { found[0][0].0 })
+                    f.set(1, if found.is_empty() { 0 } else { found[0][0].1 })
+                }
+                _ => {
+                    let stop = heap.zalloc(8)
+                    for g in found {
+                        let _ = guest.call(k.r64(f.x(6) + 16), f.x(6), new_result(me, g), 0, stop)
+                        if k.r8(stop) != 0 { break }
+                    }
+                    heap.free(stop)
+                }
+            }
+        }
+        .Replace => {
+            let (v, _) = replace_matches(text(slot(me, 1)), slot(me, 3), units(f.x(2)), f.x(4), f.x(5), text(f.x(6)))
+            f.ret(objc.autorelease(string_of(v)))
+        }
+        .ReplaceIn => {
+            let (v, n) = replace_matches(text(slot(me, 1)), slot(me, 3), units(f.x(2)), f.x(4), f.x(5), text(f.x(6)))
+            if n > 0 { retext(f.x(2), v) }
+            f.ret(n)
+        }
+        .Escape => f.ret(string(escaped_pattern(text(f.x(2)))))
+        .EscapeTemplate => f.ret(string(text(f.x(2)).replace("\\", "\\\\").replace("$$", "\\$$")))
+        .Describe => f.ret(string("${describe_plain(me)} ${text(slot(me, 1))} 0x${hex(slot(me, 3))}"))
+        .Range_ | .RangeAt | .Named => {
+            let i = match run {
+                .Range_ => 0u64
+                .RangeAt => f.x(2)
+                _ => {
+                    let m = (try compile_regex(text(slot(slot(me, 1), 1)), slot(slot(me, 1), 3))).ok()
+                    if m is .Some(x) { (x.capture_index(text(f.x(2))) ?? 0xffff).to_u64() } else { NOT_FOUND }
+                }
+            }
+            f.ret(if i < slot(me, 2) { slot(me, 3 + i * 2) } else { NOT_FOUND })
+            f.set(1, if i < slot(me, 2) { slot(me, 4 + i * 2) } else { 0 })
+        }
+        .Ranges => f.ret(slot(me, 2))
+        // NSTextCheckingTypeRegularExpression.
+        .Kind => f.ret(1 << 10)
+    }
+}

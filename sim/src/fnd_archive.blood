@@ -1,0 +1,398 @@
+/// NSKeyedArchiver and NSKeyedUnarchiver: any objects that can encode themselves, as a property
+/// list. The format is Apple's, so archives that came with an app can be read:
+///
+///     $objects   everything, each object once; the first one is "$null"
+///     $top       names of what was archived, as places in $objects
+///
+/// An object is a dictionary of its values with its class under "$class"; a place is `CF$UID`.
+///
+///     both         +8 the objects   +16 dictionary now being filled or read   +24 "$top"
+///     archiver     +32 place by object   +40 the finished data
+///     unarchiver   +32 object by place
+namespace foundation
+
+const A_OBJECTS: u64 = 1
+const A_NOW: u64 = 2
+const A_TOP: u64 = 3
+const A_SEEN: u64 = 4
+const A_DATA: u64 = 5
+
+/// How a class of ours is spelled in an archive; Apple's private subclasses never are.
+priv fn archive_class(o: u64) -> Vec<str> needs { std.Unsafe, k.Sys } {
+    let c = objc.isa(o)
+    let own: Vec<str> = match family(o) {
+        STRING => if (k.r32(o + 12) & MUTABLE) != 0 { ["NSMutableString", "NSString"] } else { ["NSString"] }
+        ARRAY => if objc.inherits(c, cls(M_ARRAY)) { ["NSMutableArray", "NSArray"] } else { ["NSArray"] }
+        DICTIONARY => if objc.inherits(c, cls(M_DICTIONARY)) { ["NSMutableDictionary", "NSDictionary"] } else { ["NSDictionary"] }
+        SET => if objc.inherits(c, cls(M_SET)) { ["NSMutableSet", "NSSet"] } else { ["NSSet"] }
+        DATA => if objc.inherits(c, cls(M_DATA)) { ["NSMutableData", "NSData"] } else { ["NSData"] }
+        _ => []
+    }
+    if own.is_empty() {
+        let at = plain_class(o)
+        while at != 0 && at != k.r64(world.NSOBJECT) {
+            own.push(objc.name(at))
+            at = objc.superclass(at)
+        }
+    }
+    own.push("NSObject")
+    own
+}
+
+priv fn place(i: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let d = objc.autorelease(new(DICTIONARY_M))
+    put_text(d, "CF$$UID", objc.autorelease(new_int(i.to_i64())))
+    d
+}
+
+/// Appends to `$objects` and tells where.
+priv fn deposit(a: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    push(slot(a, A_OBJECTS), o)
+    count_of(slot(a, A_OBJECTS)) - 1
+}
+
+/// The place of a class's description, which many objects share.
+priv fn class_place(a: u64, names: [str]) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let key = string("$$class ${names[0]}")
+    let have = table_get(slot(a, A_SEEN), key)
+    if have != 0 { return place(as_int(have).to_u64()) }
+    let d = objc.autorelease(new(DICTIONARY_M))
+    put_text(d, "$$classname", string(names[0]))
+    put_text(d, "$$classes", strings_array(names))
+    let i = deposit(a, d)
+    table_put(slot(a, A_SEEN), key, objc.autorelease(new_int(i.to_i64())))
+    place(i)
+}
+
+/// Puts an object into the archive, unless it is there already, and answers its place.
+priv fn archive(a: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if o == 0 { return place(0) }
+    // Objects are told apart by address; equal strings and numbers are written once anyway.
+    let plain = family(o) == STRING && (k.r32(o + 12) & MUTABLE) == 0 || family(o) == NUMBER
+    let key = if plain { o } else { objc.autorelease(new_value("^v", [f64.from_bits(o)])) }
+    let have = table_get(slot(a, A_SEEN), key)
+    if have != 0 { return place(as_int(have).to_u64()) }
+    let i = deposit(a, if plain { o } else { single(THE_NULL) })
+    table_put(slot(a, A_SEEN), key, objc.autorelease(new_int(i.to_i64())))
+    if plain { return place(i) }
+    let d = objc.autorelease(new(DICTIONARY_M))
+    splice_array(slot(a, A_OBJECTS), i, 1, [d])
+    match family(o) {
+        STRING => put_text(d, "NS.string", objc.autorelease(string_of_units(units(o))))
+        ARRAY | SET => put_text(d, "NS.objects", places(a, members(o)))
+        DICTIONARY => {
+            let pairs = pairs_of(o)
+            put_text(d, "NS.keys", places(a, [p.0 for p in pairs]))
+            put_text(d, "NS.objects", places(a, [p.1 for p in pairs]))
+        }
+        DATE => put_text(d, "NS.time", objc.autorelease(new_double(seconds_of(o))))
+        DATA => put_text(d, "NS.data", objc.autorelease(new_data(data_bytes(o))))
+        URL => {
+            put_text(d, "NS.base", archive(a, slot(o, 2)))
+            put_text(d, "NS.relative", archive(a, slot(o, 1)))
+        }
+        UUID => put_text(d, "NS.uuidbytes", objc.autorelease(new_data(k.bytes(o + 8, 16))))
+        NULL => {}
+        VALUE => put_text(d, "NS.bytes", objc.autorelease(new_data(k.bytes(value_bytes(o), type_size(slot(o, 1))))))
+        _ => {
+            if !objc.responds(o, objc.sel("encodeWithCoder:")) {
+                raise("NSInvalidArgumentException", "-[${objc.name(plain_class(o))} encodeWithCoder:]: unrecognized selector sent to instance 0x${hex(o)}")
+            }
+            let outer = slot(a, A_NOW)
+            put(a, A_NOW, d)
+            let _ = guest.send(o, objc.sel("encodeWithCoder:"), a, 0)
+            put(a, A_NOW, outer)
+        }
+    }
+    if family(o) == VALUE { put_text(d, "NS.type", string(k.cstr(slot(o, 1)))) }
+    put_text(d, "$$class", class_place(a, archive_class(o)))
+    place(i)
+}
+
+priv fn places(a: u64, list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } { array([archive(a, x) for x in list]) }
+
+priv fn set_up_archiver(a: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let null = string("$$null")
+    put(a, A_OBJECTS, new_mutable_array(8))
+    push(slot(a, A_OBJECTS), null)
+    put(a, A_TOP, new(DICTIONARY_M))
+    put(a, A_NOW, slot(a, A_TOP))
+    put(a, A_SEEN, new(DICTIONARY_M))
+}
+
+/// The archive as data. The archiver keeps it.
+priv fn finished(a: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(a, A_DATA) == 0 {
+        let root = objc.autorelease(new(DICTIONARY_M))
+        put_text(root, "$$version", objc.autorelease(new_int(100_000)))
+        put_text(root, "$$archiver", string("NSKeyedArchiver"))
+        put_text(root, "$$top", slot(a, A_TOP))
+        put_text(root, "$$objects", slot(a, A_OBJECTS))
+        let t = tree_of(root, false) catch { NotWritable { why } => {
+            raise("NSInvalidArchiveOperationException", why)
+            return 0
+        } }
+        put(a, A_DATA, new_data(write_binary_plist(t)))
+    }
+    slot(a, A_DATA)
+}
+
+/// The place a value stands for, if it is one.
+priv fn place_of(v: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    if family(v) != DICTIONARY || table_count(v) != 1 { return .None }
+    let at = get_text(v, "CF$$UID")
+    if at == 0 { .None } else { .Some(as_int(at).to_u64()) }
+}
+
+/// Opens an archive. False if the data is none.
+priv fn open_archive(u: u64, data: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let root = plist_object(data_bytes(data))
+    if kind(root) != DICTIONARY || kind(get_text(root, "$$objects")) != ARRAY { return false }
+    put(u, A_OBJECTS, objc.retain(get_text(root, "$$objects")))
+    put(u, A_TOP, objc.retain(get_text(root, "$$top")))
+    put(u, A_NOW, slot(u, A_TOP))
+    put(u, A_SEEN, new(DICTIONARY_M))
+    true
+}
+
+/// The object at a place, made when first asked for. Borrowed: the unarchiver keeps it.
+priv fn unarchive(u: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if i == 0 || i >= count_of(slot(u, A_OBJECTS)) { return 0 }
+    let key = objc.autorelease(new_int(i.to_i64()))
+    let have = table_get(slot(u, A_SEEN), key)
+    if have != 0 { return have }
+    let d = item(slot(u, A_OBJECTS), i)
+    let class_at = place_of(get_text_in(d, "$$class"))
+    if class_at is .None { return d }
+    let names = get_text(item(slot(u, A_OBJECTS), class_at ?? 0), "$$classes")
+    let made = make_archived(u, i, d, names)
+    if made == 0 { return 0 }
+    table_put(slot(u, A_SEEN), key, made)
+    objc.release(made)
+    made
+}
+
+priv fn get_text_in(d: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if family(d) == DICTIONARY { get_text(d, key) } else { 0 } }
+
+priv fn unarchive_all(u: u64, list: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let out: Vec<u64> = []
+    for x in items(list) { if place_of(x) is .Some(i) { out.push(unarchive(u, i)) } }
+    out
+}
+
+/// A new object from its dictionary. The first of its classes we know is the one it gets.
+priv fn make_archived(u: u64, at: u64, d: u64, names: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let c: u64 = 0
+    for n in items(names) { if c == 0 { c = objc.find(text(n)) } }
+    let id = if c != 0 && c < world.IMAGES { class_id(c) } else { 0 }
+    match id {
+        STRING | M_STRING => return string_for(c, objc.retain(get_text(d, "NS.string")))
+        ARRAY | M_ARRAY => return array_for(c, unarchive_all(u, get_text(d, "NS.objects")))
+        SET | M_SET => return set_for(c, unarchive_all(u, get_text(d, "NS.objects")))
+        DICTIONARY | M_DICTIONARY => {
+            let keys = unarchive_all(u, get_text(d, "NS.keys"))
+            let values = unarchive_all(u, get_text(d, "NS.objects"))
+            return dictionary_for(c, [(keys[i], values[i]) for i in 0..std.num.min(keys.len(), values.len()) if keys[i] != 0 && values[i] != 0])
+        }
+        DATE => return new_date(as_double(get_text(d, "NS.time")))
+        DATA | M_DATA => {
+            let raw = get_text(d, "NS.data")
+            return data_for(c, data_at(raw), data_length(raw))
+        }
+        URL => return new_url(text(unarchive(u, place_of(get_text(d, "NS.relative")) ?? 0)), unarchive(u, place_of(get_text(d, "NS.base")) ?? 0))
+        UUID => {
+            let o = new(UUID)
+            let raw = get_text(d, "NS.uuidbytes")
+            if data_length(raw) == 16 { let _ = k.Sys.memcpy(o + 8, data_at(raw), 16) }
+            return o
+        }
+        NULL => return single(THE_NULL)
+        VALUE | VALUE_C => {
+            let raw = get_text(d, "NS.bytes")
+            let v = blank_value(objc.sel(text(get_text(d, "NS.type"))), data_length(raw))
+            let _ = k.Sys.memcpy(value_bytes(v), data_at(raw), data_length(raw))
+            return v
+        }
+        _ => {}
+    }
+    if c == 0 || objc.method(c, objc.sel("initWithCoder:")) == 0 { return 0 }
+    let outer = slot(u, A_NOW)
+    put(u, A_NOW, d)
+    let raw = guest.send(c, objc.kept_sel(1, "alloc"), 0, 0)
+    // It may be part of itself, through a parent or a delegate: those find the unfinished object.
+    let key = objc.autorelease(new_int(at.to_i64()))
+    table_put(slot(u, A_SEEN), key, raw)
+    let made = guest.send(raw, objc.sel("initWithCoder:"), u, 0)
+    put(u, A_NOW, outer)
+    made
+}
+
+/// The value under a name in the object being read, with places followed.
+priv fn decoded(u: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let v = dictionary_get(slot(u, A_NOW), key)
+    if place_of(v) is .Some(i) { unarchive(u, i) } else { v }
+}
+
+/// The root object of an archive, autoreleased, or 0 with the error filled in.
+priv fn unarchive_root(data: u64, error: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let u = new(UNARCHIVER)
+    let o = if data != 0 && open_archive(u, data) { decoded(u, string("root")) } else { 0 }
+    if o == 0 { put_error(error, "NSCocoaErrorDomain", 4864, "The data couldn’t be read because it isn’t in the correct format.", "") }
+    let kept = objc.autorelease(objc.retain(o))
+    objc.release(u)
+    kept
+}
+
+priv fn archive_root(o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let a = new(ARCHIVER)
+    set_up_archiver(a)
+    put_text(slot(a, A_TOP), "root", archive(a, o))
+    let data = objc.autorelease(objc.retain(finished(a)))
+    objc.release(a)
+    data
+}
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveFn {
+    None, Nothing, Yes, Drop, Archived, ToFile, Init, Finish, Data, PutObject, PutWord, PutInt, PutBool, PutDouble, PutFloat, PutBytes, PutPair, PutRect,
+    Unarchived, UnarchivedFile, UnarchivedError, UnarchivedOf, Open, OpenOld, Has, GetObject, GetWord, GetInt, GetBool, GetDouble, GetFloat, GetBytes, GetPair, GetRect
+}
+
+const ARCHIVE_TABLE: [(str, ArchiveFn); 72] = [
+    ("", .None)
+    ("-[NSKeyedArchiver dealloc]", .Drop)
+    ("-[NSKeyedUnarchiver dealloc]", .Drop)
+    ("-[NSCoder allowsKeyedCoding]", .Yes)
+    ("-[NSCoder requiresSecureCoding]", .None)
+    ("-[NSCoder setRequiresSecureCoding:]", .Nothing)
+    ("-[NSCoder error]", .None)
+    ("-[NSCoder failWithError:]", .Nothing)
+    ("+[NSKeyedArchiver archivedDataWithRootObject:]", .Archived)
+    ("+[NSKeyedArchiver archivedDataWithRootObject:requiringSecureCoding:error:]", .Archived)
+    ("+[NSKeyedArchiver archiveRootObject:toFile:]", .ToFile)
+    ("+[NSKeyedArchiver setClassName:forClass:]", .Nothing)
+    ("-[NSKeyedArchiver init]", .Init)
+    ("-[NSKeyedArchiver initRequiringSecureCoding:]", .Init)
+    ("-[NSKeyedArchiver finishEncoding]", .Finish)
+    ("-[NSKeyedArchiver encodedData]", .Data)
+    ("-[NSKeyedArchiver setOutputFormat:]", .Nothing)
+    ("-[NSKeyedArchiver setDelegate:]", .Nothing)
+    ("-[NSCoder encodeObject:forKey:]", .PutObject)
+    ("-[NSCoder encodeConditionalObject:forKey:]", .PutObject)
+    ("-[NSCoder encodeInteger:forKey:]", .PutWord)
+    ("-[NSCoder encodeInt64:forKey:]", .PutWord)
+    ("-[NSCoder encodeInt:forKey:]", .PutInt)
+    ("-[NSCoder encodeInt32:forKey:]", .PutInt)
+    ("-[NSCoder encodeBool:forKey:]", .PutBool)
+    ("-[NSCoder encodeDouble:forKey:]", .PutDouble)
+    ("-[NSCoder encodeFloat:forKey:]", .PutFloat)
+    ("-[NSCoder encodeBytes:length:forKey:]", .PutBytes)
+    ("-[NSCoder encodeCGPoint:forKey:]", .PutPair)
+    ("-[NSCoder encodeCGSize:forKey:]", .PutPair)
+    ("-[NSCoder encodeCGVector:forKey:]", .PutPair)
+    ("-[NSCoder encodeUIOffset:forKey:]", .PutPair)
+    ("-[NSCoder encodeCGRect:forKey:]", .PutRect)
+    ("-[NSCoder encodeUIEdgeInsets:forKey:]", .PutRect)
+    ("+[NSKeyedUnarchiver unarchiveObjectWithData:]", .Unarchived)
+    ("+[NSKeyedUnarchiver unarchiveObjectWithFile:]", .UnarchivedFile)
+    ("+[NSKeyedUnarchiver unarchiveTopLevelObjectWithData:error:]", .UnarchivedError)
+    ("+[NSKeyedUnarchiver unarchivedObjectOfClass:fromData:error:]", .UnarchivedOf)
+    ("+[NSKeyedUnarchiver unarchivedObjectOfClasses:fromData:error:]", .UnarchivedOf)
+    ("+[NSKeyedUnarchiver unarchivedArrayOfObjectsOfClass:fromData:error:]", .UnarchivedOf)
+    ("+[NSKeyedUnarchiver unarchivedArrayOfObjectsOfClasses:fromData:error:]", .UnarchivedOf)
+    ("+[NSKeyedUnarchiver setClass:forClassName:]", .Nothing)
+    ("-[NSKeyedUnarchiver initForReadingFromData:error:]", .Open)
+    ("-[NSKeyedUnarchiver initForReadingWithData:]", .OpenOld)
+    ("-[NSKeyedUnarchiver finishDecoding]", .Nothing)
+    ("-[NSKeyedUnarchiver setDelegate:]", .Nothing)
+    ("-[NSKeyedUnarchiver setDecodingFailurePolicy:]", .Nothing)
+    ("-[NSCoder containsValueForKey:]", .Has)
+    ("-[NSCoder decodeObjectForKey:]", .GetObject)
+    ("-[NSCoder decodeObjectOfClass:forKey:]", .GetObject)
+    ("-[NSCoder decodeObjectOfClasses:forKey:]", .GetObject)
+    ("-[NSCoder decodeArrayOfObjectsOfClass:forKey:]", .GetObject)
+    ("-[NSCoder decodeArrayOfObjectsOfClasses:forKey:]", .GetObject)
+    ("-[NSCoder decodePropertyListForKey:]", .GetObject)
+    ("-[NSCoder decodeTopLevelObjectForKey:error:]", .GetObject)
+    ("-[NSCoder decodeTopLevelObjectOfClass:forKey:error:]", .GetObject)
+    ("-[NSCoder decodeIntegerForKey:]", .GetWord)
+    ("-[NSCoder decodeInt64ForKey:]", .GetWord)
+    ("-[NSCoder decodeIntForKey:]", .GetInt)
+    ("-[NSCoder decodeInt32ForKey:]", .GetInt)
+    ("-[NSCoder decodeBoolForKey:]", .GetBool)
+    ("-[NSCoder decodeDoubleForKey:]", .GetDouble)
+    ("-[NSCoder decodeFloatForKey:]", .GetFloat)
+    ("-[NSCoder decodeBytesForKey:returnedLength:]", .GetBytes)
+    ("-[NSCoder decodeCGPointForKey:]", .GetPair)
+    ("-[NSCoder decodeCGSizeForKey:]", .GetPair)
+    ("-[NSCoder decodeCGVectorForKey:]", .GetPair)
+    ("-[NSCoder decodeUIOffsetForKey:]", .GetPair)
+    ("-[NSCoder decodeCGRectForKey:]", .GetRect)
+    ("-[NSCoder decodeUIEdgeInsetsForKey:]", .GetRect)
+    ("-[NSObject awakeAfterUsingCoder:]", .Nothing)
+    ("-[NSObject replacementObjectForCoder:]", .Nothing)
+]
+
+pub fn archive_name(i: u64) -> str { if ARCHIVE_TABLE[i].0.is_empty() { "NSKeyedArchiver" } else { ARCHIVE_TABLE[i].0.clone() } }
+
+/// Files a value under a name in the object being written.
+priv fn file(a: u64, key: u64, v: u64) needs { std.Unsafe, k.Sys, k.Call } { table_put(slot(a, A_NOW), key, objc.autorelease(v)) }
+
+pub fn call_archive(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = ARCHIVE_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Nothing => {}
+        .Yes => f.ret(1)
+        .Drop => {
+            // The dictionary in use belongs to somebody else.
+            for i in [A_OBJECTS, A_TOP, A_SEEN, A_DATA] { objc.release(slot(me, i)) }
+            objc.dispose(me)
+        }
+
+        .Archived => f.ret(archive_root(f.x(2)))
+        .ToFile => f.ret_bool(write_file(text(f.x(3)), data_bytes(archive_root(f.x(2))), 0))
+        .Init => set_up_archiver(me)
+        .Finish => { let _ = finished(me) }
+        .Data => f.ret(finished(me))
+        .PutObject => { let _ = file(me, f.x(3), objc.retain(archive(me, f.x(2)))) }
+        .PutWord => file(me, f.x(3), new_int(f.i(2)))
+        .PutInt => file(me, f.x(3), new_int(signed(f.x(2), 32).to_i64()))
+        .PutBool => file(me, f.x(3), objc.retain(boolean(yes(f.x(2)))))
+        .PutDouble => file(me, f.x(2), new_double(f.d(0)))
+        .PutFloat => file(me, f.x(2), new_float(f.s(0)))
+        .PutBytes => file(me, f.x(4), new_data(k.bytes(f.x(2), f.x(3))))
+        .PutPair => file(me, f.x(2), objc.retain(archive(me, string(braces([f.d(0), f.d(1)], false)))))
+        .PutRect => file(me, f.x(2), objc.retain(archive(me, string(braces([f.d(0), f.d(1), f.d(2), f.d(3)], true)))))
+
+        .Unarchived => f.ret(unarchive_root(f.x(2), 0))
+        .UnarchivedFile => f.ret(if read_file(text(f.x(2))) is .Some(b) { unarchive_root(objc.autorelease(new_data(b)), 0) } else { 0 })
+        .UnarchivedError => f.ret(unarchive_root(f.x(2), f.x(3)))
+        .UnarchivedOf => f.ret(unarchive_root(f.x(3), f.x(4)))
+        .Open | .OpenOld => {
+            if !open_archive(me, f.x(2)) {
+                if run == ArchiveFn.Open { put_error(f.x(3), "NSCocoaErrorDomain", 4864, "The data couldn’t be read because it isn’t in the correct format.", "") }
+                objc.release(me)
+                f.ret(0)
+            }
+        }
+        .Has => f.ret_bool(dictionary_get(slot(me, A_NOW), f.x(2)) != 0)
+        // The key comes last, after the classes one would accept; an error pointer after it.
+        .GetObject => f.ret(decoded(me, f.x(if ARCHIVE_TABLE[index].0.contains("OfClass") { 3 } else { 2 })))
+        .GetWord => f.ret_i(as_int(decoded(me, f.x(2))))
+        .GetInt => f.ret(signed(as_int(decoded(me, f.x(2))).to_u64(), 32))
+        .GetBool => f.ret_bool(as_int(decoded(me, f.x(2))) != 0)
+        .GetDouble => f.ret_d(as_double(decoded(me, f.x(2))))
+        .GetFloat => f.set_s(0, as_double(decoded(me, f.x(2))).to_f32())
+        .GetBytes => {
+            let d = decoded(me, f.x(2))
+            if f.x(3) != 0 { k.w64(f.x(3), data_length(d)) }
+            f.ret(data_at(d))
+        }
+        .GetPair | .GetRect => {
+            let v = numbers_in(text(decoded(me, f.x(2))))
+            for i in 0..(if run == ArchiveFn.GetPair { 2u64 } else { 4u64 }) { f.set_d(i, v[i]) }
+        }
+    }
+}
