@@ -1,0 +1,476 @@
+/// Solid bodies that fall, bump into each other and hang on rods: what UIKit's dynamics need, as numbers
+/// only ([[uikit_dynamics.blood]] knows about views). Everything is in points and seconds.
+///
+/// A step works the way most engines for games do: forces change speeds, then every contact and every
+/// joint corrects the speeds of its bodies a little, over and over, until all of them agree, and only then
+/// does anything move. What still overlaps after that is pushed apart.
+namespace dynamics
+
+/// Nobody: a contact with a wall, or a joint with a place that does not move.
+pub const NOBODY: u64 = std.u64.MAX
+/// How often contacts and joints correct speeds, and places, in one step.
+const SPEED_ROUNDS: u64 = 12
+const PLACE_ROUNDS: u64 = 6
+/// Bodies may overlap that much, so that those at rest go on touching; and how much of the rest is mended
+/// at a time, at most so far.
+const SLOP: f64 = 0.05
+const MENDS: f64 = 0.2
+const FARTHEST: f64 = 30.0
+/// Slower than this nothing bounces.
+const BOUNCES_FROM: f64 = 60.0
+
+@derive(Copy)
+pub struct Body {
+    pub x: f64
+    pub y: f64
+    pub angle: f64
+    pub vx: f64
+    pub vy: f64
+    pub spin: f64
+    /// 1 / mass and 1 / inertia; 0 for one that nothing moves, or turns.
+    pub light: f64
+    pub turns: f64
+    pub friction: f64
+    pub bounce: f64
+}
+
+/// The outline of a body around its middle: corners in the order of the clock hands on a screen, bulging
+/// everywhere.
+pub struct Shape { pub corners: Vec<geo.Point> }
+
+pub fn box(w: f64, h: f64) -> Shape { Shape { corners: [geo.point(-w / 2.0, -h / 2.0), geo.point(w / 2.0, -h / 2.0), geo.point(w / 2.0, h / 2.0), geo.point(-w / 2.0, h / 2.0)] } }
+pub fn round(w: f64, h: f64) -> Shape {
+    let n: u64 = 32
+    Shape { corners: [geo.point((i.to_f64() * 6.283185307179586 / n.to_f64()).cos() * w / 2.0, (i.to_f64() * 6.283185307179586 / n.to_f64()).sin() * h / 2.0) for i in 0..n] }
+}
+/// The rubber band around some points.
+pub fn around(points: [geo.Point]) -> Shape {
+    if points.len() < 3 { return Shape { corners: points.to_vec() } }
+    // From the leftmost one always to the one that has all others on its right.
+    let first: u64 = 0
+    for i in 0..points.len() { if points[i].x < points[first].x || points[i].x == points[first].x && points[i].y < points[first].y { first = i } }
+    let out: Vec<geo.Point> = []
+    let at = first
+    for _ in 0..points.len() {
+        out.push(points[at])
+        let next = if at == 0 { 1 } else { 0 }
+        for i in 0..points.len() {
+            let c = cross(points[next].x - points[at].x, points[next].y - points[at].y, points[i].x - points[at].x, points[i].y - points[at].y)
+            let (d, e) = (away(points[at], points[i]), away(points[at], points[next]))
+            if i != at && (c < -1.0e-9 || c.abs() <= 1.0e-9 && d > e) { next = i }
+        }
+        at = next
+        if at == first { break }
+    }
+    Shape { corners: out }
+}
+fn away(p: geo.Point, q: geo.Point) -> f64 { (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) }
+fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+fn dot(a: geo.Point, b: geo.Point) -> f64 { a.x * b.x + a.y * b.y }
+
+/// The area of an outline.
+pub fn Shape.area(s: Shape) -> f64 {
+    let sum: f64 = 0.0
+    let n = s.corners.len()
+    for i in 0..n { sum += cross(s.corners[i].x, s.corners[i].y, s.corners[(i + 1) % n].x, s.corners[(i + 1) % n].y) }
+    sum.abs() / 2.0
+}
+/// How hard an outline is to turn for each unit of mass.
+pub fn Shape.inertia(s: Shape) -> f64 {
+    let (sum, area) = (0.0f64, 0.0f64)
+    let n = s.corners.len()
+    for i in 0..n {
+        let (p, q) = (s.corners[i], s.corners[(i + 1) % n])
+        let c = cross(p.x, p.y, q.x, q.y)
+        area += c
+        sum += c * (dot(p, p) + dot(p, q) + dot(q, q))
+    }
+    if area == 0.0 { 1.0 } else { sum / (6.0 * area) }
+}
+
+/// The corners of a body where it is now.
+pub fn placed(b: Body, s: Shape) -> Vec<geo.Point> {
+    let (c, n) = (b.angle.cos(), b.angle.sin())
+    [geo.point(b.x + p.x * c - p.y * n, b.y + p.x * n + p.y * c) for p in s.corners]
+}
+
+/// Two bodies that touch, or a body and a wall: where, and which way `a` is pushed out of `b`.
+@derive(Copy)
+pub struct Contact {
+    pub a: u64
+    pub b: u64
+    /// Which wall.
+    pub wall: u64
+    pub at: geo.Point
+    pub out: geo.Point
+    pub deep: f64
+    /// The speed it bounces off with, and what it has pushed so far, out and along.
+    speed: f64
+    pushed: f64
+    rubbed: f64
+}
+
+/// Where two outlines overlap: up to two points, each with how deep, and the way out for the first. `None`
+/// if there is a line between them.
+priv fn overlap(p: [geo.Point], q: [geo.Point]) -> Option<(geo.Point, Vec<(geo.Point, f64)>)> {
+    let (one, i) = gap(p, q)
+    if one > 0.0 { return .None }
+    let (other, j) = gap(q, p)
+    if other > 0.0 { return .None }
+    // The side with the least overlap is the one that the other body lies on.
+    let first = one >= other - 0.001
+    let (flat, at, against) = if first { (p, i, q) } else { (q, j, p) }
+    let (a, b) = (flat[at], flat[(at + 1) % flat.len()])
+    let normal = side_normal(a, b)
+    // The side of the other body that faces it most.
+    let (low, facing) = (1.0e300f64, 0u64)
+    for m in 0..against.len() {
+        let d = dot(side_normal(against[m], against[(m + 1) % against.len()]), normal)
+        if d < low {
+            low = d
+            facing = m
+        }
+    }
+    let (u, v) = (against[facing], against[(facing + 1) % against.len()])
+    let along = geo.point(-normal.y, normal.x)
+    let (from, to) = (std.num.min(dot(a, along), dot(b, along)), std.num.max(dot(a, along), dot(b, along)))
+    let found: Vec<(geo.Point, f64)> = []
+    for e in [clipped(u, v, along, from, to), clipped(v, u, along, from, to)] {
+        let deep = dot(a, normal) - dot(e, normal)
+        if deep >= 0.0 { found.push((e, deep)) }
+    }
+    if found.is_empty() { return .None }
+    // Out of `q` for `p`.
+    .Some((if first { geo.point(-normal.x, -normal.y) } else { normal }, found))
+}
+/// The largest distance of `q` from a side of `p`, below 0 if it is behind all of them, and which side.
+priv fn gap(p: [geo.Point], q: [geo.Point]) -> (f64, u64) {
+    let (best, at) = (-1.0e300f64, 0u64)
+    for i in 0..p.len() {
+        let normal = side_normal(p[i], p[(i + 1) % p.len()])
+        let least: f64 = 1.0e300
+        for c in q { least = std.num.min(least, dot(geo.point(c.x - p[i].x, c.y - p[i].y), normal)) }
+        if least > best {
+            best = least
+            at = i
+        }
+    }
+    (best, at)
+}
+/// The direction out of a side; corners go around with the clock.
+priv fn side_normal(a: geo.Point, b: geo.Point) -> geo.Point {
+    let (x, y) = (b.x - a.x, b.y - a.y)
+    let l = std.num.max((x * x + y * y).sqrt(), 1.0e-9)
+    geo.point(y / l, -x / l)
+}
+/// The end `u` of a side, moved along it until it is between two lines.
+priv fn clipped(u: geo.Point, v: geo.Point, along: geo.Point, from: f64, to: f64) -> geo.Point {
+    let (s, t) = (dot(u, along), dot(v, along))
+    if s >= from && s <= to || s == t { return u }
+    let part = std.num.clamp(((if s < from { from } else { to }) - s) / (t - s), 0.0, 1.0)
+    geo.point(u.x + (v.x - u.x) * part, u.y + (v.y - u.y) * part)
+}
+
+/// The contacts of two bodies.
+pub fn touch(bodies: [Body], shapes: [Shape], a: u64, b: u64, mut out: Vec<Contact>) {
+    let (p, q) = (placed(bodies[a], shapes[a]), placed(bodies[b], shapes[b]))
+    let (way, found) = overlap(p, q) ?? return
+    for f in found { out.push(Contact { a, b, wall: 0, at: f.0, out: way, deep: f.1, speed: 0.0, pushed: 0.0, rubbed: 0.0 }) }
+}
+
+/// The contacts of a body with a wall from `u` to `v`: it is on the side where it was before (`was`), so
+/// that a fast one does not slip through.
+pub fn touch_wall(bodies: [Body], shapes: [Shape], a: u64, was: geo.Point, u: geo.Point, v: geo.Point, wall: u64, mut out: Vec<Contact>) {
+    let p = placed(bodies[a], shapes[a])
+    let normal = side_normal(u, v)
+    if dot(geo.point(was.x - u.x, was.y - u.y), normal) < 0.0 { normal = geo.point(-normal.x, -normal.y) }
+    let along = geo.point(v.x - u.x, v.y - u.y)
+    let length = std.num.max(dot(along, along).sqrt(), 1.0e-9)
+    along = geo.point(along.x / length, along.y / length)
+    // The deepest corners, two if a side lies on the wall.
+    let found: Vec<(geo.Point, f64)> = []
+    let deepest = 0.0
+    for i in 0..p.len() {
+        let c = p[i]
+        let deep = -dot(geo.point(c.x - u.x, c.y - u.y), normal)
+        let at = dot(geo.point(c.x - u.x, c.y - u.y), along)
+        if deep >= 0.0 && at >= 0.0 && at <= length {
+            found.push((c, deep))
+            deepest = std.num.max(deepest, deep)
+        }
+    }
+    let (far, near) = (far_side(p, normal), near_side(p, normal))
+    if near > dot(u, normal) || far <= dot(u, normal) && false { return }
+    if found.is_empty() {
+        // An end of the wall sticks into a side.
+        for e in [u, v] {
+            let deep = inside(p, e) ?? continue
+            out.push(Contact { a, b: NOBODY, wall, at: e, out: deep.0, deep: deep.1, speed: 0.0, pushed: 0.0, rubbed: 0.0 })
+        }
+        return
+    }
+    // Only those that lie on it: a corner far behind the others belongs to another side.
+    let kept: Vec<(geo.Point, f64)> = []
+    for f in found { if kept.len() < 2 || f.1 > deepest - 2.0 { kept.push(f) } }
+    // The outermost two hold it best.
+    if kept.len() > 2 {
+        let (low, high) = (0u64, 0u64)
+        for i in 0..kept.len() {
+            if dot(kept[i].0, along) < dot(kept[low].0, along) { low = i }
+            if dot(kept[i].0, along) > dot(kept[high].0, along) { high = i }
+        }
+        kept = [kept[low], kept[high]]
+    }
+    for f in kept { out.push(Contact { a, b: NOBODY, wall, at: f.0, out: normal, deep: f.1, speed: 0.0, pushed: 0.0, rubbed: 0.0 }) }
+}
+priv fn far_side(p: [geo.Point], n: geo.Point) -> f64 {
+    let d = -1.0e300
+    for c in p { d = std.num.max(d, dot(c, n)) }
+    d
+}
+priv fn near_side(p: [geo.Point], n: geo.Point) -> f64 {
+    let d: f64 = 1.0e300
+    for c in p { d = std.num.min(d, dot(c, n)) }
+    d
+}
+/// How a point gets out of an outline the shortest way, seen from the outline: `None` if it is outside.
+priv fn inside(p: [geo.Point], e: geo.Point) -> Option<(geo.Point, f64)> {
+    let (best, way) = (-1.0e300f64, geo.point(0.0, 0.0))
+    for i in 0..p.len() {
+        let normal = side_normal(p[i], p[(i + 1) % p.len()])
+        let d = dot(geo.point(e.x - p[i].x, e.y - p[i].y), normal)
+        if d > 0.0 { return .None }
+        if d > best {
+            best = d
+            way = geo.point(-normal.x, -normal.y)
+        }
+    }
+    .Some((way, -best))
+}
+
+/// What holds two bodies together, or one to a place.
+@derive(Copy)
+pub enum Hold {
+    /// The two points are so far apart; or with a frequency they swing about it; or never further than that.
+    Rod { length: f64, damping: f64, frequency: f64 }
+    Rope { length: f64 }
+    /// The two points are one.
+    Pin
+    /// The point moves along a line, and nothing turns; from and to where, seen from the anchor.
+    Rail { along: geo.Point, least: f64, most: f64 }
+    /// Nothing moves against each other.
+    Glue
+}
+@derive(Copy)
+pub struct Joint {
+    pub a: u64
+    pub b: u64
+    /// The two points: in the body, unturned from its middle; or a place if there is no `b`.
+    pub on_a: geo.Point
+    pub on_b: geo.Point
+    pub hold: Hold
+    /// How the bodies stand to each other when nothing has moved.
+    pub angle: f64
+    /// How hard a rod that swings has pulled in this step so far.
+    pub pulled: f64 = 0.0
+}
+
+/// Where a point of a body is seen from its middle, turned as it is.
+priv fn arm(b: Body, p: geo.Point) -> geo.Point {
+    let (c, n) = (b.angle.cos(), b.angle.sin())
+    geo.point(p.x * c - p.y * n, p.x * n + p.y * c)
+}
+/// The speed of a point of a body.
+priv fn speed_at(b: Body, r: geo.Point) -> geo.Point { geo.point(b.vx - b.spin * r.y, b.vy + b.spin * r.x) }
+
+/// How easily two bodies give way at a point in a direction.
+priv fn gives(b: Body, r: geo.Point, n: geo.Point) -> f64 {
+    let c = cross(r.x, r.y, n.x, n.y)
+    b.light + b.turns * c * c
+}
+/// Pushes a body at a point.
+priv fn push(mut b: Body, r: geo.Point, by: geo.Point) {
+    b.vx += by.x * b.light
+    b.vy += by.y * b.light
+    b.spin += b.turns * cross(r.x, r.y, by.x, by.y)
+}
+priv fn shove(mut b: Body, r: geo.Point, by: geo.Point) {
+    b.x += by.x * b.light
+    b.y += by.y * b.light
+    b.angle += b.turns * cross(r.x, r.y, by.x, by.y)
+}
+priv fn still() -> Body { Body { x: 0.0, y: 0.0, angle: 0.0, vx: 0.0, vy: 0.0, spin: 0.0, light: 0.0, turns: 0.0, friction: 1.0, bounce: 0.0 } }
+priv fn body_at(bodies: [Body], i: u64) -> Body { if i == NOBODY { still() } else { bodies[i] } }
+
+/// Corrects speeds until contacts and joints agree. `walls` have the friction and the bounce of walls.
+pub fn settle_speeds(mut bodies: Vec<Body>, mut contacts: Vec<Contact>, mut joints: Vec<Joint>, walls: (f64, f64), dt: f64) {
+    for i in 0..contacts.len() {
+        let c = contacts[i]
+        let (a, b) = (body_at(bodies, c.a), body_at(bodies, c.b))
+        let v = closing(a, b, c)
+        let bounce = std.num.max(a.bounce, if c.b == NOBODY { walls.1 } else { b.bounce })
+        contacts[i].speed = if v < -BOUNCES_FROM { -v * bounce } else { 0.0 }
+    }
+    for _ in 0..SPEED_ROUNDS {
+        for j in 0..joints.len() { joints[j].pulled += hold(mut bodies, joints[j], dt) }
+        for i in 0..contacts.len() {
+            let c = contacts[i]
+            let (a, b) = (body_at(bodies, c.a), body_at(bodies, c.b))
+            let (ra, rb) = (geo.point(c.at.x - a.x, c.at.y - a.y), geo.point(c.at.x - b.x, c.at.y - b.y))
+            // Along the surface as much as the friction can hold.
+            let t = geo.point(-c.out.y, c.out.x)
+            let (va, vb) = (speed_at(a, ra), speed_at(b, rb))
+            let most = c.pushed * (a.friction * if c.b == NOBODY { walls.0 } else { b.friction }).sqrt()
+            let rub = std.num.clamp(c.rubbed - dot(geo.point(va.x - vb.x, va.y - vb.y), t) / std.num.max(gives(a, ra, t) + gives(b, rb, t), 1.0e-12), -most, most)
+            press(mut bodies, c, ra, rb, geo.point(t.x * (rub - c.rubbed), t.y * (rub - c.rubbed)))
+            contacts[i].rubbed = rub
+            let v = closing(body_at(bodies, c.a), body_at(bodies, c.b), c)
+            let out = std.num.max(c.pushed - (v - c.speed) / std.num.max(gives(a, ra, c.out) + gives(b, rb, c.out), 1.0e-12), 0.0)
+            press(mut bodies, c, ra, rb, geo.point(c.out.x * (out - c.pushed), c.out.y * (out - c.pushed)))
+            contacts[i].pushed = out
+        }
+    }
+}
+/// How fast `a` moves out of `b` at a contact; below 0 if it moves in.
+priv fn closing(a: Body, b: Body, c: Contact) -> f64 {
+    let (va, vb) = (speed_at(a, geo.point(c.at.x - a.x, c.at.y - a.y)), speed_at(b, geo.point(c.at.x - b.x, c.at.y - b.y)))
+    dot(geo.point(va.x - vb.x, va.y - vb.y), c.out)
+}
+priv fn press(mut bodies: Vec<Body>, c: Contact, ra: geo.Point, rb: geo.Point, by: geo.Point) {
+    push(mut bodies[c.a], ra, by)
+    if c.b != NOBODY { push(mut bodies[c.b], rb, geo.point(-by.x, -by.y)) }
+}
+
+/// One correction of the speeds of what a joint holds; how hard a rod that swings pulled for it.
+priv fn hold(mut bodies: Vec<Body>, j: Joint, dt: f64) -> f64 {
+    let (a, b) = (body_at(bodies, j.a), body_at(bodies, j.b))
+    let (ra, rb) = (arm(a, j.on_a), if j.b == NOBODY { j.on_b } else { arm(b, j.on_b) })
+    let (va, vb) = (speed_at(a, ra), speed_at(b, rb))
+    let v = geo.point(va.x - vb.x, va.y - vb.y)
+    let d = geo.point(a.x + ra.x - b.x - rb.x, a.y + ra.y - b.y - rb.y)
+    match j.hold {
+        .Rod { length, damping, frequency } => {
+            let l = dot(d, d).sqrt()
+            let n = if l < 1.0e-6 { geo.point(0.0, 1.0) } else { geo.point(d.x / l, d.y / l) }
+            let easy = gives(a, ra, n) + if j.b == NOBODY { 0.0 } else { gives(b, rb, n) }
+            if easy <= 0.0 { return 0.0 }
+            if frequency <= 0.0 {
+                pull(mut bodies, j, ra, rb, n, -dot(v, n) / easy)
+                return 0.0
+            }
+            // Neither rigid nor free: as stiff as it takes to swing that often, and as slow as damping
+            // says. What has been pulled already counts, or every round would pull as much again.
+            let w = 6.283185307179586 * frequency
+            let (stiff, slows) = (w * w / easy, 2.0 * damping * w / easy)
+            let soft = 1.0 / (dt * (slows + dt * stiff))
+            let by = -(dot(v, n) + (l - length) * dt * stiff * soft + soft * j.pulled) / (easy + soft)
+            pull(mut bodies, j, ra, rb, n, by)
+            return by
+        }
+        .Rope { length } => {
+            let l = dot(d, d).sqrt()
+            if l < length || l < 1.0e-6 { return 0.0 }
+            let n = geo.point(d.x / l, d.y / l)
+            let speed = dot(v, n)
+            if speed > 0.0 { pull(mut bodies, j, ra, rb, n, -speed / std.num.max(gives(a, ra, n) + if j.b == NOBODY { 0.0 } else { gives(b, rb, n) }, 1.0e-12)) }
+        }
+        .Pin => for n in [geo.point(1.0, 0.0), geo.point(0.0, 1.0)] { stop_along(mut bodies, j, n) }
+        .Rail { along, least: _, most: _ } => {
+            stop_turning(mut bodies, j)
+            stop_along(mut bodies, j, geo.point(-along.y, along.x))
+        }
+        .Glue => {
+            stop_turning(mut bodies, j)
+            for n in [geo.point(1.0, 0.0), geo.point(0.0, 1.0)] { stop_along(mut bodies, j, n) }
+        }
+    }
+    0.0
+}
+/// The two points stop moving apart in a direction.
+priv fn stop_along(mut bodies: Vec<Body>, j: Joint, n: geo.Point) {
+    let (a, b) = (body_at(bodies, j.a), body_at(bodies, j.b))
+    let (ra, rb) = (arm(a, j.on_a), if j.b == NOBODY { j.on_b } else { arm(b, j.on_b) })
+    let (va, vb) = (speed_at(a, ra), speed_at(b, rb))
+    let easy = gives(a, ra, n) + if j.b == NOBODY { 0.0 } else { gives(b, rb, n) }
+    if easy > 0.0 { pull(mut bodies, j, ra, rb, n, -((va.x - vb.x) * n.x + (va.y - vb.y) * n.y) / easy) }
+}
+priv fn stop_turning(mut bodies: Vec<Body>, j: Joint) {
+    let (a, b) = (body_at(bodies, j.a), body_at(bodies, j.b))
+    let easy = a.turns + b.turns
+    if easy <= 0.0 { return }
+    let by = -(a.spin - b.spin) / easy
+    bodies[j.a].spin += by * a.turns
+    if j.b != NOBODY { bodies[j.b].spin -= by * b.turns }
+}
+priv fn pull(mut bodies: Vec<Body>, j: Joint, ra: geo.Point, rb: geo.Point, n: geo.Point, by: f64) {
+    push(mut bodies[j.a], ra, geo.point(n.x * by, n.y * by))
+    if j.b != NOBODY { push(mut bodies[j.b], rb, geo.point(-n.x * by, -n.y * by)) }
+}
+
+/// Moves every body by its speed.
+pub fn move_on(mut bodies: Vec<Body>, dt: f64) {
+    for i in 0..bodies.len() {
+        bodies[i].x += bodies[i].vx * dt
+        bodies[i].y += bodies[i].vy * dt
+        bodies[i].angle += bodies[i].spin * dt
+    }
+}
+
+/// Pushes apart what still overlaps, and puts joints together that have come apart. `find` finds the
+/// contacts where the bodies are now.
+pub fn settle_places(mut bodies: Vec<Body>, joints: [Joint], find: ([Body]) -> Vec<Contact>) {
+    for _ in 0..PLACE_ROUNDS {
+        let contacts = find(bodies)
+        let worst: f64 = 0.0
+        for c in contacts {
+            let (a, b) = (body_at(bodies, c.a), body_at(bodies, c.b))
+            let (ra, rb) = (geo.point(c.at.x - a.x, c.at.y - a.y), geo.point(c.at.x - b.x, c.at.y - b.y))
+            let by = std.num.clamp(MENDS * (c.deep - SLOP), 0.0, FARTHEST)
+            worst = std.num.max(worst, by)
+            if by <= 0.0 { continue }
+            let much = by / std.num.max(gives(a, ra, c.out) + gives(b, rb, c.out), 1.0e-12)
+            shove(mut bodies[c.a], ra, geo.point(c.out.x * much, c.out.y * much))
+            if c.b != NOBODY { shove(mut bodies[c.b], rb, geo.point(-c.out.x * much, -c.out.y * much)) }
+        }
+        for j in joints { mend(mut bodies, j) }
+        if worst < 0.01 && joints.is_empty() { return }
+    }
+}
+/// Puts a joint together again.
+priv fn mend(mut bodies: Vec<Body>, j: Joint) {
+    match j.hold {
+        .Rail { along: _, least: _, most: _ } | .Glue => {
+            let (a, b) = (body_at(bodies, j.a), body_at(bodies, j.b))
+            let off = a.angle - b.angle - j.angle
+            let easy = a.turns + b.turns
+            if easy > 0.0 {
+                bodies[j.a].angle -= off * a.turns / easy
+                if j.b != NOBODY { bodies[j.b].angle += off * b.turns / easy }
+            }
+        }
+        _ => {}
+    }
+    let (a, b) = (body_at(bodies, j.a), body_at(bodies, j.b))
+    let (ra, rb) = (arm(a, j.on_a), if j.b == NOBODY { j.on_b } else { arm(b, j.on_b) })
+    let d = geo.point(a.x + ra.x - b.x - rb.x, a.y + ra.y - b.y - rb.y)
+    let l = dot(d, d).sqrt()
+    let (n, off) = match j.hold {
+        .Rod { length, damping: _, frequency } => if frequency > 0.0 { return } else { (if l < 1.0e-6 { geo.point(0.0, 1.0) } else { geo.point(d.x / l, d.y / l) }, l - length) }
+        .Rope { length } => if l <= length { return } else { (geo.point(d.x / l, d.y / l), l - length) }
+        .Rail { along, least, most } => {
+            let at = dot(d, along)
+            let over = std.num.clamp(at, least, most)
+            let want = geo.point(along.x * over, along.y * over)
+            let e = geo.point(d.x - want.x, d.y - want.y)
+            let m = dot(e, e).sqrt()
+            if m < 1.0e-9 { return }
+            (geo.point(e.x / m, e.y / m), m)
+        }
+        _ => if l < 1.0e-9 { return } else { (geo.point(d.x / l, d.y / l), l) }
+    }
+    let easy = gives(a, ra, n) + if j.b == NOBODY { 0.0 } else { gives(b, rb, n) }
+    if easy <= 0.0 { return }
+    let much = -off / easy
+    shove(mut bodies[j.a], ra, geo.point(n.x * much, n.y * much))
+    if j.b != NOBODY { shove(mut bodies[j.b], rb, geo.point(-n.x * much, -n.y * much)) }
+}
