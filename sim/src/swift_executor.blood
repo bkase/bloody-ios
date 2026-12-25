@@ -1,0 +1,301 @@
+/// Where tasks run: the main thread, actors, and dispatch's worker threads for everything else.
+///
+/// An executor is two words, as in Apple's ABI: who it is, and its `SerialExecutor` witness table.
+/// Zero and zero is "anywhere", which for us is the global dispatch queue of the job's priority. A
+/// default actor has no table: it is a lock with a list of jobs, kept in the 96 bytes the app
+/// leaves for it in the actor. A thread that finishes with one actor walks straight into the next
+/// if that is free, so a call between actors usually costs no thread switch at all.
+namespace swift.executor
+
+// What `sched.TRACKING` says, beside the task executor the thread belongs to: that the thread is
+// doing an executor's work, and that the task may take it along to another executor.
+const TRACKS: u64 = 1
+const MAY_SWITCH: u64 = 2
+/// The task runs right where it was started, inside of the function that did so.
+const AT_ONCE: u64 = 4
+const BITS: u64 = 15
+
+const ROOT: u64 = swift.task.ROOT + 40
+const RUN_GLOBAL: u64 = ROOT
+const RUN_MAIN: u64 = ROOT + 8
+const DRAIN: u64 = ROOT + 16
+const MAIN_TABLE: u64 = ROOT + 24
+const RESUME_NULLARY: u64 = ROOT + 32
+
+pub fn create(run_global: u64, run_main: u64, drain: u64, main_table: u64) needs { std.Unsafe } {
+    k.w64(RUN_GLOBAL, run_global)
+    k.w64(RUN_MAIN, run_main)
+    k.w64(DRAIN, drain)
+    k.w64(MAIN_TABLE, main_table)
+}
+
+/// Who the main actor's executor is, and its table.
+pub fn main() -> (u64, u64) needs { std.Unsafe } { (dispatch.main_queue(), k.r64(MAIN_TABLE)) }
+
+/// The executor this thread does the work of; zeros if that is none in particular.
+pub fn current() -> (u64, u64) needs { std.Unsafe } {
+    let t = sched.current()
+    (k.r64(t + sched.EXECUTOR), k.r64(t + sched.EXECUTOR_TABLE))
+}
+pub fn is_tracking() -> bool needs { std.Unsafe } { k.r64(sched.current() + sched.TRACKING) != 0 }
+
+/// The lowest bits of a table say how executors are compared.
+const TABLE_BITS: u64 = 7
+pub fn plain(table: u64) -> u64 { table & ~TABLE_BITS }
+
+// ---- sending jobs ----
+
+/// Has a job run on an executor, soon.
+pub fn enqueue(job: u64, who: u64, table: u64) needs { guest.App } {
+    k.w64(job + swift.task.LINK, 0)
+    if who == 0 {
+        if swift.task.kind(job) == swift.task.TASK && k.r64(job + swift.task.PREFERS) != 0 {
+            ask(job, k.r64(job + swift.task.PREFERS), k.r64(job + swift.task.PREFERS_TABLE), true)
+            return
+        }
+        enqueue_global(job)
+        return
+    }
+    if who == dispatch.main_queue() {
+        dispatch.async_function(who, k.r64(RUN_MAIN), job)
+        return
+    }
+    if plain(table) == 0 {
+        enqueue_actor(job, who)
+        return
+    }
+    ask(job, who, table, false)
+}
+
+pub fn enqueue_global(job: u64) needs { guest.App } { dispatch.async_function(queue_of(swift.task.priority(job)), k.r64(RUN_GLOBAL), job) }
+
+priv fn queue_of(priority: u64) -> u64 needs { std.Unsafe } {
+    let q = dispatch.global(priority)
+    if q == 0 { dispatch.global(0x15) } else { q }
+}
+
+/// Has the app's own executor take a job: `enqueue(_: consuming ExecutorJob)`.
+priv fn ask(job: u64, who: u64, table: u64, for_tasks: bool) needs { guest.App } {
+    let t = swift.meta.object_type(objc.isa(who))
+    let c = swift.code.Call.to(k.r64(plain(table) + swift.tasks.enqueue_slot(for_tasks) * 8))
+    c.x(0, job)
+    c.x(1, t)
+    c.x(2, plain(table))
+    c.self_(who)
+    c.run()
+    c.done()
+}
+
+// ---- default actors ----
+
+// The words an actor has for us behind its header.
+const STATE: u64 = 16
+const JOBS: u64 = 24
+const IDLE: u64 = 0
+/// Somebody is on the way to do its jobs.
+const SCHEDULED: u64 = 1
+const BUSY: u64 = 2
+
+pub fn init_actor(a: u64) needs { std.Unsafe } {
+    k.w64(a + STATE, IDLE)
+    k.w64(a + JOBS, 0)
+}
+
+/// Adds a job behind those of the same or a higher priority.
+priv fn enqueue_actor(job: u64, a: u64) needs { guest.App } {
+    let mine = swift.task.priority(job)
+    let link = a + JOBS
+    while k.r64(link) != 0 && swift.task.priority(k.r64(link)) >= mine { link = k.r64(link) + swift.task.LINK }
+    k.w64(job + swift.task.LINK, k.r64(link))
+    k.w64(link, job)
+    if k.r64(a + STATE) == IDLE {
+        let _ = objc.retain(a)
+        send_worker(a)
+    }
+}
+
+priv fn send_worker(a: u64) needs { guest.App } {
+    k.w64(a + STATE, SCHEDULED)
+    dispatch.async_function(queue_of(swift.task.priority(k.r64(a + JOBS))), k.r64(DRAIN), a)
+}
+
+/// Enters an actor if it is free. It lives at least until [[leave]].
+priv fn enter(a: u64) -> bool needs { std.Unsafe } {
+    if k.r64(a + STATE) != IDLE { return false }
+    k.w64(a + STATE, BUSY)
+    let _ = objc.retain(a)
+    true
+}
+
+/// Leaves an actor. If it has jobs waiting, another thread comes for them.
+priv fn leave(a: u64) needs { guest.App } {
+    if k.r64(a + JOBS) != 0 {
+        send_worker(a)
+        return
+    }
+    k.w64(a + STATE, IDLE)
+    objc.release(a)
+}
+
+/// Does an actor's jobs, and those of the actors the jobs lead to.
+pub fn drain(first: u64) needs { guest.App } {
+    let a = first
+    k.w64(a + STATE, BUSY)
+    while a != 0 {
+        let job = k.r64(a + JOBS)
+        if job == 0 {
+            leave(a)
+            return
+        }
+        k.w64(a + JOBS, k.r64(job + swift.task.LINK))
+        a = run(job, a, 0, 0, MAY_SWITCH)
+    }
+}
+
+// ---- running jobs ----
+
+/// Runs a job until it ends or waits. Returns the default actor the thread is in afterwards,
+/// which the caller has to go on with or [[leave]].
+priv fn run(job: u64, who: u64, table: u64, tasks_on: u64, how: u64) -> u64 needs { guest.App } {
+    let t = sched.current()
+    let before = [k.r64(t + sched.TASK), k.r64(t + sched.EXECUTOR), k.r64(t + sched.EXECUTOR_TABLE), k.r64(t + sched.TRACKING)]
+    k.w64(t + sched.EXECUTOR, who)
+    k.w64(t + sched.EXECUTOR_TABLE, table)
+    k.w64(t + sched.TRACKING, tasks_on | how | TRACKS)
+    match swift.task.kind(job) {
+        swift.task.TASK => {
+            k.w64(t + sched.TASK, job)
+            let _ = guest.call(swift.code.RUN, k.r64(job + swift.task.RESUME), k.r64(job + swift.task.CONTEXT), 0, 0)
+        }
+        swift.task.NULLARY => {
+            k.w64(t + sched.TASK, 0)
+            let c = k.r64(job + swift.task.CONTEXT)
+            heap.free(job)
+            swift.continuation.resume(c, 0)
+        }
+        _ => {
+            k.w64(t + sched.TASK, 0)
+            let c = swift.code.Call.to(k.r64(job + swift.task.RESUME))
+            c.x(0, k.r64(job + swift.task.CONTEXT))
+            heap.free(job)
+            c.run()
+            c.done()
+        }
+    }
+    let left = if (how & MAY_SWITCH) != 0 && k.r64(t + sched.EXECUTOR_TABLE) == 0 { k.r64(t + sched.EXECUTOR) } else { 0 }
+    k.w64(t + sched.TASK, before[0])
+    k.w64(t + sched.EXECUTOR, before[1])
+    k.w64(t + sched.EXECUTOR_TABLE, before[2])
+    k.w64(t + sched.TRACKING, before[3])
+    left
+}
+
+/// Runs a job on this thread as the work of an executor; zeros mean a worker thread's.
+pub fn run_here(job: u64, who: u64, table: u64, tasks_on: u64) needs { guest.App } {
+    let left = run(job, who, table, tasks_on, if who == 0 && tasks_on == 0 { MAY_SWITCH } else { 0 })
+    if left != 0 { leave(left) }
+}
+
+pub fn run_main(job: u64) needs { guest.App } {
+    let (who, table) = main()
+    let _ = run(job, who, table, 0, 0)
+}
+
+/// Runs a new task right where it was started, until it has to wait for the first time.
+pub fn run_at_once(job: u64, who: u64, table: u64) needs { guest.App } {
+    let _ = objc.retain(job)
+    let left = run(job, who, table, 0, if who == 0 { AT_ONCE } else { 0 })
+    if left != 0 { leave(left) }
+}
+
+/// The current task goes on at `resume` on another executor, right away if this thread can.
+pub fn switch(f: frame.Frame, resume: u64, who: u64, table: u64) needs { guest.App } {
+    let t = sched.current()
+    let now = k.r64(t + sched.EXECUTOR)
+    let tracking = k.r64(t + sched.TRACKING)
+    let task = k.r64(t + sched.TASK)
+    let on = tracking & ~BITS
+    let wants = k.r64(task + swift.task.PREFERS)
+    if now == who && (who != 0 || on == wants) {
+        f.jump(resume)
+        return
+    }
+    if (tracking & (MAY_SWITCH | AT_ONCE)) == MAY_SWITCH && on == 0 && k.r64(t + sched.EXECUTOR_TABLE) == 0 {
+        let free = if who == 0 { wants == 0 } else { plain(table) == 0 && enter(who) }
+        if free {
+            k.w64(t + sched.EXECUTOR, who)
+            if now != 0 { leave(now) }
+            f.jump(resume)
+            return
+        }
+    }
+    let _ = swift.task.park(resume, f.x22())
+    enqueue(task, who, table)
+}
+
+// ---- which executor is this ----
+
+/// Is the running code protected by this executor? With `sure`, the executor may stop the app
+/// itself if it is not.
+pub fn is_current(who: u64, table: u64, sure: bool) -> bool needs { guest.App } {
+    let (now, its) = current()
+    let main_queue = dispatch.main_queue()
+    if !is_tracking() {
+        if who == main_queue && sched.current() == world.THREADS { return true }
+    } else {
+        if now == who { return true }
+        if !sure && (who == main_queue || now == main_queue) { return false }
+        // Two executors may say that they are the same for all that matters.
+        if (table & TABLE_BITS) != 0 && plain(its) != 0 && k.r64(plain(its)) == k.r64(plain(table)) && now != 0 && who != 0 {
+            let c = swift.code.Call.to(k.r64(plain(table) + swift.tasks.same_context_slot() * 8))
+            c.x(0, who)
+            c.x(1, swift.meta.object_type(objc.isa(who)))
+            c.x(2, plain(table))
+            c.self_(now)
+            c.run()
+            let same = (c.got(0) & 1) != 0
+            c.done()
+            if same { return true }
+        }
+    }
+    if who == main_queue || who == 0 || plain(table) == 0 { return false }
+    // 0 no, 1 yes, 2 it cannot tell.
+    let c = swift.code.Call.to(k.r64(plain(table) + swift.tasks.isolating_slot() * 8))
+    c.x(0, swift.meta.object_type(objc.isa(who)))
+    c.x(1, plain(table))
+    c.self_(who)
+    c.run()
+    let says = c.got(0) & 0xff
+    c.done()
+    if says < 2 { return says == 1 }
+    if !sure { return false }
+    let check = swift.code.Call.to(k.r64(plain(table) + swift.tasks.check_slot() * 8))
+    check.x(0, swift.meta.object_type(objc.isa(who)))
+    check.x(1, plain(table))
+    check.self_(who)
+    check.run()
+    check.done()
+    true
+}
+
+/// Runs `work(object)` on the executor that protects the object, now if it can.
+pub fn end_on(object: u64, work: u64, who: u64, table: u64) needs { guest.App } {
+    if is_current(who, table, false) || (who == object && plain(table) == 0 && k.r64(object + STATE) == IDLE) {
+        let c = swift.code.Call.to(work)
+        c.x(0, object)
+        c.run()
+        c.done()
+        return
+    }
+    let t = swift.task.current()
+    enqueue(new_job(swift.task.DEINIT, if t == 0 { swift.task.thread_priority() } else { swift.task.priority(t) }, work, object), who, table)
+}
+
+/// A job that is not a task.
+pub fn new_job(kind: u32, priority: u64, run: u64, with: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let job = heap.zalloc(swift.task.STATUS)
+    k.w32(job + swift.task.FLAGS, kind | (priority << 8).to_u32())
+    k.w64(job + swift.task.RESUME, run)
+    k.w64(job + swift.task.CONTEXT, with)
+    job
+}

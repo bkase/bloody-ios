@@ -1,0 +1,191 @@
+/// Task groups: 32 words in the app's own memory. The group knows its children, which of them have
+/// ended and not been asked for, and who waits for the next.
+namespace swift.group
+
+const FLAGS: u64 = 0
+const TYPE: u64 = 8
+/// Children that ended, linked by `swift.task.LINK`, first one first.
+const READY: u64 = 16
+const READY_LAST: u64 = 24
+/// How many children have not been asked for.
+const PENDING: u64 = 32
+/// The task that waits, and the memory it does so with.
+const WAITER: u64 = 40
+const WAITS_IN: u64 = 48
+const CHILDREN: u64 = 56
+const RECORD: u64 = 64
+/// The error a discarding group ends with.
+const ERROR: u64 = 72
+const BYTES: u64 = 256
+
+const DISCARDING: u64 = 1
+const CANCELLED: u64 = 2
+/// In what the app asks for.
+const WANT_DISCARDING: u64 = 1 << 8
+
+pub fn init(g: u64, t: u64, flags: u64) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.memset(g, 0, BYTES)
+    k.w64(g + TYPE, t)
+    let me = swift.task.current()
+    let stopped = me != 0 && swift.task.is_cancelled(me, false)
+    k.w64(g + FLAGS, (if (flags & WANT_DISCARDING) != 0 { DISCARDING } else { 0 }) | (if stopped { CANCELLED } else { 0 }))
+    k.w64(g + RECORD, swift.task.add_record(swift.task.GROUPED, g, 0))
+}
+
+/// Everybody is done and asked for by now.
+pub fn destroy(g: u64) needs { guest.App } {
+    swift.task.remove_record(k.r64(g + RECORD))
+    while k.r64(g + READY) != 0 {
+        let c = take_ready(g)
+        forget(g, c)
+        objc.release(c)
+    }
+    if k.r64(g + ERROR) != 0 { objc.release(k.r64(g + ERROR)) }
+}
+
+pub fn first_child(g: u64) -> u64 needs { std.Unsafe } { k.r64(g + CHILDREN) }
+pub fn is_cancelled(g: u64) -> bool needs { std.Unsafe } { (k.r64(g + FLAGS) & CANCELLED) != 0 }
+pub fn is_empty(g: u64) -> bool needs { std.Unsafe } { k.r64(g + PENDING) == 0 }
+
+/// Counts one more child. False if the group is cancelled and the caller would rather not.
+pub fn add_pending(g: u64, anyway: bool) -> bool needs { std.Unsafe } {
+    let cancelled = is_cancelled(g)
+    if cancelled && !anyway { return false }
+    k.w64(g + PENDING, k.r64(g + PENDING) + 1)
+    !cancelled
+}
+
+pub fn attach(g: u64, child: u64) needs { std.Unsafe } {
+    let first = k.r64(g + CHILDREN)
+    k.w64(child + swift.task.NEXT_CHILD, first)
+    if first != 0 { k.w64(first + swift.task.LAST_CHILD, child) }
+    k.w64(g + CHILDREN, child)
+    if is_cancelled(g) { k.w64(child + swift.task.STATUS, k.r64(child + swift.task.STATUS) | swift.task.CANCELLED) }
+}
+
+/// Takes a child off the list. The group keeps no reference to it.
+priv fn forget(g: u64, child: u64) needs { std.Unsafe } {
+    let next = k.r64(child + swift.task.NEXT_CHILD)
+    let last = k.r64(child + swift.task.LAST_CHILD)
+    k.w64(if last == 0 { g + CHILDREN } else { last + swift.task.NEXT_CHILD }, next)
+    if next != 0 { k.w64(next + swift.task.LAST_CHILD, last) }
+    k.w64(child + swift.task.GROUP, 0)
+}
+
+pub fn cancel(g: u64, why: u64) needs { guest.App } {
+    if is_cancelled(g) { return }
+    k.w64(g + FLAGS, k.r64(g + FLAGS) | CANCELLED)
+    let c = k.r64(g + CHILDREN)
+    while c != 0 {
+        // A handler may end the child.
+        let _ = objc.retain(c)
+        swift.task.cancel(c, why)
+        let next = k.r64(c + swift.task.NEXT_CHILD)
+        objc.release(c)
+        c = next
+    }
+}
+
+priv fn take_ready(g: u64) -> u64 needs { std.Unsafe } {
+    let c = k.r64(g + READY)
+    k.w64(g + READY, k.r64(c + swift.task.LINK))
+    if k.r64(g + READY) == 0 { k.w64(g + READY_LAST, 0) }
+    c
+}
+
+/// A child has ended.
+pub fn offer(g: u64, child: u64) needs { guest.App } {
+    if (k.r64(g + FLAGS) & DISCARDING) != 0 {
+        discard(g, child)
+        return
+    }
+    let waiter = k.r64(g + WAITER)
+    if waiter != 0 {
+        k.w64(g + WAITER, 0)
+        deliver(g, child, k.r64(g + WAITS_IN))
+        swift.task.wake(waiter)
+        return
+    }
+    k.w64(objc.retain(child) + swift.task.LINK, 0)
+    k.w64(if k.r64(g + READY_LAST) == 0 { g + READY } else { k.r64(g + READY_LAST) + swift.task.LINK }, child)
+    k.w64(g + READY_LAST, child)
+}
+
+/// Gives a child's result, as an optional, to whoever waits in `c`.
+priv fn deliver(g: u64, child: u64, c: u64) needs { guest.App } {
+    k.w64(g + PENDING, k.r64(g + PENDING) - 1)
+    let error = k.r64(child + swift.task.ERROR)
+    let t = k.r64(child + swift.task.RESULT_TYPE)
+    let to = swift.task.waits_at(c)
+    if error != 0 { swift.task.fail_wait(c, objc.retain(error)) } else if to != 0 && t != 0 {
+        swift.values.copy(to, k.r64(child + swift.task.RESULT), t)
+        swift.values.store_tag(to, 0, 1, t)
+    }
+    forget(g, child)
+}
+
+/// In a discarding group only the first error counts, and it cancels the others.
+priv fn discard(g: u64, child: u64) needs { guest.App } {
+    k.w64(g + PENDING, k.r64(g + PENDING) - 1)
+    let error = k.r64(child + swift.task.ERROR)
+    if error != 0 {
+        if k.r64(g + ERROR) == 0 { k.w64(g + ERROR, objc.retain(error)) }
+        cancel(g, 0)
+    }
+    forget(g, child)
+    let waiter = k.r64(g + WAITER)
+    if waiter != 0 && is_empty(g) {
+        k.w64(g + WAITER, 0)
+        settle(g, k.r64(g + WAITS_IN))
+        swift.task.wake(waiter)
+    }
+}
+
+/// Nobody is left: the wait in `c` ends with the group's error, or with nothing.
+priv fn settle(g: u64, c: u64) needs { guest.App } {
+    let error = k.r64(g + ERROR)
+    k.w64(g + ERROR, 0)
+    let to = swift.task.waits_at(c)
+    if error != 0 { swift.task.fail_wait(c, error) } else if to != 0 && k.r64(g + TYPE) != 0 { swift.values.store_tag(to, 1, 1, k.r64(g + TYPE)) }
+}
+
+/// Waits for the next child to end; its result goes `to` as an optional.
+pub fn next(f: frame.Frame, g: u64, to: u64, resume: u64, c: u64) needs { guest.App } {
+    swift.task.prepare(f, to, resume, c)
+    f.set_x22(c)
+    if is_empty(g) {
+        if to != 0 && k.r64(g + TYPE) != 0 { swift.values.store_tag(to, 1, 1, k.r64(g + TYPE)) }
+        swift.task.waited(f)
+        return
+    }
+    if k.r64(g + READY) != 0 {
+        let child = take_ready(g)
+        deliver(g, child, c)
+        objc.release(child)
+        swift.task.waited(f)
+        return
+    }
+    wait(g, c)
+}
+
+priv fn wait(g: u64, c: u64) needs { std.Unsafe } {
+    k.w64(g + WAITS_IN, c)
+    k.w64(g + WAITER, swift.task.park(swift.task.waited_code(), c))
+}
+
+/// Waits until no child of a discarding group is left. `error` is what the group's body threw; it
+/// wins over the children's.
+pub fn wait_all(f: frame.Frame, g: u64, error: u64, to: u64, resume: u64, c: u64) needs { guest.App } {
+    swift.task.prepare(f, to, resume, c)
+    f.set_x22(c)
+    if error != 0 {
+        if k.r64(g + ERROR) != 0 { objc.release(k.r64(g + ERROR)) }
+        k.w64(g + ERROR, error)
+    }
+    if is_empty(g) {
+        settle(g, c)
+        swift.task.waited(f)
+        return
+    }
+    wait(g, c)
+}

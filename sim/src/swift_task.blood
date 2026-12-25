@@ -1,0 +1,530 @@
+/// Swift's tasks: what a task is, how it is made, waits and ends.
+///
+/// A task is a counted object. Its first words are laid out like Apple's `Job`, because the app's
+/// own code may look there; the rest is ours. While it waits, its whole state is a function and
+/// a context to call it with, so a thousand sleeping tasks are a thousand small heap blocks and no
+/// threads. See https://github.com/swiftlang/swift/blob/main/include/swift/ABI/Task.h.
+namespace swift.task
+
+// ---- the part of a job that Apple's headers describe ----
+
+/// The next job in whatever list this one is in.
+pub const LINK: u64 = 16
+/// Kind in the lowest byte, then priority, then the bits below. 32 bits.
+pub const FLAGS: u64 = 32
+pub const ID: u64 = 36
+/// What to do next, and with what context.
+pub const RESUME: u64 = 56
+pub const CONTEXT: u64 = 64
+
+const IS_CHILD: u32 = 1 << 24
+const IS_FUTURE: u32 = 1 << 25
+const IS_GROUP_CHILD: u32 = 1 << 26
+/// The kinds of job that are not tasks: one that resumes a continuation, and one that ends an
+/// object on the executor it belongs to.
+pub const TASK: u32 = 0
+pub const NULLARY: u32 = 193
+pub const DEINIT: u32 = 194
+
+// ---- the rest is ours ----
+
+pub const STATUS: u64 = 80
+/// What is to be told when the task is cancelled, newest first.
+const RECORDS: u64 = 88
+pub const LOCALS: u64 = 96
+/// The type of the result, where it goes, and the error if it ended with one.
+pub const RESULT_TYPE: u64 = 104
+pub const RESULT: u64 = 112
+pub const ERROR: u64 = 120
+/// Tasks waiting for this one, linked by [[LINK]], latest first.
+const WAITERS: u64 = 128
+pub const PARENT: u64 = 136
+pub const GROUP: u64 = 144
+const FUNCTION: u64 = 152
+const CLOSURE: u64 = 160
+pub const NAME: u64 = 168
+pub const BASE: u64 = 176
+/// The executor it runs on where it could run anywhere, if it has a preference.
+pub const PREFERS: u64 = 184
+pub const PREFERS_TABLE: u64 = 192
+/// Blocks of memory it has, latest first.
+const MEMORY: u64 = 200
+/// The next child of the same group, and the one before.
+pub const NEXT_CHILD: u64 = 208
+pub const LAST_CHILD: u64 = 216
+const BYTES: u64 = 224
+
+// Bits of the status, with why it was cancelled above them.
+pub const CANCELLED: u64 = 1
+pub const COMPLETE: u64 = 2
+/// The closure's context belongs to the function, not to the task.
+const CONSUMED: u64 = 4
+const REASON: u64 = 8
+
+// This part's words in the world.
+pub const ROOT: u64 = world.PART_ROOTS + (api.TASKS - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+const CLASS: u64 = ROOT
+const IDS: u64 = ROOT + 8
+const DONE_CODE: u64 = ROOT + 16
+const START_CODE: u64 = ROOT + 24
+const WAITED_CODE: u64 = ROOT + 32
+
+/// The functions of [[swift.tasks]] that jobs start at. Runs once.
+pub fn create(destroy: u64, start: u64, done: u64, waited: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(CLASS, swift.classes.define("Swift._Task", k.r64(swift.classes.ROOT), BYTES, destroy, 0))
+    k.w64(START_CODE, start)
+    k.w64(DONE_CODE, done)
+    k.w64(WAITED_CODE, waited)
+}
+
+/// The task the running thread works for, or 0.
+pub fn current() -> u64 needs { std.Unsafe } { k.r64(sched.current() + sched.TASK) }
+pub fn set_current(t: u64) needs { std.Unsafe } { k.w64(sched.current() + sched.TASK, t) }
+
+pub fn priority(job: u64) -> u64 needs { std.Unsafe } { (k.r32(job + FLAGS) >> 8 & 0xff).to_u64() }
+pub fn kind(job: u64) -> u32 needs { std.Unsafe } { k.r32(job + FLAGS) & 0xff }
+
+// ---- memory ----
+
+const MEMORY_HEAD: u64 = 16
+
+/// Memory that goes away with the current task if nobody gives it back earlier.
+pub fn alloc(bytes: u64) -> u64 needs { std.Unsafe, k.Sys } { alloc_for(current(), bytes) }
+
+pub fn alloc_for(t: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = heap.alloc(bytes + MEMORY_HEAD)
+    if t == 0 { k.w64(p, 0) } else {
+        k.w64(p, k.r64(t + MEMORY))
+        k.w64(t + MEMORY, p)
+    }
+    p + MEMORY_HEAD
+}
+
+/// Gives memory back. It is nearly always the latest there is.
+pub fn dealloc(at: u64) needs { std.Unsafe, k.Sys } {
+    if at == 0 { return }
+    let p = at - MEMORY_HEAD
+    let t = current()
+    if t != 0 {
+        let link = t + MEMORY
+        while k.r64(link) != 0 && k.r64(link) != p { link = k.r64(link) }
+        if k.r64(link) == p { k.w64(link, k.r64(p)) }
+    }
+    heap.free(p)
+}
+
+/// Gives back this memory and everything the task got after it.
+pub fn dealloc_through(at: u64) needs { std.Unsafe, k.Sys } {
+    let t = current()
+    while k.r64(t + MEMORY) != 0 {
+        let p = k.r64(t + MEMORY)
+        k.w64(t + MEMORY, k.r64(p))
+        heap.free(p)
+        if p == at - MEMORY_HEAD { return }
+    }
+}
+
+// ---- making a task ----
+
+// Bits of what `swift_task_create` is asked for, above the priority.
+const WANT_CHILD: u64 = 1 << 8
+const WANT_LOCALS: u64 = 1 << 10
+const WANT_CONTEXT: u64 = 1 << 11
+const WANT_ENQUEUED: u64 = 1 << 12
+const WANT_PENDING: u64 = 1 << 13
+const WANT_CONSUMED: u64 = 1 << 15
+
+/// What the records behind a creation ask for.
+struct Options {
+    who: u64
+    table: u64
+    group: u64
+    buffer: u64
+    prefers: u64
+    prefers_table: u64
+    name: u64
+}
+
+priv fn options(first: u64) -> Options needs { std.Unsafe } {
+    let o = Options { who: 0, table: 0, group: 0, buffer: 0, prefers: 0, prefers_table: 0, name: 0 }
+    let at = first
+    while at != 0 {
+        match k.r64(at) & 0xff {
+            0 => {
+                o.who = k.r64(at + 16)
+                o.table = k.r64(at + 24)
+            }
+            1 => o.group = k.r64(at + 16)
+            3 => o.buffer = k.r64(at + 24)
+            5 | 6 => {
+                o.prefers = k.r64(at + 16)
+                o.prefers_table = k.r64(at + 24)
+            }
+            7 => o.name = k.r64(at + 16)
+            _ => {}
+        }
+        at = k.r64(at + 8)
+    }
+    o
+}
+
+/// Makes a task that will call the async closure `function` with `closure` and keep its result, a
+/// value of type `t`. Returns the task, with one reference for the caller.
+pub fn make(want: u64, records: u64, t: u64, function: u64, closure: u64) -> u64 needs { guest.App } {
+    let o = options(records)
+    let parent = current()
+    let child = (want & WANT_CHILD) != 0
+    let room = if t == 0 { 0 } else { swift.abi.size(t) + swift.abi.align_mask(t) }
+    let task = swift.classes.alloc(k.r64(CLASS), BYTES + room, 15)
+    let _ = k.Sys.memset(task + 16, 0, BYTES - 16)
+    let id = k.r64(IDS) + 1
+    k.w64(IDS, id)
+    k.w32(task + ID, id.to_u32())
+    let (base, now) = priorities(want & 0xff, child, (want & WANT_CONTEXT) != 0, parent)
+    let flags = IS_FUTURE | (now << 8).to_u32()
+    if child { flags |= IS_CHILD }
+    if o.group != 0 { flags |= IS_GROUP_CHILD }
+    k.w32(task + FLAGS, flags)
+    k.w64(task + BASE, base)
+    k.w64(task + RESULT_TYPE, t)
+    if t != 0 { k.w64(task + RESULT, if o.buffer != 0 { o.buffer } else { swift.abi.align_up(task + BYTES, swift.abi.align_mask(t)) }) }
+    k.w64(task + FUNCTION, function)
+    k.w64(task + CLOSURE, closure)
+    if (want & WANT_CONSUMED) != 0 { k.w64(task + STATUS, CONSUMED) }
+    if o.name != 0 { k.w64(task + NAME, copy_name(o.name)) }
+    if o.prefers != 0 {
+        k.w64(task + PREFERS, o.prefers)
+        k.w64(task + PREFERS_TABLE, o.prefers_table)
+    } else if child && parent != 0 {
+        k.w64(task + PREFERS, k.r64(parent + PREFERS))
+        k.w64(task + PREFERS_TABLE, k.r64(parent + PREFERS_TABLE))
+    }
+    let _ = objc.retain(k.r64(task + PREFERS))
+    let context = alloc_for(task, std.num.max(k.r32(function + 4).to_u64(), 32))
+    k.w64(context + swift.async.PARENT, 0)
+    k.w64(context + swift.async.RESUME, k.r64(DONE_CODE))
+    k.w64(task + RESUME, k.r64(START_CODE))
+    k.w64(task + CONTEXT, context)
+    if child {
+        k.w64(task + PARENT, parent)
+        swift.locals.link(task, parent)
+        if parent != 0 && is_cancelled(parent, false) { k.w64(task + STATUS, k.r64(task + STATUS) | (k.r64(parent + STATUS) & ~(COMPLETE | CONSUMED))) }
+    } else if (want & WANT_LOCALS) != 0 { swift.locals.copy_all(task) }
+    if o.group != 0 {
+        k.w64(task + GROUP, o.group)
+        if (want & WANT_PENDING) != 0 { let _ = swift.group.add_pending(o.group, true) }
+        swift.group.attach(o.group, task)
+    }
+    if (want & WANT_ENQUEUED) != 0 {
+        let _ = objc.retain(task)
+        swift.executor.enqueue(task, o.who, o.table)
+    }
+    task
+}
+
+priv fn copy_name(from: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = k.cstr_len(from) + 1
+    let to = heap.alloc(n)
+    let _ = k.Sys.memcpy(to, from, n)
+    to
+}
+
+const USER_INTERACTIVE: u64 = 0x21
+pub const USER_INITIATED: u64 = 0x19
+const DEFAULT: u64 = 0x15
+
+/// The priority a task starts with, and the one it has right now, which may be higher.
+priv fn priorities(asked: u64, child: bool, inherit: bool, parent: u64) -> (u64, u64) needs { std.Unsafe } {
+    if child && parent != 0 {
+        let now = priority(parent)
+        return if asked != 0 { (asked, std.num.max(asked, now)) } else { (k.r64(parent + BASE), now) }
+    }
+    if asked != 0 { return (asked, asked) }
+    if !inherit { return (DEFAULT, DEFAULT) }
+    let from = if parent != 0 { k.r64(parent + BASE) } else { thread_priority() }
+    // Work the user does not wait for by watching does not get the priority of touches.
+    let base = if from == USER_INTERACTIVE { USER_INITIATED } else if from == 0 { DEFAULT } else { from }
+    (base, base)
+}
+
+pub fn thread_priority() -> u64 needs { std.Unsafe } {
+    if sched.current() == world.THREADS { return USER_INTERACTIVE }
+    let q = dispatch.current_queue()
+    let level = if q == 0 { 0 } else { dispatch.level(q) }
+    if level == 0 { DEFAULT } else { level }
+}
+
+/// Raises the priority of a task and what it started, because something more urgent waits for it.
+pub fn escalate(t: u64, to: u64) needs { guest.App } {
+    if priority(t) >= to { return }
+    let old = priority(t)
+    k.w32(t + FLAGS, k.r32(t + FLAGS) & ~0xff00u32 | (to << 8).to_u32())
+    let r = k.r64(t + RECORDS)
+    while r != 0 {
+        let next = k.r64(r + NEXT)
+        match k.r64(r + WHAT) {
+            CHILD => escalate(k.r64(r + A), to)
+            GROUPED => {
+                let c = swift.group.first_child(k.r64(r + A))
+                while c != 0 {
+                    escalate(c, to)
+                    c = k.r64(c + NEXT_CHILD)
+                }
+            }
+            ESCALATION => {
+                let c = swift.code.Call.to(k.r64(r + A))
+                c.x(0, old)
+                c.x(1, to)
+                c.self_(k.r64(r + B))
+                c.run()
+                c.done()
+            }
+            _ => {}
+        }
+        r = next
+    }
+}
+
+// ---- running ----
+
+/// A task's first step: calls the closure it was made for. The result goes straight to its place.
+pub fn start(f: frame.Frame) needs { std.Unsafe } {
+    let t = current()
+    f.set(0, k.r64(t + RESULT))
+    f.set_x20(k.r64(t + CLOSURE))
+    f.jump(swift.async.code_of(k.r64(t + FUNCTION)))
+}
+
+/// The closure is done; `error` is what it threw, or 0.
+pub fn done(error: u64) needs { guest.App } {
+    let t = current()
+    k.w64(t + ERROR, error)
+    let status = k.r64(t + STATUS)
+    swift.locals.drop_all(t)
+    if (status & CONSUMED) == 0 { objc.release(k.r64(t + CLOSURE)) }
+    k.w64(t + CLOSURE, 0)
+    k.w64(t + STATUS, k.r64(t + STATUS) | COMPLETE)
+    set_current(0)
+    while k.r64(t + MEMORY) != 0 {
+        let p = k.r64(t + MEMORY)
+        k.w64(t + MEMORY, k.r64(p))
+        heap.free(p)
+    }
+    let waiting = k.r64(t + WAITERS)
+    k.w64(t + WAITERS, 0)
+    while waiting != 0 {
+        let next = k.r64(waiting + LINK)
+        let c = k.r64(waiting + CONTEXT)
+        hand_over(t, c)
+        wake(waiting)
+        waiting = next
+    }
+    if k.r64(t + GROUP) != 0 { swift.group.offer(k.r64(t + GROUP), t) }
+    objc.release(t)
+}
+
+pub fn is_complete(t: u64) -> bool needs { std.Unsafe } { (k.r64(t + STATUS) & COMPLETE) != 0 }
+
+/// Lets the current task wait: it goes on with `resume` when somebody calls [[wake]]. The caller
+/// must then return without continuing anything.
+pub fn park(resume: u64, context: u64) -> u64 needs { std.Unsafe } {
+    let t = current()
+    k.w64(t + RESUME, resume)
+    k.w64(t + CONTEXT, context)
+    set_current(0)
+    t
+}
+
+/// Lets a parked task go on, on any thread. It finds its way back to its actor by itself.
+pub fn wake(t: u64) needs { guest.App } { swift.executor.enqueue(t, 0, 0) }
+
+// ---- waiting for a result ----
+
+// What a wait keeps in the context the app made for it.
+const TO: u64 = 16
+const FAILED: u64 = 24
+pub const WAIT_BYTES: u64 = 32
+
+/// Copies the outcome of a finished task to where a waiter wants it.
+priv fn hand_over(t: u64, c: u64) needs { guest.App } {
+    let error = k.r64(t + ERROR)
+    k.w64(c + FAILED, objc.retain(error))
+    if error == 0 && k.r64(c + TO) != 0 && k.r64(c + TO) != k.r64(t + RESULT) && k.r64(t + RESULT_TYPE) != 0 {
+        swift.values.copy(k.r64(c + TO), k.r64(t + RESULT), k.r64(t + RESULT_TYPE))
+    }
+}
+
+/// Waits for `t`: its result goes `to`, then the app goes on at `resume` with the context it has
+/// in x22 now. `c` is memory to remember that in.
+pub fn wait(f: frame.Frame, t: u64, to: u64, resume: u64, c: u64) needs { guest.App } {
+    prepare(f, to, resume, c)
+    if is_complete(t) {
+        hand_over(t, c)
+        f.set_x22(c)
+        waited(f)
+        return
+    }
+    let me = park(k.r64(WAITED_CODE), c)
+    escalate(t, priority(me))
+    k.w64(me + LINK, k.r64(t + WAITERS))
+    k.w64(t + WAITERS, me)
+}
+
+/// Fills in the memory of a wait of any kind.
+pub fn prepare(f: frame.Frame, to: u64, resume: u64, c: u64) needs { std.Unsafe } {
+    k.w64(c + swift.async.PARENT, f.x22())
+    k.w64(c + swift.async.RESUME, resume)
+    k.w64(c + TO, to)
+    k.w64(c + FAILED, 0)
+}
+
+pub fn waits_at(c: u64) -> u64 needs { std.Unsafe } { k.r64(c + TO) }
+pub fn fail_wait(c: u64, error: u64) needs { std.Unsafe } { k.w64(c + FAILED, error) }
+
+/// The wait is over: back to the app.
+pub fn waited(f: frame.Frame) needs { std.Unsafe } {
+    let c = f.x22()
+    f.set_x20(k.r64(c + FAILED))
+    f.set_x22(k.r64(c + swift.async.PARENT))
+    f.jump(k.r64(c + swift.async.RESUME))
+}
+
+pub fn waited_code() -> u64 needs { std.Unsafe } { k.r64(WAITED_CODE) }
+
+/// The last reference is gone.
+pub fn destroy(t: u64) needs { guest.App } {
+    if is_complete(t) {
+        if k.r64(t + ERROR) != 0 { objc.release(k.r64(t + ERROR)) }
+        else if k.r64(t + RESULT) != 0 && owns_result(t) { swift.values.destroy(k.r64(t + RESULT), k.r64(t + RESULT_TYPE)) }
+    } else {
+        // It never ran.
+        swift.locals.drop_all(t)
+        objc.release(k.r64(t + CLOSURE))
+        while k.r64(t + MEMORY) != 0 {
+            let p = k.r64(t + MEMORY)
+            k.w64(t + MEMORY, k.r64(p))
+            heap.free(p)
+        }
+    }
+    heap.free(k.r64(t + NAME))
+    objc.release(k.r64(t + PREFERS))
+    objc.free(t)
+}
+
+/// The result of an `async let` belongs to the function it is in.
+priv fn owns_result(t: u64) -> bool needs { std.Unsafe } {
+    let at = k.r64(t + RESULT)
+    at >= t + BYTES && at < t + BYTES + 4096
+}
+
+// ---- cancelling ----
+
+// A record: the one before it, what it is about, and up to two words.
+const NEXT: u64 = 0
+const WHAT: u64 = 8
+const A: u64 = 16
+const B: u64 = 24
+const RECORD_BYTES: u64 = 32
+
+/// A function to call when the task is cancelled, and its context.
+pub const HANDLER: u64 = 1
+/// The same for one that wants to know why.
+pub const REASON_HANDLER: u64 = 2
+/// A child task, and a group of them.
+pub const CHILD: u64 = 3
+pub const GROUPED: u64 = 4
+/// A function to call when the priority rises.
+pub const ESCALATION: u64 = 5
+/// Cancellation from outside does not reach what is inside of this.
+pub const SHIELD: u64 = 6
+/// A sleep to cut short.
+pub const SLEEPER: u64 = 7
+/// An executor the task preferred before.
+pub const PREFERENCE: u64 = 8
+
+pub fn add_record(what: u64, a: u64, b: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = current()
+    let r = heap.alloc(RECORD_BYTES)
+    k.w64(r + WHAT, what)
+    k.w64(r + A, a)
+    k.w64(r + B, b)
+    k.w64(r + NEXT, if t == 0 { 0 } else { k.r64(t + RECORDS) })
+    if t != 0 { k.w64(t + RECORDS, r) }
+    r
+}
+
+pub fn remove_record(r: u64) needs { std.Unsafe, k.Sys } { remove_record_of(current(), r) }
+
+pub fn remove_record_of(t: u64, r: u64) needs { std.Unsafe, k.Sys } {
+    if t != 0 {
+        let link = t + RECORDS
+        while k.r64(link) != 0 && k.r64(link) != r { link = k.r64(link) }
+        if k.r64(link) == r { k.w64(link, k.r64(r)) }
+    }
+    heap.free(r)
+}
+
+/// The latest record of a kind the current task has, with these first words, or 0.
+pub fn find_record(what: u64, a: u64) -> u64 needs { std.Unsafe } {
+    let t = current()
+    let r = if t == 0 { 0 } else { k.r64(t + RECORDS) }
+    while r != 0 && (k.r64(r + WHAT) != what || (a != 0 && k.r64(r + A) != a)) { r = k.r64(r + NEXT) }
+    r
+}
+
+pub fn record_words(r: u64) -> (u64, u64) needs { std.Unsafe } { (k.r64(r + A), k.r64(r + B)) }
+
+/// Is a task cancelled, as far as it can tell? A shield hides that unless `through` it.
+pub fn is_cancelled(t: u64, through: bool) -> bool needs { std.Unsafe } {
+    t != 0 && (k.r64(t + STATUS) & CANCELLED) != 0 && (through || !is_shielded(t))
+}
+
+pub fn is_shielded(t: u64) -> bool needs { std.Unsafe } {
+    let r = k.r64(t + RECORDS)
+    while r != 0 {
+        if k.r64(r + WHAT) == SHIELD { return true }
+        r = k.r64(r + NEXT)
+    }
+    false
+}
+
+pub fn reason(t: u64) -> u64 needs { std.Unsafe } { k.r64(t + STATUS) / REASON }
+
+pub fn cancel(t: u64, why: u64) needs { guest.App } {
+    let status = k.r64(t + STATUS)
+    if (status & CANCELLED) != 0 { return }
+    k.w64(t + STATUS, status | CANCELLED | why * REASON)
+    if (status & COMPLETE) != 0 { return }
+    // Everything started inside the outermost shield is protected.
+    let r = k.r64(t + RECORDS)
+    let from = r
+    while r != 0 {
+        if k.r64(r + WHAT) == SHIELD { from = k.r64(r + NEXT) }
+        r = k.r64(r + NEXT)
+    }
+    r = from
+    while r != 0 {
+        let next = k.r64(r + NEXT)
+        tell(r, why)
+        r = next
+    }
+}
+
+/// Tells what a record is about that its task was cancelled.
+pub fn tell(r: u64, why: u64) needs { guest.App } {
+    let a = k.r64(r + A)
+    match k.r64(r + WHAT) {
+        HANDLER => swift.code.run_closure(a, k.r64(r + B))
+        REASON_HANDLER => {
+            let c = swift.code.Call.to(a)
+            c.x(0, why)
+            c.self_(k.r64(r + B))
+            c.run()
+            c.done()
+        }
+        CHILD => cancel(a, why)
+        GROUPED => swift.group.cancel(a, why)
+        SLEEPER => swift.sleep.interrupt(a)
+        _ => {}
+    }
+}
