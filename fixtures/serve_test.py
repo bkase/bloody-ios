@@ -710,6 +710,7 @@ def test_no_more_processes(folder):
 def test_chaos(folder):
     """Many browsers doing anything at any time, builds coming in, nodes being killed."""
     new = build_variant(folder, WORD)
+    last = build_variant(folder, (WORD[0], 'word = "Last"'))
     s = Server(folder)
     rng = random.Random(int(os.environ.get("SEED", "1")))
     browsers = [Canvas(s.port, watch=()) for _ in range(4)]
@@ -755,14 +756,18 @@ def test_chaos(folder):
         elif what == "wait":
             time.sleep(0.005)
     print("    " + ", ".join(f"{n} {w}" for w, n in did.most_common()))
-    shutil.copy(new, s.app)
+    # One more build, which must get through whatever has happened to the nodes.
     c = Canvas(s.port, watch=())
-    c.until(lambda: c.status["error"] == "" and c.status["reloads"] > 0, "a calm server", 40)
-    c.quiet(0.3)
+    c.until(lambda: c.status, "how the server is doing")
+    reloads = c.status["reloads"]
+    shutil.copy(last, s.app)
+    c.until(lambda: c.status["reloads"] > reloads, "the last build", 40)
+    known = set(c.nodes)
     c.fork(NOBODY)
-    fresh = max(c.nodes) + 1
+    c.until(lambda: set(c.nodes) - known, "a new node", 40)
+    fresh = max(set(c.nodes) - known)
     c.watch(fresh)
-    c.shows(fresh, "Count: 0")
+    c.shows(fresh, "Last: 0", 40)
     check(not any(n["state"] == STARTING for n in c.nodes.values()), "no node waits for a process")
     end = time.monotonic() + 5
     while (left := len(s.children())) > len(c.nodes) + 1:
@@ -1093,6 +1098,40 @@ def test_reload_repairs_a_crash(folder):
     c.shows(0, "Count: 3")
     c.shows(1, "Count: 1")
     check(c.nodes[0]["state"] == RUNNING, f"it runs again: {c.nodes[0]}")
+    s.stop()
+
+
+def test_crash_during_reload(folder):
+    """The app crashes from input that arrives together with the question for its past. The old
+    build would crash as well, so that is no reason to refuse the new one."""
+    builds = [build_variant(folder, WORD), TAP]
+    s = Server(folder)
+    c = Canvas(s.port)
+    c.shows(0, "Taps: 0")
+    rng = random.Random(1)
+    for i in range(30):
+        c.until(lambda: c.nodes[0]["state"] == RUNNING, "a running app")
+        reloads = c.status["reloads"]
+        # The launcher and the node are the only children. The node is the younger one.
+        node = max(s.children())
+        os.kill(node, signal.SIGSTOP)
+        c.press(0, CRASH)
+        shutil.copy(builds[i % 2], s.app)
+        c.quiet(0.1)
+        # As on a busy machine, it does not get to do everything at once.
+        os.kill(node, signal.SIGCONT)
+        end = time.perf_counter() + rng.random() * 0.0006
+        while time.perf_counter() < end:
+            pass
+        os.kill(node, signal.SIGSTOP)
+        c.quiet(0.03)
+        try:
+            os.kill(node, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        c.until(lambda: c.status["reloads"] > reloads, f"reload {i}", 5)
+        check(c.nodes[0]["state"] == CRASHED, "the crash is part of the past")
+        c.restart(0)
     s.stop()
 
 
