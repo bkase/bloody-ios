@@ -148,6 +148,18 @@ static void watching(void) {
     printf("hidden %s\n", [s stringByReplacingOccurrencesOfString:@"([0-9]{3})-[0-9]+" withString:@"$1-xxxx" options:NSRegularExpressionSearch range:NSMakeRange(0, s.length)].UTF8String); (void)e;
 }
 
+/// The test phone is in flight mode.
+static void loading(void) {
+    title("loading");
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    void (^show)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) { printf("%s, %s, on main %s\n", d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding].UTF8String : "no data", e ? [NSString stringWithFormat:@"%@ %ld %@", e.domain, (long)e.code, e.localizedDescription].UTF8String : r.MIMEType.UTF8String, yn(NSThread.isMainThread)); dispatch_semaphore_signal(done); };
+    NSURLSession *s = NSURLSession.sharedSession; NSURLSessionDataTask *t = [s dataTaskWithURL:[NSURL URLWithString:@"https://example.com/"] completionHandler:show];
+    printf("suspended %s", yn(t.state == 1)); [t resume]; printf(", running %s\n", yn(t.state == 0)); dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER); printf("completed %s\n", yn(t.state == 3));
+    [[s dataTaskWithURL:[NSURL URLWithString:@"data:text/plain;base64,aGVsbG8="] completionHandler:show] resume]; dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://example.com/post"]]; printf("method %s", r.HTTPMethod.UTF8String); r.HTTPMethod = @"POST"; [r setValue:@"text/html" forHTTPHeaderField:@"Content-Type"]; printf(" then %s, %s\n", r.HTTPMethod.UTF8String, [r valueForHTTPHeaderField:@"content-type"].UTF8String);
+    t = [s dataTaskWithRequest:r completionHandler:show]; [t resume]; [t cancel]; dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
 int main(void) {
     @autoreleasepool { ownership(); }
     memory();
@@ -155,6 +167,7 @@ int main(void) {
     @autoreleasepool { operations(); }
     @autoreleasepool { loops(); }
     @autoreleasepool { watching(); }
+    @autoreleasepool { loading(); }
     printf("\nnodes left %d\n", alive);
     dispatch_async(dispatch_get_main_queue(), ^{ printf("last word from the main queue\n"); exit(3); });
     CFRunLoopRun();

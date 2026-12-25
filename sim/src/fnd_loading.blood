@@ -1,0 +1,394 @@
+/// Loading URLs: NSURLRequest, NSURLSession and its tasks. The simulated phone has no network, so
+/// a task for a web address ends the way it does on a phone in flight mode; files and `data:`
+/// URLs load.
+///
+///     NSURLRequest          +8 URL   +16 method   +24 headers   +32 body   +40 timeout   +48 policy
+///     NSURLSession          +8 configuration   +16 delegate   +24 delegate queue
+///     its configuration     +8 headers   +40 timeout
+///     a task                +8 session   +16 request   +24 completion block   +32 error
+///                           +40 state   +48 number   +56 kind
+///     NSURLResponse         +8 URL   +16 MIME type   +24 headers   +32 length   +40 status
+namespace foundation
+
+// NSURLSessionTaskState.
+const T_RUNNING: u64 = 0
+const T_SUSPENDED: u64 = 1
+const T_CANCELING: u64 = 2
+const T_COMPLETED: u64 = 3
+
+const DATA_TASK: u64 = 0
+const DOWNLOAD_TASK: u64 = 1
+const UPLOAD_TASK: u64 = 2
+
+const OFFLINE: i64 = -1009
+const CANCELLED_ERROR: i64 = -999
+const NO_SUCH_FILE: i64 = -1100
+
+/// How long it takes to find out: long enough for a spinner to show, as on a phone.
+const DELAY: u64 = 50_000_000
+
+priv fn new_request(url: u64, id: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let r = new(id)
+    put(r, 1, copy_of(url))
+    put(r, 2, new_string("GET"))
+    put(r, 3, new(DICTIONARY_M))
+    k.wf64(r + 40, 60.0)
+    r
+}
+
+priv fn copy_request(r: u64, id: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let c = new(id)
+    for i in [1u64, 2, 4] { put(c, i, objc.retain(slot(r, i))) }
+    put(c, 3, dictionary_for(cls(M_DICTIONARY), pairs_of(slot(r, 3))))
+    for i in 5..7u64 { put(c, i, slot(r, i)) }
+    c
+}
+
+/// A header's value; names differ only by case.
+priv fn header(headers: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    for p in pairs_of(headers) { if compare_units(units(p.0), units(name), CASE_INSENSITIVE) == 0 { return p.1 } }
+    0
+}
+
+priv fn put_header(headers: u64, name: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    for p in pairs_of(headers) { if compare_units(units(p.0), units(name), CASE_INSENSITIVE) == 0 { table_remove(headers, p.0) } }
+    if value != 0 { put_copied(headers, name, value) }
+}
+
+priv fn new_task(session: u64, request: u64, kind: u64, done: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = new(match kind {
+        DOWNLOAD_TASK => URL_DOWNLOAD_TASK
+        UPLOAD_TASK => URL_UPLOAD_TASK
+        _ => URL_DATA_TASK
+    })
+    put(t, 1, objc.retain(session))
+    put(t, 2, if is_a(request, URL_REQUEST) { copy_request(request, URL_REQUEST) } else { new_request(request, URL_REQUEST) })
+    put(t, 3, objc_api.block_copy(done))
+    put(t, 5, T_SUSPENDED)
+    // Tasks of a session are numbered from 1.
+    put(session, 4, slot(session, 4) + 1)
+    put(t, 6, slot(session, 4))
+    put(t, 7, kind)
+    objc.autorelease(t)
+}
+
+/// The contents of a URL that needs no network, and their type.
+priv fn load(url: u64) -> Option<(Vec<u8>, str)> needs { std.Unsafe, k.Sys, k.Call } {
+    if is_file_url(url) {
+        let b = read_file(url_path(url)) ?? return .None
+        return .Some((b, "application/octet-stream"))
+    }
+    let s = url_text(url)
+    if !s.starts_with("data:") { return .None }
+    let comma = (try s.find(",")).ok() ?? return .None
+    let head = s[5..comma].clone()
+    let body = s[(comma + 1)..].clone()
+    let mime = head.replace(";base64", "")
+    let kind = if mime.is_empty() { "text/plain" } else { mime }
+    .Some((if head.ends_with(";base64") { from_base64(percent_decode(body) ?? body.clone(), 1) ?? return .None } else { std.bytes.of_str(percent_decode(body) ?? body.clone()) }, kind))
+}
+
+/// Ends a task: tells its block, or the session's delegate, on the delegate queue.
+priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, 5) == T_COMPLETED { return }
+    let cancelled = slot(t, 5) == T_CANCELING
+    put(t, 5, T_COMPLETED)
+    let url = slot(slot(t, 2), 1)
+    let loaded: Option<(Vec<u8>, str)> = if cancelled { .None } else { load(url) }
+    let (data, response) = (0u64, 0u64)
+    if loaded is .Some(l) {
+        data = objc.autorelease(new_data(l.0))
+        response = objc.autorelease(new(URL_RESPONSE))
+        put(response, 1, objc.retain(url))
+        put(response, 2, new_string(l.1))
+        put(response, 4, l.0.len())
+    } else {
+        let info = objc.autorelease(new(DICTIONARY_M))
+        let (code, message) = if cancelled { (CANCELLED_ERROR, "cancelled") } else if is_file_url(url) { (NO_SUCH_FILE, "The requested URL was not found on this server.") } else { (OFFLINE, "The Internet connection appears to be offline.") }
+        put_text(info, "NSLocalizedDescription", string(message))
+        put_text(info, "NSErrorFailingURLKey", url)
+        put_text(info, "NSErrorFailingURLStringKey", string(url_text(url)))
+        put(t, 4, new_error("NSURLErrorDomain", code, info, ""))
+    }
+    let error = slot(t, 4)
+    let block = slot(t, 3)
+    let delegate = slot(slot(t, 1), 2)
+    if block != 0 {
+        let first = if slot(t, 7) == DOWNLOAD_TASK && data != 0 { downloaded(data) } else { data }
+        let _ = guest.call(k.r64(block + 16), block, first, response, error)
+        put(t, 3, 0)
+        objc_api.block_release(block)
+        return
+    }
+    let session = slot(t, 1)
+    let received = objc.sel("URLSession:dataTask:didReceiveData:")
+    if data != 0 && objc.responds(delegate, received) { let _ = guest.call8(stubs.MSG_SEND, [delegate, received, session, t, data, 0, 0, 0]) }
+    let landed = objc.sel("URLSession:downloadTask:didFinishDownloadingToURL:")
+    if data != 0 && slot(t, 7) == DOWNLOAD_TASK && objc.responds(delegate, landed) { let _ = guest.call8(stubs.MSG_SEND, [delegate, landed, session, t, downloaded(data), 0, 0, 0]) }
+    let completed = objc.sel("URLSession:task:didCompleteWithError:")
+    if objc.responds(delegate, completed) { let _ = guest.call8(stubs.MSG_SEND, [delegate, completed, session, t, error, 0, 0, 0]) }
+}
+
+/// Puts downloaded data into a file and answers its URL.
+priv fn downloaded(data: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let u = objc.autorelease(new_uuid())
+    let path = "$HOME/tmp/CFNetworkDownload_${uuid_text(u + 8)[0..6]}.tmp"
+    let _ = write_file(path, data_bytes(data), 0)
+    objc.autorelease(new_file_url(path, false))
+}
+
+/// `-resume`: the task finishes a little later, on its session's queue.
+priv fn resume(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, 5) != T_SUSPENDED { return }
+    put(t, 5, T_RUNNING)
+    dispatch.after_function(dispatch.global(0), DELAY, stubs.import(loading_number(.Arrived)), objc.retain(t))
+}
+
+/// The time has come: hand the task over to the delegate queue.
+priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let queue = slot(slot(t, 1), 3)
+    let on = if queue == 0 { 0 } else if queue == single(MAIN_OPERATIONS) { dispatch.main_queue() } else { slot(queue, 3) }
+    if on != 0 { dispatch.async_function(on, stubs.import(loading_number(.Finish)), t) } else {
+        finish_task(t)
+        objc.release(t)
+    }
+}
+
+priv fn cancel_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, 5) == T_COMPLETED || slot(t, 5) == T_CANCELING { return }
+    let waiting = slot(t, 5) == T_SUSPENDED
+    put(t, 5, T_CANCELING)
+    // One that never started has nobody on the way who would finish it.
+    if waiting { dispatch.async_function(dispatch.global(0), stubs.import(loading_number(.Arrived)), objc.retain(t)) }
+}
+
+priv fn new_session(configuration: u64, delegate: u64, queue: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = new(URL_SESSION)
+    put(s, 1, objc.retain(configuration))
+    put(s, 2, objc.retain(delegate))
+    put(s, 3, objc.retain(queue))
+    s
+}
+
+@derive(Copy, Eq, Show)
+priv enum LoadFn {
+    None, Arrived, Finish, Nothing, Itself, Word(u64), SetWord(u64), SetCopy(u64), Number(u64), SetNumber(u64), Real, SetReal,
+    RNew, RInit, RInitPolicy, RCopy, RMutable, RHeader, RSetHeader, RAddHeader, RSetHeaders,
+    CDefault, SShared, SNew, SNewDelegate, SData, SDownload, SUpload, SUploadPlain, SDataPlain, SDownloadPlain, SInvalidate, STasks,
+    TResume, TCancel, TSuspend, TUrl, OResponse, OStatus, OName, OInit, OHeader, StatusText
+}
+
+const LOAD_TABLE: [(str, LoadFn); 93] = [
+    ("", .None)
+    ("", .Arrived)
+    ("", .Finish)
+    ("+[NSURLRequest requestWithURL:]", .RNew)
+    ("+[NSURLRequest requestWithURL:cachePolicy:timeoutInterval:]", .RNew)
+    ("-[NSURLRequest initWithURL:]", .RInit)
+    ("-[NSURLRequest initWithURL:cachePolicy:timeoutInterval:]", .RInitPolicy)
+    ("-[NSURLRequest URL]", .Word(1))
+    ("-[NSURLRequest HTTPMethod]", .Word(2))
+    ("-[NSURLRequest allHTTPHeaderFields]", .Word(3))
+    ("-[NSURLRequest valueForHTTPHeaderField:]", .RHeader)
+    ("-[NSURLRequest HTTPBody]", .Word(4))
+    ("-[NSURLRequest timeoutInterval]", .Real)
+    ("-[NSURLRequest cachePolicy]", .Number(6))
+    ("-[NSURLRequest copyWithZone:]", .RCopy)
+    ("-[NSURLRequest mutableCopyWithZone:]", .RMutable)
+    ("-[NSMutableURLRequest setURL:]", .SetCopy(1))
+    ("-[NSMutableURLRequest setHTTPMethod:]", .SetCopy(2))
+    ("-[NSMutableURLRequest setHTTPBody:]", .SetCopy(4))
+    ("-[NSMutableURLRequest setTimeoutInterval:]", .SetReal)
+    ("-[NSMutableURLRequest setCachePolicy:]", .SetNumber(6))
+    ("-[NSMutableURLRequest setValue:forHTTPHeaderField:]", .RSetHeader)
+    ("-[NSMutableURLRequest addValue:forHTTPHeaderField:]", .RAddHeader)
+    ("-[NSMutableURLRequest setAllHTTPHeaderFields:]", .RSetHeaders)
+    ("-[NSMutableURLRequest setHTTPShouldHandleCookies:]", .Nothing)
+    ("-[NSMutableURLRequest setAllowsCellularAccess:]", .Nothing)
+    ("-[NSMutableURLRequest setNetworkServiceType:]", .Nothing)
+
+    ("+[NSURLSessionConfiguration defaultSessionConfiguration]", .CDefault)
+    ("+[NSURLSessionConfiguration ephemeralSessionConfiguration]", .CDefault)
+    ("+[NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:]", .CDefault)
+    ("-[NSURLSessionConfiguration HTTPAdditionalHeaders]", .Word(1))
+    ("-[NSURLSessionConfiguration setHTTPAdditionalHeaders:]", .SetCopy(1))
+    ("-[NSURLSessionConfiguration timeoutIntervalForRequest]", .Real)
+    ("-[NSURLSessionConfiguration setTimeoutIntervalForRequest:]", .SetReal)
+    ("-[NSURLSessionConfiguration setTimeoutIntervalForResource:]", .Nothing)
+    ("-[NSURLSessionConfiguration setRequestCachePolicy:]", .SetNumber(6))
+    ("-[NSURLSessionConfiguration requestCachePolicy]", .Number(6))
+    ("-[NSURLSessionConfiguration setURLCache:]", .Nothing)
+    ("-[NSURLSessionConfiguration setHTTPCookieStorage:]", .Nothing)
+    ("-[NSURLSessionConfiguration setURLCredentialStorage:]", .Nothing)
+    ("-[NSURLSessionConfiguration setHTTPMaximumConnectionsPerHost:]", .Nothing)
+    ("-[NSURLSessionConfiguration setWaitsForConnectivity:]", .Nothing)
+    ("-[NSURLSessionConfiguration setAllowsCellularAccess:]", .Nothing)
+    ("-[NSURLSessionConfiguration setProtocolClasses:]", .Nothing)
+    ("-[NSURLSessionConfiguration protocolClasses]", .None)
+    ("-[NSURLSessionConfiguration copyWithZone:]", .Itself)
+
+    ("+[NSURLSession sharedSession]", .SShared)
+    ("+[NSURLSession sessionWithConfiguration:]", .SNew)
+    ("+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]", .SNewDelegate)
+    ("-[NSURLSession configuration]", .Word(1))
+    ("-[NSURLSession delegate]", .Word(2))
+    ("-[NSURLSession delegateQueue]", .Word(3))
+    ("-[NSURLSession dataTaskWithURL:completionHandler:]", .SData)
+    ("-[NSURLSession dataTaskWithRequest:completionHandler:]", .SData)
+    ("-[NSURLSession dataTaskWithURL:]", .SDataPlain)
+    ("-[NSURLSession dataTaskWithRequest:]", .SDataPlain)
+    ("-[NSURLSession downloadTaskWithURL:completionHandler:]", .SDownload)
+    ("-[NSURLSession downloadTaskWithRequest:completionHandler:]", .SDownload)
+    ("-[NSURLSession downloadTaskWithURL:]", .SDownloadPlain)
+    ("-[NSURLSession downloadTaskWithRequest:]", .SDownloadPlain)
+    ("-[NSURLSession uploadTaskWithRequest:fromData:completionHandler:]", .SUpload)
+    ("-[NSURLSession uploadTaskWithRequest:fromFile:completionHandler:]", .SUpload)
+    ("-[NSURLSession uploadTaskWithRequest:fromData:]", .SUploadPlain)
+    ("-[NSURLSession uploadTaskWithRequest:fromFile:]", .SUploadPlain)
+    ("-[NSURLSession invalidateAndCancel]", .SInvalidate)
+    ("-[NSURLSession finishTasksAndInvalidate]", .SInvalidate)
+    ("-[NSURLSession getAllTasksWithCompletionHandler:]", .STasks)
+    ("-[NSURLSession setSessionDescription:]", .Nothing)
+
+    ("-[NSURLSessionTask resume]", .TResume)
+    ("-[NSURLSessionTask cancel]", .TCancel)
+    ("-[NSURLSessionTask suspend]", .TSuspend)
+    ("-[NSURLSessionTask state]", .Number(5))
+    ("-[NSURLSessionTask error]", .Word(4))
+    ("-[NSURLSessionTask response]", .None)
+    ("-[NSURLSessionTask originalRequest]", .Word(2))
+    ("-[NSURLSessionTask currentRequest]", .Word(2))
+    ("-[NSURLSessionTask taskIdentifier]", .Number(6))
+    ("-[NSURLSessionTask setPriority:]", .Nothing)
+    ("-[NSURLSessionTask setTaskDescription:]", .Nothing)
+    ("-[NSURLSessionTask countOfBytesReceived]", .None)
+    ("-[NSURLSessionTask countOfBytesSent]", .None)
+    ("-[NSURLSessionTask countOfBytesExpectedToReceive]", .None)
+
+    ("-[NSURLResponse URL]", .Word(1))
+    ("-[NSURLResponse MIMEType]", .Word(2))
+    ("-[NSURLResponse expectedContentLength]", .Number(4))
+    ("-[NSURLResponse textEncodingName]", .None)
+    ("-[NSURLResponse suggestedFilename]", .OName)
+    ("-[NSURLResponse copyWithZone:]", .Itself)
+    ("-[NSHTTPURLResponse initWithURL:statusCode:HTTPVersion:headerFields:]", .OInit)
+    ("-[NSHTTPURLResponse statusCode]", .Number(5))
+    ("-[NSHTTPURLResponse allHeaderFields]", .Word(3))
+    ("-[NSHTTPURLResponse valueForHTTPHeaderField:]", .OHeader)
+    ("+[NSHTTPURLResponse localizedStringForStatusCode:]", .StatusText)
+]
+
+pub fn load_name(i: u64) -> str { if LOAD_TABLE[i].0.is_empty() { "NSURLSession ${LOAD_TABLE[i].1}" } else { LOAD_TABLE[i].0.clone() } }
+
+priv fn loading_number(run: LoadFn) -> u64 {
+    for i in 0..LOAD_TABLE.len() { if LOAD_TABLE[i].1 == run { return api.number(LOADING, i) } }
+    0
+}
+
+priv fn status_text(code: u64) -> str {
+    match code {
+        200 => "no error"
+        201 => "created"
+        204 => "no content"
+        301 => "moved permanently"
+        400 => "bad request"
+        401 => "unauthorized"
+        403 => "forbidden"
+        404 => "not found"
+        500 => "internal server error"
+        503 => "service unavailable"
+        _ => if code >= 500 { "server error" } else if code >= 400 { "client error" } else if code >= 300 { "redirected" } else { "no error" }
+    }
+}
+
+pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = LOAD_TABLE[index].1
+    match run {
+        .None => f.ret(0)
+        .Nothing => {}
+        .Itself => f.ret(objc.retain(me))
+        .Arrived => arrived(me)
+        .Finish => {
+            finish_task(me)
+            objc.release(me)
+        }
+        .Word(i) => f.ret(slot(me, i))
+        .SetWord(i) => keep(me, i, f.x(2))
+        .SetCopy(i) => keep_copy(me, i, f.x(2))
+        .Number(i) => f.ret(slot(me, i))
+        .SetNumber(i) => put(me, i, f.x(2))
+        .Real => f.ret_d(k.rf64(me + 40))
+        .SetReal => k.wf64(me + 40, f.d(0))
+
+        .RNew => {
+            let r = new_request(f.x(2), if objc.inherits(me, cls(M_URL_REQUEST)) { M_URL_REQUEST } else { URL_REQUEST })
+            if k.cstr(f.x(1)).contains("cachePolicy") {
+                put(r, 6, f.x(3))
+                k.wf64(r + 40, f.d(0))
+            }
+            answer_new(f, r)
+        }
+        .RInit | .RInitPolicy => {
+            put(me, 1, copy_of(f.x(2)))
+            put(me, 2, new_string("GET"))
+            put(me, 3, new(DICTIONARY_M))
+            k.wf64(me + 40, if run is .RInitPolicy { f.d(0) } else { 60.0 })
+            if run is .RInitPolicy { put(me, 6, f.x(3)) }
+        }
+        .RCopy => f.ret(if objc.isa(me) == cls(URL_REQUEST) { objc.retain(me) } else { copy_request(me, URL_REQUEST) })
+        .RMutable => f.ret(copy_request(me, M_URL_REQUEST))
+        .RHeader | .OHeader => f.ret(header(slot(me, 3), f.x(2)))
+        .RSetHeader => put_header(slot(me, 3), f.x(3), f.x(2))
+        .RAddHeader => {
+            let have = header(slot(me, 3), f.x(3))
+            put_header(slot(me, 3), f.x(3), if have == 0 { f.x(2) } else { string("${text(have)},${text(f.x(2))}") })
+        }
+        .RSetHeaders => {
+            clear_table(slot(me, 3))
+            for p in pairs_of(f.x(2)) { put_copied(slot(me, 3), p.0, p.1) }
+        }
+
+        .CDefault => {
+            let c = new(URL_CONFIGURATION)
+            k.wf64(c + 40, 60.0)
+            answer_new(f, c)
+        }
+        .SShared => {
+            if single(SHARED_SESSION) == 0 {
+                let c = new(URL_CONFIGURATION)
+                k.wf64(c + 40, 60.0)
+                let _ = set_single(SHARED_SESSION, new_session(c, 0, 0))
+                objc.release(c)
+            }
+            f.ret(single(SHARED_SESSION))
+        }
+        .SNew => answer_new(f, new_session(f.x(2), 0, 0))
+        .SNewDelegate => answer_new(f, new_session(f.x(2), f.x(3), f.x(4)))
+        .SData => f.ret(new_task(me, f.x(2), DATA_TASK, f.x(3)))
+        .SDataPlain => f.ret(new_task(me, f.x(2), DATA_TASK, 0))
+        .SDownload => f.ret(new_task(me, f.x(2), DOWNLOAD_TASK, f.x(3)))
+        .SDownloadPlain => f.ret(new_task(me, f.x(2), DOWNLOAD_TASK, 0))
+        .SUpload => f.ret(new_task(me, f.x(2), UPLOAD_TASK, f.x(4)))
+        .SUploadPlain => f.ret(new_task(me, f.x(2), UPLOAD_TASK, 0))
+        // The session lets go of its delegate; its tasks end by themselves soon enough.
+        .SInvalidate => keep(me, 2, 0)
+        .STasks => { let _ = guest.call(k.r64(f.x(2) + 16), f.x(2), array([]), 0, 0) }
+
+        .TResume => resume(me)
+        .TCancel => cancel_task(me)
+        .TSuspend => {}
+        .OName => {
+            let name = last_component(url_path(slot(me, 1)))
+            f.ret(string(if name.is_empty() || name == "/" { "Unknown" } else { name }))
+        }
+        .OInit => {
+            put(me, 1, objc.retain(f.x(2)))
+            put(me, 5, f.x(3))
+            put(me, 3, copy_of(f.x(5)))
+            put(me, 2, copy_of(header(f.x(5), string("Content-Type"))))
+        }
+        .StatusText => f.ret(string(status_text(f.x(2))))
+        _ => {}
+    }
+}

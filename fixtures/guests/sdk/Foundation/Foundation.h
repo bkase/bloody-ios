@@ -900,6 +900,37 @@ typedef NSString *NSNotificationName;
 @property (readonly, copy) NSString *string;
 @end
 
+@interface NSURLRequest : NSObject <NSCopying, NSMutableCopying>
++ (instancetype)requestWithURL:(NSURL *)url;
+@property (readonly, copy) NSURL *URL;
+@property (readonly, copy) NSString *HTTPMethod;
+@property (readonly, copy) NSData *HTTPBody;
+- (NSString *)valueForHTTPHeaderField:(NSString *)name;
+@end
+@interface NSMutableURLRequest : NSURLRequest
+@property (copy) NSString *HTTPMethod;
+@property (copy) NSData *HTTPBody;
+- (void)setValue:(NSString *)v forHTTPHeaderField:(NSString *)name;
+@end
+@interface NSURLResponse : NSObject <NSCopying>
+@property (readonly, copy) NSURL *URL;
+@property (readonly, copy) NSString *MIMEType;
+@end
+@interface NSURLSessionTask : NSObject
+@property (readonly) NSInteger state;
+@property (readonly, copy) NSError *error;
+@property (readonly, copy) NSURLRequest *originalRequest;
+- (void)resume;
+- (void)cancel;
+@end
+@interface NSURLSessionDataTask : NSURLSessionTask
+@end
+@interface NSURLSession : NSObject
+@property (class, readonly, strong) NSURLSession *sharedSession;
+- (NSURLSessionDataTask *)dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *d, NSURLResponse *r, NSError *e))done;
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *d, NSURLResponse *r, NSError *e))done;
+@end
+
 enum { NSJSONReadingMutableContainers = 1, NSJSONReadingMutableLeaves = 2, NSJSONReadingFragmentsAllowed = 4, NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2, NSJSONWritingFragmentsAllowed = 4, NSJSONWritingWithoutEscapingSlashes = 8 };
 @interface NSJSONSerialization : NSObject
 + (BOOL)isValidJSONObject:(id)o;
