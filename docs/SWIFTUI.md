@@ -803,8 +803,8 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
   `uikit.host_scrolled`). `navigationDestination(isPresented:)` and `(item:)` do nothing there without
   a `NavigationStack`, as on Apple's; nor does `searchable` show a field.
 - `scenePhase` is `.background` in a host. `dismiss` closes a presented controller or pops one.
-- `swiftui.hosts.belong(host, owner)` and `surround(host)` keep the controllers in order when views
-  with controllers are inside each other.
+- `swiftui.hosts.belong(host, owner)`: the host is the inside of a control of UIKit's (`UIDatePicker`
+  is SwiftUI's `DatePicker`), which says what the environment is; `surround(host)` when that changes.
 
 ### UIKit's lists
 
