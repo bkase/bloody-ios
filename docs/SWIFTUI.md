@@ -487,6 +487,7 @@ Only one thing is presented at a time at each level: whoever comes second waits 
 | `swiftui_lifts`, `swiftui_rowmenus`, `swiftui_piles` | `contextMenu`, for a view, for the rows of a list, or for several selected rows at once |
 | `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
 | `swiftui_dialogs`, `swiftui_photos` | files and photos: sheets that say they are not there and end with "Cancel"; the types of the photo library |
+| `swiftui_quicklook` | `quickLookPreview`: a cover with UIKit's `QLPreviewController` (`uikit_previews`) in it, shown by a `UIViewControllerRepresentable` like one of the app's |
 
 UIKit's are made of the same pieces, so that both look the same: `uikit_alerts` takes its plan from
 `swiftui.alerts.plan`, `uikit_sheets` its heights, springs and stepping back from `swiftui.sheets`,
@@ -718,8 +719,8 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width. Quick Look says "No Preview" for every file. Titles of tiles in menus are not
-  hyphenated.
+  as in a compact width. Quick Look shows pictures and text; of all other files (PDF, too) it says the
+  name, the kind and the size. Titles of tiles in menus are not hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
@@ -1017,12 +1018,17 @@ Rules that were measured, and that are easy to break:
 - What a view says to its container (tag, badge, insets, background, container values) counts more than
   what its section or a group around it says; among modifiers on one view the inner one.
 - A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
-  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so. It
+  starts where the last move of the finger was, one frame before the finger went up, with the mean speed
+  of the last four moves.
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
-- A row is deleted by a full swipe if the finger let go far enough across; in edit mode the red circle
-  only shows the button.
+- An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
+  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
+  of the row. In edit mode the red circle only shows the button.
+- Rows of plain and inset lists have the background of the screen behind them, and what `.background`
+  puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
