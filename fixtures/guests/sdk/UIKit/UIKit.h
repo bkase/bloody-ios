@@ -439,6 +439,10 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 - (void)scrollViewDidScroll:(UIScrollView *)view;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)view;
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)view;
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)view;
+- (void)scrollViewWillBeginZooming:(UIScrollView *)view withView:(UIView *)zoomed;
+- (void)scrollViewDidZoom:(UIScrollView *)view;
+- (void)scrollViewDidEndZooming:(UIScrollView *)view withView:(UIView *)zoomed atScale:(CGFloat)scale;
 @end
 @interface UIScrollView : UIView
 @property (nonatomic) CGPoint contentOffset;
@@ -450,6 +454,9 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 @property (nonatomic, weak) id<UIScrollViewDelegate> delegate;
 @property (nonatomic, readonly) UILayoutGuide *contentLayoutGuide, *frameLayoutGuide;
 - (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated;
+@property (nonatomic) CGFloat minimumZoomScale, maximumZoomScale, zoomScale;
+- (void)setZoomScale:(CGFloat)scale animated:(BOOL)animated;
+- (void)zoomToRect:(CGRect)rect animated:(BOOL)animated;
 @end
 @protocol UITextViewDelegate <UIScrollViewDelegate>
 @optional
