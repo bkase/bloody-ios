@@ -105,7 +105,12 @@ const env = {
   env_connect() {
     socket = new WebSocket(new URL('ws', location.href.replace(/^http/, 'ws')))
     socket.binaryType = 'arraybuffer'
-    socket.onopen = () => call('page_socket', page, true, performance.now())
+    socket.onopen = () => {
+      call('page_socket', page, true, performance.now())
+      // `?explore` in the address: the explorer starts by itself, after so many milliseconds.
+      const wait = new URLSearchParams(location.search).get('explore')
+      if (wait !== null) setTimeout(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' })), Number(wait) || 1500)
+    }
     socket.onclose = () => call('page_socket', page, false, performance.now())
     socket.onmessage = (e) => { if (e.data instanceof ArrayBuffer) lend([new Uint8Array(e.data)], (data) => call('page_message', page, ...data, performance.now())) }
   },
