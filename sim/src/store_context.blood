@@ -39,6 +39,11 @@ const HOLDS_THING: u64 = 32
 pub const CAME_LINKED: u64 = 64
 /// Its values have not been asked for, for Core Data's `isFault`.
 pub const FAULT: u64 = 128
+/// What has happened to it that Core Data has not told anybody yet; see [[coredata.contexts]].
+pub const NEW: u64 = 256
+pub const OTHER: u64 = 512
+pub const LOST: u64 = 1024
+pub const REFRESHED: u64 = 2048
 
 pub const X_CONTAINER: u64 = 0
 /// The `ModelContext` or `NSManagedObjectContext`, not held.
@@ -134,10 +139,10 @@ fn enlist(x: u64, r: u64) needs { std.Unsafe, k.Sys } {
         for i in 0..room { if k.r64(old + i * 8) != 0 { settle(x, k.r64(old + i * 8)) } }
         heap.free(old)
     }
-    settle(x, r)
+    place(x, r)
     k.w64(x + X_COUNT, k.r64(x + X_COUNT) + 1)
 }
-fn settle(x: u64, r: u64) needs { std.Unsafe } {
+fn place(x: u64, r: u64) needs { std.Unsafe } {
     let mask = k.r64(x + X_ROOM) - 1
     let i = spread(k.r64(r + R_ID)) & mask
     while k.r64(k.r64(x + X_RECORDS) + i * 8) != 0 { i = (i + 1) & mask }
@@ -325,7 +330,7 @@ pub fn open(r: u64) -> u64 needs { guest.App } {
         set_state(r, CHANGED, FAULT)
         note(x, r)
     }
-    touched(x, kind(r))
+    touched(x, kind(r), r, OTHER)
     block(r)
 }
 
@@ -354,6 +359,17 @@ fn release_hold(r: u64) needs { guest.App } {
     objc.release(r)
 }
 
+/// Everything a context knows is forgotten: its things stand alone, and are of no use any more.
+pub fn forget_all(x: u64) needs { guest.App } {
+    for r in changes(x) { unnote(x, r) }
+    trim(x)
+    for r in all_records(x) {
+        strike(x, r)
+        k.w64(r + R_CONTEXT, 0)
+        set_state(r, GONE, INSERTED | CHANGED | DELETED)
+    }
+}
+
 /// The changed records, in the order in which they were changed first.
 pub fn changes(x: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } { [r for r in [seq.get(x + X_CHANGES, i) for i in 0..seq.len(x + X_CHANGES)] if r != 0] }
 
@@ -364,7 +380,7 @@ pub fn enter(x: u64, r: u64) needs { guest.App } {
     enlist(x, r)
     set_state(r, INSERTED, FAULT | GONE)
     note(x, r)
-    touched(x, kind(r))
+    touched(x, kind(r), r, NEW)
 }
 
 /// Marks a record as deleted; what that means for others is [[store.links.delete]]'s business.
@@ -378,7 +394,7 @@ pub fn mark_deleted(r: u64) needs { guest.App } {
         unnote(x, r)
         objc.release(r)
     } else { note(x, r) }
-    touched(x, kind(r))
+    touched(x, kind(r), r, LOST)
 }
 
 /// Tells who watches a property that it is about to change.
@@ -407,12 +423,12 @@ pub fn stand_for(x: u64, r: u64, b: u64) needs { guest.App } {
 pub fn watch(x: u64, word: u64) needs { std.Unsafe, k.Sys } { if seq.index_of(x + X_WATCHERS, word) == seq.len(x + X_WATCHERS) { seq.push(x + X_WATCHERS, word) } }
 pub fn unwatch(x: u64, word: u64) needs { std.Unsafe } { seq.remove_at(x + X_WATCHERS, seq.index_of(x + X_WATCHERS, word)) }
 
-/// Something of this kind has changed.
-pub fn touched(x: u64, kind: u64) needs { guest.App } {
+/// Something of this kind has changed: `r`, or 0 if there is no record for it, and what happened to it.
+pub fn touched(x: u64, kind: u64, r: u64, what: u64) needs { guest.App } {
     k.w64(x + X_AGE, k.r64(x + X_AGE) + 1)
     if (k.r64(x + X_FLAGS) & QUIET) != 0 { return }
     wake(x, kind)
-    if store.flavor(kind) == store.SWIFT { swiftdata.changed(x) } else { coredata.changed(x) }
+    if store.flavor(kind) == store.SWIFT { swiftdata.changed(x) } else { coredata.contexts.heard(x, r, what) }
 }
 
 // ---- going back ----
@@ -421,7 +437,7 @@ pub fn touched(x: u64, kind: u64) needs { guest.App } {
 pub fn rollback(x: u64) needs { guest.App } {
     for r in changes(x) {
         let _ = objc.retain(r)
-        touched(x, kind(r))
+        touched(x, kind(r), r, if is(r, INSERTED) { LOST } else if is(r, DELETED) { NEW } else { REFRESHED })
         if is(r, INSERTED) {
             set_state(r, GONE, INSERTED | CHANGED | DELETED)
         } else {
@@ -473,13 +489,7 @@ pub fn save(x: u64) -> Saved needs { guest.App } {
     } else {
         // First all numbers, so that everything can point at everything.
         for r in list {
-            if !is(r, INSERTED) { continue }
-            let old = id(r)
-            let t = store.tables.table_for(container(x), old)
-            strike(x, r)
-            k.w64(r + R_ID, store.id(kind(r), store.tables.new_number(t)))
-            enlist(x, r)
-            store.saved_as(old, id(r))
+            if is(r, INSERTED) { number_row(x, r) }
         }
         let stores = [seq.get(container(x) + store.tables.D_STORES, i) for i in 0..seq.len(container(x) + store.tables.D_STORES)]
         for s in stores { store.file.begin(s) }
@@ -514,8 +524,19 @@ pub fn save(x: u64) -> Saved needs { guest.App } {
         unnote(x, r)
     }
     trim(x)
-    if k.r64(x + X_PARENT) == 0 { spread_news(x, out) }
+    if k.r64(x + X_PARENT) == 0 && (k.r64(x + X_FLAGS) & QUIET) == 0 { spread_news(x, out) }
     out
+}
+/// Gives a new thing the id of the row it is going to be.
+pub fn number_row(x: u64, r: u64) needs { guest.App } {
+    let old = id(r)
+    if !store.is_temporary(old) { return }
+    let t = store.tables.table_for(container(x), old)
+    if t == 0 { return }
+    strike(x, r)
+    k.w64(r + R_ID, store.id(kind(r), store.tables.new_number(t)))
+    enlist(x, r)
+    store.saved_as(old, id(r))
 }
 /// What was saved: ids.
 pub struct Saved {
@@ -539,41 +560,49 @@ fn spread_news(x: u64, news: Saved) needs { guest.App } {
     for y in others { hear(y, news) }
 }
 /// Another context has saved something. Whoever watches these kinds is told; things a context has
-/// keep the values they have until somebody finds their rows again.
+/// keep the values they have until somebody finds their rows again; Core Data's contexts take the
+/// news when they are at work themselves.
 fn hear(x: u64, news: Saved) needs { guest.App } {
+    if is_managed(news) { return coredata.contexts.hear(x, news) }
     let kinds: Vec<u64> = []
     for list in [news.inserted.clone(), news.updated.clone(), news.deleted.clone()] { for id in list { if !kinds.contains(store.kind_of(id)) { kinds.push(store.kind_of(id)) } } }
     for kind in kinds { wake(x, kind) }
 }
+fn is_managed(news: Saved) -> bool needs { std.Unsafe } {
+    for list in [news.inserted.clone(), news.updated.clone(), news.deleted.clone()] { for id in list { return store.flavor(store.kind_of(id)) == store.MANAGED } }
+    false
+}
 /// Tells who watches a context: links of `@Query`s, or those of `@FetchRequest`s.
 fn wake(x: u64, kind: u64) needs { guest.App } {
     let swift_kind = store.flavor(kind) == store.SWIFT
-    for i in 0..seq.len(x + X_WATCHERS) { if swift_kind { swiftdata.views.wake(seq.get(x + X_WATCHERS, i), kind) } }
+    for i in 0..seq.len(x + X_WATCHERS) { if swift_kind { swiftdata.views.wake(seq.get(x + X_WATCHERS, i), kind) } else { coredata.views.wake(seq.get(x + X_WATCHERS, i), kind) } }
 }
 
 /// Brings what another context has saved into this one. Things with changes of their own keep them.
 pub fn merge(x: u64, news: Saved) needs { guest.App } {
-    let kinds: Vec<u64> = []
-    for id in news.inserted { if !kinds.contains(store.kind_of(id)) { kinds.push(store.kind_of(id)) } }
+    for id in news.inserted { touched(x, store.kind_of(id), record_with(x, id), NEW) }
     for id in news.updated {
-        if !kinds.contains(store.kind_of(id)) { kinds.push(store.kind_of(id)) }
         let r = record_with(x, id)
-        let b = store.tables.find(container(x), id)
-        if r == 0 || b == 0 || block(r) == b { continue }
-        let _ = objc.retain(r)
-        refresh(r, b, true)
-        objc.release(r)
+        let b = values_of(x, id)
+        if r != 0 && b != 0 && block(r) != b {
+            let _ = objc.retain(r)
+            refresh(r, b, true)
+            touched(x, kind(r), r, REFRESHED)
+            objc.release(r)
+        } else { touched(x, store.kind_of(id), 0, 0) }
     }
     for id in news.deleted {
-        if !kinds.contains(store.kind_of(id)) { kinds.push(store.kind_of(id)) }
         let r = record_with(x, id)
-        if r == 0 { continue }
+        if r == 0 {
+            touched(x, store.kind_of(id), 0, 0)
+            continue
+        }
         let _ = objc.retain(r)
+        touched(x, kind(r), r, LOST)
         set_state(r, GONE, CHANGED | DELETED)
         unnote(x, r)
         objc.release(r)
     }
-    for kind in kinds { touched(x, kind) }
 }
 /// Gives a record the values of a row that has changed. If it has changes, `keeping` has them stay
 /// where the record has changed something, and only the rest comes from the row.
@@ -594,11 +623,49 @@ pub fn refresh(r: u64, b: u64, keeping: bool) needs { guest.App } {
     let mine = store.copy_block(b)
     for i in 0..store.count(kind(r)) {
         let c = store.nth(kind(r), i)
-        if !store.same(base, block(r), c) { store.copy_column(mine, block(r), c) }
+        if store.same(base, block(r), c) { continue }
+        if store.sort(c) == store.TO_MANY { join_lists(mine, base, block(r), c) } else { store.copy_column(mine, block(r), c) }
     }
     k.w64(r + R_BASE, store.hold(b))
     store.let_go(base)
     take_values(r, mine)
+}
+
+/// Somebody else has saved the row, whose values are `row` now: brings both changes together, and
+/// where both have changed the same, `mine` says whose stays.
+pub fn settle(r: u64, row: u64, mine: bool) needs { guest.App } {
+    let base = store.hold(k.r64(r + R_BASE))
+    refresh(r, row, true)
+    if !mine {
+        let b = store.copy_block(block(r))
+        for i in 0..store.count(kind(r)) {
+            let c = store.nth(kind(r), i)
+            if store.sort(c) != store.TO_MANY && !store.same(base, row, c) { store.copy_column(b, row, c) }
+        }
+        take_values(r, b)
+    }
+    store.let_go(base)
+}
+/// The row a change is about does not exist any more.
+pub fn drop_change(r: u64) needs { guest.App } {
+    store.let_go(k.r64(r + R_BASE))
+    k.w64(r + R_BASE, 0)
+    set_state(r, GONE, CHANGED | DELETED)
+    unnote(of(r), r)
+}
+
+/// Both sides have changed who belongs to a thing: what was added here since `base` comes in, and
+/// what was taken out goes.
+fn join_lists(to: u64, base: u64, here: u64, c: u64) needs { std.Unsafe, k.Sys } {
+    let list = store.open_list(to, c)
+    for i in 0..seq.len(store.list(here, c)) {
+        let id = seq.get(store.list(here, c), i)
+        if !seq.contains(store.list(base, c), id) && !seq.contains(list, id) { seq.push(list, id) }
+    }
+    for i in 0..seq.len(store.list(base, c)) {
+        let id = seq.get(store.list(base, c), i)
+        if !seq.contains(store.list(here, c), id) { let _ = seq.remove(list, id) }
+    }
 }
 
 /// Hands changes over to the context this one saves to, where they are changes that are not saved.
@@ -612,9 +679,11 @@ fn save_to_parent(x: u64, list: [u64], mut out: Saved) needs { guest.App } {
             if p != 0 && !is(p, DELETED | GONE) { mark_deleted(p) }
             out.deleted.push(id(r))
         } else if is(r, INSERTED) && p == 0 {
-            p = new_record(kind(r), store.copy_block(block(r)), 0)
-            k.w64(p + R_ID, id(r))
-            enter(parent, p)
+            if store.flavor(kind(r)) == store.MANAGED { p = coredata.contexts.receive(parent, r) } else {
+                p = new_record(kind(r), store.copy_block(block(r)), 0)
+                k.w64(p + R_ID, id(r))
+                enter(parent, p)
+            }
             out.inserted.push(id(r))
         } else {
             if p == 0 { p = need_record(parent, id(r)) }
