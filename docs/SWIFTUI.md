@@ -503,7 +503,7 @@ For other parts:
   `cover(n, true)` darkens tints behind, as a sheet does.
 - `swiftui.modifiers.content_shape(node, kinds)` is what the app says with `contentShape`.
 - `swiftui.sheets.is_in_bubble(item)`: a bar in a popover is lower.
-- `symbols.said(name)` is what UIKit calls a symbol; menus have those names.
+- `symbols.said(name)` is what UIKit calls a symbol; menus have those names (chapter 22).
 - Glass (`swiftui.panels.glaze`) and its lines (`line_ops`) are the same for alerts, menus and bubbles.
 - `swiftui.presentation.shade_screen(true)` takes the hue out of the tint of the screen itself; in UIKit
   `uikit.shown_tint(view)` is the tint as it is just now.
@@ -1152,8 +1152,6 @@ Rules that were measured, and that are easy to break:
   have digits of one width, and a week begins as in the country of the locale. `BLOODY_NOW` (seconds since
   1970) sets the day, to compare with a picture of a calendar that was taken on another one.
 - The page of a `.navigationLink` picker has a small title, and choosing what is chosen already stays there.
-- Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
-  `symbols.measure` works out other sizes and weights from those, within a pixel.
 
 ## 21. Lists, forms and scrolling
 
@@ -1247,3 +1245,67 @@ Rules that were measured, and that are easy to break:
 - Rows of plain and inset lists have the background of the screen behind them, and what `.background`
   puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
+
+## 22. Symbols
+
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` find the 6,147 names that iOS
+18.6 has. Every one is measured and drawn: 2,424 have a drawing (or are another name for one), 3,723 are
+made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
+from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
+level, how much of it is covered, colors, steps and labels.
+
+| what | where |
+|---|---|
+| sizes, drawing, colors, weights | `symbols` |
+| the rules that make a name of others | `symbol_making` (the same namespace) |
+| drawings, and names for the same one | `ART`, `SAME` in `symbol_art`; how one is written stands above them |
+| frames and edges | `SIZES` in `symbol_sizes` |
+| what VoiceOver says | `SAID` in `symbol_names` |
+| symbols that move | `swiftui.symbol_effects` |
+| UIKit's images of symbols, configurations | `uikit_symbols` |
+
+What to call:
+
+- `symbols.measure(name, size, weight, scale)` is the frame with the baseline, exact to the pixel in text
+  of 17 points and within one elsewhere. `symbols.Drawn { name, size, … }.ops(…)` are the drawing
+  operations, `.parts(…)` the same one part at a time, for what moves by itself or shows a value.
+- `symbols.exists(name)`: is there such a symbol? An unknown name is as on iOS: `UIImage(systemName:)`
+  is `nil`, an `Image` is empty and takes no room but the space beside it in a `Label`, and the program
+  says `No symbol named 'x' found in system symbol set` once.
+- `symbols.variant(name, fill, …)` is what `symbolVariant` makes of a name, `symbols.said(name)` what
+  UIKit and all menus call it, `symbols.spoken(name)` what SwiftUI does. 997 have a name of their own;
+  the others are called what they are (`leaf`, `iphone.gen3`).
+
+**A new drawing** is a row in `ART`, such as `("trash", "s M 4 6 L 20 6 …")`: words for how something is
+drawn, then outlines, in a box of 24 by 24 that is then fitted into the measured edges. Other symbols can
+be parts of it. Filled, circled, slashed and badged ones and those with a half filled come by
+themselves; look at how they come out before you draw one by itself. A symbol that iOS got later needs
+a row in `SIZES` first, from a probe on the Mac that draws `UIImage(systemName:)` at 100 points.
+
+**Looking at them** needs no app:
+
+    blood build symbols.tool.main -o build/symbols
+    build/symbols sheet OUT.png 'trash*' folder.badge.plus     # a picture with their names
+    build/symbols sheet OUT.png 900 fading @names.txt          # heavy, by levels, names from a file
+    build/symbols twins 'arrow*'                               # which look the same
+    build/symbols steps 'wifi*'                                # which show a value, in how many steps
+    build/symbols count
+
+`flat` is one color, `fading` hierarchical, `layers` a palette and `own` multicolor. Look at 100 and 900 as
+well as 400. The tests check that each of the 1,848 names apps use most is drawn and measured, and that no
+two symbols look the same unless they are the same thing.
+
+What was measured, and is easy to break:
+
+- Lines grow with the weight, but not into each other: `heavier` gives each as much as there is room
+  between it and its neighbours, so a heavy bar code still has bars.
+- What stands in a circle is as large as it is by what it is (`INNER_SIZES`): letters, signs and
+  arrows differ. Its lines are thinner than those of the same symbol alone.
+- Which level a part has is measured for each symbol; a filled one can have others than its outline
+  (`@1` at the end of its size).
+- A value from 0 to 1 lights the steps up to it: of three, the first at anything above 0, the second above
+  a third. 258 names show one. What is crossed out shows none, nor does a badge but `wifi` and
+  `waveform`.
+- Colors of their own: `heart` and all that is made of it are red (`OWN`), but some are not, and those are
+  there with `tint`. A badge has its color on whatever it is.
+- UIKit's image of a symbol with something that hangs over is wider than SwiftUI's frame of it.
