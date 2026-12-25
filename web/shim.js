@@ -204,6 +204,9 @@ async function start() {
   FONTS.forEach((name, i) => lend([utf8.encode(`${name}.ttf`), new Uint8Array(fonts[i])], (args) => call('page_font', page, ...args)))
   listen()
   canvas.focus()
+  // The font of emoji is ten megabytes: the page does not wait for it.
+  const emoji = 'NotoColorEmoji.ttf'
+  get(`fonts/${emoji}`).then((file) => lend([utf8.encode(emoji), new Uint8Array(file)], (args) => call('page_font', page, ...args)), () => {})
 }
 
 start().catch((error) => fail(error))

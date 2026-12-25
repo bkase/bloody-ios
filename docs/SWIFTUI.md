@@ -487,6 +487,7 @@ Only one thing is presented at a time at each level: whoever comes second waits 
 | `swiftui_lifts`, `swiftui_rowmenus`, `swiftui_piles` | `contextMenu`, for a view, for the rows of a list, or for several selected rows at once |
 | `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
 | `swiftui_dialogs`, `swiftui_photos` | files and photos: sheets that say they are not there and end with "Cancel"; the types of the photo library |
+| `swiftui_quicklook` | `quickLookPreview`: a cover with UIKit's `QLPreviewController` (`uikit_previews`) in it, shown by a `UIViewControllerRepresentable` like one of the app's |
 
 UIKit's are made of the same pieces, so that both look the same: `uikit_alerts` takes its plan from
 `swiftui.alerts.plan`, `uikit_sheets` its heights, springs and stepping back from `swiftui.sheets`,
@@ -704,9 +705,13 @@ Mistakes that cost time:
   views on whose size nothing depends can run in another order than Apple's.
 - Navigation, bars and tabs: the phone is a compact one, so a split view is always a stack, its
   `columnVisibility` is kept and changes nothing, and tabs have no sidebar (`TabSection` and
-  `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button
-  or a swipe from the edge, not by pulling it down or pinching. `navigationSubtitle` and
-  `ToolbarSpacer` are accepted, `navigationDocument` draws nothing. When a stack, a split view or a
+  `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button,
+  a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
+  a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
+  The title of a split view's middle column that came first can stay small on Apple's when somebody
+  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps the color
+  of the first screen that gives it one on Apple's; ours takes each screen's. Closures of
+  `userActivity` run once when a view appears, on Apple's three times. When a stack, a split view or a
   tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
   once more; ours stay silent.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
@@ -718,8 +723,8 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width. Quick Look says "No Preview" for every file. Titles of tiles in menus are not
-  hyphenated.
+  as in a compact width. Quick Look shows pictures and text; of all other files (PDF, too) it says the
+  name, the kind and the size. Titles of tiles in menus are not hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
@@ -860,7 +865,9 @@ needed.
 | `searchable`: the field in the bar, scopes, tokens, suggestions | `swiftui.search`, `swiftui.searchbar` |
 | `TabView`, its bar, its pages with dots | `swiftui.tabs`, `swiftui.tabbar`, `swiftui.paging`, `swiftui.tabcontent` |
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
+| bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
 
 A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
 is that of a page, and `word(e, …)` a number in it. A page is evaluated when its screen first shows
@@ -879,6 +886,9 @@ What other parts use of it:
   a glide has to end so that a large title is there or not.
 - `swiftui.bars.around(i, label)` is the room around a button in a bar, `item_env` the environment of
   what is in one, `leave(env)` that of what such a thing presents.
+- `swiftui.loose.foot(n)` is how much a bar takes at the bottom of the window, sheet or `TabView` at
+  node `n`. Whoever adds another place that views can be shown in without a stack asks it for the safe
+  area, and lets `swiftui.loose.inside` put the bar there.
 - `swiftui.bars.keys_height()` is what the keyboard covers beyond the edge that is always covered.
 - `swiftui.searchbar.is_suggested(env)`: is a view a suggestion; `searched_by(n)` for which search.
 - `swiftui.presentation.dismissing(env, location)`: an environment whose `dismiss` and
@@ -898,6 +908,17 @@ Rules that were measured, and that are easy to break:
   once, but only the one that shows appears.
 - A bar shows its background only while something is behind it. The first screen has no bar if there
   is nothing to say in it, further ones always have.
+- Bars are UIKit's: of a gradient that an app wants behind one they show only the first color, of
+  `color.gradient` that color.
+- What a `toolbar` has for the top is lost outside of a stack, what it has for the bottom is not. For
+  the keyboard counts only what is said on the screen with the field, not around its stack.
+- A tap on the tab that is there already sets the selection once more, goes back to the tab's first
+  screen, or if that shows, to where its scroll view begins.
+- A scroll view follows a finger from about half a step before it was sure of it, to where the finger
+  goes up, and is thrown as fast as the finger was one step before the last (`scrolling.finger_speed`).
+  Where it would come to rest with less than 60% of a large title gone, that comes back.
+- Columns of a split view have large titles. Going back tells `preferredCompactColumn` only if the one
+  gone back from was preferred.
 - A tab bar that a screen hides stays hidden on the screens pushed over that one.
 - A keyboard goes for good when its screen is covered. It lies in front of a tab bar, and moves a bar
   at the bottom up, or takes its place if there is a `.keyboard` item.
@@ -1017,12 +1038,17 @@ Rules that were measured, and that are easy to break:
 - What a view says to its container (tag, badge, insets, background, container values) counts more than
   what its section or a group around it says; among modifiers on one view the inner one.
 - A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
-  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so. It
+  starts where the last move of the finger was, one frame before the finger went up, with the mean speed
+  of the last four moves.
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
-- A row is deleted by a full swipe if the finger let go far enough across; in edit mode the red circle
-  only shows the button.
+- An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
+  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
+  of the row. In edit mode the red circle only shows the button.
+- Rows of plain and inset lists have the background of the screen behind them, and what `.background`
+  puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
