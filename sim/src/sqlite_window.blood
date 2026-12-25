@@ -1,0 +1,767 @@
+/// Window functions: `sum(x) OVER (PARTITION BY a ORDER BY b ROWS 2 PRECEDING)`.
+///
+/// Compiling. [[rewrite_windows]] takes the windows with the same partition and order as the first one
+/// and moves all the rest of the query, tables, `WHERE`, groups and the other windows, into a query
+/// of its own in `FROM`, sorted for them. What is left over it only names columns of that query, and
+/// [[code_window_select]] reads its rows partition by partition.
+///
+/// Running. A cursor holds the rows of one partition as they came, and the frame of each function:
+/// which rows it has gathered. [[window_next]] goes to the next row, moves the frames along, and puts
+/// every function's answer into its register.
+namespace sqlite
+
+// What the program knows about the windows: how many functions, how many terms of `ORDER BY`, their
+// order, which columns they are, the functions, and the most arguments one has.
+const WD_FUNCTIONS: u64 = 0
+const WD_KEYS: u64 = 4
+const WD_ORDER: u64 = 8
+const WD_KEY_COLUMNS: u64 = 16
+const WD_LIST: u64 = 24
+const WD_ARGS: u64 = 32
+const WD_BYTES: u64 = 40
+
+// One function: its call, its frame as in `W_…`, registers of the answer and of the frame's offsets
+// (0 if there are none), the columns of its arguments, and that of its `FILTER` or -1.
+const FW_SITE: u64 = 0
+const FW_ID: u64 = 8
+const FW_NARGS: u64 = 12
+const FW_KIND: u64 = 16
+const FW_START: u64 = 20
+const FW_END: u64 = 24
+const FW_EXCLUDE: u64 = 28
+const FW_FILTER: u64 = 32
+const FW_RESULT: u64 = 36
+const FW_START_REG: u64 = 40
+const FW_END_REG: u64 = 44
+const FW_ARGS: u64 = 48
+const FW_BYTES: u64 = 56
+
+// While it runs: the description, how many rows, the one it is on, how many groups of equal rows there
+// are, the group of each row, the first row of each group, and the first of [[FS_BYTES]] for each function.
+const WN_ABOUT: u64 = 0
+const WN_ROWS: u64 = 8
+const WN_AT: u64 = 16
+const WN_GROUPS: u64 = 24
+const WN_GROUP_OF: u64 = 32
+const WN_FIRST_OF: u64 = 40
+const WN_FRAMES: u64 = 48
+/// Cells for arguments, and two more to compare.
+const WN_SCRATCH: u64 = 56
+const WN_BYTES: u64 = 64
+
+/// What a function has gathered, from which row up to which, and whether its answer must be worked out
+/// again. `min` and `max` whose frame loses rows keep the rows that may still become the best: where
+/// their list is, the first that counts, how many, and how many there is room for.
+const FS_GATHERED: u64 = 0
+const FS_FROM: u64 = 32
+const FS_TO: u64 = 40
+const FS_CHANGED: u64 = 48
+const FS_BEST: u64 = 56
+const FS_BEST_FIRST: u64 = 64
+const FS_BEST_COUNT: u64 = 72
+const FS_BEST_ROOM: u64 = 80
+const FS_BYTES: u64 = 88
+
+// ---- Compiling --------------------------------------------------------------------------------------------------
+
+/// The query below that a query with windows reads from, while it is put together.
+priv struct Below {
+    /// The tables that go into it.
+    pub from: u64
+    pub cursor: i32
+    pub list: u64
+    /// Expressions that became columns of it.
+    pub named: Vec<u64> = []
+    pub mine: Vec<u64> = []
+}
+
+/// Functions that say themselves what their frame is.
+priv fn own_frame(w: u64, id: u32) needs { std.Unsafe } {
+    let (kind, start, end) = match id {
+        DO_ROW_NUMBER | DO_LAG => (T_ROWS, T_UNBOUNDED, T_CURRENT)
+        DO_RANK | DO_DENSE_RANK => (T_RANGE, T_UNBOUNDED, T_CURRENT)
+        DO_PERCENT_RANK => (T_GROUPS, T_CURRENT, T_UNBOUNDED)
+        DO_CUME_DIST => (T_GROUPS, T_FOLLOWING, T_UNBOUNDED)
+        DO_NTILE => (T_ROWS, T_CURRENT, T_UNBOUNDED)
+        DO_LEAD => (T_ROWS, T_UNBOUNDED, T_UNBOUNDED)
+        _ => return
+    }
+    k.w32(w + W_KIND, kind)
+    k.w32(w + W_START, start)
+    k.w32(w + W_END, end)
+    k.w32(w + W_EXCLUDE, 0)
+    k.w64(w + W_START_EXPR, 0)
+    k.w64(w + W_END_EXPR, 0)
+}
+/// Its answer only depends on where in the partition the row is.
+priv fn by_place(id: u32) -> bool { id >= DO_ROW_NUMBER && id <= DO_LAG }
+
+/// The functions with a window in a query's results and order, from the left.
+priv fn windowed(s: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    let w = k.r64(s + S_WINDOWS)
+    while w != 0 {
+        out.push(k.r64(w + W_OWNER))
+        w = k.r64(w + W_NEXT)
+    }
+    out.reverse()
+    out
+}
+
+/// Makes a query with windows one that reads from a sorted query. What [[code_window_select]] needs to
+/// know is left in the windows of [[S_WINDOWS]], which are then only those of one partition and order.
+pub fn rewrite_windows(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let all = windowed(s)
+    let first = k.r64(all[0] + E_TABLE)
+    let partition = k.r64(first + W_PARTITION)
+    let order = k.r64(first + W_ORDER)
+    let low = Below { from: k.r64(s + S_FROM), cursor: b.cursor(), list: list_new(b.trees, ITEM_BYTES) }
+    for e in all {
+        let w = k.r64(e + E_TABLE)
+        own_frame(w, k.r32(e + E_COLUMN))
+        if same_lists(k.r64(w + W_PARTITION), partition, -1) && same_lists(k.r64(w + W_ORDER), order, -1) { low.mine.push(e) }
+    }
+    let sort = list_new(b.trees, ITEM_BYTES)
+    for list in [partition, order] {
+        for i in 0..count(list) { let _ = k.Sys.memcpy(list_add(b.trees, sort), item(list, i), ITEM_BYTES) }
+    }
+    // The rows come in that order already.
+    let wanted = k.r64(s + S_ORDER)
+    if wanted != 0 && count(wanted) <= count(sort) {
+        let n = k.r32(sort)
+        k.w32(sort, k.r32(wanted))
+        if same_lists(sort, wanted, -1) { k.w64(s + S_ORDER, 0) }
+        k.w32(sort, n)
+    }
+    for at in [S_COLUMNS, S_ORDER] {
+        let list = k.r64(s + at)
+        for i in 0..count(list) { move_below(mut b, mut low, k.r64(item(list, i)), false) }
+    }
+    let sort = copy_list(b.trees, sort)
+    for i in 0..count(sort) {
+        let one = item(sort, i)
+        k.w32(one + I_COLUMN, column_below(mut b, mut low, k.r64(one)) + 1)
+    }
+    // From the last to the first, so that the chain begins with the first.
+    k.w64(s + S_WINDOWS, 0)
+    let i = low.mine.len()
+    while i > 0 {
+        i -= 1
+        let e = low.mine[i]
+        let w = k.r64(e + E_TABLE)
+        let args = k.r64(e + E_LIST)
+        let places = take(b.arena, count(args) * 4 + 4)
+        for j in 0..count(args) { k.w32(places + j * 4, column_below(mut b, mut low, k.r64(item(args, j)))) }
+        k.w64(w + W_ARG_COLUMNS, places)
+        k.w32(w + W_FILTER_COLUMN, if k.r64(w + W_FILTER) == 0 { 0xffff_ffff } else { column_below(mut b, mut low, k.r64(w + W_FILTER)) })
+        k.w64(w + W_NEXT, k.r64(s + S_WINDOWS))
+        k.w64(s + S_WINDOWS, w)
+    }
+    if count(low.list) == 0 { let _ = column_below(mut b, mut low, expr_int(b.trees, 0)) }
+    let below = take(b.trees, SELECT_BYTES)
+    let _ = k.Sys.memcpy(below, s, SELECT_BYTES)
+    b.selects += 1
+    k.w32(below + S_ID, b.selects.to_u32())
+    k.w32(below + S_FLAGS, k.r32(s + S_FLAGS) & ~(SF_DISTINCT | SF_COMPOUND))
+    k.w32(below, T_SELECT)
+    k.w64(below + S_COLUMNS, low.list)
+    k.w64(below + S_ORDER, if count(sort) == 0 { 0 } else { sort })
+    for at in [S_LIMIT, S_OFFSET, S_PRIOR, S_NEXT] { k.w64(below + at, 0) }
+    gather_windows(below)
+    let from = list_new(b.trees, FROM_BYTES)
+    let f = list_add(b.trees, from)
+    let t = table_of_select(mut b, below, 0, 0)?
+    type_columns(mut b, t, below)?
+    k.w64(f + F_SELECT, below)
+    k.w64(f + F_TABLE, t)
+    k.w32(f + F_CURSOR, low.cursor.to_u32())
+    k.w64(f + F_USED, std.u64.MAX)
+    for e in low.named { k.w64(e + E_TABLE, t) }
+    k.w64(s + S_FROM, from)
+    for at in [S_WHERE, S_GROUP, S_HAVING] { k.w64(s + at, 0) }
+    k.w32(s + S_FLAGS, k.r32(s + S_FLAGS) & ~(SF_AGGREGATE | SF_HAS_AGG | SF_MINMAX))
+}
+
+/// Which column of the query below an expression is; it gets one if it has none.
+priv fn column_below(mut b: Build, mut low: Below, e: u64) -> u32 needs { std.Unsafe, k.Sys } {
+    for i in 0..count(low.list) { if compare_exprs(k.r64(item(low.list, i)), e, -1) == 0 { return i.to_u32() } }
+    let at = list_add(b.trees, low.list)
+    k.w64(at, copy_expr(b.trees, e))
+    count(low.list).to_u32() - 1
+}
+
+/// Makes columns of the query below of everything in an expression that only that one can know:
+/// columns, aggregates, and windows that are handled there. `inside` a query of its own only columns.
+priv fn move_below(mut b: Build, mut low: Below, e: u64, inside: bool) needs { std.Unsafe, k.Sys } {
+    if e == 0 || has_flag(e, EF_INT) { return }
+    let op = op_of(e)
+    let over = has_flag(e, EF_OVER)
+    if over && low.mine.contains(e) { return }
+    let known = match op {
+        X_COLUMN | X_IF_ROW => op == X_IF_ROW || has_flag(e, EF_RESOLVED)
+        X_AGG_FUNCTION => !inside
+        _ => over && !inside
+    }
+    if known && (op != X_COLUMN && op != X_IF_ROW || reads(low.from, k.r32(e + E_CURSOR))) {
+        let column = column_below(mut b, mut low, e)
+        for at in [E_LEFT, E_RIGHT, E_LIST] { k.w64(e + at, 0) }
+        k.w32(e, X_COLUMN)
+        k.w32(e + E_FLAGS, EF_RESOLVED)
+        k.w32(e + E_CURSOR, low.cursor.to_u32())
+        k.w32(e + E_COLUMN, column)
+        low.named.push(e)
+        return
+    }
+    move_below(mut b, mut low, k.r64(e + E_LEFT), inside)
+    move_below(mut b, mut low, k.r64(e + E_RIGHT), inside)
+    let list = k.r64(e + E_LIST)
+    if !has_flag(e, EF_SELECT) { return move_list_below(mut b, mut low, list, inside) }
+    let s = list
+    while s != 0 {
+        for at in [S_COLUMNS, S_GROUP, S_ORDER] { move_list_below(mut b, mut low, k.r64(s + at), true) }
+        for at in [S_WHERE, S_HAVING, S_LIMIT, S_OFFSET] { move_below(mut b, mut low, k.r64(s + at), true) }
+        let from = k.r64(s + S_FROM)
+        for i in 0..count(from) {
+            let f = item(from, i)
+            move_below(mut b, mut low, k.r64(f + F_ON), true)
+            move_list_below(mut b, mut low, k.r64(f + F_ARGS), true)
+        }
+        s = k.r64(s + S_PRIOR)
+    }
+}
+priv fn move_list_below(mut b: Build, mut low: Below, list: u64, inside: bool) needs { std.Unsafe, k.Sys } {
+    for i in 0..count(list) { move_below(mut b, mut low, k.r64(item(list, i)), inside) }
+}
+priv fn reads(from: u64, cursor: u32) -> bool needs { std.Unsafe } {
+    for i in 0..count(from) { if k.r32(item(from, i) + F_CURSOR) == cursor { return true } }
+    false
+}
+
+/// Writes down a query that [[rewrite_windows]] has changed: the query below gives a row at a time.
+/// When a partition is complete, its rows go on with the answers of the functions.
+pub fn code_window_select(mut b: Build, s: u64, mut dest: Dest, leave: i32) needs { guest.App } fails { Bad } {
+    let f = item(k.r64(s + S_FROM), 0)
+    let t = k.r64(f + F_TABLE)
+    let n = columns_of(t).to_u64()
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let row = k.r32(f + F_RESULT).to_i32()
+    let sort = k.r64(k.r64(f + F_SELECT) + S_ORDER)
+    let first = k.r64(s + S_WINDOWS)
+    let parts = count(k.r64(first + W_PARTITION))
+    dest.rows = k.r16(t + TB_ROWS).to_i32()
+    limits(mut b, s, leave)?
+    let _ = b.emit4(O_OPEN_WINDOW, cursor, n.to_i32(), 0, describe_windows(mut b, first, sort)?, 0)
+    let distinct = (k.r32(s + S_FLAGS) & SF_DISTINCT) != 0
+    let d = doubles_begin(mut b, k.r64(s + S_COLUMNS), if distinct { DISTINCT_UNORDERED } else { DISTINCT_NO })?
+    let sorting: Option<Sorting> = .None
+    if k.r64(s + S_ORDER) != 0 { sorting = .Some(sorting_begin(mut b, s)?) }
+    let show = b.reg()
+    let show_at = b.label()
+    let done = b.label()
+    let end = b.label()
+    let was = b.regs(std.num.max(parts, 1))
+    let _ = b.emit(O_NULL, 0, was, was + parts.to_i32())
+    let top = b.here()
+    let _ = b.emit(O_YIELD, k.r32(f + F_RETURN).to_i32(), done, 0)
+    if parts > 0 {
+        let is = b.regs(parts)
+        let columns: Vec<(u64, u64)> = []
+        for i in 0..parts {
+            let one = item(sort, i)
+            let _ = b.emit(O_COPY, row + k.r32(one + I_COLUMN).to_i32() - 1, is + i.to_i32(), 0)
+            columns.push((b.comparing(k.r64(one), 0)?, 0u64))
+        }
+        let same = b.label()
+        let _ = b.emit4(O_COMPARE, was, is, parts.to_i32(), b.order(columns), 0)
+        let other = b.here() + 1
+        let _ = b.emit(O_JUMP, other, same, other)
+        let _ = b.emit(O_GOSUB, show, show_at, 0)
+        let _ = b.emit(O_COPY, is, was, parts.to_i32() - 1)
+        b.place(same)
+    }
+    let record = b.reg()
+    let _ = b.emit(O_MAKE_RECORD, row, n.to_i32(), record)
+    let _ = b.emit(O_SORTER_INSERT, cursor, record, 0)
+    b.goto(top)
+    b.place(done)
+    let _ = b.emit(O_GOSUB, show, show_at, 0)
+    b.goto(end)
+    // The rows of a partition: columns are read from the window's cursor from here on.
+    b.place(show_at)
+    b.forget_spare()
+    b.in_registers.retain({ one => one.0 != cursor })
+    let w = first
+    while w != 0 {
+        for (by, reg) in [(W_START_EXPR, W_START_REG), (W_END_EXPR, W_END_REG)] {
+            let e = k.r64(w + by)
+            if e == 0 { continue }
+            // Only what is the same for all rows counts.
+            if is_constant(e) { value_into(mut b, e, k.r32(w + reg).to_i32())? } else { b.null_to(k.r32(w + reg).to_i32()) }
+        }
+        w = k.r64(w + W_NEXT)
+    }
+    let _ = b.emit(O_WINDOW_BEGIN, cursor, 0, 0)
+    let empty = b.label()
+    let next = b.here()
+    let _ = b.emit(O_WINDOW_NEXT, cursor, empty, 0)
+    let skip = b.label()
+    emit_row(mut b, s, dest.clone_of(), sorting, d, skip, leave)?
+    b.place(skip)
+    b.goto(next)
+    b.place(empty)
+    let _ = b.emit(O_RETURN, show, 0, 0)
+    b.place(end)
+    b.forget_spare()
+    if distinct { let _ = b.line("USE TEMP B-TREE FOR DISTINCT") }
+    if sorting is .Some(o) { sorting_end(mut b, s, dest.clone_of(), o, 0, leave)? }
+}
+
+/// Writes down for the machine what the windows of a chain are. Their functions become registers.
+priv fn describe_windows(mut b: Build, first: u64, sort: u64) -> u64 needs { guest.App } fails { Bad } {
+    let functions: u64 = 0
+    let w = first
+    while w != 0 {
+        functions += 1
+        w = k.r64(w + W_NEXT)
+    }
+    let parts = count(k.r64(first + W_PARTITION))
+    let keys = count(sort) - parts
+    let about = take(b.arena, WD_BYTES)
+    let list = take(b.arena, functions * FW_BYTES)
+    let columns = take(b.arena, keys * 4 + 4)
+    let order: Vec<(u64, u64)> = []
+    for i in 0..keys {
+        let one = item(sort, parts + i)
+        k.w32(columns + i * 4, k.r32(one + I_COLUMN) - 1)
+        order.push((b.comparing(k.r64(one), 0)?, direction(k.r32(one + I_FLAGS))))
+    }
+    k.w32(about + WD_FUNCTIONS, functions.to_u32())
+    k.w32(about + WD_KEYS, keys.to_u32())
+    k.w64(about + WD_ORDER, b.order(order))
+    k.w64(about + WD_KEY_COLUMNS, columns)
+    k.w64(about + WD_LIST, list)
+    let most: u64 = 0
+    let to = list
+    w = first
+    while w != 0 {
+        let e = k.r64(w + W_OWNER)
+        let n = count(k.r64(e + E_LIST))
+        most = std.num.max(most, n)
+        k.w64(to + FW_SITE, call_site(mut b, e)?)
+        k.w32(to + FW_ID, k.r32(e + E_COLUMN))
+        k.w32(to + FW_NARGS, n.to_u32())
+        for (at, from) in [(FW_KIND, W_KIND), (FW_START, W_START), (FW_END, W_END), (FW_EXCLUDE, W_EXCLUDE), (FW_FILTER, W_FILTER_COLUMN)] { k.w32(to + at, k.r32(w + from)) }
+        for (at, by, from) in [(FW_START_REG, W_START_EXPR, W_START_REG), (FW_END_REG, W_END_EXPR, W_END_REG)] {
+            if k.r64(w + by) == 0 { continue }
+            k.w32(w + from, b.reg().to_u32())
+            k.w32(to + at, k.r32(w + from))
+        }
+        k.w64(to + FW_ARGS, k.r64(w + W_ARG_COLUMNS))
+        let result = b.reg()
+        k.w32(to + FW_RESULT, result.to_u32())
+        for at in [E_LEFT, E_RIGHT, E_LIST] { k.w64(e + at, 0) }
+        k.w32(e, X_REGISTER)
+        k.w32(e + E_FLAGS, EF_RESOLVED)
+        k.w32(e + E_REG, result.to_u32())
+        k.w32(e + E_AFFINITY, 0)
+        to += FW_BYTES
+        w = k.r64(w + W_NEXT)
+    }
+    k.w64(about + WD_ARGS, most)
+    about
+}
+
+// ---- Running ------------------------------------------------------------------------------------------------------
+
+/// The window of a cursor, whose rows are in a sorter that does not sort.
+pub fn new_window(about: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let w = heap.zalloc(WN_BYTES)
+    k.w64(w + WN_ABOUT, about)
+    k.w64(w + WN_FRAMES, heap.zalloc(k.r32(about + WD_FUNCTIONS).to_u64() * FS_BYTES))
+    k.w64(w + WN_SCRATCH, cell.make(k.r64(about + WD_ARGS) + 2))
+    w
+}
+
+pub fn free_window(st: u64, w: u64) needs { guest.App } {
+    forget_partition(st, w)
+    let about = k.r64(w + WN_ABOUT)
+    let frames = k.r64(w + WN_FRAMES)
+    for i in 0..k.r32(about + WD_FUNCTIONS).to_u64() { if k.r64(frames + i * FS_BYTES + FS_BEST) != 0 { heap.free(k.r64(frames + i * FS_BYTES + FS_BEST)) } }
+    heap.free(frames)
+    cell.release_all(k.r64(w + WN_SCRATCH), k.r64(about + WD_ARGS) + 2)
+    heap.free(k.r64(w + WN_SCRATCH))
+    heap.free(w)
+}
+
+/// Lets go of what was gathered.
+priv fn forget_partition(st: u64, w: u64) needs { guest.App } {
+    let frames = k.r64(w + WN_FRAMES)
+    for i in 0..k.r32(k.r64(w + WN_ABOUT) + WD_FUNCTIONS).to_u64() {
+        let s = frames + i * FS_BYTES
+        let_go(st, s + FS_GATHERED)
+        for at in [FS_FROM, FS_TO, FS_BEST_FIRST, FS_BEST_COUNT] { k.w64(s + at, 0) }
+        k.w64(s + FS_CHANGED, 1)
+    }
+    for at in [WN_GROUP_OF, WN_FIRST_OF] {
+        if k.r64(w + at) != 0 { heap.free(k.r64(w + at)) }
+        k.w64(w + at, 0)
+    }
+    k.w64(w + WN_ROWS, 0)
+    k.w64(w + WN_AT, 0)
+}
+
+/// Column `i` of a row, whose bytes stay where they are if they are UTF-8.
+priv fn window_column(rows: u64, row: u64, i: u64, to: u64, encoding: u64) needs { std.Unsafe, k.Sys } {
+    let r = sqlite.sorter.row(rows, row)
+    let f = sqlite.record.fields(r.at, r.n)
+    for _ in 0..i { let _ = f.next() }
+    let v = f.next()
+    if sqlite.record.is_text(v.t) && encoding != sqlite.codes.UTF8 {
+        let (at, n) = sqlite.record.recode(v.at, v.n, encoding, sqlite.codes.UTF8)
+        cell.set_bytes(to, cell.TEXT, at, n)
+        heap.free(at)
+    } else if v.t >= 12 { cell.set_there(to, if sqlite.record.is_text(v.t) { cell.TEXT } else { cell.BLOB }, v.at, v.n, cell.F_BORROWED) } else if sqlite.record.is_int(v.t) { cell.set_int(to, sqlite.record.int_at(v.t, v.at)) } else if v.t == sqlite.record.REAL_TYPE { cell.set_real(to, sqlite.record.real_at(v.at)) } else { cell.set_null(to) }
+}
+
+/// How two values of term `i` of the order stand to each other: which comes first.
+priv fn compare_terms(order: u64, i: u64, a: u64, b: u64) -> i64 needs { guest.App } {
+    let c = sqlite.record.compare_cells(a, b, k.r64(order + 8 + i * 16))
+    let flags = k.r64(order + 16 + i * 16)
+    if (flags & sqlite.record.NULLS_LAST) != 0 && (cell.is_null(a) || cell.is_null(b)) { c = -c }
+    if (flags & sqlite.record.DESCENDING) != 0 { -c } else { c }
+}
+
+/// All rows of a partition are there: finds which of them are equal, and looks at the frames' offsets.
+pub fn window_begin(st: u64, rows: u64, w: u64, encoding: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let n = sqlite.sorter.count(rows)
+    if n == 0 { return }
+    let db = k.r64(st + ST_DB)
+    let about = k.r64(w + WN_ABOUT)
+    let regs = k.r64(st + ST_REGS)
+    for i in 0..k.r32(about + WD_FUNCTIONS).to_u64() {
+        let f = k.r64(about + WD_LIST) + i * FW_BYTES
+        for (reg, word) in [(FW_START_REG, "starting"), (FW_END_REG, "ending")] {
+            let r = k.r32(f + reg).to_u64()
+            if r == 0 { continue }
+            let v = register(regs, r)
+            cell.apply(v, cell.A_NUMERIC)
+            let kind = cell.kind(v)
+            if k.r32(f + FW_KIND) == T_RANGE {
+                if kind != cell.INTEGER && kind != cell.REAL || cell.to_real(v) < 0.0 { raise(db, "frame $word offset must be a non-negative number")? }
+            } else {
+                if whole_number(v) is .None { raise(db, "frame $word offset must be a non-negative integer")? }
+                if cell.int(v) < 0 { raise(db, "frame $word offset must be a non-negative integer")? }
+            }
+        }
+    }
+    let groups = heap.alloc(n * 4)
+    let firsts = heap.alloc(n * 4 + 4)
+    k.w64(w + WN_GROUP_OF, groups)
+    k.w64(w + WN_FIRST_OF, firsts)
+    let keys = k.r32(about + WD_KEYS).to_u64()
+    let columns = k.r64(about + WD_KEY_COLUMNS)
+    let a = k.r64(w + WN_SCRATCH)
+    let b = a + cell.BYTES
+    let g: u32 = 0
+    k.w32(groups, 0)
+    k.w32(firsts, 0)
+    for row in 1..n {
+        let equal = true
+        for j in 0..keys {
+            let column = k.r32(columns + j * 4).to_u64()
+            window_column(rows, row - 1, column, a, encoding)
+            window_column(rows, row, column, b, encoding)
+            if compare_terms(k.r64(about + WD_ORDER), j, a, b) != 0 {
+                equal = false
+                break
+            }
+        }
+        if !equal {
+            g += 1
+            k.w32(firsts + g.to_u64() * 4, row.to_u32())
+        }
+        k.w32(groups + row * 4, g)
+    }
+    k.w32(firsts + g.to_u64() * 4 + 4, n.to_u32())
+    k.w64(w + WN_GROUPS, g.to_u64() + 1)
+    k.w64(w + WN_ROWS, n)
+    k.w64(w + WN_AT, 0)
+}
+/// Makes a value a whole number if it is one.
+priv fn whole_number(v: u64) -> Option<i64> needs { std.Unsafe, k.Sys } {
+    cell.apply(v, cell.A_NUMERIC)
+    if cell.kind(v) == cell.REAL { if cell.as_int(cell.real(v)) is .Some(i) { if i.to_f64() == cell.real(v) { cell.set_int(v, i) } } }
+    if cell.kind(v) == cell.INTEGER { .Some(cell.int(v)) } else { .None }
+}
+
+/// Goes to the next row of the partition and works out its answers. False after the last one: then
+/// the rows are gone, and the next partition can come.
+pub fn window_next(st: u64, rows: u64, w: u64, encoding: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let row = k.r64(w + WN_AT)
+    if row >= k.r64(w + WN_ROWS) {
+        sqlite.sorter.empty(rows)
+        forget_partition(st, w)
+        return false
+    }
+    sqlite.sorter.go(rows, row)
+    let about = k.r64(w + WN_ABOUT)
+    for i in 0..k.r32(about + WD_FUNCTIONS).to_u64() {
+        let f = k.r64(about + WD_LIST) + i * FW_BYTES
+        let out = register(k.r64(st + ST_REGS), k.r32(f + FW_RESULT).to_u64())
+        if by_place(k.r32(f + FW_ID)) { answer_by_place(st, rows, w, f, out, encoding)? } else { answer_frame(st, rows, w, f, k.r64(w + WN_FRAMES) + i * FS_BYTES, out, encoding)? }
+    }
+    k.w64(w + WN_AT, row + 1)
+    true
+}
+
+/// `row_number` and the others whose answer follows from the row's place.
+priv fn answer_by_place(st: u64, rows: u64, w: u64, f: u64, out: u64, encoding: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let row = k.r64(w + WN_AT)
+    let n = k.r64(w + WN_ROWS)
+    let g = k.r32(k.r64(w + WN_GROUP_OF) + row * 4).to_u64()
+    let first = k.r32(k.r64(w + WN_FIRST_OF) + g * 4).to_u64()
+    let end = k.r32(k.r64(w + WN_FIRST_OF) + g * 4 + 4).to_u64()
+    let args = k.r64(w + WN_SCRATCH)
+    let id = k.r32(f + FW_ID)
+    match id {
+        DO_ROW_NUMBER => cell.set_int(out, row.to_i64() + 1)
+        DO_RANK => cell.set_int(out, first.to_i64() + 1)
+        DO_DENSE_RANK => cell.set_int(out, g.to_i64() + 1)
+        DO_PERCENT_RANK => cell.set_real(out, if n > 1 { first.to_f64() / (n - 1).to_f64() } else { 0.0 })
+        DO_CUME_DIST => cell.set_real(out, end.to_f64() / n.to_f64())
+        DO_NTILE => {
+            window_column(rows, 0, k.r32(k.r64(f + FW_ARGS)).to_u64(), args, encoding)
+            let parts = cell.to_int(args)
+            if parts <= 0 { raise(k.r64(st + ST_DB), "argument of ntile must be a positive integer")? }
+            cell.set_int(out, tile(row.to_i64(), n.to_i64(), parts))
+        }
+        _ => {
+            // LEAD and LAG: another row's value, or what the third argument says.
+            let columns = k.r64(f + FW_ARGS)
+            let nargs = k.r32(f + FW_NARGS)
+            let by: Option<i64> = .Some(1)
+            if nargs > 1 {
+                window_column(rows, row, k.r32(columns + 4).to_u64(), args, encoding)
+                by = whole_number(args)
+            }
+            let to: i64 = -1
+            if by is .Some(d) { to = (if id == DO_LEAD { (try row.to_i64().checked_add(d)).ok() } else { (try row.to_i64().checked_sub(d)).ok() }) ?? -1 }
+            // LAG only knows the rows up to the one behind this.
+            let last = if id == DO_LEAD { n.to_i64() - 1 } else { std.num.min(n.to_i64() - 1, row.to_i64() + 1) }
+            if to >= 0 && to <= last { window_column(rows, to.to_u64(), k.r32(columns).to_u64(), args, encoding) } else if nargs > 2 { window_column(rows, row, k.r32(columns + 8).to_u64(), args, encoding) } else { cell.set_null(args) }
+            cell.copy(out, args)
+        }
+    }
+}
+/// Which of `parts` nearly equal parts of `n` rows a row is in; the first ones are larger.
+fn tile(row: i64, n: i64, parts: i64) -> i64 {
+    let size = n / parts
+    if size == 0 { return row + 1 }
+    let large = n - parts * size
+    let small = large * (size + 1)
+    if row < small { 1 + row / (size + 1) } else { 1 + large + (row - small) / size }
+}
+
+/// The rows from `.0` up to `.1` are the frame of the row at hand.
+priv fn frame_of(st: u64, rows: u64, w: u64, f: u64, s: u64, encoding: u64) -> (u64, u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let row = k.r64(w + WN_AT)
+    let n = k.r64(w + WN_ROWS)
+    let g = k.r32(k.r64(w + WN_GROUP_OF) + row * 4).to_u64()
+    let firsts = k.r64(w + WN_FIRST_OF)
+    let regs = k.r64(st + ST_REGS)
+    let kind = k.r32(f + FW_KIND)
+    let start = k.r32(f + FW_START)
+    let end = k.r32(f + FW_END)
+    let from = register(regs, k.r32(f + FW_START_REG).to_u64())
+    let to = register(regs, k.r32(f + FW_END_REG).to_u64())
+    if kind == T_RANGE && (start == T_PRECEDING || start == T_FOLLOWING || end == T_PRECEDING || end == T_FOLLOWING) {
+        let a = k.r64(s + FS_FROM)
+        let b = k.r64(s + FS_TO)
+        match start {
+            T_UNBOUNDED => {}
+            T_CURRENT => { a = k.r32(firsts + g * 4).to_u64() }
+            _ => while a < n && ahead(st, rows, w, a, from, start == T_FOLLOWING, false, encoding)? { a += 1 }
+        }
+        match end {
+            T_UNBOUNDED => { b = n }
+            T_CURRENT => { b = k.r32(firsts + g * 4 + 4).to_u64() }
+            _ => while b < n && ahead(st, rows, w, b, to, end == T_FOLLOWING, true, encoding)? { b += 1 }
+        }
+        return (a, std.num.max(a, b))
+    }
+    // Places among rows or among groups of equal rows.
+    let groups = kind != T_ROWS
+    let here = if groups { g } else { row }
+    let count = if groups { k.r64(w + WN_GROUPS) } else { n }
+    let a = match start {
+        T_UNBOUNDED => 0u64
+        T_PRECEDING => here.saturating_sub(cell.int(from).to_u64())
+        T_FOLLOWING => std.num.min(here.saturating_add(cell.int(from).to_u64()), count)
+        _ => here
+    }
+    let b = match end {
+        T_UNBOUNDED => count
+        T_PRECEDING => (here + 1).saturating_sub(cell.int(to).to_u64())
+        T_FOLLOWING => std.num.min((here + 1).saturating_add(cell.int(to).to_u64()), count)
+        _ => here + 1
+    }
+    if groups {
+        a = k.r32(firsts + a * 4).to_u64()
+        b = k.r32(firsts + b * 4).to_u64()
+    }
+    (a, std.num.max(a, b))
+}
+/// Does `other` come before the row at hand's value plus (or minus) an offset? With `equal` also if it
+/// is just that. Only numbers can be added to; everything else is only equal to itself.
+priv fn ahead(st: u64, rows: u64, w: u64, other: u64, offset: u64, following: bool, equal: bool, encoding: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let about = k.r64(w + WN_ABOUT)
+    let column = k.r32(k.r64(about + WD_KEY_COLUMNS)).to_u64()
+    let order = k.r64(about + WD_ORDER)
+    let a = k.r64(w + WN_SCRATCH)
+    let b = a + cell.BYTES
+    window_column(rows, other, column, a, encoding)
+    window_column(rows, k.r64(w + WN_AT), column, b, encoding)
+    let _ = st
+    let moves = if following { b } else { a }
+    let down = (k.r64(order + 16) & sqlite.record.DESCENDING) != 0
+    if cell.kind(moves) == cell.INTEGER || cell.kind(moves) == cell.REAL { arithmetic(if down { O_SUBTRACT } else { O_ADD }, moves, offset, moves) }
+    let c = compare_terms(order, 0, a, b)
+    c < 0 || equal && c == 0
+}
+
+/// The answer of a function that looks at all rows of its frame.
+priv fn answer_frame(st: u64, rows: u64, w: u64, f: u64, s: u64, out: u64, encoding: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let (from, to) = frame_of(st, rows, w, f, s, encoding)?
+    let id = k.r32(f + FW_ID)
+    let row = k.r64(w + WN_AT)
+    let args = k.r64(w + WN_SCRATCH)
+    let columns = k.r64(f + FW_ARGS)
+    let exclude = k.r32(f + FW_EXCLUDE)
+    if exclude != 0 {
+        k.w64(s + FS_FROM, from)
+        k.w64(s + FS_TO, to)
+        let g = k.r32(k.r64(w + WN_GROUP_OF) + row * 4)
+        let seen: i64 = 0
+        cell.set_null(out)
+        for i in from..to {
+            let peer = k.r32(k.r64(w + WN_GROUP_OF) + i * 4) == g
+            if if exclude == T_CURRENT { i == row } else if exclude == T_GROUP { peer } else { peer && i != row } { continue }
+            if id != DO_FIRST_VALUE && id != DO_LAST_VALUE && id != DO_NTH_VALUE {
+                step_row(st, rows, w, f, s, i, false, encoding)?
+                continue
+            }
+            seen += 1
+            let wanted: i64 = if id == DO_LAST_VALUE { seen } else { 1 }
+            if id == DO_NTH_VALUE { wanted = nth(st, rows, k.r32(columns + 4).to_u64(), i, args, encoding)? }
+            if seen != wanted { continue }
+            window_column(rows, i, k.r32(columns).to_u64(), args, encoding)
+            cell.copy(out, args)
+        }
+        if id != DO_FIRST_VALUE && id != DO_LAST_VALUE && id != DO_NTH_VALUE {
+            aggregate_answer(st, k.r64(f + FW_SITE), s + FS_GATHERED, out, false)?
+            let_go(st, s + FS_GATHERED)
+        }
+        return
+    }
+    if id == DO_FIRST_VALUE || id == DO_LAST_VALUE || id == DO_NTH_VALUE {
+        k.w64(s + FS_FROM, from)
+        k.w64(s + FS_TO, to)
+        let at = from
+        if id == DO_LAST_VALUE { at = if to > from { to - 1 } else { to } }
+        if id == DO_NTH_VALUE { at = from.saturating_add(nth(st, rows, k.r32(columns + 4).to_u64(), row, args, encoding)?.to_u64() - 1) }
+        if at >= to { return cell.set_null(out) }
+        window_column(rows, at, k.r32(columns).to_u64(), args, encoding)
+        cell.copy(out, args)
+        return
+    }
+    let (had, until) = (k.r64(s + FS_FROM), k.r64(s + FS_TO))
+    k.w64(s + FS_FROM, from)
+    k.w64(s + FS_TO, to)
+    if (id == DO_MIN || id == DO_MAX) && k.r32(f + FW_START) != T_UNBOUNDED { return best_of_frame(rows, w, f, s, until, out, encoding) }
+    for i in had..std.num.min(from, until) { step_row(st, rows, w, f, s, i, true, encoding)? }
+    for i in std.num.max(from, until)..to { step_row(st, rows, w, f, s, i, false, encoding)? }
+    if k.r64(s + FS_CHANGED) == 0 { return }
+    k.w64(s + FS_CHANGED, 0)
+    aggregate_answer(st, k.r64(f + FW_SITE), s + FS_GATHERED, out, true)?
+}
+/// The second argument of `nth_value`.
+priv fn nth(st: u64, rows: u64, column: u64, row: u64, scratch: u64, encoding: u64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    window_column(rows, row, column, scratch, encoding)
+    let n = whole_number(scratch) ?? 0
+    if n <= 0 { raise(k.r64(st + ST_DB), "second argument to nth_value must be a positive integer")? }
+    n
+}
+
+/// Adds a row to what a function has gathered, or takes it out again.
+priv fn step_row(st: u64, rows: u64, w: u64, f: u64, s: u64, row: u64, inverse: bool, encoding: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let args = k.r64(w + WN_SCRATCH)
+    let filter = k.r32(f + FW_FILTER).to_i32()
+    if filter >= 0 {
+        window_column(rows, row, filter.to_u64(), args, encoding)
+        if !cell.truth(args, false) { return }
+    }
+    let n = k.r32(f + FW_NARGS).to_u64()
+    for i in 0..n { window_column(rows, row, k.r32(k.r64(f + FW_ARGS) + i * 4).to_u64(), args + i * cell.BYTES, encoding) }
+    k.w64(s + FS_CHANGED, 1)
+    gather_row(st, k.r64(f + FW_SITE), s + FS_GATHERED, args, n, inverse)?
+}
+
+/// `min` or `max` of a frame that also loses rows: a row stays in the list only as long as no later one
+/// is as good, so the first of the list is the best, and each row comes and goes once.
+priv fn best_of_frame(rows: u64, w: u64, f: u64, s: u64, until: u64, out: u64, encoding: u64) needs { guest.App } {
+    let column = k.r32(k.r64(f + FW_ARGS)).to_u64()
+    let filter = k.r32(f + FW_FILTER).to_i32()
+    let collation = k.r64(k.r64(f + FW_SITE) + CL_COLLATION)
+    let max = k.r32(f + FW_ID) == DO_MAX
+    let a = k.r64(w + WN_SCRATCH)
+    let b = a + cell.BYTES
+    let from = k.r64(s + FS_FROM)
+    let first = k.r64(s + FS_BEST_FIRST)
+    let count = k.r64(s + FS_BEST_COUNT)
+    let list = k.r64(s + FS_BEST)
+    while count > 0 && k.r32(list + first * 4).to_u64() < from {
+        first += 1
+        count -= 1
+    }
+    for i in std.num.max(from, until)..k.r64(s + FS_TO) {
+        if filter >= 0 {
+            window_column(rows, i, filter.to_u64(), a, encoding)
+            if !cell.truth(a, false) { continue }
+        }
+        window_column(rows, i, column, a, encoding)
+        if cell.is_null(a) { continue }
+        while count > 0 {
+            window_column(rows, k.r32(list + (first + count - 1) * 4).to_u64(), column, b, encoding)
+            let c = sqlite.record.compare_cells(b, a, collation)
+            if if max { c > 0 } else { c < 0 } { break }
+            count -= 1
+        }
+        if first + count == k.r64(s + FS_BEST_ROOM) {
+            // To the front, and more room if that does not make enough.
+            let room = if first > count { k.r64(s + FS_BEST_ROOM) } else { k.r64(s + FS_BEST_ROOM) * 2 + 16 }
+            let new = heap.alloc(room * 4)
+            if list != 0 {
+                let _ = k.Sys.memcpy(new, list + first * 4, count * 4)
+                heap.free(list)
+            }
+            list = new
+            first = 0
+            k.w64(s + FS_BEST, list)
+            k.w64(s + FS_BEST_ROOM, room)
+        }
+        k.w32(list + (first + count) * 4, i.to_u32())
+        count += 1
+    }
+    k.w64(s + FS_BEST_FIRST, first)
+    k.w64(s + FS_BEST_COUNT, count)
+    if count == 0 { return cell.set_null(out) }
+    window_column(rows, k.r32(list + first * 4).to_u64(), column, a, encoding)
+    cell.copy(out, a)
+}
+
+test "tiles are as equal as they can be, the larger ones first" {
+    let seven: Vec<i64> = []
+    for i in 0..7i64 { seven.push(tile(i, 7, 3)) }
+    assert seven == [1, 1, 1, 2, 2, 3, 3]
+    assert tile(1, 2, 5) == 2
+}

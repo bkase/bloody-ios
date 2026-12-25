@@ -35,8 +35,9 @@ const VC_STORE: u64 = 120
 const VC_ENCODING: u64 = 128
 /// How many columns there is room for below.
 const VC_ROOM: u64 = 132
-/// The virtual table.
+/// The virtual table, or the window.
 pub const VC_VTAB: u64 = 136
+const VC_WINDOW: u64 = 136
 /// Type and place of each column found: 4 bytes each.
 const VC_COLUMNS: u64 = 144
 
@@ -45,6 +46,8 @@ const CK_INDEX: u32 = 2
 const CK_SORTER: u32 = 3
 const CK_PSEUDO: u32 = 4
 pub const CK_VIRTUAL: u32 = 5
+/// The rows of a partition: a sorter that leaves them as they are, and [[VC_WINDOW]].
+const CK_WINDOW: u32 = 6
 
 /// The record must be read again; no counter gets that far.
 const STALE: u64 = 0xffff_ffff_ffff_ffff
@@ -79,6 +82,10 @@ pub fn close_cursor(st: u64, i: i32) needs { guest.App } {
         }
         CK_SORTER => sqlite.sorter.free(k.r64(c + VC_HANDLE))
         CK_VIRTUAL => close_virtual(c)
+        CK_WINDOW => {
+            free_window(st, k.r64(c + VC_WINDOW))
+            sqlite.sorter.free(k.r64(c + VC_HANDLE))
+        }
         _ => {}
     }
     heap.free(c)
@@ -184,7 +191,7 @@ priv fn look(st: u64, c: u64) -> bool needs { guest.App } fails { sqlite.store.F
         return true
     }
     if k.r32(c + VC_NULL) != 0 { return false }
-    if kind == CK_SORTER {
+    if kind == CK_SORTER || kind == CK_WINDOW {
         let r = sqlite.sorter.record(k.r64(c + VC_HANDLE))
         note_record(c, r.at, r.n, r.n)
         k.w64(c + VC_STAMP, STALE)
@@ -496,7 +503,7 @@ priv fn number_in(v: u64) -> cell.Number needs { std.Unsafe, k.Sys } {
     }
 }
 
-priv fn arithmetic(code: u16, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } {
+pub fn arithmetic(code: u16, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } {
     if cell.is_null(a) || cell.is_null(b) {
         cell.set_null(to)
         return
@@ -660,12 +667,8 @@ priv fn call_app(st: u64, site: u64, code: u64, args: u64, n: u64, out: u64, gat
 /// and the call site.
 pub const F_GATHERING: u8 = 128
 
-priv fn aggregate_step(st: u64, op: u64, regs: u64) needs { guest.App } fails { sqlite.store.Fault } {
-    let site = k.r64(op + OP_P4)
-    let v = register(regs, k.r32(op + OP_P3).to_u64())
-    let args = register(regs, k.r32(op + OP_P2).to_u64())
-    let n = k.r16(op + OP_P5).to_u64()
-    let inverse = k.r32(op + OP_P1) != 0
+/// Gives a row's arguments to an aggregate that gathers in `v`, or takes them out again.
+pub fn gather_row(st: u64, site: u64, v: u64, args: u64, n: u64, inverse: bool) needs { guest.App } fails { sqlite.store.Fault } {
     let f = k.r64(site + CL_FUNCTION)
     if f == 0 {
         let x = Call { db: k.r64(st + ST_DB), st, site, args, n, out: v }
@@ -683,7 +686,7 @@ priv fn aggregate_step(st: u64, op: u64, regs: u64) needs { guest.App } fails { 
 }
 
 /// The answer of an aggregate, into `out`; with `keep` it goes on afterwards.
-priv fn aggregate_answer(st: u64, site: u64, v: u64, out: u64, keep: bool) needs { guest.App } fails { sqlite.store.Fault } {
+pub fn aggregate_answer(st: u64, site: u64, v: u64, out: u64, keep: bool) needs { guest.App } fails { sqlite.store.Fault } {
     let f = k.r64(site + CL_FUNCTION)
     if f == 0 {
         answer_function(Call { db: k.r64(st + ST_DB), st, site, args: v, n: 1, out }, keep)?
@@ -703,7 +706,7 @@ priv fn aggregate_answer(st: u64, site: u64, v: u64, out: u64, keep: bool) needs
 }
 
 /// Gives back what a register holds, telling an aggregate that never came to its end.
-priv fn let_go(st: u64, v: u64) needs { guest.App } {
+pub fn let_go(st: u64, v: u64) needs { guest.App } {
     if (k.r8(v + cell.V_FLAGS) & F_GATHERING) != 0 && k.r8(v) == cell.NULL {
         let site = k.r64(v + cell.V_WORD)
         let spare = k.r64(st + ST_SPARE) + 2 * cell.BYTES
@@ -1193,6 +1196,22 @@ priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault }
                 k.w64(c + VC_ORDER, k.r64(op + OP_P4))
                 k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
             }
+            O_OPEN_WINDOW => {
+                let c = new_cursor(st, p1.to_i32(), CK_WINDOW, k.r32(op + OP_P2).to_u64())
+                k.w64(c + VC_HANDLE, sqlite.sorter.new(0))
+                k.w64(c + VC_WINDOW, new_window(k.r64(op + OP_P4)))
+                k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+            }
+            O_WINDOW_BEGIN => {
+                let c = cursor_at(st, p1.to_i32())
+                window_begin(st, k.r64(c + VC_HANDLE), k.r64(c + VC_WINDOW), k.r32(c + VC_ENCODING).to_u64())?
+            }
+            O_WINDOW_NEXT => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                if !window_next(st, k.r64(c + VC_HANDLE), k.r64(c + VC_WINDOW), k.r32(c + VC_ENCODING).to_u64())? { pc = k.r32(op + OP_P2).to_u64() }
+            }
             O_OPEN_PSEUDO => {
                 let c = new_cursor(st, p1.to_i32(), CK_PSEUDO, k.r32(op + OP_P3).to_u64())
                 k.w64(c + VC_HANDLE, k.r32(op + OP_P2).to_u64())
@@ -1404,7 +1423,7 @@ priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault }
             O_GET_META => cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), sqlite.store.meta(store_of(db, p1), k.r32(op + OP_P3).to_u64())?.to_u32().to_i32().to_i64())
             O_PARSE_SCHEMA => read_schema(db, p1, k.r64(op + OP_P4))?
             O_SCHEMA_CALL => schema_call(st, p1, k.r32(op + OP_P2), k.r32(op + OP_P3).to_u64(), k.r64(op + OP_P4))?
-            O_AGGREGATE_STEP => aggregate_step(st, op, regs)?
+            O_AGGREGATE_STEP => gather_row(st, k.r64(op + OP_P4), register(regs, k.r32(op + OP_P3).to_u64()), register(regs, k.r32(op + OP_P2).to_u64()), k.r16(op + OP_P5).to_u64(), false)?
             O_AGGREGATE_FINAL => {
                 let v = register(regs, p1)
                 aggregate_answer(st, k.r64(op + OP_P4), v, v, false)?
