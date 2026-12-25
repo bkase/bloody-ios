@@ -131,6 +131,34 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
 `fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
 drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
 
+## Swift and SwiftUI (`swift*.blood`, `swiftui*.blood`)
+
+A Swift app expects its libraries to have been compiled by Apple's compiler: it refers to their
+types through descriptors and to their protocols through witness tables, and lays out its own
+structures around theirs. We declare those things in tables and generate the real binary forms:
+
+- `swift.types.Type { name, of, has }` is a type by its mangled name, its generic parameters with
+  their conditions, and its fields. Layout, metadata and value witnesses follow from the fields.
+  Where the public ABI fixes a layout (frozen types, inlinable code) the fields are Apple's; where
+  it does not they are ours.
+- `swift.types.Protocol { name, wants }` lists requirements in witness-table order.
+- `swift.witness.Conformance { name, of, to, wants, gives }` connects the two; `gives` names
+  functions from the tables, or associated types.
+
+`swift.names` turns mangled names into metadata, `swift.meta` makes metadata, `swift.values` copies
+and destroys values, `swift.code` holds the few machine-code pieces (calls with Swift's extra
+registers).
+
+Both sides are split into **parts**, one file each (`swift.parts`, `swiftui.parts`). A part has its
+own library number (`api.LISTS` …) and thus 1,024 function numbers, its own tables of types,
+protocols, conformances and functions, `call`, and 32 words of the world at its `ROOT`. All
+protocols are declared first, then all types, then all conformances, so parts may refer to each
+other freely. Adding to a part touches no other file.
+
+`fixtures/swiftui/missing.sh APP.app` lists what an app imports that nobody has yet.
+`fixtures/swift/check.sh` runs small Swift programs and compares what they print with what they
+printed on Apple's simulator.
+
 ## Trying things
 
 ```sh
