@@ -1,0 +1,1629 @@
+/// What the names in a statement mean.
+///
+/// First [[expand]] finds the tables of a query, gives each its cursor, and writes stars and
+/// `NATURAL JOIN` out; then [[resolve_select]] and [[resolve]] go through its expressions and turn
+/// names into columns, and calls into functions. A name is looked for in the query it stands in, then
+/// in the ones around it: those are [[Scope]]s.
+namespace sqlite
+
+/// Where a name is looked for.
+@derive(Copy)
+pub struct Scope {
+    /// The tables of `FROM`.
+    pub from: u64 = 0
+    /// Results whose names may be used too.
+    pub results: u64 = 0
+    pub select: u64 = 0
+    /// The scope around it, or -1.
+    pub outer: i64 = -1
+    /// Aggregates, or window functions, may stand here.
+    pub aggregates: bool = false
+    pub windows: bool = false
+    pub has_aggregate: bool = false
+    pub has_window: bool = false
+    /// How many names were found here or, from here, further out.
+    pub found: u64 = 0
+    /// What kind of place it is, if it is no query's: [[IN_CHECK]] and so on.
+    pub place: u32 = 0
+    /// The rows of an upsert: `excluded`'s table and its first register.
+    pub excluded: u64 = 0
+    pub excluded_register: i32 = 0
+    pub grouping: bool = false
+}
+
+pub const IN_CHECK: u32 = 1
+pub const IN_PARTIAL: u32 = 2
+pub const IN_INDEX: u32 = 3
+pub const IN_GENERATED: u32 = 4
+pub const IN_DEFAULT: u32 = 5
+
+pub fn Build.scope(mut b: Build, s: Scope) -> i64 {
+    b.scopes.push(s)
+    b.scopes.len().to_i64() - 1
+}
+pub fn Build.leave(mut b: Build) { let _ = b.scopes.pop() }
+
+// ---- What expressions are ---------------------------------------------------------------------------------------
+
+/// How many values it is: 1, or more for `(a, b)` and queries with several columns.
+pub fn values_of(e: u64) -> u64 needs { std.Unsafe } {
+    match op_of(e) {
+        X_VECTOR => count(k.r64(e + E_LIST))
+        X_SELECT => count(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS))
+        _ => 1
+    }
+}
+/// The leftmost query of a compound, whose names count.
+pub fn first_of(select: u64) -> u64 needs { std.Unsafe } {
+    let s = select
+    while k.r64(s + S_PRIOR) != 0 { s = k.r64(s + S_PRIOR) }
+    s
+}
+
+/// The `i`th value of a row value, as an expression of its own.
+pub fn value_at(mut b: Build, e: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    match op_of(e) {
+        X_VECTOR => k.r64(item(k.r64(e + E_LIST), i))
+        X_SELECT if values_of(e) > 1 => {
+            let one = expr_new(b.trees, X_SELECT_COLUMN, e, 0)
+            k.w32(one + E_COLUMN, i.to_u32())
+            set_flag(one, EF_RESOLVED)
+            one
+        }
+        _ => e
+    }
+}
+
+/// The affinity of an expression: a column's, a cast's, or none.
+pub fn affinity_in(e: u64) -> u8 needs { std.Unsafe } {
+    let e = e
+    while e != 0 {
+        match op_of(e) {
+            X_COLUMN | X_AGG_COLUMN | X_TRIGGER => {
+                if !has_flag(e, EF_RESOLVED) { return cell.A_NONE }
+                let c = k.r32(e + E_COLUMN).to_i32()
+                let t = k.r64(e + E_TABLE)
+                if t == 0 { return k.r8(e + E_AFFINITY) }
+                return if c < 0 { cell.A_INTEGER } else { k.r8(column_of(t, c) + TC_AFFINITY) }
+            }
+            X_SELECT => return affinity_in(k.r64(item(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS), 0)))
+            X_SELECT_COLUMN => {
+                let of = k.r64(e + E_LEFT)
+                if op_of(of) != X_SELECT { return cell.A_NONE }
+                return affinity_in(k.r64(item(k.r64(first_of(k.r64(of + E_LIST)) + S_COLUMNS), k.r32(e + E_COLUMN).to_u64())))
+            }
+            X_VECTOR => { e = k.r64(item(k.r64(e + E_LIST), 0)) }
+            T_CAST => return affinity_of(k.r64(e + E_TEXT))
+            X_REGISTER => return k.r8(e + E_AFFINITY)
+            T_COLLATE | X_IF_ROW => { e = k.r64(e + E_LEFT) }
+            X_UPLUS => { e = k.r64(e + E_LEFT) }
+            X_FUNCTION => {
+                // `likely(x)` and its like are x.
+                if k.r64(e + E_TEXT) != 0 && has_flag(e, EF_RESOLVED) && is_hint(k.r32(e + E_COLUMN)) { e = k.r64(item(k.r64(e + E_LIST), 0)) } else { return cell.A_NONE }
+            }
+            _ => return cell.A_NONE
+        }
+    }
+    cell.A_NONE
+}
+
+/// The affinity two values are compared with ([[O_EQ]]), as numbers if one of them is one.
+pub fn comparison_affinity(a: u8, c: u8) -> u8 {
+    if a > cell.A_NONE && c > cell.A_NONE {
+        // Between two columns: numbers if one of them is.
+        return if a >= cell.A_NUMERIC || c >= cell.A_NUMERIC { cell.A_NUMERIC } else { cell.A_BLOB }
+    }
+    let one = if a <= cell.A_NONE { c } else { a }
+    if one <= cell.A_NONE { cell.A_BLOB } else { one }
+}
+
+/// The collation an expression brings along: its name and whether it was said with `COLLATE`; `.None`
+/// if it has none.
+pub fn collation_in(e: u64) -> Option<u64> needs { std.Unsafe } {
+    let e = e
+    while e != 0 {
+        match op_of(e) {
+            X_COLUMN | X_AGG_COLUMN | X_TRIGGER => {
+                if !has_flag(e, EF_RESOLVED) { return .None }
+                let t = k.r64(e + E_TABLE)
+                let c = k.r32(e + E_COLUMN).to_i32()
+                if t == 0 || c < 0 { return .None }
+                return .Some(k.r64(column_of(t, c) + TC_COLLATION))
+            }
+            T_CAST | X_UPLUS | X_IF_ROW => { e = k.r64(e + E_LEFT) }
+            X_VECTOR => { e = k.r64(item(k.r64(e + E_LIST), 0)) }
+            T_COLLATE => return .Some(k.r64(e + E_TEXT))
+            _ => {
+                if !has_flag(e, EF_COLLATE) { return .None }
+                // Some part of it says one: the leftmost.
+                let left = k.r64(e + E_LEFT)
+                if left != 0 && !has_flag(e, EF_INT) && has_flag(left, EF_COLLATE) { e = left } else {
+                    let next = if has_flag(e, EF_INT) { 0u64 } else { k.r64(e + E_RIGHT) }
+                    if !has_flag(e, EF_SELECT) {
+                        let list = k.r64(e + E_LIST)
+                        for i in 0..count(list) {
+                            let one = k.r64(item(list, i))
+                            if has_flag(one, EF_COLLATE) {
+                                next = one
+                                break
+                            }
+                        }
+                    }
+                    e = next
+                }
+            }
+        }
+    }
+    .None
+}
+pub fn says_collation(e: u64) -> bool needs { std.Unsafe } { has_flag(e, EF_COLLATE) }
+
+/// The collation of a comparison: the left side's, unless only the right one says one.
+pub fn Build.comparing(mut b: Build, left: u64, right: u64) -> u64 needs { guest.App } fails { Bad } {
+    if left != 0 && says_collation(left) { return b.collation(collation_in(left) ?? 0)? }
+    if right != 0 && says_collation(right) { return b.collation(collation_in(right) ?? 0)? }
+    let name = if left == 0 { .None } else { collation_in(left) }
+    match name {
+        .Some(n) => b.collation(n)?
+        .None => b.collation(if right == 0 { 0 } else { collation_in(right) ?? 0 })?
+    }
+}
+/// The same, with the sides back in the order they were written.
+pub fn Build.comparing_in(mut b: Build, e: u64) -> u64 needs { guest.App } fails { Bad } {
+    if has_flag(e, EF_COMMUTED) { b.comparing(k.r64(e + E_RIGHT), k.r64(e + E_LEFT))? } else { b.comparing(k.r64(e + E_LEFT), k.r64(e + E_RIGHT))? }
+}
+
+pub fn bare(e: u64) -> u64 needs { std.Unsafe } {
+    let e = e
+    while e != 0 && (op_of(e) == T_COLLATE || op_of(e) == X_FUNCTION && has_flag(e, EF_RESOLVED) && is_hint(k.r32(e + E_COLUMN))) { e = if op_of(e) == T_COLLATE { k.r64(e + E_LEFT) } else { k.r64(item(k.r64(e + E_LIST), 0)) } }
+    e
+}
+
+/// Are two expressions the same: 0 yes, 1 except for `COLLATE`, 2 no. With `cursor` at least 0
+/// columns of table -1 in `y` stand for those of `cursor`.
+pub fn compare_exprs(x: u64, y: u64, cursor: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    if x == 0 || y == 0 { return if x == y { 0 } else { 2 } }
+    let a = op_of(x)
+    let c = op_of(y)
+    if has_flag(x, EF_INT) && a == T_INTEGER || has_flag(y, EF_INT) && c == T_INTEGER {
+        return if a == T_INTEGER && c == T_INTEGER && int_of(x) == int_of(y) && int_of(x) != .None { 0 } else { 2 }
+    }
+    if a != c || a == T_RAISE {
+        if a == T_COLLATE && compare_exprs(k.r64(x + E_LEFT), y, cursor) < 2 { return 1 }
+        if c == T_COLLATE && compare_exprs(x, k.r64(y + E_LEFT), cursor) < 2 { return 1 }
+        if a == X_AGG_COLUMN && c == X_COLUMN && k.r32(y + E_CURSOR).to_i32() < 0 && k.r32(x + E_CURSOR).to_i32() == cursor {} else { return 2 }
+    }
+    match a {
+        X_COLUMN | X_AGG_COLUMN if has_flag(x, EF_RESOLVED) => {
+            if k.r32(x + E_COLUMN) != k.r32(y + E_COLUMN) { return 2 }
+            let u = k.r32(x + E_CURSOR).to_i32()
+            let v = k.r32(y + E_CURSOR).to_i32()
+            return if u == v || v < 0 && u == cursor { 0 } else { 2 }
+        }
+        T_NULL => return 0
+        X_FUNCTION | X_AGG_FUNCTION => {
+            if !same_name(k.r64(x + E_TEXT), k.r64(y + E_TEXT)) { return 2 }
+            if has_flag(x, EF_OVER) != has_flag(y, EF_OVER) || has_flag(x, EF_FILTER) != has_flag(y, EF_FILTER) { return 2 }
+            if has_flag(x, EF_OVER) || has_flag(x, EF_FILTER) { if !same_window(k.r64(x + E_TABLE), k.r64(y + E_TABLE), true, cursor) { return 2 } }
+        }
+        T_COLLATE => if !same_name(k.r64(x + E_TEXT), k.r64(y + E_TEXT)) { return 2 }
+        T_VARIABLE | X_TRIGGER | X_REGISTER | X_SELECT_COLUMN => if k.r32(x + E_COLUMN) != k.r32(y + E_COLUMN) || k.r32(x + E_CURSOR) != k.r32(y + E_CURSOR) || k.r32(x + E_REG) != k.r32(y + E_REG) { return 2 }
+        X_BOOL | X_TRUTH => if k.r64(x + E_TABLE) != k.r64(y + E_TABLE) { return 2 }
+        X_AGG_COLUMN => return 2
+        _ => {
+            let s = k.r64(x + E_TEXT)
+            let t = k.r64(y + E_TEXT)
+            if s != t && (s == 0 || t == 0 || k.r32(x + E_LEN) != k.r32(y + E_LEN) || !k.cstr_eq(s, k.cstr(t))) { return 2 }
+        }
+    }
+    if has_flag(x, EF_DISTINCT) != has_flag(y, EF_DISTINCT) || has_flag(x, EF_COMMUTED) != has_flag(y, EF_COMMUTED) { return 2 }
+    if has_flag(x, EF_SELECT) || has_flag(y, EF_SELECT) { return 2 }
+    if compare_exprs(k.r64(x + E_LEFT), k.r64(y + E_LEFT), cursor) != 0 { return 2 }
+    if compare_exprs(k.r64(x + E_RIGHT), k.r64(y + E_RIGHT), cursor) != 0 { return 2 }
+    if !same_lists(k.r64(x + E_LIST), k.r64(y + E_LIST), cursor) { return 2 }
+    0
+}
+pub fn same_lists(a: u64, c: u64, cursor: i32) -> bool needs { std.Unsafe, k.Sys } {
+    if count(a) != count(c) { return false }
+    for i in 0..count(a) {
+        let x = item(a, i)
+        let y = item(c, i)
+        if (k.r32(x + I_FLAGS) ^ k.r32(y + I_FLAGS)) & (IF_DESC | IF_NULLS_ODD) != 0 { return false }
+        if compare_exprs(k.r64(x), k.r64(y), cursor) != 0 { return false }
+    }
+    true
+}
+pub fn same_window(v: u64, w: u64, filter: bool, cursor: i32) -> bool needs { std.Unsafe, k.Sys } {
+    if v == 0 || w == 0 { return v == w }
+    for at in [W_KIND, W_START, W_END, W_EXCLUDE] { if k.r32(v + at) != k.r32(w + at) { return false } }
+    if compare_exprs(k.r64(v + W_START_EXPR), k.r64(w + W_START_EXPR), cursor) != 0 || compare_exprs(k.r64(v + W_END_EXPR), k.r64(w + W_END_EXPR), cursor) != 0 { return false }
+    if !same_lists(k.r64(v + W_PARTITION), k.r64(w + W_PARTITION), cursor) || !same_lists(k.r64(v + W_ORDER), k.r64(w + W_ORDER), cursor) { return false }
+    !filter || compare_exprs(k.r64(v + W_FILTER), k.r64(w + W_FILTER), cursor) == 0
+}
+
+/// Its value if it is a whole number that needs no work.
+pub fn int_of(e: u64) -> Option<i64> needs { std.Unsafe, k.Sys } {
+    if e == 0 { return .None }
+    match op_of(e) {
+        T_INTEGER => {
+            if has_flag(e, EF_INT) { return .Some(k.r64(e + E_LEFT).to_i64()) }
+            let text = k.r64(e + E_TEXT)
+            let n = k.r32(e + E_LEN).to_u64()
+            if n > 2 && k.r8(text) == '0' && lower(k.r8(text + 1)) == 'x' {
+                let v: u64 = 0
+                let digits: u64 = 0
+                for i in 2..n {
+                    v = v << 4 | hex_value(k.r8(text + i))
+                    if v != 0 { digits += 1 }
+                }
+                return if digits > 16 { .None } else { .Some(v.to_i64()) }
+            }
+            let v: i64 = 0
+            for i in 0..n {
+                let next = (v.checked_mul(10) ?? -1).checked_add((k.r8(text + i) - '0').to_i64()) ?? -1
+                if next < 0 || v > 922337203685477580 { return .None }
+                v = next
+            }
+            .Some(v)
+        }
+        X_UPLUS => int_of(k.r64(e + E_LEFT))
+        X_UMINUS => match int_of(k.r64(e + E_LEFT)) {
+            .Some(v) => .Some(-v)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+pub fn hex_value(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() } else { (lower(c) - 'a').to_u64() + 10 } }
+
+/// Has it no names of tables, no subqueries, nothing that changes: the same for every row?
+/// `how` 1: columns of outer queries may not either; 2: in a schema, where functions count as
+/// constant only if they say so.
+pub fn is_constant(e: u64) -> bool needs { std.Unsafe } {
+    if e == 0 { return true }
+    match op_of(e) {
+        X_COLUMN | X_AGG_COLUMN | X_AGG_FUNCTION | X_SELECT | T_EXISTS | X_TRIGGER | X_IF_ROW | X_REGISTER | X_SELECT_COLUMN | T_RAISE | X_DOT => return false
+        X_FUNCTION => if !has_flag(e, EF_CONSTANT) || has_flag(e, EF_OVER) { return false }
+        T_INTEGER | T_FLOAT | T_STRING | T_BLOB | T_NULL | T_VARIABLE | X_BOOL => return true
+        _ => {}
+    }
+    if has_flag(e, EF_SELECT) { return false }
+    if !is_constant(k.r64(e + E_LEFT)) || !is_constant(k.r64(e + E_RIGHT)) { return false }
+    let list = k.r64(e + E_LIST)
+    for i in 0..count(list) { if !is_constant(k.r64(item(list, i))) { return false } }
+    true
+}
+
+/// Goes through everything an expression is made of, subqueries too, until `stop` says so.
+pub fn any_in(e: u64, stop: (u64) -> bool) -> bool needs { std.Unsafe } {
+    if e == 0 { return false }
+    if stop(e) { return true }
+    if has_flag(e, EF_INT) { return false }
+    if any_in(k.r64(e + E_LEFT), stop) || any_in(k.r64(e + E_RIGHT), stop) { return true }
+    let list = k.r64(e + E_LIST)
+    if has_flag(e, EF_SELECT) { return any_in_select(list, stop) }
+    if any_in_list(list, stop) { return true }
+    if has_flag(e, EF_OVER) || has_flag(e, EF_FILTER) && op_of(e) == X_AGG_FUNCTION {
+        let w = k.r64(e + E_TABLE)
+        if w != 0 && (any_in(k.r64(w + W_FILTER), stop) || any_in_list(k.r64(w + W_PARTITION), stop) || any_in_list(k.r64(w + W_ORDER), stop) || any_in(k.r64(w + W_START_EXPR), stop) || any_in(k.r64(w + W_END_EXPR), stop)) { return true }
+    }
+    false
+}
+pub fn any_in_list(list: u64, stop: (u64) -> bool) -> bool needs { std.Unsafe } {
+    for i in 0..count(list) { if any_in(k.r64(item(list, i)), stop) { return true } }
+    false
+}
+pub fn any_in_select(select: u64, stop: (u64) -> bool) -> bool needs { std.Unsafe } {
+    let s = select
+    while s != 0 {
+        if any_in_list(k.r64(s + S_COLUMNS), stop) || any_in_list(k.r64(s + S_GROUP), stop) || any_in_list(k.r64(s + S_ORDER), stop) { return true }
+        if any_in(k.r64(s + S_WHERE), stop) || any_in(k.r64(s + S_HAVING), stop) || any_in(k.r64(s + S_LIMIT), stop) || any_in(k.r64(s + S_OFFSET), stop) { return true }
+        let from = k.r64(s + S_FROM)
+        for i in 0..count(from) {
+            let f = item(from, i)
+            if k.r64(f + F_SELECT) != 0 && any_in_select(k.r64(f + F_SELECT), stop) { return true }
+            if any_in(k.r64(f + F_ON), stop) || any_in_list(k.r64(f + F_ARGS), stop) { return true }
+        }
+        s = k.r64(s + S_PRIOR)
+    }
+    false
+}
+
+// ---- Expressions -----------------------------------------------------------------------------------------------------
+
+/// Resolves everything in an expression, in the scope number `at`.
+pub fn resolve(mut b: Build, at: i64, e: u64) needs { guest.App } fails { Bad } {
+    if e == 0 { return }
+    b.depth += 1
+    if b.depth > 1200 { b.bad("Expression tree is too large (maximum depth ${limit_of(b.db, LIMIT_EXPR_DEPTH)})")? }
+    resolve_one(mut b, at, e)?
+    b.depth -= 1
+}
+
+pub fn resolve_list(mut b: Build, at: i64, list: u64) needs { guest.App } fails { Bad } { for i in 0..count(list) { resolve(mut b, at, k.r64(item(list, i)))? } }
+
+priv fn resolve_one(mut b: Build, at: i64, e: u64) needs { guest.App } fails { Bad } {
+    let op = op_of(e)
+    if has_flag(e, EF_RESOLVED) && (op == X_COLUMN || op == X_AGG_FUNCTION || op == X_FUNCTION || op == X_TRIGGER || op == X_REGISTER) { return }
+    let place = b.scopes[at.to_u64()].place
+    match op {
+        X_COLUMN => return look_up(mut b, at, 0, 0, k.r64(e + E_TEXT), e)?
+        X_DOT => {
+            let right = k.r64(e + E_RIGHT)
+            let left = k.r64(e + E_LEFT)
+            if place == IN_INDEX || place == IN_GENERATED || place == IN_CHECK && false {
+                if place == IN_INDEX || place == IN_GENERATED { b.bad("the \".\" operator prohibited in ${place_name(place)}")? }
+            }
+            if op_of(right) == X_DOT { return look_up(mut b, at, k.r64(left + E_TEXT), k.r64(k.r64(right + E_LEFT) + E_TEXT), k.r64(k.r64(right + E_RIGHT) + E_TEXT), e)? }
+            return look_up(mut b, at, 0, k.r64(left + E_TEXT), k.r64(right + E_TEXT), e)?
+        }
+        X_FUNCTION => return resolve_call(mut b, at, e)?
+        X_SELECT | T_EXISTS | T_IN if has_flag(e, EF_SELECT) => {
+            if place != 0 { b.bad("subqueries prohibited in ${place_name(place)}")? }
+            if op == T_IN { resolve(mut b, at, k.r64(e + E_LEFT))? }
+            let before = b.scopes[at.to_u64()].found
+            prepare_select(mut b, at, k.r64(e + E_LIST))?
+            if b.scopes[at.to_u64()].found != before { set_flag(e, EF_CORRELATED) }
+            if op == T_IN {
+                let left = values_of(k.r64(e + E_LEFT))
+                let right = count(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS))
+                if left != right { b.bad(columns_message(right, left))? }
+            }
+            set_flag(e, EF_SUBQUERY)
+            return
+        }
+        T_VARIABLE => {
+            if place != 0 { b.bad_at(e, "parameters prohibited in ${place_name(place)}")? }
+            return
+        }
+        T_RAISE => {
+            if b.trigger == 0 && !(b.trigger_table != 0) { b.bad("RAISE() may only be used within a trigger-program")? }
+            return
+        }
+        X_IS | X_ISNOT => {
+            // `IS TRUE` asks for truth, not for 1.
+            let right = k.r64(e + E_RIGHT)
+            if op_of(right) == X_COLUMN && !has_flag(right, EF_RESOLVED) { resolve(mut b, at, right)? }
+            if op_of(right) == X_BOOL {
+                resolve(mut b, at, k.r64(e + E_LEFT))?
+                k.w32(e, X_TRUTH)
+                k.w64(e + E_TABLE, k.r64(right + E_TABLE) + (if op == X_ISNOT { 2 } else { 0 }))
+                k.w64(e + E_RIGHT, 0)
+                if values_of(k.r64(e + E_LEFT)) != 1 { misused(mut b, k.r64(e + E_LEFT))? }
+                return
+            }
+        }
+        _ => {}
+    }
+    if !has_flag(e, EF_INT) {
+        resolve(mut b, at, k.r64(e + E_LEFT))?
+        resolve(mut b, at, k.r64(e + E_RIGHT))?
+    }
+    if !has_flag(e, EF_SELECT) { resolve_list(mut b, at, k.r64(e + E_LIST))? }
+    // Row values only go with each other.
+    match op {
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | X_IS | X_ISNOT => {
+            let n = values_of(k.r64(e + E_LEFT))
+            let m = values_of(k.r64(e + E_RIGHT))
+            if n != m { misused(mut b, if n > 1 { k.r64(e + E_LEFT) } else { k.r64(e + E_RIGHT) })? }
+        }
+        T_BETWEEN => {
+            let n = values_of(k.r64(e + E_LEFT))
+            let list = k.r64(e + E_LIST)
+            for i in 0..2u64 { if values_of(k.r64(item(list, i))) != n { misused(mut b, if n > 1 { k.r64(e + E_LEFT) } else { k.r64(item(list, i)) })? } }
+        }
+        _ => {}
+    }
+}
+
+priv fn misused(mut b: Build, e: u64) needs { std.Unsafe } fails { Bad } {
+    if op_of(e) == X_SELECT { b.bad(columns_message(values_of(e), 1))? }
+    b.bad("row value misused")?
+}
+pub fn columns_message(have: u64, wanted: u64) -> str { "sub-select returns $have columns - expected $wanted" }
+
+priv fn place_name(place: u32) -> str {
+    match place {
+        IN_CHECK => "CHECK constraints"
+        IN_PARTIAL => "partial index WHERE clauses"
+        IN_INDEX => "index expressions"
+        IN_GENERATED => "generated columns"
+        _ => "this place"
+    }
+}
+
+/// Turns `e` into column `c` of the table at `f`.
+priv fn become_column(e: u64, f: u64, c: i32) needs { std.Unsafe } {
+    let t = k.r64(f + F_TABLE)
+    k.w32(e, X_COLUMN)
+    set_flag(e, EF_RESOLVED)
+    clear_flag(e, EF_QUOTED)
+    k.w64(e + E_LEFT, 0)
+    k.w64(e + E_RIGHT, 0)
+    k.w32(e + E_CURSOR, k.r32(f + F_CURSOR))
+    k.w64(e + E_TABLE, t)
+    k.w32(e + E_COLUMN, if c == pk_of(t) { 0xffff_ffff } else { c.to_u32() })
+    if (k.r32(f + F_JOIN) & (JT_LEFT | JT_LTORJ)) != 0 { set_flag(e, EF_STAR) }
+    use_column(f, c)
+}
+/// Notes that a column is read, and what a generated one is made of.
+pub fn use_column(f: u64, c: i32) needs { std.Unsafe } {
+    if c < 0 { return }
+    let t = k.r64(f + F_TABLE)
+    if (k.r32(column_of(t, c) + TC_FLAGS) & CF_VIRTUAL) != 0 { k.w64(f + F_USED, std.u64.MAX) } else { k.w64(f + F_USED, k.r64(f + F_USED) | column_bit(c)) }
+}
+@inline
+pub fn column_bit(c: i32) -> u64 { if c < 0 { 0 } else if c >= 63 { 1u64 << 63 } else { 1u64 << c.to_u64() } }
+
+/// Is this the table a name in front of a column means?
+priv fn is_called(mut b: Build, f: u64, schema: u64, table: u64) -> bool needs { std.Unsafe } {
+    let t = k.r64(f + F_TABLE)
+    if schema != 0 {
+        if k.r64(f + F_SELECT) != 0 && !is_view(t) && k.r64(t + TB_SQL) == 0 { return false }
+        let i = database_named(b.db, schema)
+        if i < 0 || k.r32(t + TB_DB).to_i64() != i { return false }
+    }
+    if k.r64(f + F_ALIAS) != 0 { return same_name(k.r64(f + F_ALIAS), table) }
+    if k.r64(f + F_NAME) != 0 && same_name(k.r64(f + F_NAME), table) { return true }
+    k.r64(t) != 0 && same_name(k.r64(t), table)
+}
+
+/// Finds the column a name means and makes `e` that.
+priv fn look_up(mut b: Build, at: i64, schema: u64, table: u64, name: u64, e: u64) needs { guest.App } fails { Bad } {
+    let pos = k.r32(e + E_POS)
+    let quoted = has_flag(e, EF_QUOTED)
+    let on = k.r32(e + E_FLAGS) & (EF_OUTER_ON | EF_INNER_ON)
+    let join = k.r32(e + E_JOIN)
+    if on != 0 { k.w32(e + E_JOIN, join) }
+    let i = at
+    while i >= 0 {
+        let scope = b.scopes[i.to_u64()]
+        let found: u64 = 0
+        let from = scope.from
+        let match_item: u64 = 0
+        let match_column: i32 = 0
+        let tables: u64 = 0
+        let only: u64 = 0
+        let merged: u64 = 0
+        for j in 0..count(from) {
+            let f = item(from, j)
+            let t = k.r64(f + F_TABLE)
+            if t == 0 { continue }
+            if (k.r32(f + F_FLAGS) & FF_NESTED) != 0 {
+                // Tables in parentheses: their own names hold.
+                let results = k.r64(first_of(k.r64(f + F_SELECT)) + S_COLUMNS)
+                let hit = false
+                for c in 0..count(results) {
+                    let one = item(results, c)
+                    let origin = k.r64(one + I_ORIGIN)
+                    if origin == 0 { continue }
+                    if !same_name(k.r64(origin + 16), name) { continue }
+                    if table != 0 && !same_name(k.r64(origin + 8), table) { continue }
+                    if schema != 0 && !same_name(k.r64(origin), schema) { continue }
+                    if found > 0 {
+                        if (k.r32(one + I_FLAGS) & IF_NO_EXPAND) != 0 { continue }
+                        if hit || !in_using(f, name) { found += 1 } else if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 { merged = merge(mut b, merged, match_item, match_column) } else { continue }
+                    } else { found = 1 }
+                    match_item = f
+                    match_column = c.to_i32()
+                    hit = true
+                }
+                if hit || (table == 0 && false) { continue }
+                continue
+            }
+            if table != 0 {
+                if !is_called(mut b, f, schema, table) { continue }
+            }
+            tables += 1
+            only = f
+            let c = find_column_named(t, name)
+            if c < 0 || (k.r32(column_of(t, c) + TC_FLAGS) & CF_HIDDEN) != 0 && false { continue }
+            if found > 0 {
+                let joined = in_using(f, name)
+                if !joined {
+                    found += 1
+                    continue
+                }
+                // USING makes one column of the two; which one has a value depends on the join.
+                if (k.r32(f + F_JOIN) & JT_RIGHT) == 0 { continue }
+                if (k.r32(f + F_JOIN) & JT_LEFT) == 0 {
+                    match_item = f
+                    match_column = c
+                    merged = 0
+                    continue
+                }
+                merged = merge(mut b, merged, match_item, match_column)
+            } else { found = 1 }
+            match_item = f
+            match_column = c
+        }
+        if found == 0 && schema == 0 && table != 0 {
+            // The rows of a trigger, and of an upsert.
+            if b.trigger_table != 0 && b.trigger != 0 {
+                let new = is_named(table, "new") && b.event != T_DELETE
+                let old = is_named(table, "old") && b.event != T_INSERT
+                if new || old {
+                    let t = b.trigger_table
+                    let c = find_column_named(t, name)
+                    if c < 0 && has_rowid(t) && is_row_name(name) { c = ROW } else if c < 0 { return unknown_column(mut b, schema, table, name, e)? }
+                    k.w32(e, X_TRIGGER)
+                    set_flag(e, EF_RESOLVED)
+                    k.w64(e + E_LEFT, 0)
+                    k.w64(e + E_RIGHT, 0)
+                    k.w64(e + E_TABLE, t)
+                    if c == pk_of(t) { c = ROW }
+                    k.w32(e + E_COLUMN, c.to_u32())
+                    k.w32(e + E_CURSOR, if new { 1 } else { 0 })
+                    let bit = if c < 0 { 1u64 << 63 } else { column_bit(c) }
+                    if new { b.new_mask = b.new_mask | bit } else { b.old_mask = b.old_mask | bit }
+                    if c >= 0 { let _ = b.ask(20, k.r64(t), k.r64(column_of(t, c)), k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))? }
+                    return
+                }
+            }
+            if scope.excluded != 0 && is_named(table, "excluded") {
+                let t = scope.excluded
+                let c = find_column_named(t, name)
+                if c < 0 && is_row_name(name) && has_rowid(t) { c = ROW } else if c < 0 { return unknown_column(mut b, schema, table, name, e)? }
+                k.w32(e, X_REGISTER)
+                k.w64(e + E_LEFT, 0)
+                k.w64(e + E_RIGHT, 0)
+                set_flag(e, EF_RESOLVED)
+                k.w8(e + E_AFFINITY, if c < 0 { cell.A_INTEGER } else { k.r8(column_of(t, c) + TC_AFFINITY) })
+                if c == pk_of(t) { c = ROW }
+                k.w32(e + E_REG, (scope.excluded_register + c + 1).to_u32())
+                return
+            }
+        }
+        // The number of a row has a name if there is one table it can be of.
+        if found == 0 && tables == 1 && only != 0 && is_row_name(name) && !quoted {
+            let t = k.r64(only + F_TABLE)
+            if has_rowid(t) && !table_is(t, TF_NO_VISIBLE_ROWID) && k.r32(t + TB_KIND) != TK_VIEW {
+                found = 1
+                match_item = only
+                match_column = ROW
+            }
+        }
+        if found == 0 && scope.results != 0 && table == 0 {
+            // A name that a result was given.
+            for j in 0..count(scope.results) {
+                let one = item(scope.results, j)
+                let alias = k.r64(one + I_NAME)
+                if alias == 0 || (k.r32(one + I_FLAGS) & IF_NAMED) != 0 || !same_name(alias, name) { continue }
+                let of = k.r64(one)
+                if !scope.aggregates && any_in(of, { x => op_of(x) == X_AGG_FUNCTION }) { b.bad_at(e, "misuse of aliased aggregate ${k.cstr(alias)}")? }
+                if !scope.windows && any_in(of, { x => has_flag(x, EF_OVER) }) { b.bad_at(e, "misuse of aliased window function ${k.cstr(alias)}")? }
+                if values_of(of) != 1 { b.bad("row value misused")? }
+                let copy = copy_expr(b.trees, of)
+                let _ = k.Sys.memcpy(e, copy, EXPR_BYTES)
+                if has_flag(e, EF_OVER) && k.r64(e + E_TABLE) != 0 { k.w64(k.r64(e + E_TABLE) + W_OWNER, e) }
+                set_flag(e, EF_ALIAS | on)
+                if on != 0 { k.w32(e + E_JOIN, join) }
+                note_found(mut b, at, i)
+                return
+            }
+        }
+        if found > 1 { b.bad_at(e, "ambiguous column name: ${said(schema, table, name)}")? }
+        if found == 1 {
+            if scope.place != 0 {}
+            if merged != 0 {
+                // Whichever of the joined columns is there.
+                merged = merge(mut b, merged, match_item, match_column)
+                k.w32(e, X_FUNCTION)
+                k.w64(e + E_TEXT, keep_text(b.trees, "coalesce"))
+                k.w64(e + E_LEFT, 0)
+                k.w64(e + E_RIGHT, 0)
+                k.w64(e + E_LIST, merged)
+                clear_flag(e, EF_QUOTED)
+                resolve_call(mut b, at, e)?
+            } else {
+                become_column(e, match_item, match_column)
+                if !read_allowed(mut b, match_item, match_column)? { k.w32(e, T_NULL) }
+            }
+            k.w32(e + E_POS, pos)
+            note_found(mut b, at, i)
+            return
+        }
+        i = scope.outer
+    }
+    if table == 0 && !quoted && (is_named(name, "true") || is_named(name, "false")) {
+        k.w32(e, X_BOOL)
+        k.w64(e + E_TABLE, if is_named(name, "true") { 1 } else { 0 })
+        return
+    }
+    if table == 0 && quoted && texts_in_quotes(b, at) {
+        // A name in double quotes that is none is a text.
+        k.w32(e, T_STRING)
+        k.w32(e + E_LEN, k.cstr_len(name).to_u32())
+        clear_flag(e, EF_QUOTED)
+        return
+    }
+    unknown_column(mut b, schema, table, name, e)?
+}
+priv fn texts_in_quotes(b: Build, at: i64) -> bool needs { std.Unsafe } { if b.reading || b.scopes[at.to_u64()].place != 0 { setting(b.db, CONN_DQS_DDL) } else { setting(b.db, CONN_DQS_DML) } }
+
+priv fn said(schema: u64, table: u64, name: u64) -> str needs { std.Unsafe } { if schema != 0 { "${k.cstr(schema)}.${k.cstr(table)}.${k.cstr(name)}" } else if table != 0 { "${k.cstr(table)}.${k.cstr(name)}" } else { k.cstr(name) } }
+priv fn unknown_column(mut b: Build, schema: u64, table: u64, name: u64, e: u64) needs { std.Unsafe } fails { Bad } {
+    b.missing = true
+    b.bad_at(e, "no such column: ${said(schema, table, name)}")?
+}
+
+/// Adds a column to those that `USING` made one of.
+priv fn merge(mut b: Build, list: u64, f: u64, c: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = expr_new(b.trees, X_COLUMN, 0, 0)
+    become_column(e, f, c)
+    append(b.trees, list, e)
+}
+
+/// Is this column one that joins the table to those before it?
+pub fn in_using(f: u64, name: u64) -> bool needs { std.Unsafe } {
+    let using = k.r64(f + F_USING)
+    for i in 0..count(using) { if same_name(k.r64(item(using, i)), name) { return true } }
+    false
+}
+
+/// The scopes from `at` out to `where_found` have something from outside or their own.
+priv fn note_found(mut b: Build, at: i64, where_found: i64) {
+    let i = at
+    while i >= 0 {
+        b.scopes[i.to_u64()].found += 1
+        if i == where_found { break }
+        i = b.scopes[i.to_u64()].outer
+    }
+}
+
+/// Asks the authorizer about a column; false if it is to be NULL.
+priv fn read_allowed(mut b: Build, f: u64, c: i32) -> bool needs { guest.App } fails { Bad } {
+    if k.r64(b.db + DB_AUTHORIZER) == 0 || b.nested > 0 { return true }
+    let t = k.r64(f + F_TABLE)
+    if k.r32(t + TB_KIND) == TK_EPHEMERAL || k.r64(f + F_SELECT) != 0 { return true }
+    let i = k.r32(t + TB_DB).to_u64()
+    let column = if c >= 0 { k.r64(column_of(t, c)) } else if pk_of(t) >= 0 { k.r64(column_of(t, pk_of(t))) } else { keep_text(b.trees, "ROWID") }
+    let schema = k.r64(attached(b.db, i) + AT_NAME)
+    let before = b.message.clone()
+    let refused = false
+    let ignored = false
+    try { ignored = b.ask(20, k.r64(t), column, schema)? } catch { Bad { code } => {
+        let _ = code
+        refused = true
+    } }
+    if refused {
+        if b.code.to_u64() == sqlite.codes.AUTH {
+            let what = "${k.cstr(k.r64(t))}.${k.cstr(column)}"
+            if k.r64(b.db + DB_COUNT) > 2 || i != 0 { what = "${k.cstr(schema)}.$what" }
+            b.bad_code(sqlite.codes.AUTH, "access to $what is prohibited")?
+        }
+        fail Bad { code: b.code }
+    }
+    let _ = before
+    !ignored
+}
+
+// ---- Calls -----------------------------------------------------------------------------------------------------------------
+
+/// Finds the function a call means. Aggregates belong to the innermost query that their arguments
+/// are about.
+priv fn resolve_call(mut b: Build, at: i64, e: u64) needs { guest.App } fails { Bad } {
+    let name = k.r64(e + E_TEXT)
+    let list = k.r64(e + E_LIST)
+    let n = count(list)
+    let place = b.scopes[at.to_u64()].place
+    let over = has_flag(e, EF_OVER)
+    let w = if over || has_flag(e, EF_FILTER) { k.r64(e + E_TABLE) } else { 0u64 }
+    let shown = k.cstr(name)
+    let (f, wrong_count) = find_function(b.db, name, n)
+    if f.id == 0 && f.app == 0 {
+        if wrong_count { b.bad_at(e, "wrong number of arguments to function $shown()")? }
+        if b.explain != 0 { f = unknown_function() } else {
+            b.missing = false
+            b.bad_at(e, "no such function: $shown")?
+        }
+    }
+    let _ = b.ask(31, 0, name, 0)? && {
+        // Refused functions are NULL.
+        k.w32(e, T_NULL)
+        true
+    }
+    if op_of(e) == T_NULL { return }
+    if place != 0 {
+        if (f.flags & FNF_PURE) == 0 && place != IN_CHECK || place == IN_CHECK && (f.flags & FNF_PURE) == 0 && f.app != 0 && false { b.bad("non-deterministic functions prohibited in ${place_name(place)}")? }
+        if (f.flags & FNF_DIRECT) != 0 { b.bad_at(e, "unsafe use of $shown()")? }
+    }
+    if b.from_schema && ((f.flags & FNF_DIRECT) != 0 || (f.flags & FNF_INNOCUOUS) == 0 && f.app != 0 && !setting(b.db, CONN_TRUSTED)) { b.bad_at(e, "unsafe use of $shown()")? }
+    let aggregate = (f.flags & FNF_AGGREGATE) != 0
+    let window = (f.flags & FNF_WINDOW) != 0
+    if f.id == DO_LIKELIHOOD {
+        let p = k.r64(item(list, 1))
+        let r = if op_of(p) == T_FLOAT { cell.read_real(k.r64(p + E_TEXT), k.r32(p + E_LEN).to_u64()) } else { -1.0 }
+        if r < 0.0 || r > 1.0 { b.bad_at(e, "second argument to likelihood() must be a constant between 0.0 and 1.0")? }
+    }
+    k.w32(e + E_COLUMN, f.id)
+    if (f.flags & FNF_CONSTANT) != 0 || (f.flags & FNF_PURE) != 0 { set_flag(e, EF_CONSTANT) }
+    set_flag(e, EF_RESOLVED)
+    if aggregate {
+        let scope = b.scopes[at.to_u64()]
+        if over && !(f.app == 0 || (f.flags & FNF_CAN_WINDOW) != 0) { b.bad_at(e, "$shown() may not be used as a window function")? }
+        if !over && window && (f.flags & FNF_ONLY_WINDOW) != 0 { b.bad_at(e, "misuse of window function $shown()")? }
+        if over && !scope.windows { b.bad_at(e, "misuse of window function $shown()")? }
+        if !over && !scope.aggregates { b.bad_at(e, "misuse of aggregate function $shown()")? }
+    } else {
+        if over { b.bad_at(e, "$shown() may not be used as a window function")? }
+        if has_flag(e, EF_FILTER) { b.bad_at(e, "FILTER may not be used with non-aggregate $shown()")? }
+        if k.r64(e + E_RIGHT) != 0 { b.bad_at(e, "ORDER BY may not be used with non-aggregate $shown()")? }
+        // SQLite does not mind DISTINCT in front of the arguments of other functions.
+        clear_flag(e, EF_DISTINCT)
+    }
+    // Inside an aggregate there may not be another one.
+    let was = (b.scopes[at.to_u64()].aggregates, b.scopes[at.to_u64()].windows)
+    if aggregate {
+        b.scopes[at.to_u64()].windows = false
+        if !over { b.scopes[at.to_u64()].aggregates = false }
+    }
+    resolve_list(mut b, at, list)?
+    if k.r64(e + E_RIGHT) != 0 { resolve_list(mut b, at, k.r64(k.r64(e + E_RIGHT) + E_LIST))? }
+    for i in 0..n { if values_of(k.r64(item(list, i))) != 1 { misused(mut b, k.r64(item(list, i)))? } }
+    if aggregate {
+        if over {
+            let select = b.scopes[at.to_u64()].select
+            resolve_window(mut b, at, w, select)?
+            b.scopes[at.to_u64()].has_window = true
+            set_flag(e, EF_WINDOW)
+        } else {
+            if w != 0 { resolve(mut b, at, k.r64(w + W_FILTER))? }
+            k.w32(e, X_AGG_FUNCTION)
+            // How many queries further out it belongs.
+            let out: u32 = 0
+            let i = at
+            while i >= 0 {
+                let from = b.scopes[i.to_u64()].from
+                if belongs(e, w, from) || b.scopes[i.to_u64()].outer < 0 { break }
+                i = b.scopes[i.to_u64()].outer
+                out += 1
+            }
+            if i >= 0 {
+                b.scopes[i.to_u64()].has_aggregate = true
+                let s = b.scopes[i.to_u64()].select
+                if s != 0 { k.w32(s + S_FLAGS, k.r32(s + S_FLAGS) | SF_HAS_AGG) }
+            }
+            k.w32(e + E_REG, out)
+            k.w64(e + E_TABLE, w)
+        }
+        b.scopes[at.to_u64()].aggregates = was.0
+        b.scopes[at.to_u64()].windows = was.1
+    }
+}
+
+/// Is an aggregate about the rows of `from`: does it read one of its columns, or none at all?
+priv fn belongs(e: u64, w: u64, from: u64) -> bool needs { std.Unsafe } {
+    let own = false
+    let others = false
+    let look = { x: u64 =>
+        if (op_of(x) == X_COLUMN || op_of(x) == X_AGG_COLUMN) && has_flag(x, EF_RESOLVED) {
+            let mine = false
+            for i in 0..count(from) { if k.r32(item(from, i) + F_CURSOR) == k.r32(x + E_CURSOR) { mine = true } }
+            if mine { own = true } else { others = true }
+        }
+        false
+    }
+    let _ = any_in_list(k.r64(e + E_LIST), look)
+    if w != 0 { let _ = any_in(k.r64(w + W_FILTER), look) }
+    own || !others
+}
+
+/// Fills in what a window takes from one with a name, and resolves its parts.
+priv fn resolve_window(mut b: Build, at: i64, w: u64, select: u64) needs { guest.App } fails { Bad } {
+    let named = if select == 0 { 0u64 } else { k.r64(select + S_NAMED) }
+    if k.r64(w + W_NAME) != 0 {
+        let from = window_named(mut b, named, k.r64(w + W_NAME))?
+        chain_window(mut b, named, from)?
+        k.w64(w + W_PARTITION, copy_list(b.trees, k.r64(from + W_PARTITION)))
+        k.w64(w + W_ORDER, copy_list(b.trees, k.r64(from + W_ORDER)))
+        k.w64(w + W_START_EXPR, copy_expr(b.trees, k.r64(from + W_START_EXPR)))
+        k.w64(w + W_END_EXPR, copy_expr(b.trees, k.r64(from + W_END_EXPR)))
+        for x in [W_KIND, W_START, W_END, W_EXCLUDE] { k.w32(w + x, k.r32(from + x)) }
+        k.w64(w + W_NAME, 0)
+    } else { chain_window(mut b, named, w)? }
+    resolve_list(mut b, at, k.r64(w + W_PARTITION))?
+    resolve_list(mut b, at, k.r64(w + W_ORDER))?
+    resolve(mut b, at, k.r64(w + W_FILTER))?
+    if k.r32(w + W_KIND) == T_RANGE && (k.r64(w + W_START_EXPR) != 0 || k.r64(w + W_END_EXPR) != 0) && count(k.r64(w + W_ORDER)) != 1 { b.bad("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression")? }
+}
+priv fn window_named(mut b: Build, named: u64, name: u64) -> u64 needs { std.Unsafe } fails { Bad } {
+    for i in 0..count(named) {
+        let w = k.r64(item(named, i))
+        if same_name(k.r64(w + W_NAME), name) { return w }
+    }
+    b.bad("no such window: ${k.cstr(name)}")?
+    0
+}
+/// A window that begins with another's name has its partition and order.
+priv fn chain_window(mut b: Build, named: u64, w: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let base = k.r64(w + W_BASE)
+    if base == 0 { return }
+    let from = window_named(mut b, named, base)?
+    if from == w { b.bad("no such window: ${k.cstr(base)}")? }
+    chain_window(mut b, named, from)?
+    let wrong = if k.r64(w + W_PARTITION) != 0 { "PARTITION clause" } else if k.r64(from + W_ORDER) != 0 && k.r64(w + W_ORDER) != 0 { "ORDER BY clause" } else if k.r32(from + W_IMPLICIT) == 0 { "frame specification" } else { "" }
+    if !wrong.is_empty() { b.bad("cannot override $wrong of window: ${k.cstr(base)}")? }
+    k.w64(w + W_PARTITION, copy_list(b.trees, k.r64(from + W_PARTITION)))
+    if k.r64(from + W_ORDER) != 0 { k.w64(w + W_ORDER, copy_list(b.trees, k.r64(from + W_ORDER))) }
+    k.w64(w + W_BASE, 0)
+}
+
+// ---- Queries -------------------------------------------------------------------------------------------------------------------
+
+/// Expands and resolves a query and all in it. `outer` is the scope it stands in, or -1.
+pub fn prepare_select(mut b: Build, outer: i64, select: u64) needs { guest.App } fails { Bad } {
+    expand(mut b, select)?
+    resolve_select(mut b, outer, select)?
+}
+
+/// Finds the tables of a query, and writes out its stars and joins.
+pub fn expand(mut b: Build, select: u64) needs { guest.App } fails { Bad } {
+    if (k.r32(select + S_FLAGS) & SF_EXPANDED) != 0 { return }
+    b.depth += 1
+    if b.depth > 1200 { b.bad("parser stack overflow")? }
+    let with = k.r64(select + S_WITH)
+    let was = b.with
+    if with != 0 {
+        k.w64(with + H_OUTER, b.with)
+        b.with = with
+    }
+    // From the left: names of a compound are its first query's.
+    let one = first_of(select)
+    while one != 0 {
+        expand_one(mut b, one)?
+        if one == select { break }
+        one = k.r64(one + S_NEXT)
+    }
+    let width = count(k.r64(first_of(select) + S_COLUMNS))
+    let s = select
+    while k.r64(s + S_PRIOR) != 0 {
+        if count(k.r64(s + S_COLUMNS)) != count(k.r64(k.r64(s + S_PRIOR) + S_COLUMNS)) {
+            if (k.r32(s + S_FLAGS) & SF_VALUES) != 0 && (k.r32(s + S_FLAGS) & SF_MULTI_VALUES) != 0 { b.bad("all VALUES must have the same number of terms")? }
+            b.bad("SELECTs to the left and right of ${compound_name(k.r32(s))} do not have the same number of result columns")?
+        }
+        s = k.r64(s + S_PRIOR)
+    }
+    let _ = width
+    b.with = was
+    b.depth -= 1
+}
+pub fn compound_name(op: u32) -> str {
+    match op {
+        T_ALL => "UNION ALL"
+        T_INTERSECT => "INTERSECT"
+        T_EXCEPT => "EXCEPT"
+        _ => "UNION"
+    }
+}
+
+priv fn expand_one(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    if (k.r32(s + S_FLAGS) & SF_EXPANDED) != 0 { return }
+    k.w32(s + S_FLAGS, k.r32(s + S_FLAGS) | SF_EXPANDED)
+    b.selects += 1
+    k.w32(s + S_ID, b.selects.to_u32())
+    let from = k.r64(s + S_FROM)
+    for i in 0..count(from) { find_source(mut b, item(from, i))? }
+    joins(mut b, s)?
+    stars(mut b, s)?
+}
+
+/// Finds what one term of `FROM` is.
+pub fn find_source(mut b: Build, f: u64) needs { guest.App } fails { Bad } {
+    if k.r64(f + F_TABLE) != 0 { return }
+    if k.r32(f + F_CURSOR) == 0xffff_ffff { k.w32(f + F_CURSOR, b.cursor().to_u32()) }
+    let select = k.r64(f + F_SELECT)
+    if select != 0 {
+        expand(mut b, select)?
+        k.w64(f + F_TABLE, table_of_select(mut b, select, 0, k.r64(f + F_ALIAS))?)
+        return
+    }
+    if named_in_with(mut b, f)? { return }
+    let t = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    k.w32(f + F_DB, k.r32(t + TB_DB))
+    if (k.r32(f + F_FLAGS) & FF_HAS_ARGS) != 0 && !is_virtual(t) { b.bad("'${k.cstr(k.r64(f + F_NAME))}' is not a function")? }
+    if is_view(t) {
+        if k.r32(t + TB_BUSY) != 0 { b.bad("view ${k.cstr(k.r64(t))} is circularly defined")? }
+        k.w32(t + TB_BUSY, 1)
+        let made = false
+        try { expand_view(mut b, f, t)? } catch { Bad { code } => {
+            let _ = code
+            made = true
+        } }
+        k.w32(t + TB_BUSY, 0)
+        if made { fail Bad { code: b.code } }
+        return
+    }
+    k.w64(f + F_TABLE, t)
+    if k.r64(f + F_INDEX_NAME) != 0 {
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 && !same_name(k.r64(x + IX_NAME), k.r64(f + F_INDEX_NAME)) { x = k.r64(x + IX_NEXT) }
+        if x == 0 {
+            b.missing = true
+            b.bad("no such index: ${k.cstr(k.r64(f + F_INDEX_NAME))}")?
+        }
+        k.w64(f + F_INDEX, x)
+    }
+    if is_virtual(t) { function_arguments(mut b, f, t)? }
+}
+
+/// A view is the query it was made of, as if it stood there itself.
+priv fn expand_view(mut b: Build, f: u64, t: u64) needs { guest.App } fails { Bad } {
+    if !setting(b.db, CONN_VIEWS) && k.r32(t + TB_DB) != 1 { b.bad("access to view \"${k.cstr(k.r64(t))}\" prohibited")? }
+    let copy = copy_select(b.trees, k.r64(t + TB_SELECT))
+    forget_places(copy)
+    let was = b.with
+    let inside = b.authorizing
+    b.with = 0
+    b.authorizing = k.r64(t)
+    expand(mut b, copy)?
+    b.authorizing = inside
+    b.with = was
+    k.w64(f + F_SELECT, copy)
+    let names = k.r64(t + TB_NAMES)
+    if names != 0 && count(names) != count(k.r64(first_of(copy) + S_COLUMNS)) { b.bad("expected ${count(names)} columns for '${k.cstr(k.r64(t))}' but got ${count(k.r64(first_of(copy) + S_COLUMNS))}")? }
+    let made = table_of_select(mut b, copy, names, k.r64(t))?
+    k.w32(made + TB_KIND, TK_VIEW)
+    k.w32(made + TB_DB, k.r32(t + TB_DB))
+    k.w64(made + TB_SQL, k.r64(t + TB_SQL))
+    k.w64(f + F_TABLE, made)
+}
+
+/// Places in the text of a view are none in this statement.
+priv fn forget_places(select: u64) needs { std.Unsafe } {
+    let _ = any_in_select(select, { e =>
+        k.w32(e + E_POS, 0)
+        false
+    })
+}
+
+/// The table that a query's rows make.
+pub fn table_of_select(mut b: Build, select: u64, names: u64, called: u64) -> u64 needs { guest.App } fails { Bad } {
+    let t = take(b.trees, TB_BYTES)
+    k.w64(t + TB_NAME, called)
+    k.w32(t + TB_KIND, TK_EPHEMERAL)
+    k.w32(t + TB_PK, 0xffff_ffff)
+    k.w16(t + TB_ROWS, 200)
+    k.w32(t + TB_FLAGS, TF_NO_VISIBLE_ROWID)
+    let results = k.r64(first_of(select) + S_COLUMNS)
+    let n = count(results)
+    let columns = take(b.trees, n * TC_BYTES)
+    let taken: Vec<u64> = []
+    for i in 0..n {
+        let one = item(results, i)
+        let e = k.r64(one)
+        let name: u64 = 0
+        if names != 0 { name = k.r64(item(names, i)) } else {
+            if k.r64(one + I_NAME) != 0 { name = k.r64(one + I_NAME) } else {
+                let x = e
+                while op_of(x) == X_DOT { x = k.r64(x + E_RIGHT) }
+                if op_of(x) == X_COLUMN && has_flag(x, EF_RESOLVED) {
+                    let of = k.r64(x + E_TABLE)
+                    let c = k.r32(x + E_COLUMN).to_i32()
+                    if c < 0 { c = pk_of(of) }
+                    name = if c >= 0 { k.r64(column_of(of, c)) } else { keep_text(b.trees, "rowid") }
+                } else if op_of(x) == X_COLUMN { name = k.r64(x + E_TEXT) } else { name = k.r64(one + I_SPAN) }
+            }
+            if name == 0 { name = keep_text(b.trees, "column${i + 1}") }
+            // Every column has its own name.
+            let number: u64 = 0
+            let base = k.cstr(name)
+            let shown = name
+            while taken.any({ other => same_name(other, shown) }) {
+                number += 1
+                let stem = base.clone()
+                if stem.last_index_of(":") is .Some(colon) { if colon > 0 && colon + 1 < stem.len() && all_digits(stem.slice(colon + 1, stem.len())) { stem = stem.slice(0, colon) } }
+                shown = keep_text(b.trees, "$stem:$number")
+            }
+            name = shown
+            taken.push(name)
+        }
+        let at = columns + i * TC_BYTES
+        k.w64(at + TC_NAME, name)
+        k.w32(at + TC_PLACE, i.to_u32())
+        k.w8(at + TC_AFFINITY, cell.A_BLOB)
+    }
+    k.w64(t + TB_COLUMNS, columns)
+    k.w32(t + TB_NCOLUMNS, n.to_u32())
+    k.w32(t + TB_STORED, n.to_u32())
+    t
+}
+priv fn all_digits(s: str) -> bool {
+    for c in s.bytes() { if c < '0' || c > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Once a query is resolved its columns have types.
+pub fn type_columns(mut b: Build, t: u64, select: u64) needs { guest.App } fails { Bad } {
+    let _ = b
+    let s = first_of(select)
+    let results = k.r64(s + S_COLUMNS)
+    for i in 0..std.num.min(columns_of(t).to_u64(), count(results)) {
+        let e = k.r64(item(results, i))
+        let c = column_of(t, i.to_i32())
+        let a = affinity_in(e)
+        k.w64(c + TC_TYPE, declared_type(e))
+        // Queries on the right that give other kinds of values take the affinity away.
+        if a <= cell.A_NONE { a = cell.A_BLOB }
+        if a >= cell.A_TEXT && k.r64(s + S_NEXT) != 0 && s != select {
+            let m: u32 = 0
+            let other = k.r64(s + S_NEXT)
+            while other != 0 {
+                m = m | kinds_of(k.r64(item(k.r64(other + S_COLUMNS), i)))
+                if other == select { break }
+                other = k.r64(other + S_NEXT)
+            }
+            if a == cell.A_TEXT && (m & 1) != 0 { a = cell.A_BLOB } else if a >= cell.A_NUMERIC && (m & 2) != 0 { a = cell.A_BLOB }
+            if a >= cell.A_NUMERIC && op_of(e) == T_CAST { a = cell.A_FLEXIBLE }
+        }
+        k.w8(c + TC_AFFINITY, a)
+        k.w64(c + TC_COLLATION, collation_in(e) ?? 0)
+    }
+}
+/// What an expression may be: 1 a number, 2 a text, 4 a blob.
+priv fn kinds_of(e: u64) -> u32 needs { std.Unsafe } {
+    let e = e
+    while e != 0 {
+        match op_of(e) {
+            T_COLLATE | X_IF_ROW | X_UPLUS => { e = k.r64(e + E_LEFT) }
+            T_NULL => return 0
+            T_STRING => return 2
+            T_BLOB => return 4
+            T_CONCAT => return 6
+            T_VARIABLE | X_AGG_FUNCTION | X_FUNCTION => return 7
+            X_COLUMN | X_AGG_COLUMN | X_SELECT | T_CAST | X_SELECT_COLUMN | X_VECTOR => {
+                let a = affinity_in(e)
+                return if a >= cell.A_NUMERIC { 5 } else if a == cell.A_TEXT { 6 } else { 7 }
+            }
+            T_CASE => {
+                let list = k.r64(e + E_LIST)
+                let all: u32 = 0
+                let n = count(list)
+                for i in 0..n { if i % 2 == 1 || i + 1 == n { all = all | kinds_of(k.r64(item(list, i))) } }
+                return all
+            }
+            _ => return 1
+        }
+    }
+    0
+}
+
+/// The type a result was declared with, if it is a column.
+pub fn declared_type(e: u64) -> u64 needs { std.Unsafe } {
+    match op_of(e) {
+        X_COLUMN | X_AGG_COLUMN | X_TRIGGER if has_flag(e, EF_RESOLVED) => {
+            let t = k.r64(e + E_TABLE)
+            if t == 0 { return 0 }
+            let c = k.r32(e + E_COLUMN).to_i32()
+            if c < 0 { c = pk_of(t) }
+            if c < 0 { INTEGER_NAME } else { k.r64(column_of(t, c) + TC_TYPE) }
+        }
+        X_SELECT => declared_type(k.r64(item(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS), 0)))
+        _ => 0
+    }
+}
+/// Stands for the word INTEGER, which is nowhere in a schema for the rowid.
+pub const INTEGER_NAME: u64 = 1
+
+/// `f(a, b)` in `FROM`: the arguments are what hidden columns must be equal to.
+priv fn function_arguments(mut b: Build, f: u64, t: u64) needs { guest.App } fails { Bad } {
+    let args = k.r64(f + F_ARGS)
+    if args == 0 { return }
+    let c: i32 = 0
+    for i in 0..count(args) {
+        while c < columns_of(t) && (k.r32(column_of(t, c) + TC_FLAGS) & CF_HIDDEN) == 0 { c += 1 }
+        if c >= columns_of(t) { b.bad("too many arguments on ${k.cstr(k.r64(t))}() - max $i")? }
+        let left = expr_new(b.trees, X_COLUMN, 0, 0)
+        become_column(left, f, c)
+        let right = expr_new(b.trees, X_UPLUS, k.r64(item(args, i)), 0)
+        let term = expr_new(b.trees, T_EQ, left, right)
+        let on = if (k.r32(f + F_JOIN) & (JT_LEFT | JT_LTORJ)) != 0 { EF_OUTER_ON } else { EF_INNER_ON }
+        mark_join(term, k.r32(f + F_CURSOR), on)
+        k.w64(f + F_ON, expr_and(b.trees, k.r64(f + F_ON), term))
+        c += 1
+    }
+}
+
+// ---- WITH ----------------------------------------------------------------------------------------------------------------------------
+
+/// Is it the name of a query of `WITH`? Then the term is that query.
+priv fn named_in_with(mut b: Build, f: u64) -> bool needs { guest.App } fails { Bad } {
+    if b.with == 0 || k.r64(f + F_SCHEMA) != 0 { return false }
+    let name = k.r64(f + F_NAME)
+    let with = b.with
+    let c: u64 = 0
+    while with != 0 {
+        let list = k.r64(with + H_LIST)
+        for i in 0..count(list) { if same_name(k.r64(item(list, i) + C_NAME), name) { c = item(list, i) } }
+        if c != 0 { break }
+        with = k.r64(with + H_OUTER)
+    }
+    if c == 0 { return false }
+    if k.r64(c + C_ERROR) != 0 {
+        if k.r64(c + C_TABLE) != 0 && k.r64(c + C_ERROR) == 1 {
+            // The table that is being filled: the part of the query that names itself.
+            k.w64(f + F_TABLE, k.r64(c + C_TABLE))
+            k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_RECURSIVE)
+            k.w64(f + F_CTE, c)
+            return true
+        }
+        b.bad(k.cstr(k.r64(c + C_ERROR)))?
+    }
+    if (k.r32(f + F_FLAGS) & FF_HAS_ARGS) != 0 { b.bad("'${k.cstr(name)}' is not a function")? }
+    let select = copy_select(b.trees, k.r64(c + C_SELECT))
+    k.w64(f + F_SELECT, select)
+    k.w64(f + F_CTE, c)
+    k.w32(c + C_USES, k.r32(c + C_USES) + 1)
+    // Which of its parts read what it gives itself?
+    let recursive: Vec<u64> = []
+    let op = k.r32(select)
+    if op == T_ALL || op == T_UNION {
+        let part = select
+        while k.r64(part + S_PRIOR) != 0 && k.r32(part) == op {
+            let from = k.r64(part + S_FROM)
+            let itself: u64 = 0
+            for i in 0..count(from) {
+                let g = item(from, i)
+                if k.r64(g + F_SCHEMA) == 0 && k.r64(g + F_NAME) != 0 && same_name(k.r64(g + F_NAME), name) && !hidden_by_own_with(part, name) { itself += 1 }
+            }
+            if itself == 0 { break }
+            if itself > 1 { b.bad("multiple references to recursive table: ${k.cstr(name)}")? }
+            recursive.push(part)
+            k.w32(part + S_FLAGS, k.r32(part + S_FLAGS) | SF_RECURSIVE)
+            part = k.r64(part + S_PRIOR)
+        }
+    }
+    let was = b.with
+    b.with = with
+    let own = k.r64(select + S_WITH)
+    if own != 0 {
+        k.w64(own + H_OUTER, b.with)
+        b.with = own
+    }
+    k.w64(c + C_ERROR, keep_text(b.trees, "circular reference: ${k.cstr(name)}"))
+    let one = first_of(select)
+    while one != 0 && (k.r32(one + S_FLAGS) & SF_RECURSIVE) == 0 {
+        expand_one(mut b, one)?
+        if one == select { break }
+        one = k.r64(one + S_NEXT)
+    }
+    let names = k.r64(c + C_COLUMNS)
+    let width = count(k.r64(first_of(select) + S_COLUMNS))
+    if names != 0 && count(names) != width { b.bad("table ${k.cstr(name)} has $width values for ${count(names)} columns")? }
+    let t = table_of_select(mut b, select, names, k.r64(c + C_NAME))?
+    k.w64(f + F_TABLE, t)
+    if !recursive.is_empty() {
+        k.w64(c + C_TABLE, t)
+        while one != 0 {
+            // Only the query itself may name it, not one inside it.
+            let from = k.r64(one + S_FROM)
+            for i in 0..count(from) {
+                let g = item(from, i)
+                if k.r64(g + F_SCHEMA) == 0 && k.r64(g + F_NAME) != 0 && same_name(k.r64(g + F_NAME), name) {
+                    k.w64(c + C_ERROR, 1)
+                    find_source(mut b, g)?
+                    k.w64(c + C_ERROR, keep_text(b.trees, "recursive reference in a subquery: ${k.cstr(name)}"))
+                }
+            }
+            expand_one(mut b, one)?
+            if one == select { break }
+            one = k.r64(one + S_NEXT)
+        }
+        k.w32(c + C_HOW, 3)
+    }
+    // All parts must have as many columns; this says so if they do not.
+    k.w64(c + C_ERROR, 0)
+    b.with = was
+    let left = k.r64(select + S_PRIOR)
+    if left != 0 { expand(mut b, select)? } else { k.w32(select + S_FLAGS, k.r32(select + S_FLAGS) | SF_EXPANDED) }
+    check_widths(mut b, select)?
+    true
+}
+priv fn hidden_by_own_with(select: u64, name: u64) -> bool needs { std.Unsafe } {
+    let with = k.r64(select + S_WITH)
+    if with == 0 { return false }
+    let list = k.r64(with + H_LIST)
+    for i in 0..count(list) { if same_name(k.r64(item(list, i)), name) { return true } }
+    false
+}
+priv fn check_widths(mut b: Build, select: u64) needs { std.Unsafe } fails { Bad } {
+    let s = select
+    while k.r64(s + S_PRIOR) != 0 {
+        if count(k.r64(s + S_COLUMNS)) != count(k.r64(k.r64(s + S_PRIOR) + S_COLUMNS)) { b.bad("SELECTs to the left and right of ${compound_name(k.r32(s))} do not have the same number of result columns")? }
+        s = k.r64(s + S_PRIOR)
+    }
+}
+
+// ---- Joins and stars -------------------------------------------------------------------------------------------------------------------
+
+/// Marks all of a condition as one of `ON`: which join it belongs to matters for rows without a partner.
+pub fn mark_join(e: u64, cursor: u32, flag: u32) needs { std.Unsafe } {
+    let e = e
+    while e != 0 && !has_flag(e, EF_INT) {
+        set_flag(e, flag)
+        k.w32(e + E_JOIN, cursor)
+        if op_of(e) == X_FUNCTION {
+            let list = k.r64(e + E_LIST)
+            for i in 0..count(list) { mark_join(k.r64(item(list, i)), cursor, flag) }
+        }
+        mark_join(k.r64(e + E_LEFT), cursor, flag)
+        e = k.r64(e + E_RIGHT)
+    }
+}
+
+/// Moves `ON`, `USING` and `NATURAL` into the `WHERE`, where the planner looks for them.
+priv fn joins(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + S_FROM)
+    let all: u64 = 0
+    for i in 0..count(from) {
+        let f = item(from, i)
+        let join = k.r32(f + F_JOIN)
+        let outer = (join & (JT_LEFT | JT_RIGHT | JT_LTORJ)) != 0
+        let flag = if (join & JT_OUTER) != 0 || (join & JT_LTORJ) != 0 { EF_OUTER_ON } else { EF_INNER_ON }
+        if i == 0 {
+            // Only what a function in the first place brings.
+            let on = k.r64(f + F_ON)
+            if on != 0 { all = expr_and(b.trees, all, on) }
+            k.w64(f + F_ON, 0)
+            continue
+        }
+        let _ = outer
+        if (join & JT_NATURAL) != 0 {
+            if k.r64(f + F_USING) != 0 || k.r64(f + F_ON) != 0 && (k.r32(f + F_FLAGS) & FF_HAS_ARGS) == 0 { b.bad("a NATURAL join may not have an ON or USING clause")? }
+            let using: u64 = 0
+            let t = k.r64(f + F_TABLE)
+            for c in 0..columns_of(t) {
+                if (k.r32(column_of(t, c) + TC_FLAGS) & CF_HIDDEN) != 0 { continue }
+                let name = k.r64(column_of(t, c))
+                if left_column(from, i, name).0 != 0 {
+                    if using == 0 { using = list_new(b.trees, N_BYTES) }
+                    k.w64(list_add(b.trees, using), name)
+                }
+            }
+            k.w64(f + F_USING, using)
+            if using != 0 { k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_USING) }
+        }
+        let using = k.r64(f + F_USING)
+        for j in 0..count(using) {
+            let name = k.r64(item(using, j))
+            let c = find_column_named(k.r64(f + F_TABLE), name)
+            let (g, d) = left_column(from, i, name)
+            if c < 0 || g == 0 { b.bad("cannot join using column ${k.cstr(name)} - column not present in both tables")? }
+            let left = expr_new(b.trees, X_COLUMN, 0, 0)
+            become_column(left, g, d)
+            if (k.r32(g + F_JOIN) & JT_LTORJ) != 0 || any_right(from, i) {
+                // With RIGHT JOIN before it the first that is there counts; and it must be one.
+                let several: u64 = 0
+                let made: u64 = 0
+                for x in 0..i {
+                    let h = item(from, x)
+                    let at = find_column_named(k.r64(h + F_TABLE), name)
+                    if at < 0 { continue }
+                    if made > 0 && !in_using(h, name) { b.bad("ambiguous reference to ${k.cstr(name)} in USING()")? }
+                    several = merge(mut b, several, h, at)
+                    made += 1
+                }
+                if made > 1 {
+                    left = expr_new(b.trees, X_FUNCTION, 0, 0)
+                    k.w64(left + E_TEXT, keep_text(b.trees, "coalesce"))
+                    k.w64(left + E_LIST, several)
+                    let scope = b.scope(Scope { from })
+                    resolve(mut b, scope, left)?
+                    b.leave()
+                }
+            }
+            let right = expr_new(b.trees, X_COLUMN, 0, 0)
+            become_column(right, f, c)
+            let term = expr_new(b.trees, T_EQ, left, right)
+            mark_join(term, k.r32(f + F_CURSOR), flag)
+            all = expr_and(b.trees, all, term)
+        }
+        let on = k.r64(f + F_ON)
+        if on != 0 {
+            mark_join(on, k.r32(f + F_CURSOR), flag)
+            all = expr_and(b.trees, all, on)
+            k.w64(f + F_ON, 0)
+        }
+    }
+    if all != 0 { k.w64(s + S_WHERE, expr_and(b.trees, all, k.r64(s + S_WHERE))) }
+}
+priv fn any_right(from: u64, before: u64) -> bool needs { std.Unsafe } {
+    for x in 0..before { if (k.r32(item(from, x) + F_JOIN) & JT_RIGHT) != 0 { return true } }
+    false
+}
+/// The first table before number `i` that has a column with this name.
+priv fn left_column(from: u64, i: u64, name: u64) -> (u64, i32) needs { std.Unsafe } {
+    for j in 0..i {
+        let g = item(from, j)
+        let c = find_column_named(k.r64(g + F_TABLE), name)
+        if c >= 0 && (k.r32(column_of(k.r64(g + F_TABLE), c) + TC_FLAGS) & CF_HIDDEN) == 0 { return (g, c) }
+    }
+    (0, 0)
+}
+
+/// Writes out `*` and `t.*`.
+priv fn stars(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let list = k.r64(s + S_COLUMNS)
+    let any = false
+    for i in 0..count(list) {
+        let e = k.r64(item(list, i))
+        if op_of(e) == X_STAR || op_of(e) == X_DOT && op_of(k.r64(e + E_RIGHT)) == X_STAR { any = true }
+    }
+    if !any { return }
+    let from = k.r64(s + S_FROM)
+    let new = list_new(b.trees, ITEM_BYTES)
+    let nested = (k.r32(s + S_FLAGS) & SF_NESTED_FROM) != 0
+    for i in 0..count(list) {
+        let one = item(list, i)
+        let e = k.r64(one)
+        let of: u64 = 0
+        if op_of(e) == X_DOT && op_of(k.r64(e + E_RIGHT)) == X_STAR { of = k.r64(k.r64(e + E_LEFT) + E_TEXT) } else if op_of(e) != X_STAR {
+            let _ = k.Sys.memcpy(list_add(b.trees, new), one, ITEM_BYTES)
+            continue
+        }
+        let hit = false
+        for j in 0..count(from) {
+            let f = item(from, j)
+            let t = k.r64(f + F_TABLE)
+            let inner = (k.r32(f + F_FLAGS) & FF_NESTED) != 0
+            if of != 0 && !inner && !is_called(mut b, f, 0, of) { continue }
+            let called = if k.r64(f + F_ALIAS) != 0 { k.r64(f + F_ALIAS) } else { k.r64(t) }
+            let origins = if inner { k.r64(first_of(k.r64(f + F_SELECT)) + S_COLUMNS) } else { 0u64 }
+            for c in 0..columns_of(t) {
+                let column = column_of(t, c)
+                if (k.r32(column + TC_FLAGS) & CF_HIDDEN) != 0 { continue }
+                let name = k.r64(column)
+                let origin: u64 = 0
+                if inner {
+                    let from_item = item(origins, c.to_u64())
+                    origin = k.r64(from_item + I_ORIGIN)
+                    if of != 0 && (origin == 0 || !same_name(k.r64(origin + 8), of)) { continue }
+                    if (k.r32(from_item + I_FLAGS) & IF_NO_EXPAND) != 0 && !nested { continue }
+                    if origin != 0 { name = k.r64(origin + 16) }
+                }
+                hit = true
+                // What USING made one column of comes once.
+                let again = j > 0 && in_using(f, name)
+                if again && of == 0 && !nested { continue }
+                let x = expr_new(b.trees, X_COLUMN, 0, 0)
+                become_column(x, f, c)
+                let made = x
+                if !again && of == 0 && any_right_using(from, j, name) {
+                    // The value of whichever side is there.
+                    made = expr_new(b.trees, X_COLUMN, 0, 0)
+                    k.w64(made + E_TEXT, name)
+                }
+                let at = list_add(b.trees, new)
+                k.w64(at, made)
+                k.w64(at + I_NAME, name)
+                k.w32(at + I_FLAGS, IF_NAMED | (if again { IF_NO_EXPAND } else { 0 }))
+                if setting(b.db, CONN_FULL_NAMES) && !setting(b.db, CONN_SHORT_NAMES) && !nested { k.w64(at + I_NAME, keep_text(b.trees, "${k.cstr(called)}.${k.cstr(name)}")) }
+                if nested {
+                    if origin == 0 {
+                        origin = take(b.trees, 24)
+                        k.w64(origin, k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))
+                        k.w64(origin + 8, called)
+                        k.w64(origin + 16, name)
+                    }
+                    k.w64(at + I_ORIGIN, origin)
+                }
+                if !read_allowed(mut b, f, c)? { k.w32(x, T_NULL) }
+            }
+        }
+        if !hit { if of != 0 { b.bad("no such table: ${k.cstr(of)}")? } else { b.bad("no tables specified")? } }
+    }
+    if count(new) > limit_of(b.db, LIMIT_COLUMN).to_u64() { b.bad("too many columns in result set")? }
+    k.w64(s + S_COLUMNS, new)
+}
+/// Is a later table joined by this name in a way that lets this side be missing?
+priv fn any_right_using(from: u64, i: u64, name: u64) -> bool needs { std.Unsafe } {
+    for j in i + 1..count(from) {
+        let f = item(from, j)
+        if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 && in_using(f, name) { return true }
+    }
+    false
+}
+
+// ---- Resolving a query -----------------------------------------------------------------------------------------------------------------------
+
+pub fn resolve_select(mut b: Build, outer: i64, select: u64) needs { guest.App } fails { Bad } {
+    if (k.r32(select + S_FLAGS) & SF_RESOLVED) != 0 { return }
+    let compound = k.r64(select + S_PRIOR) != 0
+    let s = first_of(select)
+    while true {
+        resolve_one_select(mut b, outer, s, compound)?
+        if s == select { break }
+        s = k.r64(s + S_NEXT)
+    }
+    if compound && k.r64(select + S_ORDER) != 0 { compound_order(mut b, outer, select)? }
+}
+
+priv fn resolve_one_select(mut b: Build, outer: i64, s: u64, compound: bool) needs { guest.App } fails { Bad } {
+    if (k.r32(s + S_FLAGS) & SF_RESOLVED) != 0 { return }
+    k.w32(s + S_FLAGS, k.r32(s + S_FLAGS) | SF_RESOLVED)
+    let from = k.r64(s + S_FROM)
+    // Neither limit nor offset know any table of this query.
+    let limits = b.scope(Scope { outer: -1 })
+    resolve(mut b, limits, k.r64(s + S_LIMIT))?
+    resolve(mut b, limits, k.r64(s + S_OFFSET))?
+    b.leave()
+    for i in 0..count(from) {
+        let f = item(from, i)
+        let inner = k.r64(f + F_SELECT)
+        if inner != 0 {
+            let before = if outer >= 0 { b.scopes[outer.to_u64()].found } else { 0 }
+            let inside = b.authorizing
+            if k.r64(f + F_NAME) != 0 { b.authorizing = k.r64(f + F_NAME) }
+            resolve_select(mut b, outer, inner)?
+            b.authorizing = inside
+            if outer >= 0 && b.scopes[outer.to_u64()].found != before { k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_CORRELATED) }
+            type_columns(mut b, k.r64(f + F_TABLE), inner)?
+        }
+    }
+    let at = b.scope(Scope { from, select: s, outer, aggregates: true, windows: true })
+    for i in 0..count(from) { resolve_list(mut b, at, k.r64(item(from, i) + F_ARGS))? }
+    let results = k.r64(s + S_COLUMNS)
+    resolve_list(mut b, at, results)?
+    for i in 0..count(results) { if values_of(k.r64(item(results, i))) != 1 { misused(mut b, k.r64(item(results, i)))? } }
+    b.scopes[at.to_u64()].aggregates = false
+    let groups = k.r64(s + S_GROUP)
+    let aggregate = groups != 0 || b.scopes[at.to_u64()].has_aggregate
+    b.scopes[at.to_u64()].results = results
+    let having = k.r64(s + S_HAVING)
+    if having != 0 {
+        if !aggregate && !any_in(having, { x => op_of(x) == X_FUNCTION }) { b.bad("HAVING clause on a non-aggregate query")? }
+        b.scopes[at.to_u64()].aggregates = true
+        b.scopes[at.to_u64()].windows = false
+        resolve(mut b, at, having)?
+        if !aggregate && !b.scopes[at.to_u64()].has_aggregate { b.bad("HAVING clause on a non-aggregate query")? }
+        b.scopes[at.to_u64()].aggregates = false
+        b.scopes[at.to_u64()].windows = true
+    }
+    b.scopes[at.to_u64()].windows = false
+    resolve(mut b, at, k.r64(s + S_WHERE))?
+    let order = k.r64(s + S_ORDER)
+    b.scopes[at.to_u64()].aggregates = true
+    b.scopes[at.to_u64()].windows = true
+    if !compound { order_terms(mut b, at, s, order, "ORDER")? }
+    if groups != 0 {
+        b.scopes[at.to_u64()].aggregates = false
+        b.scopes[at.to_u64()].windows = false
+        b.scopes[at.to_u64()].grouping = true
+        order_terms(mut b, at, s, groups, "GROUP")?
+        for i in 0..count(groups) { if any_in(k.r64(item(groups, i)), { x => op_of(x) == X_AGG_FUNCTION }) { b.bad("aggregate functions are not allowed in the GROUP BY clause")? } }
+    }
+    // Windows that only have a name must make sense too.
+    let named = k.r64(s + S_NAMED)
+    for i in 0..count(named) {
+        let w = k.r64(item(named, i))
+        b.scopes[at.to_u64()].windows = false
+        b.scopes[at.to_u64()].aggregates = true
+        resolve_list(mut b, at, k.r64(w + W_PARTITION))?
+        resolve_list(mut b, at, k.r64(w + W_ORDER))?
+    }
+    if groups != 0 || b.scopes[at.to_u64()].has_aggregate { k.w32(s + S_FLAGS, k.r32(s + S_FLAGS) | SF_AGGREGATE) }
+    if b.scopes[at.to_u64()].found > 0 && outer >= 0 { note_correlated(b, s, at) }
+    gather_windows(s)
+    b.leave()
+}
+priv fn note_correlated(b: Build, s: u64, at: i64) needs { std.Unsafe } { let _ = (b.selects, s, at) }
+
+priv fn ordinal(n: u64) -> str {
+    let end = match n % 10 {
+        1 if n % 100 != 11 => "st"
+        2 if n % 100 != 12 => "nd"
+        3 if n % 100 != 13 => "rd"
+        _ => "th"
+    }
+    "$n$end"
+}
+
+/// Terms of `ORDER BY` and `GROUP BY`: a number or a name of a result, or an expression.
+priv fn order_terms(mut b: Build, at: i64, s: u64, list: u64, word: str) needs { guest.App } fails { Bad } {
+    let results = k.r64(s + S_COLUMNS)
+    let n = count(results)
+    if count(list) > limit_of(b.db, LIMIT_COLUMN).to_u64() { b.bad("too many terms in $word BY clause")? }
+    for i in 0..count(list) {
+        let one = item(list, i)
+        let e = k.r64(one)
+        let term = bare(e)
+        if word == "ORDER" || true {
+            let c = result_named(results, term)
+            if c > 0 && (word == "ORDER") {
+                k.w32(one + I_COLUMN, c.to_u32())
+                stand_for(mut b, one, results, c)
+                continue
+            }
+        }
+        if int_of(term) is .Some(c) {
+            if c < 1 || c > n.to_i64() { b.bad("${ordinal(i + 1)} $word BY term out of range - should be between 1 and $n")? }
+            k.w32(one + I_COLUMN, c.to_u32())
+            stand_for(mut b, one, results, c.to_u64())
+            continue
+        }
+        k.w32(one + I_COLUMN, 0)
+        resolve(mut b, at, e)?
+        if values_of(e) != 1 { misused(mut b, e)? }
+        for j in 0..n {
+            if compare_exprs(e, k.r64(item(results, j)), -1) == 0 {
+                k.w32(one + I_COLUMN, j.to_u32() + 1)
+                break
+            }
+        }
+    }
+}
+/// The result with this name as its alias, from 1, or 0.
+priv fn result_named(results: u64, e: u64) -> u64 needs { std.Unsafe } {
+    if op_of(e) != X_COLUMN || has_flag(e, EF_RESOLVED) { return 0 }
+    for j in 0..count(results) {
+        let one = item(results, j)
+        if k.r64(one + I_NAME) != 0 && (k.r32(one + I_FLAGS) & IF_NAMED) == 0 && same_name(k.r64(one + I_NAME), k.r64(e + E_TEXT)) { return j + 1 }
+    }
+    0
+}
+/// Puts a copy of the result into the term that names it, under its own `COLLATE` if it has one.
+priv fn stand_for(mut b: Build, one: u64, results: u64, c: u64) needs { std.Unsafe, k.Sys } {
+    let copy = copy_expr(b.trees, k.r64(item(results, c - 1)))
+    let e = k.r64(one)
+    if op_of(e) != T_COLLATE { return k.w64(one, copy) }
+    while op_of(k.r64(e + E_LEFT)) == T_COLLATE { e = k.r64(e + E_LEFT) }
+    k.w64(e + E_LEFT, copy)
+}
+
+/// The order of a compound names its columns: by number, by a name, or as one of the queries wrote it.
+priv fn compound_order(mut b: Build, outer: i64, select: u64) needs { guest.App } fails { Bad } {
+    let list = k.r64(select + S_ORDER)
+    let done: Vec<bool> = Vec.filled(false, count(list))
+    let left = count(list)
+    let s = select
+    while s != 0 && left > 0 {
+        let results = k.r64(s + S_COLUMNS)
+        let n = count(results)
+        for i in 0..count(list) {
+            if done[i] { continue }
+            let one = item(list, i)
+            let e = bare(k.r64(one))
+            let c: u64 = 0
+            if int_of(e) is .Some(v) {
+                if v < 1 || v > n.to_i64() { b.bad("${ordinal(i + 1)} ORDER BY term out of range - should be between 1 and $n")? }
+                c = v.to_u64()
+            } else {
+                c = result_named(results, e)
+                if c == 0 {
+                    // Written like one of the results: tried on a copy, for it may be of another query.
+                    let copy = copy_expr(b.trees, e)
+                    let at = b.scope(Scope { from: k.r64(s + S_FROM), select: s, outer, aggregates: true, windows: true })
+                    let message = b.message.clone()
+                    let failed = false
+                    let flags = k.r32(s + S_FLAGS)
+                    try { resolve(mut b, at, copy)? } catch { Bad { code } => {
+                        let _ = code
+                        failed = true
+                    } }
+                    k.w32(s + S_FLAGS, flags)
+                    while b.scopes.len().to_i64() > at { b.leave() }
+                    b.message = message
+                    b.error_at = -1
+                    if !failed { for j in 0..n { if compare_exprs(copy, k.r64(item(results, j)), -1) == 0 {
+                        c = j + 1
+                        break
+                    } } }
+                }
+            }
+            if c > 0 {
+                k.w32(one + I_COLUMN, c.to_u32())
+                done[i] = true
+                left -= 1
+                // What is left is the collation, if one was said.
+                let term = k.r64(one)
+                let number = expr_int(b.trees, c.to_i64())
+                if op_of(term) != T_COLLATE { k.w64(one, number) } else {
+                    while op_of(k.r64(term + E_LEFT)) == T_COLLATE { term = k.r64(term + E_LEFT) }
+                    k.w64(term + E_LEFT, number)
+                }
+            }
+        }
+        s = k.r64(s + S_PRIOR)
+    }
+    for i in 0..done.len() { if !done[i] { b.bad("${ordinal(i + 1)} ORDER BY term does not match any column in the result set")? } }
+}

@@ -1,0 +1,304 @@
+/// Functions that add up rows: `count`, `sum`, `max` and the others, and those that only windows have.
+///
+/// What a function has gathered is kept in one register, `x.out`, between its rows, in a block that is
+/// the register's own; NULL means that nothing has come yet. Windows also take rows away again
+/// ([[inverse_function]]) and ask in the middle ([[answer_function]] with `keep`).
+namespace sqlite
+
+// What sum, total and avg gather: an exact sum of integers as long as there are only those, and one of
+// doubles with what rounding has lost.
+const G_COUNT: u64 = 0
+const G_INT: u64 = 8
+const G_REAL: u64 = 16
+const G_LOST: u64 = 24
+/// 1 a double came, 2 the integers were too large.
+const G_FLAGS: u64 = 32
+const G_BYTES: u64 = 40
+
+/// The gathered block of a register, made and emptied if it is the first time.
+priv fn gathered(v: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) == cell.BLOB { return k.r64(v + cell.V_ROOM) }
+    let at = cell.room(v, bytes)
+    let _ = k.Sys.memset(at, 0, bytes)
+    cell.done(v, cell.BLOB, bytes)
+    at
+}
+
+/// Adds a double, keeping what is lost for the end (Kahan, Babuska, Neumaier).
+priv fn add_real(g: u64, r: f64) needs { std.Unsafe } {
+    let s = k.rf64(g + G_REAL)
+    let t = s + r
+    let lost = if s.abs() > r.abs() { (s - t) + r } else { (r - t) + s }
+    k.wf64(g + G_LOST, k.rf64(g + G_LOST) + lost)
+    k.wf64(g + G_REAL, t)
+}
+priv fn add_whole(g: u64, i: i64) needs { std.Unsafe } {
+    if i > -4503599627370496 && i < 4503599627370496 { return add_real(g, i.to_f64()) }
+    let small = i % 16384
+    add_real(g, (i - small).to_f64())
+    add_real(g, small.to_f64())
+}
+
+pub fn step_function(x: Call) needs { guest.App } fails { sqlite.store.Fault } {
+    let out = x.out
+    match k.r32(x.site + CL_ID) {
+        DO_COUNT => {
+            if x.n == 0 || !cell.is_null(x.arg(0)) { cell.set_int(out, (if cell.kind(out) == cell.INTEGER { cell.int(out) } else { 0 }) + 1) } else if cell.kind(out) != cell.INTEGER { cell.set_int(out, 0) }
+        }
+        DO_SUM | DO_TOTAL | DO_AVG => {
+            let v = x.arg(0)
+            let kind = cell.kind(v)
+            if kind == cell.NULL { return }
+            if kind == cell.TEXT { kind = cell.numeric(v) }
+            let g = gathered(out, G_BYTES)
+            k.w64(g + G_COUNT, k.r64(g + G_COUNT) + 1)
+            if kind == cell.INTEGER {
+                let i = cell.int(v)
+                if k.r64(g + G_FLAGS) == 0 {
+                    match k.r64(g + G_INT).to_i64().checked_add(i) {
+                        .Some(s) => k.w64(g + G_INT, s.to_u64())
+                        .None => {
+                            k.w64(g + G_FLAGS, 2)
+                            k.wf64(g + G_REAL, 0.0)
+                            k.wf64(g + G_LOST, 0.0)
+                            add_whole(g, k.r64(g + G_INT).to_i64())
+                            add_whole(g, i)
+                        }
+                    }
+                } else {
+                    add_whole(g, i)
+                }
+                return
+            }
+            if k.r64(g + G_FLAGS) == 0 { add_whole(g, k.r64(g + G_INT).to_i64()) }
+            // A double makes up for integers that were too large.
+            k.w64(g + G_FLAGS, 1)
+            add_real(g, cell.to_real(v))
+        }
+        DO_MAX | DO_MIN => {
+            let v = x.arg(0)
+            let hit = k.r32(x.site + CL_HIT)
+            if cell.is_null(v) {
+                if !cell.is_null(out) && hit != 0 { cell.set_int(register(k.r64(x.st + ST_REGS), hit.to_u64()), 1) }
+                return
+            }
+            if !cell.is_null(out) {
+                let c = sqlite.record.compare_cells(out, v, k.r64(x.site + CL_COLLATION))
+                if if k.r32(x.site + CL_ID) == DO_MAX { c >= 0 } else { c <= 0 } {
+                    if hit != 0 { cell.set_int(register(k.r64(x.st + ST_REGS), hit.to_u64()), 1) }
+                    return
+                }
+            }
+            cell.copy(out, v)
+        }
+        DO_GROUP_CONCAT => {
+            let v = x.arg(0)
+            if cell.is_null(v) { return }
+            // The block: how many pieces, where the first is, then for each the lengths of its
+            // separator and its text, and both.
+            let (at, n) = cell.text(v)
+            let (sep, m) = if x.n == 2 { cell.text(x.arg(1)) } else { (0u64, 1u64) }
+            let first = cell.kind(out) != cell.BLOB
+            let used = if first { 16 } else { cell.length(out) }
+            let more = 8 + n + m
+            if used + more > limit_of(x.db, LIMIT_LENGTH).to_u64() { raise_code(x.db, sqlite.codes.TOOBIG, "string or blob too big")? }
+            grow(out, if first { 0 } else { used }, used + more)
+            let g = k.r64(out + cell.V_ROOM)
+            if first {
+                k.w64(g, 0)
+                k.w64(g + 8, 16)
+            }
+            let p = g + used
+            k.w32(p, m.to_u32())
+            k.w32(p + 4, n.to_u32())
+            if x.n == 2 { if m > 0 { let _ = k.Sys.memcpy(p + 8, sep, m) } } else { k.w8(p + 8, ',') }
+            if n > 0 { let _ = k.Sys.memcpy(p + 8 + m, at, n) }
+            k.w64(g, k.r64(g) + 1)
+            k.w32(out + cell.V_BYTES, (used + more).to_u32())
+        }
+        DO_JSON_GROUP_ARRAY | DO_JSON_GROUP_OBJECT => step_json(x)?
+        DO_ROW_NUMBER => cell.set_int(out, (if cell.kind(out) == cell.INTEGER { cell.int(out) } else { 0 }) + 1)
+        DO_RANK => {
+            let g = gathered(out, 24)
+            k.w64(g, k.r64(g) + 1)
+            if k.r64(g + 8) == 0 { k.w64(g + 8, k.r64(g)) }
+        }
+        DO_DENSE_RANK => {
+            let g = gathered(out, 24)
+            k.w64(g + 8, 1)
+        }
+        DO_PERCENT_RANK | DO_CUME_DIST => {
+            let g = gathered(out, 24)
+            k.w64(g + 8, k.r64(g + 8) + 1)
+        }
+        DO_NTILE => {
+            let g = gathered(out, 32)
+            if k.r64(g + 8) == 0 {
+                let parts = cell.to_int(x.arg(0))
+                if parts <= 0 { raise(x.db, "argument of ntile must be a positive integer")? }
+                k.w64(g + 16, parts.to_u64())
+            }
+            k.w64(g + 8, k.r64(g + 8) + 1)
+        }
+        DO_FIRST_VALUE | DO_LAST_VALUE | DO_NTH_VALUE | DO_LEAD | DO_LAG => {
+            // The window's own code reads these from its rows.
+            cell.copy(out, x.arg(0))
+        }
+        _ => raise(x.db, "unknown aggregate")?
+    }
+}
+
+/// Makes room for a text that is being put together, twice as much as before.
+priv fn grow(v: u64, used: u64, want: u64) needs { std.Unsafe, k.Sys } {
+    let have = k.r32(v + cell.V_ROOM_BYTES).to_u64()
+    let at = k.r64(v + cell.V_ROOM)
+    if at == 0 || have < want + 1 {
+        let size = std.num.max(want * 2, 128)
+        let new = heap.alloc(size)
+        if at != 0 {
+            if used > 0 { let _ = k.Sys.memcpy(new, at, std.num.min(used, have)) }
+            heap.free(at)
+        }
+        k.w64(v + cell.V_ROOM, new)
+        k.w32(v + cell.V_ROOM_BYTES, size.to_u32())
+    }
+    cell.done(v, cell.BLOB, used)
+}
+/// Takes the first of the rows away that a window has gathered.
+pub fn inverse_function(x: Call) needs { guest.App } fails { sqlite.store.Fault } {
+    let out = x.out
+    match k.r32(x.site + CL_ID) {
+        DO_COUNT => if x.n == 0 || !cell.is_null(x.arg(0)) { cell.set_int(out, cell.int(out) - 1) }
+        DO_SUM | DO_TOTAL | DO_AVG => {
+            let v = x.arg(0)
+            let kind = cell.kind(v)
+            if kind == cell.NULL { return }
+            if kind == cell.TEXT { kind = cell.numeric(v) }
+            let g = gathered(out, G_BYTES)
+            k.w64(g + G_COUNT, k.r64(g + G_COUNT) - 1)
+            if kind == cell.INTEGER && k.r64(g + G_FLAGS) == 0 {
+                match k.r64(g + G_INT).to_i64().checked_sub(cell.int(v)) {
+                    .Some(s) => k.w64(g + G_INT, s.to_u64())
+                    .None => {
+                        add_whole(g, k.r64(g + G_INT).to_i64())
+                        k.w64(g + G_FLAGS, 2)
+                        add_whole(g, -cell.int(v))
+                    }
+                }
+                return
+            }
+            if kind == cell.INTEGER {
+                if cell.int(v) == std.i64.MIN {
+                    add_whole(g, std.i64.MAX)
+                    add_whole(g, 1)
+                } else { add_whole(g, -cell.int(v)) }
+            } else { add_real(g, -cell.to_real(v)) }
+        }
+        DO_GROUP_CONCAT => {
+            let v = x.arg(0)
+            if cell.is_null(v) || cell.kind(out) != cell.BLOB { return }
+            let g = k.r64(out + cell.V_ROOM)
+            let from = k.r64(g + 8)
+            k.w64(g + 8, from + 8 + k.r32(g + from).to_u64() + k.r32(g + from + 4).to_u64())
+            k.w64(g, k.r64(g) - 1)
+            if k.r64(g) == 0 { cell.set_null(out) }
+        }
+        DO_JSON_GROUP_ARRAY | DO_JSON_GROUP_OBJECT => inverse_json(x)
+        DO_PERCENT_RANK | DO_CUME_DIST => {
+            let g = gathered(out, 24)
+            k.w64(g, k.r64(g) + 1)
+        }
+        DO_NTILE => {
+            let g = gathered(out, 32)
+            k.w64(g, k.r64(g) + 1)
+        }
+        _ => {}
+    }
+}
+
+/// The answer from what register `x.args` has gathered. With `keep` more rows may follow.
+pub fn answer_function(x: Call, keep: bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = x.args
+    let out = x.out
+    let id = k.r32(x.site + CL_ID)
+    match id {
+        DO_COUNT => cell.set_int(out, if cell.kind(v) == cell.INTEGER { cell.int(v) } else { 0 })
+        DO_SUM | DO_TOTAL | DO_AVG => {
+            if cell.kind(v) != cell.BLOB { return if id == DO_TOTAL { cell.set_real(out, 0.0) } else { cell.set_null(out) } }
+            let g = k.r64(v + cell.V_ROOM)
+            let n = k.r64(g + G_COUNT)
+            let flags = k.r64(g + G_FLAGS)
+            if n == 0 { return if id == DO_TOTAL { cell.set_real(out, 0.0) } else { cell.set_null(out) } }
+            let sum = if flags == 0 { k.r64(g + G_INT).to_i64().to_f64() } else {
+                let s = k.rf64(g + G_REAL)
+                let lost = k.rf64(g + G_LOST)
+                if lost.is_nan() { s } else { s + lost }
+            }
+            if id == DO_SUM {
+                if flags == 0 { return cell.set_int(out, k.r64(g + G_INT).to_i64()) }
+                if (flags & 2) != 0 { raise(x.db, "integer overflow")? }
+                return cell.set_real(out, sum)
+            }
+            cell.set_real(out, if id == DO_AVG { sum / n.to_f64() } else { sum })
+        }
+        DO_MAX | DO_MIN => if keep { cell.copy(out, v) } else if out != v { cell.move_to(out, v) }
+        DO_GROUP_CONCAT => {
+            if cell.kind(v) != cell.BLOB { return cell.set_null(out) }
+            let g = k.r64(v + cell.V_ROOM)
+            let t = Text.new()
+            t.want(cell.length(v))
+            let p = g + k.r64(g + 8)
+            for i in 0..k.r64(g) {
+                let m = k.r32(p).to_u64()
+                let n = k.r32(p + 4).to_u64()
+                if i > 0 { t.add(p + 8, m) }
+                t.add(p + 8 + m, n)
+                p += 8 + m + n
+            }
+            cell.set_bytes(out, cell.TEXT, t.at, t.n)
+            t.free()
+        }
+        DO_JSON_GROUP_ARRAY | DO_JSON_GROUP_OBJECT => answer_json(x)
+        DO_ROW_NUMBER => cell.set_int(out, if cell.kind(v) == cell.INTEGER { cell.int(v) } else { 0 })
+        DO_RANK => {
+            if cell.kind(v) != cell.BLOB { return cell.set_int(out, 0) }
+            let g = k.r64(v + cell.V_ROOM)
+            let r = k.r64(g + 8)
+            k.w64(g + 8, 0)
+            cell.set_int(out, r.to_i64())
+        }
+        DO_DENSE_RANK => {
+            if cell.kind(v) != cell.BLOB { return cell.set_int(out, 0) }
+            let g = k.r64(v + cell.V_ROOM)
+            if k.r64(g + 8) != 0 {
+                k.w64(g, k.r64(g) + 1)
+                k.w64(g + 8, 0)
+            }
+            cell.set_int(out, k.r64(g).to_i64())
+        }
+        DO_PERCENT_RANK => {
+            if cell.kind(v) != cell.BLOB { return cell.set_real(out, 0.0) }
+            let g = k.r64(v + cell.V_ROOM)
+            let all = k.r64(g + 8)
+            cell.set_real(out, if all > 1 { k.r64(g).to_f64() / (all - 1).to_f64() } else { 0.0 })
+        }
+        DO_CUME_DIST => {
+            if cell.kind(v) != cell.BLOB { return cell.set_null(out) }
+            let g = k.r64(v + cell.V_ROOM)
+            cell.set_real(out, k.r64(g).to_f64() / k.r64(g + 8).to_f64())
+        }
+        DO_NTILE => {
+            if cell.kind(v) != cell.BLOB { return cell.set_null(out) }
+            let g = k.r64(v + cell.V_ROOM)
+            let parts = k.r64(g + 16).to_i64()
+            let all = k.r64(g + 8).to_i64()
+            let row = k.r64(g).to_i64()
+            let size = all / parts
+            if size == 0 { return cell.set_int(out, row + 1) }
+            let large = all - parts * size
+            let small = large * (size + 1)
+            cell.set_int(out, if row < small { 1 + row / (size + 1) } else { 1 + large + (row - small) / size })
+        }
+        _ => if keep { cell.copy(out, v) } else if out != v { cell.move_to(out, v) }
+    }
+}

@@ -1,0 +1,1161 @@
+/// Expressions as instructions.
+///
+/// [[value_into]] puts a value into a register, [[value]] says in which register it is already or
+/// puts it into one for the moment; [[jump_if]] and [[jump_unless]] go somewhere instead. What a row
+/// value or an `IN` needs is here too.
+namespace sqlite
+
+// ---- Aggregates while they are being gathered ------------------------------------------------------------------
+
+/// A column that a query which adds up rows needs outside its functions, or in its sorter.
+@derive(Copy)
+pub struct AggColumn {
+    pub cursor: i32
+    pub column: i32
+    pub table: u64
+    /// Where its value of the group's row is kept, and its column in the sorter.
+    pub reg: i32
+    pub place: i32
+    /// 1 if only functions read it.
+    pub inside: bool
+}
+
+pub struct AggFunction {
+    pub e: u64
+    pub reg: i32
+    /// The tree that knows which arguments came already, for DISTINCT, or -1.
+    pub distinct: i32
+    /// The sorter of an `ORDER BY` inside the parentheses, or -1, and how many columns are its order.
+    pub sorter: i32
+    pub site: u64
+}
+
+/// What one query adds up.
+pub struct Agg {
+    pub select: u64
+    pub from: u64
+    pub columns: Vec<AggColumn> = []
+    pub functions: Vec<AggFunction> = []
+    /// Columns are read from the tables now, not from registers.
+    pub direct: bool = false
+    /// Or from this row of the sorter, if it is not below 0.
+    pub sorted: i32 = -1
+    /// Expressions of `GROUP BY` that later expressions are: they stand in these registers.
+    pub groups: u64 = 0
+    pub group_register: i32 = 0
+}
+
+// ---- Values --------------------------------------------------------------------------------------------------------
+
+/// The register a value is in, and the one to give back afterwards or 0.
+pub fn value(mut b: Build, e: u64) -> (i32, i32) needs { guest.App } fails { Bad } {
+    if op_of(e) == X_REGISTER { return (k.r32(e + E_REG).to_i32(), 0) }
+    if b.in_place == 0 && is_constant(e) { return (constant(mut b, e)?, 0) }
+    let r = b.temp()
+    let at = value_to(mut b, e, r)?
+    if at != r {
+        b.give(r)
+        return (at, 0)
+    }
+    (r, r)
+}
+
+/// A register that has the value of a constant expression, worked out once.
+fn constant(mut b: Build, e: u64) -> i32 needs { guest.App } fails { Bad } {
+    for c in b.constants { if compare_exprs(c.e, e, -1) == 0 && op_of(c.e) != T_VARIABLE { return c.reg } }
+    let r = b.reg()
+    if any_in(e, { x => op_of(x) == X_FUNCTION }) {
+        // It may fail, so not before somebody needs it.
+        let flag = b.reg()
+        let once = b.emit(O_ONCE, flag, 0, 0)
+        b.in_place += 1
+        value_into(mut b, e, r)?
+        b.in_place -= 1
+        b.land(once)
+        return r
+    }
+    b.constants.push(Constant { e, reg: r })
+    r
+}
+
+/// Puts a value into register `r`, as one that may be changed there.
+pub fn value_into(mut b: Build, e: u64, r: i32) needs { guest.App } fails { Bad } {
+    let at = value_to(mut b, e, r)?
+    if at != r { let _ = b.emit(O_COPY, at, r, 0) }
+}
+
+/// The same for all of a list, side by side from `r` on.
+pub fn values_into(mut b: Build, list: u64, r: i32) needs { guest.App } fails { Bad } { for i in 0..count(list) { value_into(mut b, k.r64(item(list, i)), r + i.to_i32())? } }
+
+/// The values of an expression that may be a row value, in registers side by side: the first one.
+pub fn vector_into(mut b: Build, e: u64) -> i32 needs { guest.App } fails { Bad } {
+    let n = values_of(e)
+    if op_of(e) == X_SELECT && n > 1 { return code_subquery(mut b, e)? }
+    let first = b.regs(n)
+    for i in 0..n { value_into(mut b, value_at(mut b, e, i), first + i.to_i32())? }
+    first
+}
+
+fn literal(mut b: Build, e: u64, negative: bool, r: i32) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let text = k.r64(e + E_TEXT)
+    let n = k.r32(e + E_LEN).to_u64()
+    if op_of(e) == T_INTEGER {
+        if int_of(e) is .Some(v) {
+            if !negative { return b.int_to(v, r) }
+            if v != std.i64.MIN { return b.int_to(-v, r) }
+        }
+        if !has_flag(e, EF_INT) && n > 2 && lower(k.r8(text + 1)) == 'x' { b.bad_at(e, "hex literal too big: ${if negative { "-" } else { "" }}${k.text(text, n)}")? }
+        if negative && k.text(text, n) == "9223372036854775808" { return b.int_to(std.i64.MIN, r) }
+    }
+    let v = cell.read_real(text, n)
+    if negative { v = -v }
+    let _ = b.emit4(O_REAL, 0, r, 0, v.to_bits(), 0)
+}
+
+/// Writes instructions for a value; the register it ends up in, `r` or one that has it already.
+fn value_to(mut b: Build, e: u64, r: i32) -> i32 needs { guest.App } fails { Bad } {
+    b.depth += 1
+    if b.depth > 1500 { b.bad("Expression tree is too large (maximum depth ${limit_of(b.db, LIMIT_EXPR_DEPTH)})")? }
+    let at = value_of(mut b, e, r)?
+    b.depth -= 1
+    at
+}
+
+fn value_of(mut b: Build, e: u64, r: i32) -> i32 needs { guest.App } fails { Bad } {
+    if e == 0 {
+        b.null_to(r)
+        return r
+    }
+    let op = op_of(e)
+    let left = k.r64(e + E_LEFT)
+    let right = k.r64(e + E_RIGHT)
+    match op {
+        T_INTEGER | T_FLOAT => literal(mut b, e, false, r)?
+        T_STRING => {
+            let n = k.r32(e + E_LEN).to_u64()
+            let _ = b.emit4(O_TEXT, n.to_i32(), r, 0, keep(b.arena, k.r64(e + E_TEXT), n), 0)
+        }
+        T_BLOB => {
+            let n = k.r32(e + E_LEN).to_u64() / 2
+            let text = k.r64(e + E_TEXT)
+            let at = take(b.arena, n + 1)
+            for i in 0..n { k.w8(at + i, (hex_value(k.r8(text + i * 2)) << 4 | hex_value(k.r8(text + i * 2 + 1))).to_u8()) }
+            let _ = b.emit4(O_BLOB, n.to_i32(), r, 0, at, 0)
+        }
+        T_NULL => b.null_to(r)
+        X_BOOL => b.int_to(k.r64(e + E_TABLE).to_i64(), r)
+        T_VARIABLE => { let _ = b.emit(O_VARIABLE, k.r32(e + E_COLUMN).to_i32(), r, 0) }
+        X_REGISTER => return k.r32(e + E_REG).to_i32()
+        X_AGG_COLUMN => return agg_column(mut b, e, r)?
+        X_COLUMN => {
+            if has_flag(e, EF_FIXED_COLUMN) {
+                // The WHERE says that it is a constant; this has its affinity.
+                value_into(mut b, left, r)?
+                let a = affinity_in(e)
+                if a > cell.A_BLOB { let _ = b.emit4(O_AFFINITY, r, 1, 0, b.letters([a]), 0) }
+                return r
+            }
+            return column_to(mut b, k.r64(e + E_TABLE), k.r32(e + E_COLUMN).to_i32(), k.r32(e + E_CURSOR).to_i32(), r, 0)?
+        }
+        X_TRIGGER => {
+            let t = k.r64(e + E_TABLE)
+            let c = k.r32(e + E_COLUMN).to_i32()
+            let _ = b.emit(O_PARAMETER, k.r32(e + E_CURSOR).to_i32() * (columns_of(t) + 1) + 1 + c, r, 0)
+            if c >= 0 && k.r8(column_of(t, c) + TC_AFFINITY) == cell.A_REAL { let _ = b.emit(O_REAL_AFFINITY, r, 0, 0) }
+        }
+        X_AGG_FUNCTION => {
+            let id = k.r32(e + E_AGG)
+            if id == 0xffff_ffff { b.bad_at(e, "misuse of aggregate: ${k.cstr(k.r64(e + E_TEXT))}()")? }
+            return b.aggs[k.r32(e + E_CURSOR).to_u64()].functions[id.to_u64()].reg
+        }
+        T_COLLATE => return value_to(mut b, left, r)?
+        X_UPLUS => return value_to(mut b, left, r)?
+        X_IF_ROW => {
+            // NULL if its table has no row here, whatever it says.
+            let skip = b.emit(O_IF_NULL_ROW, k.r32(e + E_CURSOR).to_i32(), 0, r)
+            b.in_place += 1
+            value_into(mut b, left, r)?
+            b.in_place -= 1
+            b.land(skip)
+        }
+        X_UMINUS => {
+            if op_of(left) == T_INTEGER || op_of(left) == T_FLOAT { literal(mut b, left, true, r)? } else {
+                let (x, t) = value(mut b, left)?
+                let zero = b.temp()
+                b.int_to(0, zero)
+                let _ = b.emit(O_SUBTRACT, zero, x, r)
+                b.give(zero)
+                b.give(t)
+            }
+        }
+        T_NOT | T_BITNOT => {
+            let (x, t) = value(mut b, left)?
+            let _ = b.emit(if op == T_NOT { O_NOT } else { O_BIT_NOT }, x, r, 0)
+            b.give(t)
+        }
+        X_TRUTH => {
+            let (x, t) = value(mut b, left)?
+            let _ = b.emit4(O_IS_TRUE, x, r, 0, k.r64(e + E_TABLE), 0)
+            b.give(t)
+        }
+        X_ISNULL | X_NOTNULL => {
+            let (x, t) = value(mut b, left)?
+            // Written so that `r` may be `x`.
+            let yes = b.emit(if op == X_ISNULL { O_IS_NULL } else { O_NOT_NULL }, x, 0, 0)
+            b.int_to(0, r)
+            let over = b.emit(O_GOTO, 0, 0, 0)
+            b.land(yes)
+            b.int_to(1, r)
+            b.land(over)
+            b.give(t)
+        }
+        T_AND | T_OR | T_PLUS | T_MINUS | T_STAR | T_SLASH | T_REM | T_BITAND | T_BITOR | T_LSHIFT | T_RSHIFT | T_CONCAT => {
+            let code = match op {
+                T_AND => O_AND
+                T_OR => O_OR
+                T_PLUS => O_ADD
+                T_MINUS => O_SUBTRACT
+                T_STAR => O_MULTIPLY
+                T_SLASH => O_DIVIDE
+                T_REM => O_REMAINDER
+                T_BITAND => O_BIT_AND
+                T_BITOR => O_BIT_OR
+                T_LSHIFT => O_SHIFT_LEFT
+                T_RSHIFT => O_SHIFT_RIGHT
+                _ => O_CONCAT
+            }
+            let (x, t) = value(mut b, left)?
+            let (y, u) = value(mut b, right)?
+            let _ = b.emit(code, x, y, r)
+            b.give(t)
+            b.give(u)
+        }
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | X_IS | X_ISNOT => {
+            if values_of(left) > 1 { vector_compare(mut b, e, r)? } else {
+                let (x, t) = value(mut b, left)?
+                let (y, u) = value(mut b, right)?
+                compare(mut b, e, left, right, plain_operator(op), x, y, r, P5_STORE | (if op == X_IS || op == X_ISNOT { P5_NULLS_EQUAL } else { 0 }))?
+                b.give(t)
+                b.give(u)
+            }
+        }
+        T_BETWEEN | T_IN => {
+            if op == T_IN {
+                let no = b.label()
+                let unknown = b.label()
+                b.null_to(r)
+                code_in(mut b, e, no, unknown)?
+                b.int_to(1, r)
+                b.goto(unknown)
+                b.place(no)
+                b.int_to(0, r)
+                b.place(unknown)
+            } else {
+                let (made, held) = between(mut b, e)?
+                let at = value_to(mut b, made, r)?
+                if at != r { let _ = b.emit(O_COPY, at, r, 0) }
+                b.give(held)
+            }
+        }
+        T_CAST => {
+            value_into(mut b, left, r)?
+            let _ = b.emit(O_CAST, r, affinity_of(k.r64(e + E_TEXT)).to_i32(), 0)
+        }
+        T_CASE => code_case(mut b, e, r)?
+        X_FUNCTION => return code_call(mut b, e, r)?
+        X_SELECT | T_EXISTS => {
+            if op == X_SELECT && values_of(e) != 1 { b.bad(columns_message(values_of(e), 1))? }
+            return code_subquery(mut b, e)?
+        }
+        X_SELECT_COLUMN => {
+            // Several of these share one row, which is found once.
+            let of = left
+            if k.r32(of + E_REG) == 0 { k.w32(of + E_REG, vector_into(mut b, of)?.to_u32()) }
+            return k.r32(of + E_REG).to_i32() + k.r32(e + E_COLUMN).to_i32()
+        }
+        X_VECTOR => b.bad("row value misused")?
+        T_RAISE => {
+            if b.trigger == 0 { b.bad("RAISE() may only be used within a trigger-program")? }
+            let how = k.r32(e + E_COLUMN)
+            if how == T_IGNORE { let _ = b.emit(O_HALT, 0, T_IGNORE.to_i32(), 0) } else {
+                b.may_abort = b.may_abort || how == T_ABORT
+                let _ = b.emit4(O_HALT, sqlite.codes.CONSTRAINT_TRIGGER.to_i32(), how.to_i32(), 0, keep_name(b.arena, k.r64(e + E_TEXT)), 0)
+            }
+        }
+        X_DOT => b.bad("no such column")?
+        _ => b.bad("near \"?\": syntax error ($op)")?
+    }
+    r
+}
+
+pub fn plain_operator(op: u32) -> u32 { if op == X_IS { T_EQ } else if op == X_ISNOT { T_NE } else { op } }
+
+/// A column of the row a cursor is on, wherever that is kept.
+pub fn column_to(mut b: Build, t: u64, c: i32, cursor: i32, r: i32, want: u16) -> i32 needs { guest.App } fails { Bad } {
+    if cursor < 0 {
+        // A definition's own row: in registers, or read from a cursor.
+        if b.self_cursor >= 0 { return column_to(mut b, t, c, b.self_cursor, r, want)? }
+        if c >= 0 {
+            generated_ready(mut b, t, c)?
+            return b.self_register + c
+        }
+        return b.self_rowid
+    }
+    let i = b.covers.len()
+    while i > 0 {
+        i -= 1
+        let v = b.covers[i]
+        if v.cursor != cursor || v.partly { continue }
+        let place = if c < 0 { place_of_row(v.index, t) } else { place_in_index(v.index, c) }
+        if place >= 0 && index_column_row(v.index, place) {
+            let _ = b.emit(O_INDEX_ROWID, v.index_cursor, r, 0)
+            return r
+        }
+        if place >= 0 {
+            let _ = b.emit4(O_COLUMN, v.index_cursor, place, r, 0, want)
+            if c >= 0 && k.r8(column_of(t, c) + TC_AFFINITY) == cell.A_REAL { let _ = b.emit(O_REAL_AFFINITY, r, 0, 0) }
+            return r
+        }
+        if c < 0 || (k.r32(column_of(t, c) + TC_FLAGS) & CF_VIRTUAL) == 0 { return r }
+        break
+    }
+    if is_virtual(t) {
+        if c < 0 { let _ = b.emit(O_ROWID, cursor, r, 0) } else { let _ = b.emit4(O_VTAB_COLUMN, cursor, c, r, 0, want) }
+        return r
+    }
+    if c < 0 {
+        let _ = b.emit(O_ROWID, cursor, r, 0)
+        return r
+    }
+    let column = column_of(t, c)
+    if (k.r32(column + TC_FLAGS) & CF_VIRTUAL) != 0 {
+        generated_from(mut b, t, c, cursor, r)?
+        return r
+    }
+    if c == pk_of(t) {
+        let _ = b.emit(O_ROWID, cursor, r, 0)
+        return r
+    }
+    let _ = b.emit4(O_COLUMN, cursor, k.r32(column + TC_PLACE).to_i32(), r, default_cell(mut b, t, c), want)
+    if k.r8(column + TC_AFFINITY) == cell.A_REAL && want == 0 { let _ = b.emit(O_REAL_AFFINITY, r, 0, 0) }
+    r
+}
+/// Where an index has the number of its row.
+fn place_of_row(x: u64, t: u64) -> i32 needs { std.Unsafe } {
+    let at = place_in_index(x, ROW)
+    if at < 0 && pk_of(t) >= 0 { place_in_index(x, pk_of(t)) } else { at }
+}
+fn index_column_row(x: u64, place: i32) -> bool needs { std.Unsafe } { k.r32(index_column(x, place.to_u64())).to_i32() == ROW }
+
+/// Works a generated column out of the row a cursor is on.
+fn generated_from(mut b: Build, t: u64, c: i32, cursor: i32, r: i32) needs { guest.App } fails { Bad } {
+    let column = column_of(t, c)
+    if (k.r32(column + TC_FLAGS) & CF_HIDDEN) != 0 && false { return }
+    if b.generating.contains((t, c)) { b.bad("generated column loop on \"${k.cstr(k.r64(column))}\"")? }
+    b.generating.push((t, c))
+    let was = b.self_cursor
+    b.self_cursor = cursor
+    b.in_place += 1
+    let e = own_expression(mut b, t, k.r64(column + TC_GENERATED), IN_GENERATED)?
+    value_into(mut b, e, r)?
+    b.in_place -= 1
+    b.self_cursor = was
+    let _ = b.generating.pop()
+    let a = k.r8(column + TC_AFFINITY)
+    if a > cell.A_BLOB { let _ = b.emit4(O_AFFINITY, r, 1, 0, b.letters([a]), 0) }
+}
+/// While the row is in registers generated columns are worked out in order; one that another needs first.
+fn generated_ready(mut b: Build, t: u64, c: i32) needs { guest.App } fails { Bad } {
+    if (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) == 0 || b.pending.is_empty() || !b.pending.contains(c) { return }
+    generate_register(mut b, t, c)?
+}
+
+/// Works out column `c` in its register, once.
+pub fn generate_register(mut b: Build, t: u64, c: i32) needs { guest.App } fails { Bad } {
+    if b.generating.contains((t, c)) { b.bad("generated column loop on \"${k.cstr(k.r64(column_of(t, c)))}\"")? }
+    b.generating.push((t, c))
+    b.in_place += 1
+    let e = own_expression(mut b, t, k.r64(column_of(t, c) + TC_GENERATED), IN_GENERATED)?
+    let r = b.self_register + c
+    value_into(mut b, e, r)?
+    b.in_place -= 1
+    let a = k.r8(column_of(t, c) + TC_AFFINITY)
+    if a > cell.A_BLOB { let _ = b.emit4(O_AFFINITY, r, 1, 0, b.letters([a]), 0) }
+    let _ = b.generating.pop()
+    let left: Vec<i32> = []
+    for p in b.pending { if p != c { left.push(p) } }
+    b.pending = left
+}
+
+/// An expression of a table's definition, copied and resolved so that its columns are those of the row
+/// at hand: cursor -1.
+pub fn own_expression(mut b: Build, t: u64, e: u64, place: u32) -> u64 needs { guest.App } fails { Bad } {
+    let copy = copy_expr(b.trees, e)
+    let from = list_new(b.trees, FROM_BYTES)
+    let f = list_add(b.trees, from)
+    k.w64(f + F_NAME, k.r64(t))
+    k.w64(f + F_TABLE, t)
+    k.w32(f + F_CURSOR, 0xffff_ffff)
+    let at = b.scope(Scope { from, place })
+    let was = b.from_schema
+    b.from_schema = true
+    let quiet = b.reading
+    resolve(mut b, at, copy)?
+    b.reading = quiet
+    b.from_schema = was
+    b.leave()
+    copy
+}
+
+/// The value of a column in rows that are older than it, for [[O_COLUMN]], or 0.
+pub fn default_cell(mut b: Build, t: u64, c: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    let column = column_of(t, c)
+    let e = k.r64(column + TC_DEFAULT)
+    if e == 0 { return 0 }
+    let v = take(b.arena, cell.BYTES)
+    cell.set_null(v)
+    if !constant_cell(e, v, b.arena) { return 0 }
+    cell.apply(v, k.r8(column + TC_AFFINITY))
+    settle(v, b.arena)
+    v
+}
+/// Moves what a value has in the heap to an arena, so that nobody needs to give it back.
+pub fn settle(v: u64, arena: u64) needs { std.Unsafe, k.Sys } {
+    let kind = cell.kind(v)
+    let room = k.r64(v + cell.V_ROOM)
+    if kind == cell.TEXT || kind == cell.BLOB {
+        let n = cell.length(v)
+        cell.set_there(v, kind, keep(arena, k.r64(v + cell.V_WORD), n), n, cell.F_STATIC)
+    }
+    if room != 0 {
+        heap.free(room)
+        k.w64(v + cell.V_ROOM, 0)
+        k.w32(v + cell.V_ROOM_BYTES, 0)
+    }
+}
+
+/// The value of an expression that is one already: a number, a text, `-1`. False if it is more.
+pub fn constant_cell(e: u64, v: u64, arena: u64) -> bool needs { std.Unsafe, k.Sys } {
+    match op_of(e) {
+        T_NULL => cell.set_null(v)
+        T_INTEGER => match int_of(e) {
+            .Some(i) => cell.set_int(v, i)
+            .None => cell.set_real(v, cell.read_real(k.r64(e + E_TEXT), k.r32(e + E_LEN).to_u64()))
+        }
+        T_FLOAT => cell.set_real(v, cell.read_real(k.r64(e + E_TEXT), k.r32(e + E_LEN).to_u64()))
+        T_STRING => {
+            let n = k.r32(e + E_LEN).to_u64()
+            cell.set_there(v, cell.TEXT, keep(arena, k.r64(e + E_TEXT), n), n, cell.F_STATIC)
+        }
+        T_BLOB => {
+            let n = k.r32(e + E_LEN).to_u64() / 2
+            let text = k.r64(e + E_TEXT)
+            let at = take(arena, n + 1)
+            for i in 0..n { k.w8(at + i, (hex_value(k.r8(text + i * 2)) << 4 | hex_value(k.r8(text + i * 2 + 1))).to_u8()) }
+            cell.set_there(v, cell.BLOB, at, n, cell.F_STATIC)
+        }
+        X_BOOL => cell.set_int(v, k.r64(e + E_TABLE).to_i64())
+        X_COLUMN if !has_flag(e, EF_RESOLVED) => {
+            if is_named(k.r64(e + E_TEXT), "true") { cell.set_int(v, 1) } else if is_named(k.r64(e + E_TEXT), "false") { cell.set_int(v, 0) } else { return false }
+        }
+        X_UPLUS => return constant_cell(k.r64(e + E_LEFT), v, arena)
+        X_UMINUS => {
+            if !constant_cell(k.r64(e + E_LEFT), v, arena) { return false }
+            if int_of(e) is .Some(i) { cell.set_int(v, i) } else {
+                match cell.numeric(v) {
+                    cell.INTEGER => if cell.int(v) == std.i64.MIN { cell.set_real(v, 9223372036854775808.0) } else { cell.set_int(v, -cell.int(v)) }
+                    cell.REAL => cell.set_real(v, -cell.real(v))
+                    cell.NULL => {}
+                    _ => cell.set_int(v, 0)
+                }
+                // One digit too many for a positive number is not too many for a negative one.
+                if cell.kind(v) == cell.REAL && op_of(k.r64(e + E_LEFT)) == T_INTEGER && cell.real(v) == -9223372036854775808.0 { cell.set_int(v, std.i64.MIN) }
+            }
+        }
+        T_CAST => {
+            if !constant_cell(k.r64(e + E_LEFT), v, arena) { return false }
+            cell.cast(v, affinity_of(k.r64(e + E_TEXT)))
+        }
+        _ => return false
+    }
+    true
+}
+
+// ---- Comparing -------------------------------------------------------------------------------------------------------------
+
+fn comparison_code(op: u32) -> u16 {
+    match op {
+        T_EQ => O_EQ
+        T_NE => O_NE
+        T_LT => O_LT
+        T_LE => O_LE
+        T_GT => O_GT
+        _ => O_GE
+    }
+}
+
+/// Compares two registers as `op` says and goes to `to`, or stores the answer there with [[P5_STORE]].
+pub fn compare(mut b: Build, e: u64, left: u64, right: u64, op: u32, x: i32, y: i32, to: i32, flags: u16) needs { guest.App } fails { Bad } {
+    let collation = if e != 0 && has_flag(e, EF_COMMUTED) { b.comparing(right, left)? } else { b.comparing(left, right)? }
+    let a = comparison_affinity(affinity_in(left), affinity_in(right))
+    let _ = b.emit4(comparison_code(op), x, to, y, collation, flags | a.to_u16())
+}
+
+/// `(a, b) < (c, d)`: the first pair that differs decides.
+fn vector_compare(mut b: Build, e: u64, r: i32) needs { guest.App } fails { Bad } {
+    let op = op_of(e)
+    let left = k.r64(e + E_LEFT)
+    let right = k.r64(e + E_RIGHT)
+    let n = values_of(left)
+    if n != values_of(right) { b.bad("row value misused")? }
+    let x = vector_into(mut b, left)?
+    let y = vector_into(mut b, right)?
+    let nulls: u16 = if op == X_IS || op == X_ISNOT { P5_NULLS_EQUAL } else { 0 }
+    let done = b.label()
+    let plain = plain_operator(op)
+    // The answer for all equal; for = and <> a NULL only counts if no other pair settles it.
+    if plain == T_EQ || plain == T_NE {
+        let differ = b.label()
+        let null_seen = b.reg()
+        b.int_to(0, null_seen)
+        for i in 0..n {
+            let p = value_at(mut b, left, i)
+            let q = value_at(mut b, right, i)
+            let t = b.temp()
+            compare(mut b, e, p, q, T_EQ, x + i.to_i32(), y + i.to_i32(), t, P5_STORE | nulls)?
+            let null = b.emit(O_IS_NULL, t, 0, 0)
+            let _ = b.emit(O_IF_NOT, t, differ, 0)
+            let on = b.emit(O_GOTO, 0, 0, 0)
+            b.land(null)
+            b.int_to(1, null_seen)
+            b.land(on)
+            b.give(t)
+        }
+        b.int_to(if plain == T_EQ { 1 } else { 0 }, r)
+        let _ = b.emit(O_IF_NOT, null_seen, done, 0)
+        b.null_to(r)
+        b.goto(done)
+        b.place(differ)
+        b.int_to(if plain == T_EQ { 0 } else { 1 }, r)
+        b.place(done)
+        return
+    }
+    let strict = if plain == T_LE { T_LT } else if plain == T_GE { T_GT } else { plain }
+    for i in 0..n {
+        let p = value_at(mut b, left, i)
+        let q = value_at(mut b, right, i)
+        let last = i + 1 == n
+        compare(mut b, e, p, q, if last { plain } else { strict }, x + i.to_i32(), y + i.to_i32(), r, P5_STORE)?
+        if last { break }
+        // Settled unless they are equal.
+        let _ = b.emit(O_IS_NULL, r, done, 0)
+        let _ = b.emit(O_IF, r, done, 0)
+        let t = b.temp()
+        compare(mut b, e, p, q, T_EQ, x + i.to_i32(), y + i.to_i32(), t, P5_STORE)?
+        let _ = b.emit(O_IF_NOT, t, done, 0)
+        b.give(t)
+    }
+    b.place(done)
+}
+
+/// `x BETWEEN y AND z` as `x >= y AND x <= z`, with x worked out once. The register to give back.
+fn between(mut b: Build, e: u64) -> (u64, i32) needs { guest.App } fails { Bad } {
+    let left = k.r64(e + E_LEFT)
+    let list = k.r64(e + E_LIST)
+    let held: i32 = 0
+    let once = left
+    if values_of(left) == 1 && op_of(left) != X_REGISTER {
+        let (r, t) = value(mut b, left)?
+        held = t
+        once = in_register(mut b, left, r)
+    } else if op_of(left) == X_SELECT {
+        let r = vector_into(mut b, left)?
+        let n = values_of(left)
+        let values: u64 = 0
+        for i in 0..n { values = append(b.trees, values, in_register(mut b, value_at(mut b, left, i), r + i.to_i32())) }
+        once = expr_new(b.trees, X_VECTOR, 0, 0)
+        k.w64(once + E_LIST, values)
+    }
+    let low = expr_new(b.trees, T_GE, once, k.r64(item(list, 0)))
+    let high = expr_new(b.trees, T_LE, once, k.r64(item(list, 1)))
+    let both = expr_new(b.trees, T_AND, low, high)
+    (both, held)
+}
+/// An expression that is in a register now, with the affinity and collation it had.
+pub fn in_register(mut b: Build, e: u64, r: i32) -> u64 needs { guest.App } {
+    let x = expr_new(b.trees, X_REGISTER, 0, 0)
+    k.w32(x + E_REG, r.to_u32())
+    k.w8(x + E_AFFINITY, affinity_in(e))
+    let name = collation_in(e)
+    if name is .Some(n) {
+        let said = says_collation(e)
+        if n != 0 || said {
+            let c = expr_new(b.trees, T_COLLATE, x, 0)
+            k.w64(c + E_TEXT, if n == 0 { keep_text(b.trees, "BINARY") } else { n })
+            // Only what was said with COLLATE is stronger than the other side's.
+            if said { set_flag(c, EF_COLLATE) }
+            return c
+        }
+    }
+    x
+}
+
+fn code_case(mut b: Build, e: u64, r: i32) needs { guest.App } fails { Bad } {
+    let of = k.r64(e + E_LEFT)
+    let list = k.r64(e + E_LIST)
+    let n = count(list)
+    let done = b.label()
+    let base: u64 = 0
+    if of != 0 {
+        if values_of(of) != 1 { b.bad("row value misused")? }
+        let at = b.reg()
+        value_into(mut b, of, at)?
+        base = in_register(mut b, of, at)
+    }
+    let i: u64 = 0
+    while i + 1 < n {
+        let next = b.label()
+        let when = k.r64(item(list, i))
+        let test = if base == 0 { when } else { expr_new(b.trees, T_EQ, base, when) }
+        jump_unless(mut b, test, next, true)?
+        b.in_place += 1
+        value_into(mut b, k.r64(item(list, i + 1)), r)?
+        b.in_place -= 1
+        b.goto(done)
+        b.place(next)
+        i += 2
+    }
+    if i < n {
+        b.in_place += 1
+        value_into(mut b, k.r64(item(list, i)), r)?
+        b.in_place -= 1
+    } else { b.null_to(r) }
+    b.place(done)
+}
+
+// ---- Calls -------------------------------------------------------------------------------------------------------------------
+
+/// Where a function is called from: which one, its collation and what it keeps.
+pub fn call_site(mut b: Build, e: u64) -> u64 needs { guest.App } fails { Bad } {
+    let site = take(b.arena, CL_BYTES)
+    let list = k.r64(e + E_LIST)
+    let n = count(list)
+    let id = k.r32(e + E_COLUMN)
+    k.w32(site + CL_ID, id)
+    k.w64(site + CL_NAME, keep_name(b.arena, k.r64(e + E_TEXT)))
+    k.w32(site + CL_NARGS, n.to_u32())
+    if id == 0 {
+        let (f, _) = find_function(b.db, k.r64(e + E_TEXT), n)
+        k.w64(site + CL_FUNCTION, f.app)
+    }
+    if id == DO_NULLIF || id == DO_GREATEST || id == DO_LEAST || id == DO_MAX || id == DO_MIN {
+        // The first argument that has a collation decides.
+        for i in 0..n {
+            if collation_in(k.r64(item(list, i))) is .Some(name) {
+                k.w64(site + CL_COLLATION, b.collation(name)?)
+                break
+            }
+        }
+    }
+    site
+}
+
+fn code_call(mut b: Build, e: u64, r: i32) -> i32 needs { guest.App } fails { Bad } {
+    let list = k.r64(e + E_LIST)
+    let n = count(list)
+    let id = k.r32(e + E_COLUMN)
+    if has_flag(e, EF_OVER) { b.bad_at(e, "misuse of window function ${k.cstr(k.r64(e + E_TEXT))}()")? }
+    if !has_flag(e, EF_RESOLVED) { b.bad_at(e, "no such function: ${k.cstr(k.r64(e + E_TEXT))}")? }
+    match id {
+        DO_COALESCE | DO_IFNULL => {
+            // The later ones are only looked at if they are needed.
+            let done = b.label()
+            value_into(mut b, k.r64(item(list, 0)), r)?
+            for i in 1..n {
+                let _ = b.emit(O_NOT_NULL, r, done, 0)
+                b.in_place += 1
+                value_into(mut b, k.r64(item(list, i)), r)?
+                b.in_place -= 1
+            }
+            b.place(done)
+            return r
+        }
+        DO_IIF => {
+            let other = b.label()
+            let done = b.label()
+            jump_unless(mut b, k.r64(item(list, 0)), other, true)?
+            b.in_place += 1
+            value_into(mut b, k.r64(item(list, 1)), r)?
+            b.goto(done)
+            b.place(other)
+            value_into(mut b, k.r64(item(list, 2)), r)?
+            b.in_place -= 1
+            b.place(done)
+            return r
+        }
+        DO_LIKELY | DO_UNLIKELY | DO_LIKELIHOOD => return value_to(mut b, k.r64(item(list, 0)), r)?
+        _ => {}
+    }
+    if in_table_function(mut b, e, r)? { return r }
+    let site = call_site(mut b, e)?
+    let first = b.regs(std.num.max(n, 1))
+    let constants: i32 = 0
+    for i in 0..n {
+        let a = k.r64(item(list, i))
+        let to = first + i.to_i32()
+        if i < 31 && is_constant(a) { constants = constants | 1i32 << i.to_u32() }
+        // Of a column whose size alone matters the bytes stay where they are.
+        if n == 1 && (id == DO_LENGTH || id == DO_OCTET_LENGTH || id == DO_TYPEOF) && op_of(a) == X_COLUMN && !has_flag(a, EF_FIXED_COLUMN) && k.r32(a + E_COLUMN).to_i32() >= 0 && k.r32(a + E_CURSOR).to_i32() >= 0 && !is_virtual(k.r64(a + E_TABLE)) && id == DO_TYPEOF {
+            let at = column_to(mut b, k.r64(a + E_TABLE), k.r32(a + E_COLUMN).to_i32(), k.r32(a + E_CURSOR).to_i32(), to, P5_KIND)?
+            if at != to { let _ = b.emit(O_LEND, at, to, 0) }
+            if k.r8(column_of(k.r64(a + E_TABLE), k.r32(a + E_COLUMN).to_i32()) + TC_AFFINITY) == cell.A_REAL { let _ = b.emit(O_REAL_AFFINITY, to, 0, 0) }
+            continue
+        }
+        let at = value_to(mut b, a, to)?
+        if at != to { let _ = b.emit(O_LEND, at, to, 0) }
+    }
+    let _ = b.emit4(O_FUNCTION, constants, first, r, site, n.to_u16())
+    r
+}
+
+// ---- Subqueries ----------------------------------------------------------------------------------------------------------------
+
+/// `(SELECT …)` or `EXISTS (SELECT …)`: the first register of its row. One that does not look at the row
+/// around it runs only once.
+fn code_subquery(mut b: Build, e: u64) -> i32 needs { guest.App } fails { Bad } {
+    let select = k.r64(e + E_LIST)
+    let correlated = has_flag(e, EF_CORRELATED)
+    let exists = op_of(e) == T_EXISTS
+    let n = if exists { 1 } else { count(k.r64(first_of(select) + S_COLUMNS)) }
+    let shared = b.reg()
+    let made = -1
+    if !correlated {
+        // The same expression may be needed in several places: then it is a subroutine.
+        if k.r32(e + E_AGG) != 0xffff_ffff {
+            let back = k.r32(e + E_JOIN + 0)
+            let _ = back
+        }
+        let flag = b.reg()
+        made = b.emit(O_ONCE, flag, 0, 0)
+    }
+    let _ = shared
+    let was = b.down("${if correlated { "CORRELATED " } else { "" }}SCALAR SUBQUERY ${k.r32(first_of(select) + S_ID)}")
+    let first = b.regs(n)
+    if exists { b.int_to(0, first) } else { let _ = b.emit(O_NULL, 0, first, first + n.to_i32() - 1) }
+    // One row is enough.
+    let limit = k.r64(select + S_LIMIT)
+    let copy = if has_flag(e, EF_CANNOT_FACTOR) { copy_select(b.trees, select) } else { select }
+    if limit == 0 { k.w64(copy + S_LIMIT, expr_int(b.trees, 1)) } else {
+        let some = expr_new(b.trees, T_NE, limit, expr_int(b.trees, 0))
+        k.w64(copy + S_LIMIT, some)
+    }
+    let dest = Dest { kind: if exists { TO_EXISTS } else { TO_MEMORY }, at: first, n: n.to_i32() }
+    b.in_place += if correlated { 1 } else { 0 }
+    code_select(mut b, copy, mut dest)?
+    b.in_place -= if correlated { 1 } else { 0 }
+    b.up(was)
+    if made >= 0 { b.land(made) }
+    first
+}
+
+// ---- IN --------------------------------------------------------------------------------------------------------------------------
+
+/// What the right side of an `IN` was made into.
+@derive(Copy)
+pub struct InSet {
+    pub cursor: i32
+    /// A table's rowids are what is looked for.
+    pub rows: bool
+    /// Register that is NULL if the set has a NULL, or 0 if it cannot.
+    pub null: i32
+    /// Affinities that its values were given.
+    pub letters: u64
+}
+
+/// The affinities the left side of an `IN` is compared with.
+fn in_affinities(mut b: Build, e: u64) -> Vec<u8> needs { guest.App } {
+    let left = k.r64(e + E_LEFT)
+    let n = values_of(left)
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let a = affinity_in(value_at(mut b, left, i))
+        if has_flag(e, EF_SELECT) {
+            let other = affinity_in(k.r64(item(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS), i)))
+            a = comparison_affinity(other, a)
+        }
+        if a <= cell.A_NONE { a = cell.A_BLOB }
+        if a == cell.A_REAL && !has_flag(e, EF_SELECT) { a = cell.A_NUMERIC }
+        out.push(a)
+    }
+    out
+}
+
+/// Makes a tree of all values of the right side, once if they are always the same.
+pub fn in_set(mut b: Build, e: u64, need_null: bool) -> InSet needs { guest.App } fails { Bad } {
+    let left = k.r64(e + E_LEFT)
+    let n = values_of(left)
+    let select = has_flag(e, EF_SELECT)
+    let letters = in_affinities(mut b, e)
+    let known = b.letters(letters)
+    if select {
+        // `x IN (SELECT rowid FROM t)`, `x IN t`: the table itself will do.
+        let there = existing_set(mut b, e, letters)?
+        if there is .Some(set) { return set }
+    }
+    let null = if need_null { b.reg() } else { 0 }
+    let constant = if select { !has_flag(e, EF_CORRELATED) } else { list_constant(k.r64(e + E_LIST)) }
+    let made = -1
+    if constant {
+        let flag = b.reg()
+        made = b.emit(O_ONCE, flag, 0, 0)
+    }
+    let cursor = b.cursor()
+    let columns: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let l = value_at(mut b, left, i)
+        columns.push((if select { b.comparing(l, k.r64(item(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS), i)))? } else { b.comparing(l, 0)? }, 0u64))
+    }
+    let _ = b.emit4(O_OPEN_EPHEMERAL, cursor, n.to_i32(), 0, b.order(columns), 0)
+    if select {
+        let s = k.r64(e + E_LIST)
+        let was = b.down("${if constant { "" } else { "CORRELATED " }}LIST SUBQUERY ${k.r32(first_of(s) + S_ID)}")
+        let dest = Dest { kind: TO_SET, at: cursor, n: n.to_i32(), letters: known }
+        b.in_place += 1
+        code_select(mut b, copy_select(b.trees, s), mut dest)?
+        b.in_place -= 1
+        b.up(was)
+    } else {
+        let list = k.r64(e + E_LIST)
+        let r = b.temp()
+        let made = b.temp()
+        b.in_place += 1
+        for i in 0..count(list) {
+            let one = k.r64(item(list, i))
+            if values_of(one) != 1 { b.bad("row value misused")? }
+            value_into(mut b, one, r)?
+            let _ = b.emit4(O_MAKE_RECORD, r, 1, made, known, 0)
+            let _ = b.emit(O_INDEX_INSERT, cursor, made, 0)
+        }
+        b.in_place -= 1
+        b.give(r)
+        b.give(made)
+    }
+    if null != 0 {
+        // NULL sorts first, so the first entry tells.
+        b.int_to(0, null)
+        let empty = b.emit(O_REWIND, cursor, 0, 0)
+        if n == 1 { let _ = b.emit(O_COLUMN, cursor, 0, null) }
+        b.land(empty)
+    }
+    if made >= 0 { b.land(made) }
+    InSet { cursor, rows: false, null, letters: known }
+}
+fn list_constant(list: u64) -> bool needs { std.Unsafe } {
+    for i in 0..count(list) { if !is_constant(k.r64(item(list, i))) { return false } }
+    true
+}
+
+/// A table or an index that has just what the right side asks for.
+fn existing_set(mut b: Build, e: u64, letters: [u8]) -> Option<InSet> needs { guest.App } fails { Bad } {
+    let s = k.r64(e + E_LIST)
+    if k.r64(s + S_PRIOR) != 0 || (k.r32(s + S_FLAGS) & (SF_DISTINCT | SF_AGGREGATE)) != 0 || has_flag(e, EF_CORRELATED) { return .None }
+    if k.r64(s + S_LIMIT) != 0 || k.r64(s + S_WHERE) != 0 || k.r64(s + S_WINDOWS) != 0 || letters.len() != 1 { return .None }
+    let from = k.r64(s + S_FROM)
+    if count(from) != 1 { return .None }
+    let f = item(from, 0)
+    let t = k.r64(f + F_TABLE)
+    if k.r64(f + F_SELECT) != 0 || k.r32(t + TB_KIND) != TK_TABLE { return .None }
+    let c = k.r64(item(k.r64(s + S_COLUMNS), 0))
+    if op_of(c) != X_COLUMN || k.r32(c + E_CURSOR) != k.r32(f + F_CURSOR) { return .None }
+    let column = k.r32(c + E_COLUMN).to_i32()
+    let i = k.r32(t + TB_DB).to_u64()
+    if column < 0 {
+        let cursor = b.cursor()
+        b.use_db(i)
+        let flag = b.reg()
+        let once = b.emit(O_ONCE, flag, 0, 0)
+        let _ = b.emit(O_OPEN_READ, cursor, k.r32(t + TB_ROOT).to_i32(), i.to_i32())
+        let _ = b.line("USING ROWID SEARCH ON TABLE ${k.cstr(k.r64(t))} FOR IN-OPERATOR")
+        b.land(once)
+        return .Some(InSet { cursor, rows: true, null: 0, letters: b.letters(letters) })
+    }
+    // The affinity of the comparison must be the one the index was made with.
+    let own = k.r8(column_of(t, column) + TC_AFFINITY)
+    let wanted = letters[0]
+    let fits = if wanted == cell.A_BLOB { true } else if wanted == cell.A_TEXT { own == cell.A_TEXT } else { own >= cell.A_NUMERIC }
+    if !fits { return .None }
+    let collation = b.comparing(k.r64(e + E_LEFT), c)?
+    let x = k.r64(t + TB_INDEXES)
+    while x != 0 {
+        let first = index_column(x, 0)
+        if k.r32(first).to_i32() == column && k.r64(x + IX_WHERE) == 0 && b.collation(k.r64(first + IC_COLLATION))? == collation {
+            let cursor = b.cursor()
+            b.use_db(i)
+            let flag = b.reg()
+            let null = b.reg()
+            let once = b.emit(O_ONCE, flag, 0, 0)
+            let _ = b.emit4(O_OPEN_READ, cursor, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), index_order(mut b, x)?, 0)
+            let _ = b.line("USING INDEX ${k.cstr(k.r64(x))} FOR IN-OPERATOR")
+            b.int_to(0, null)
+            let down = (k.r32(first + IC_FLAGS) & 1) != 0
+            let empty = b.emit(if down { O_LAST } else { O_REWIND }, cursor, 0, 0)
+            let _ = b.emit(O_COLUMN, cursor, 0, null)
+            b.land(empty)
+            b.land(once)
+            return .Some(InSet { cursor, rows: false, null, letters: b.letters(letters) })
+        }
+        x = k.r64(x + IX_NEXT)
+    }
+    .None
+}
+
+/// Goes on if the left side is in the set; to `no` if it is not, to `unknown` if a NULL hides it.
+fn code_in(mut b: Build, e: u64, no: i32, unknown: i32) needs { guest.App } fails { Bad } {
+    let left = k.r64(e + E_LEFT)
+    let n = values_of(left)
+    let list = k.r64(e + E_LIST)
+    // A few values that are no query are simply compared.
+    if !has_flag(e, EF_SELECT) && (count(list) <= 2 || !list_constant(list)) {
+        let (x, t) = value(mut b, left)?
+        let held = x
+        let yes = b.label()
+        let null = if no != unknown { b.reg() } else { 0 }
+        if null != 0 { let _ = b.emit(O_BIT_AND, x, x, null) }
+        let a = in_affinities(mut b, e)[0]
+        let collation = b.comparing(left, 0)?
+        for i in 0..count(list) {
+            let one = k.r64(item(list, i))
+            if values_of(one) != 1 { b.bad("row value misused")? }
+            let (y, u) = value(mut b, one)?
+            if null != 0 { let _ = b.emit(O_BIT_AND, null, y, null) }
+            let _ = b.emit4(O_EQ, held, yes, y, collation, a.to_u16())
+            b.give(u)
+        }
+        if null != 0 { let _ = b.emit(O_IS_NULL, null, unknown, 0) }
+        b.goto(no)
+        b.place(yes)
+        b.give(t)
+        return
+    }
+    let set = in_set(mut b, e, no != unknown && n == 1)?
+    let own = b.regs(n)
+    if op_of(left) == X_SELECT && n > 1 {
+        let at = code_subquery(mut b, left)?
+        let _ = b.emit(O_COPY, at, own, n.to_i32() - 1)
+    } else { for i in 0..n { value_into(mut b, value_at(mut b, left, i), own + i.to_i32())? } }
+    if set.rows {
+        let maybe = b.label()
+        let _ = b.emit(O_IS_NULL, own, maybe, 0)
+        let found = b.label()
+        let _ = b.emit(O_SEEK_ROWID, set.cursor, no, own)
+        b.goto(found)
+        b.place(maybe)
+        // NULL is in nothing that is empty.
+        if no != unknown { let _ = b.emit(O_REWIND, set.cursor, no, 0) }
+        b.goto(unknown)
+        b.place(found)
+        return
+    }
+    let _ = b.emit4(O_AFFINITY, own, n.to_i32(), 0, set.letters, 0)
+    let null_left = b.label()
+    for i in 0..n { let _ = b.emit(O_IS_NULL, own + i.to_i32(), null_left, 0) }
+    let found = b.label()
+    let _ = b.emit4(O_FOUND, set.cursor, found, own, n, 0)
+    if no == unknown {
+        b.goto(no)
+        b.place(null_left)
+        b.goto(no)
+        b.place(found)
+        return
+    }
+    if n == 1 {
+        if set.null != 0 { let _ = b.emit(O_IS_NULL, set.null, unknown, 0) }
+        b.goto(no)
+        b.place(null_left)
+        let _ = b.emit(O_REWIND, set.cursor, no, 0)
+        b.goto(unknown)
+        b.place(found)
+        return
+    }
+    // A row value: unknown if some row could be equal but for a NULL.
+    b.place(null_left)
+    let _ = b.emit(O_REWIND, set.cursor, no, 0)
+    let again = b.here()
+    let other = b.label()
+    let t = b.temp()
+    for i in 0..n {
+        let _ = b.emit(O_COLUMN, set.cursor, i.to_i32(), t)
+        let l = value_at(mut b, left, i)
+        let collation = if has_flag(e, EF_SELECT) { b.comparing(l, k.r64(item(k.r64(first_of(list) + S_COLUMNS), i)))? } else { b.comparing(l, 0)? }
+        let _ = b.emit4(O_NE, own + i.to_i32(), other, t, collation, cell.A_BLOB.to_u16())
+    }
+    b.give(t)
+    b.goto(unknown)
+    b.place(other)
+    let _ = b.emit(O_NEXT, set.cursor, again, 0)
+    b.goto(no)
+    b.place(found)
+}
+
+// ---- Jumps --------------------------------------------------------------------------------------------------------------------------
+
+/// Goes to `to` if the expression is true, and also if it is NULL and `null` says so.
+pub fn jump_if(mut b: Build, e: u64, to: i32, null: bool) needs { guest.App } fails { Bad } {
+    if e == 0 { return }
+    b.depth += 1
+    if b.depth > 1500 { b.bad("Expression tree is too large (maximum depth ${limit_of(b.db, LIMIT_EXPR_DEPTH)})")? }
+    let op = op_of(e)
+    let left = k.r64(e + E_LEFT)
+    let right = k.r64(e + E_RIGHT)
+    match op {
+        T_AND => {
+            let not = b.label()
+            jump_unless(mut b, left, not, !null)?
+            b.in_place += 1
+            jump_if(mut b, right, to, null)?
+            b.in_place -= 1
+            b.place(not)
+        }
+        T_OR => {
+            jump_if(mut b, left, to, null)?
+            b.in_place += 1
+            jump_if(mut b, right, to, null)?
+            b.in_place -= 1
+        }
+        T_NOT => jump_unless(mut b, left, to, null)?
+        X_TRUTH => {
+            let how = k.r64(e + E_TABLE)
+            let not = how >= 2
+            let yes = (how & 1) == 1
+            // `x IS NOT TRUE` is also so for NULL.
+            if yes != not { jump_if(mut b, left, to, not)? } else { jump_unless(mut b, left, to, not)? }
+        }
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | X_IS | X_ISNOT if values_of(left) == 1 => {
+            let (x, t) = value(mut b, left)?
+            let (y, u) = value(mut b, right)?
+            compare(mut b, e, left, right, plain_operator(op), x, y, to, if op == X_IS || op == X_ISNOT { P5_NULLS_EQUAL } else if null { P5_JUMP_IF_NULL } else { 0 })?
+            b.give(t)
+            b.give(u)
+        }
+        X_ISNULL | X_NOTNULL => {
+            let (x, t) = value(mut b, left)?
+            let _ = b.emit(if op == X_ISNULL { O_IS_NULL } else { O_NOT_NULL }, x, to, 0)
+            b.give(t)
+        }
+        T_BETWEEN => {
+            let (made, held) = between(mut b, e)?
+            jump_if(mut b, made, to, null)?
+            b.give(held)
+        }
+        T_IN => {
+            let no = b.label()
+            code_in(mut b, e, no, if null { to } else { no })?
+            b.goto(to)
+            b.place(no)
+        }
+        _ => {
+            let (x, t) = value(mut b, e)?
+            let _ = b.emit(O_IF, x, to, if null { 1 } else { 0 })
+            b.give(t)
+        }
+    }
+    b.depth -= 1
+}
+
+/// Goes to `to` if the expression is false, and also if it is NULL and `null` says so.
+pub fn jump_unless(mut b: Build, e: u64, to: i32, null: bool) needs { guest.App } fails { Bad } {
+    if e == 0 { return }
+    b.depth += 1
+    if b.depth > 1500 { b.bad("Expression tree is too large (maximum depth ${limit_of(b.db, LIMIT_EXPR_DEPTH)})")? }
+    let op = op_of(e)
+    let left = k.r64(e + E_LEFT)
+    let right = k.r64(e + E_RIGHT)
+    match op {
+        T_AND => {
+            jump_unless(mut b, left, to, null)?
+            b.in_place += 1
+            jump_unless(mut b, right, to, null)?
+            b.in_place -= 1
+        }
+        T_OR => {
+            let yes = b.label()
+            jump_if(mut b, left, yes, !null)?
+            b.in_place += 1
+            jump_unless(mut b, right, to, null)?
+            b.in_place -= 1
+            b.place(yes)
+        }
+        T_NOT => jump_if(mut b, left, to, null)?
+        X_TRUTH => {
+            let how = k.r64(e + E_TABLE)
+            let not = how >= 2
+            let yes = (how & 1) == 1
+            if yes != not { jump_unless(mut b, left, to, !not)? } else { jump_if(mut b, left, to, !not)? }
+        }
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | X_IS | X_ISNOT if values_of(left) == 1 => {
+            let (x, t) = value(mut b, left)?
+            let (y, u) = value(mut b, right)?
+            let turned = match plain_operator(op) {
+                T_EQ => T_NE
+                T_NE => T_EQ
+                T_LT => T_GE
+                T_LE => T_GT
+                T_GT => T_LE
+                _ => T_LT
+            }
+            compare(mut b, e, left, right, turned, x, y, to, if op == X_IS || op == X_ISNOT { P5_NULLS_EQUAL } else if null { P5_JUMP_IF_NULL } else { 0 })?
+            b.give(t)
+            b.give(u)
+        }
+        X_ISNULL | X_NOTNULL => {
+            let (x, t) = value(mut b, left)?
+            let _ = b.emit(if op == X_ISNULL { O_NOT_NULL } else { O_IS_NULL }, x, to, 0)
+            b.give(t)
+        }
+        T_BETWEEN => {
+            let (made, held) = between(mut b, e)?
+            jump_unless(mut b, made, to, null)?
+            b.give(held)
+        }
+        T_IN => {
+            if null { code_in(mut b, e, to, to)? } else {
+                let maybe = b.label()
+                code_in(mut b, e, to, maybe)?
+                b.place(maybe)
+            }
+        }
+        _ => {
+            let (x, t) = value(mut b, e)?
+            let _ = b.emit(O_IF_NOT, x, to, if null { 1 } else { 0 })
+            b.give(t)
+        }
+    }
+    b.depth -= 1
+}
+
+/// A column of a query that adds up rows.
+fn agg_column(mut b: Build, e: u64, r: i32) -> i32 needs { guest.App } fails { Bad } {
+    let a = k.r32(e + E_REG).to_u64()
+    let c = b.aggs[a].columns[k.r32(e + E_AGG).to_u64()]
+    if b.aggs[a].direct { return column_to(mut b, c.table, c.column, c.cursor, r, 0)? }
+    if b.aggs[a].sorted >= 0 && c.place >= 0 {
+        let _ = b.emit(O_COLUMN, b.aggs[a].sorted, c.place, r)
+        if c.column >= 0 && k.r8(column_of(c.table, c.column) + TC_AFFINITY) == cell.A_REAL { let _ = b.emit(O_REAL_AFFINITY, r, 0, 0) }
+        return r
+    }
+    c.reg
+}
+
+/// The order of an index, for opening it: collations and directions of all its columns.
+pub fn index_order(mut b: Build, x: u64) -> u64 needs { guest.App } fails { Bad } {
+    let n = k.r32(x + IX_NCOLUMNS).to_u64()
+    let columns: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let c = index_column(x, i)
+        columns.push((b.collation(k.r64(c + IC_COLLATION))?, if (k.r32(c + IC_FLAGS) & 1) != 0 { sqlite.record.DESCENDING } else { 0 }))
+    }
+    // A table without rowids has columns behind its key, which do not count.
+    let table = k.r64(x + IX_TABLE)
+    if k.r64(table + TB_PK_INDEX) == x { n = k.r32(x + IX_NKEY).to_u64() }
+    b.order_of(columns, n)
+}
