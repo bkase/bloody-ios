@@ -18,4 +18,5 @@ for app in "$@"; do
     done
 done | sort -u > "$tmp/need"
 sort -u "$tmp/own" > "$tmp/own.sorted"
-comm -23 "$tmp/need" "$tmp/have" | comm -23 - "$tmp/own.sorted"
+# Property descriptors (…MV) come from the linker itself.
+comm -23 "$tmp/need" "$tmp/have" | comm -23 - "$tmp/own.sorted" | grep -v '^_$s.*MV$' || true
