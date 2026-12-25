@@ -943,7 +943,7 @@ Rules that were measured, and that are easy to break:
 | `Picker`: which style means what | `swiftui.pickers`; closed: `swiftui.picked`; `segments`, `options` (rows), `wheels` |
 | `Slider`, `Stepper`, `ProgressView`, `Gauge` | files of that name; declared in `swiftui.meters` |
 | `DatePicker`, `MultiDatePicker` | `swiftui.datepicking`, `swiftui.datepanels`; declared in `swiftui.dates` |
-| `ColorPicker` | `swiftui.colorwells`, its sheet `swiftui.colorpanels` |
+| `ColorPicker`, `UIColorWell` | `swiftui.colorwells`, `uikit_wells`, their sheet `swiftui.colorpanels` |
 | `LabeledContent`, `Label`, `GroupBox`, `ControlGroup` | `swiftui.labeled`, `labels`, `groupboxes`, `groups` |
 | `ShareLink`, `PasteButton`, `RenameButton` | `swiftui.sharing`; the sheet with activities `uikit_activity`, the pasteboard `uikit_boards` |
 | `Transferable`, `UTType` | `swift.transfer`, `swift.filetypes` |
@@ -981,6 +981,17 @@ What other parts use of it:
 - `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
   month; the first piece gets the layer the first piece had last time, and so on.
 - `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `swiftui.colors.accent_in(env)` is `Color.accentColor`: what `accentColor(_:)` said, else the tint *around*
+  the innermost list, page or `TabView`, which mark their insides with `swiftui.styles.hosted(env)`. A tint
+  that is set in there colors controls and not that color.
+- In a row of a list `.secondary` and what is below it are 50, 25 and 18 % of black or white, everywhere else
+  the system's label colors; `styles.secondary_word(env)` is that color for what a control says beside its
+  label. Headers, the values of `LabeledContent` and of pickers keep the label colors in rows, too.
+- `swiftui.styles.is_on_material(env)`: is there a material behind this? Gray plates of buttons are white there.
+- `uikit.alignment_insets(view)`: constraints and stack views line up what a view says it is, not its frame
+  (`alignmentRectInsets`): a slider's 0 2 1 2, segments' 0 0 1 0, a switch's 0 0 0 2, and the app's own.
+- Whoever asks the app or SwiftUI for something while the app waits, as a script does between two taps, does
+  so between `sched.enter_main()` and `sched.leave_main()`: code of the app may run, and it wants a thread.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
@@ -1001,6 +1012,10 @@ Rules that were measured, and that are easy to break:
 - Segments that go by their content share the room in proportion to it, 17.6 points more for each.
 - What a style of the app's puts into a box of its own is in a box, too: a `GroupBox` in it is white.
 - A slider's track keeps the color it had at first when the phone turns dark.
+- Dates elsewhere: a compact picker writes the date in the `.medium` style of the locale, times of 24 hours
+  have digits of one width, and a week begins as in the country of the locale. `BLOODY_NOW` (seconds since
+  1970) sets the day, to compare with a picture of a calendar that was taken on another one.
+- The page of a `.navigationLink` picker has a small title, and choosing what is chosen already stays there.
 - Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
   `symbols.measure` works out other sizes and weights from those, within a pixel.
 
