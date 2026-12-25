@@ -16,7 +16,7 @@ sh fixtures/guests/build.sh
 ./build/bloody stress build/guests/workers 3000
 ```
 
-To see an app on the canvas, open the address this prints. Every phone on it follows along when you
+To see an app on the canvas, build the page once with `sh web/build.sh` and open the address this prints. Every phone on it follows along when you
 edit the app's source:
 
 ```sh

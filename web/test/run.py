@@ -27,6 +27,12 @@ window.requestAnimationFrame = (act) => ask((now) => {
   act(now);
   window.frames_seen.push([now, performance.now() - start]);
 });
+window.puzzled = 0;
+const write = CanvasRenderingContext2D.prototype.fillText;
+CanvasRenderingContext2D.prototype.fillText = function (text, ...at) {
+  window.puzzled += text.includes("do not understand each other");
+  write.call(this, text, ...at);
+};
 const draw = CanvasRenderingContext2D.prototype.drawImage;
 CanvasRenderingContext2D.prototype.drawImage = function (image, x, y, w, h) {
   window.shown.push([image, ...[x, y, w, h].map((v) => v * devicePixelRatio)]);
@@ -424,6 +430,7 @@ if __name__ == "__main__":
         browser = Browser(SITE, W, H, early=WATCH_FRAMES)
         main(browser)
         check("nothing went wrong on the page", browser.problems == [], browser.problems)
+        check("the page understood everything it was told", browser.run("window.puzzled") == 0)
     finally:
         if browser:
             browser.close()

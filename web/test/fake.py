@@ -273,7 +273,7 @@ class Simulator:
                 self.reloads, self.reload_ms = self.reloads + 1, int(args.get("ms", 212))
                 self.tell(self.status())
             elif what == "error":
-                self.error = args.get("text")
+                self.error = args.get("text", "")
                 self.tell(self.status())
             elif what == "drop":
                 for c in list(self.clients):
