@@ -89,11 +89,11 @@ class View:
 
 # The first phone and the room above it for its name, and one with a grid of forks at its right.
 ONE = (0, -44, 402, 874 + 44)
-FORKS_X, PITCH_X, PITCH_Y = 402 + 168, 402 + 64, 874 + 44 + 60
+FORKS_X, PITCH_X, PITCH_Y = 402 + 168, 402 + 64, 874 + 44 + 90
 
 
 def grid(columns, rows):
-    return (0, -44, FORKS_X + columns * PITCH_X - 64, rows * PITCH_Y - 60)
+    return (0, -44, FORKS_X + columns * PITCH_X - 64, rows * PITCH_Y - 90)
 
 
 def main(b):
