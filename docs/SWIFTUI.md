@@ -724,16 +724,18 @@ Mistakes that cost time:
   as in a compact width. Quick Look shows pictures and text; of all other files (PDF, too) it says the
   name, the kind and the size. Titles of tiles in menus are not hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
-  there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
-  view takes the keys when the app's state says so, which on Apple's phones it never does.
+  nothing is corrected, there is no emoji keyboard, and the words above the keys are ours, not Apple's.
+  A text of thousands of characters is set anew with every key, about a millisecond for 3000.
 - Controls: the pipette of the color sheet says that it is missing; colors put aside there are kept
   as long as the app runs; colors that one mixes are called `#RRGGBB`. A calendar with a time below
   it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
   "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
   `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
-- UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
-  cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
-  struct and `defaultContentConfiguration()`.
+- UIKit, alone or inside SwiftUI: nothing is loaded from nib files and storyboards (`UINib` says so);
+  rows and cells are not picked up and moved by a finger, except with the handles of a list that is
+  being edited; what a cell offers in a context menu is not asked for; the diffable data sources are
+  those of Swift, not the classes of Objective-C. A sideways section of a compositional layout comes to
+  rest up to 24 points short of where a fling takes it on Apple's.
 - Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
   `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
 
@@ -780,6 +782,52 @@ Rules that were measured, and that are easy to break:
 - `onSubmit` closures run from the outermost to the innermost, up to a `submitScope`.
 - A field that goes away has lost the focus before its `onDisappear`, but a `FocusState` still says
   the old value in there.
+- `defaultFocus` focuses nothing on a phone, and a `.focusable()` view never has the focus there.
+- What `clipped()` or `clipShape` cut off still takes fingers.
+- A real keyboard does not change the shift of the one on the screen, unless the app puts another text
+  into the field or a toolbar over the keys is made anew.
+- A focused field is scrolled until its text just touches the edge of what covers it, and not again
+  while one types (`swiftui.scroller.reveal`).
+- Fields follow `UITextField.appearance()`: `backgroundColor` and `clearButtonMode`.
+
+### SwiftUI in UIKit
+
+Every tree of SwiftUI's views that something of UIKit's shows is a *host* (`swiftui_hosts`): a
+`UIHostingController`, a cell with a `UIHostingConfiguration`, or the view that such a configuration
+makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock and one state.
+
+- A finger goes to the innermost host at that place; if nothing there wants it, to those around it.
+- A controller with a host that is a screen of a `UINavigationController` hands its title, its toolbar
+  and its search to that controller's bars (`swiftui_hosts_screens`), and links push another host.
+  Scroll views in it move the large title and the bars' grounds (`swiftui.hosts.scrolled`,
+  `uikit.host_scrolled`). `navigationDestination(isPresented:)` and `(item:)` do nothing there without
+  a `NavigationStack`, as on Apple's; nor does `searchable` show a field.
+- `scenePhase` is `.background` in a host. `dismiss` closes a presented controller or pops one.
+- `swiftui.hosts.belong(host, owner)` and `surround(host)` keep the controllers in order when views
+  with controllers are inside each other.
+
+### UIKit's lists
+
+| what | where |
+|---|---|
+| where the items of a collection go, as arithmetic | `collecting` (with tests) |
+| layouts: flow, own, compositional, lists | `uikit_layouts`, `uikit_compositional` |
+| cells in sight, selection, changes | `uikit_collection`; for tables `uikit_table`, `uikit_table_edits` |
+| what a cell shows: list and other content configurations | `uikit_contents`, `uikit_backgrounds` |
+| accessories, swipes | `uikit_accessories`, `uikit_swipes` |
+| a screen without content | `uikit_empty` |
+| pages, wheels, dates | `uikit_pages`, `uikit_wheels`, `uikit_dates` |
+| those same things as structs of Swift's | `uikit_structs` (rows: properties, enums), `uikit_overlay` (functions, closures) |
+| snapshots, diffable data sources, registrations | `uikit_snapshots`, `uikit_diffing` |
+
+- A configuration is one object of ours, whether Objective-C or Swift holds it; Swift's struct is a
+  reference to it that is copied before it changes. A new property is a row in `props` and, for Swift,
+  a row in `uikit.PROPERTIES`.
+- A cell hears of its state once before it is laid out, however often that has changed: `settle_cell`.
+  Whoever changes something that belongs to the state calls `cell_updates(cell)`, which only marks it.
+- Cells are measured when they come into sight. If something above what one looks at turns out to be
+  longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
+- Colors with a name are equal only to themselves, as on Apple's, however alike they are.
 
 ## 18. What moves, and what fingers do
 
