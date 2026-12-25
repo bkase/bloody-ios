@@ -1,0 +1,279 @@
+/// Combine's publishers of what happens elsewhere: timers, notifications, properties under
+/// key-value observing and URL loading; and the other way round, `publisher.values` for `for await`.
+///
+/// Foundation talks to an *observer*, an object of an Objective-C class of ours that passes on
+/// what it hears to a step. Foundation does not hold it; the step does, and says when to stop.
+namespace swift.flow
+
+// ---- observers ----
+
+/// The word of an observer that points to its step, which outlives it.
+const OBSERVES: u64 = 16
+pub const OBSERVER_BYTES: u64 = 24
+
+/// The class of observers, made when the first is needed.
+priv fn observer(n: u64) -> u64 needs { guest.App } {
+    if k.r64(swift.combine.OBSERVER) == 0 {
+        let cls = swift.classes.define("Combine.Observer", objc.find("NSObject"), OBSERVER_BYTES, swift.combine.code(.EndObserver), 0)
+        objc.add_methods(cls, [
+            (objc.sel("received:"), swift.combine.code(.Notified))
+            (objc.sel("observeValueForKeyPath:ofObject:change:context:"), swift.combine.code(.Changed))
+        ])
+        k.w64(swift.combine.OBSERVER, cls)
+    }
+    let o = objc.create(k.r64(swift.combine.OBSERVER), 0)
+    k.w64(o + OBSERVES, n)
+    o
+}
+
+/// The step an observer works for, if it still wants anything; one more value is on its way to it.
+priv fn listening(o: u64) -> u64 needs { std.Unsafe } {
+    let n = k.r64(o + OBSERVES)
+    if k.r64(n + STATE) != ACTIVE || k.r64(n + DEMAND) == NONE { return 0 }
+    k.w64(n + DEMAND, less(k.r64(n + DEMAND), 1))
+    n
+}
+
+/// Sends a value that an observer has made, and destroys it.
+priv fn deliver_made(n: u64, p: u64) needs { guest.App } {
+    let _ = objc.retain(n)
+    let t = k.r64(n + OUT)
+    k.w64(n + DEMAND, more(k.r64(n + DEMAND), send(n, p)))
+    swift.values.drop(p, t)
+    objc.release(n)
+}
+
+/// `received:` of an observer, with a notification.
+pub fn notified(o: u64, notification: u64) needs { guest.App } {
+    let n = listening(o)
+    if n == 0 { return }
+    let p = swift.values.room(k.r64(n + OUT))
+    swift.notices.from_object(p, notification)
+    deliver_made(n, p)
+}
+
+/// The property under observation has changed.
+pub fn changed(o: u64) needs { guest.App } {
+    let n = listening(o)
+    if n != 0 { send_property(n) }
+}
+
+/// Sends what the property is now.
+priv fn send_property(n: u64) needs { guest.App } {
+    let p = swift.values.room(k.r64(n + OUT))
+    swift.keypaths.read(k.r64(spec(n, 1)), spec(n, 0), p)
+    deliver_made(n, p)
+}
+
+// Options of key-value observing.
+const TELL_INITIAL: u64 = 4
+
+/// Subscribes to one of Foundation's publishers.
+fn attach_foundation(op: u64, f: u64, p: u64, down: u64) needs { guest.App } {
+    let n = step(op, f, f, down)
+    keep_spec(n, f, p)
+    match op {
+        NOTIFICATIONS => {
+            let o = observer(n)
+            k.w64(n + HELD, o)
+            let _ = guest.ask(k.r64(spec(n, 0)), objc.sel("addObserver:selector:name:object:"), [o, objc.sel("received:"), k.r64(spec(n, 1)), k.r64(spec(n, 2))], [])
+        }
+        KEY_VALUE => {
+            let path = swift.keypaths.called(k.r64(spec(n, 1)))
+            if path == 0 { swift.tasks.crash("Could not extract a String from KeyPath ${swift.keypaths.describe(k.r64(spec(n, 1)))}") }
+            let o = observer(n)
+            k.w64(n + HELD, o)
+            k.w64(n + VALUE, 0)
+            // The first value goes out when somebody asks, not from inside `addObserver`.
+            let options = k.r64(spec(n, 2))
+            k.w64(n + FLAG, options & TELL_INITIAL)
+            let _ = guest.ask(k.r64(spec(n, 0)), objc.sel("addObserver:forKeyPath:options:context:"), [o, foundation.string(k.cstr(path)), options & ~TELL_INITIAL, 0], [])
+        }
+        _ => {}
+    }
+    start(n, down)
+}
+
+/// Whoever is below one of these publishers wants more.
+fn foundation_asked(n: u64, op: u64, d: u64) needs { guest.App } {
+    k.w64(n + DEMAND, more(k.r64(n + DEMAND), d))
+    if d == NONE { return }
+    if op == KEY_VALUE && k.r64(n + FLAG) != 0 {
+        k.w64(n + FLAG, 0)
+        k.w64(n + DEMAND, less(k.r64(n + DEMAND), 1))
+        send_property(n)
+    }
+    if op == DATA_TASK && k.r64(n + HELD) == 0 { load(n) }
+}
+
+/// Stops listening to Foundation.
+fn foundation_stopped(n: u64, op: u64) needs { guest.App } {
+    let o = take(n + HELD)
+    if o == 0 { return }
+    match op {
+        NOTIFICATIONS => { let _ = guest.send(k.r64(spec(n, 0)), objc.sel("removeObserver:"), o, 0) }
+        KEY_VALUE => { let _ = guest.send(k.r64(spec(n, 0)), objc.sel("removeObserver:forKeyPath:"), o, foundation.string(k.cstr(swift.keypaths.called(k.r64(spec(n, 1)))))) }
+        _ => { let _ = guest.send(o, objc.sel("cancel"), 0, 0) }
+    }
+    objc.release(o)
+}
+
+// ---- loading URLs ----
+
+// The words of a block of ours: Apple's, the address of its descriptor, and what it is about.
+const B_INVOKE: u64 = 16
+const B_DESCRIPTOR: u64 = 24
+const B_ABOUT: u64 = 32
+const B_BYTES: u64 = 40
+
+/// A new block that calls `code` with itself and its arguments, on the heap.
+pub fn block(code: u64, about: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(swift.combine.BLOCK_DESCRIPTOR) == 0 {
+        let d = world.statics(16)
+        k.w64(d + 8, B_BYTES)
+        k.w64(swift.combine.BLOCK_DESCRIPTOR, d)
+    }
+    let b = heap.zalloc(B_BYTES)
+    k.w64(b, foundation.cls(foundation.MALLOC_BLOCK))
+    // It belongs on the heap.
+    k.w32(b + 8, 1u32 << 24)
+    k.w64(b + B_INVOKE, code)
+    k.w64(b + B_DESCRIPTOR, k.r64(swift.combine.BLOCK_DESCRIPTOR))
+    k.w64(b + B_ABOUT, about)
+    b
+}
+
+/// What a block of ours is about.
+pub fn about(b: u64) -> u64 needs { std.Unsafe } { k.r64(b + B_ABOUT) }
+
+/// Loads the request at `request` with a session, and calls `code` when it is done. Gives the
+/// task, which is the caller's.
+pub fn start_loading(session: u64, request: u64, code: u64, me: u64) -> u64 needs { guest.App } {
+    let b = block(code, me)
+    let task = objc.retain(guest.send(session, objc.sel("dataTaskWithRequest:completionHandler:"), request, b))
+    objc_api.block_release(b)
+    let _ = guest.send(task, objc.sel("resume"), 0, 0)
+    task
+}
+
+/// Writes a pair of `Data` and `URLResponse`.
+pub fn put_loaded(to: u64, data: u64, response: u64) needs { guest.App } {
+    let t = swift.meta.apply("10Foundation4DataV", [])
+    if data == 0 || !swift.bridging.from_object(to, data, t) { let _ = k.Sys.memset(to, 0, 16) }
+    k.w64(to + 16, objc.retain(response))
+}
+
+/// Subscribers of a data task publisher get their own task each.
+priv fn load(n: u64) needs { guest.App } {
+    // The block has a reference to the step until it has run.
+    k.w64(n + HELD, start_loading(k.r64(spec(n, 1)), k.r64(spec(n, 0)), swift.combine.code(.Loaded), objc.retain(n)))
+}
+
+/// A data task has loaded, or failed.
+pub fn loaded(b: u64, data: u64, response: u64, error: u64) needs { guest.App } {
+    let n = about(b)
+    if k.r64(n + STATE) == ACTIVE {
+        if error != 0 {
+            // `URLError` is the error object.
+            let cell = heap.alloc(8)
+            k.w64(cell, error)
+            end(n, cell)
+            heap.free(cell)
+        } else {
+            let p = swift.values.room(k.r64(n + OUT))
+            put_loaded(p, data, response)
+            let _ = send(n, p)
+            swift.values.drop(p, k.r64(n + OUT))
+            if k.r64(n + STATE) == ACTIVE { end(n, 0) }
+        }
+    }
+    objc.release(n)
+}
+
+// ---- timers ----
+
+/// Prepares a new `Timer.TimerPublisher`: every so many seconds, how late it may be, and the
+/// `NSRunLoop` it ticks on.
+pub fn set_up_timer(o: u64, every: f64, tolerance: f64, loop_: u64) needs { guest.App } {
+    set_up_hub(o)
+    k.wf64(o + INTERVAL, std.math.max(every, 0.0001))
+    k.wf64(o + TOLERANCE, tolerance)
+    k.w64(o + LOOP, k.r64(loop_ + 8))
+}
+
+/// `connect()` of a timer: it ticks until the connection is cancelled.
+priv fn connect_timer(o: u64, to: u64) needs { guest.App } {
+    let n = k.r64(o + TICKING)
+    if n != 0 { return put_cancellable(to, n) }
+    n = listener(TICKER, hub_facts(o))
+    k.w64(n + STATE, ACTIVE)
+    k.w64(n + HELD, objc.retain(o))
+    let every = (k.rf64(o + INTERVAL) * 1000000000.0).to_u64()
+    k.w64(n + N, runloop.after_on(k.r64(o + LOOP), every, runloop.FUNCTION, swift.combine.code(.Tick), n, every))
+    k.w64(o + TICKING, n)
+    put_cancellable(to, n)
+    objc.release(n)
+}
+
+/// A timer has ticked.
+pub fn ticked(n: u64) needs { guest.App } {
+    let o = objc.retain(k.r64(n + HELD))
+    let cell = heap.alloc(8)
+    k.wf64(cell, seconds_now())
+    broadcast(o, cell)
+    heap.free(cell)
+    objc.release(o)
+}
+
+fn seconds_now() -> f64 needs { guest.App } { guest.ask(objc.find("NSDate"), objc.sel("timeIntervalSinceReferenceDate"), [], []).d[0] }
+
+/// The connection of a timer was cancelled.
+fn stop_ticking(n: u64) needs { guest.App } {
+    let o = take(n + HELD)
+    if o == 0 { return }
+    runloop.cancel(k.r64(n + N))
+    k.w64(o + TICKING, 0)
+    objc.release(o)
+}
+
+// ---- `publisher.values` ----
+
+/// Makes the iterator of an `AsyncPublisher`: an `AsyncStream` that a step fills, one value for
+/// each that the loop waits for. `t` is the publisher's type.
+pub fn read_values(to: u64, p: u64, t: u64, throws: bool) needs { guest.App } {
+    let f = facts(t)
+    let s = swift.stream.unlimited_store(k.r64(f + OUTPUT_TYPE), throws)
+    let n = listener(READER, f)
+    k.w64(n + HELD, s)
+    swift.stream.set_handler(s, swift.combine.code(.RunAction), action(n, CANCEL_IT, 0, 0, 0))
+    swift.stream.set_puller(s, swift.combine.code(.Pull), n)
+    k.w64(to, swift.stream.source(objc.retain(s)))
+    attach(f, p, n)
+    objc.release(n)
+}
+
+/// The loop waits for a value.
+pub fn pull(n: u64) needs { guest.App } {
+    if k.r64(n + STATE) == ACTIVE { request(k.r64(n + UP), 1) } else if k.r64(n + STATE) == WAITING { k.w64(n + DEMAND, k.r64(n + DEMAND) + 1) }
+}
+
+fn reader_subscribed(n: u64) needs { guest.App } { if k.r64(n + DEMAND) != NONE { request(k.r64(n + UP), take(n + DEMAND)) } }
+
+fn reader_value(n: u64, p: u64) -> u64 needs { guest.App } {
+    let t = k.r64(n + IN)
+    let copy = own(p, t)
+    let answer = heap.zalloc(swift.abi.size(t) + 16)
+    swift.stream.yield_(k.r64(n + HELD), copy, answer)
+    heap.free(answer)
+    heap.free(copy)
+    NONE
+}
+
+fn reader_ended(n: u64, error: u64) needs { guest.App } {
+    k.w64(n + STATE, DONE)
+    let s = take(n + HELD)
+    objc.release(take(n + UP))
+    if s == 0 { return }
+    swift.stream.finish(s, if error == 0 { 0 } else { as_error(error, k.r64(n + IN_FAILURE)) })
+    objc.release(s)
+}
