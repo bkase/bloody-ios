@@ -11,7 +11,8 @@ pub const WORDS: u64 = 10
 const PREFIX: u64 = 16
 
 /// Makes a class of our own whose instances have `size` bytes. `extra` words of zeros follow the
-/// class for its generic arguments.
+/// class for its generic arguments. `destroy` ends an object; on top of an Objective-C class it
+/// ends only what our class has added, and may be 0.
 pub fn define(name: str, parent: u64, size: u64, destroy: u64, extra: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let bytes = (WORDS + extra) * 8
     let at = world.statics(PREFIX + bytes + 40 + 144)
@@ -34,6 +35,15 @@ pub fn destroyer(o: u64) -> u64 needs { std.Unsafe } {
     if swift.abi.kind(m) != swift.abi.CLASS { return k.r64(m - swift.abi.CLASS_DESTROY) }
     if !swift.abi.is_swift_class(m) || !objc.inherits(m, k.r64(ROOT)) { return 0 }
     k.r64(m - swift.abi.CLASS_DESTROY)
+}
+
+/// For an object that `-dealloc` ends: runs what our own class `c` on top of an Objective-C class
+/// does for its contents. A class made for observing has a copy of the app's function, which has
+/// had its turn.
+pub fn end_contents(o: u64, c: u64) needs { std.Unsafe, k.Call } {
+    if !objc.is_swift(c) || objc.inherits(c, k.r64(ROOT)) { return }
+    let end = k.r64(c - swift.abi.CLASS_DESTROY)
+    if end != 0 && end < world.IMAGES { let _ = guest.call(swift.code.DESTROY, o, end, 0, 0) }
 }
 
 /// A new object with one reference. Its fields are garbage.
@@ -82,9 +92,14 @@ const CLASS_IVAR_DESTROYER: u64 = 72
 /// Metadata of a generic class from its pattern in the app. The app's completion function then
 /// calls [[init]].
 pub fn allocate_generic(d: u64, arguments: u64, pattern: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
-    if swift.abi.has_growing_parent(d) { api.report("a generic subclass of a class whose size may change (${swift.types.path(d)})") }
-    let before = k.r32(d + 24).to_u64()
-    let after = k.r32(d + 28).to_u64()
+    let before = PREFIX / 8
+    let after: u64 = 0
+    if swift.abi.has_growing_parent(d) {
+        after = set_bounds(d)
+    } else {
+        before = k.r32(d + 24).to_u64()
+        after = k.r32(d + 28).to_u64()
+    }
     let flags = k.r32(pattern + 8)
     let more = pattern + 32
     let extra: u64 = if (flags & 1) != 0 { (k.r16(more + 4) + k.r16(more + 6)).to_u64() } else { 0 }
@@ -113,9 +128,9 @@ pub fn allocate_generic(d: u64, arguments: u64, pattern: u64) -> u64 needs { std
     m
 }
 
-/// Metadata of a class whose parent is ours, so that the app's compiler did not know how many
-/// words the parent has. Its own members come after those.
-pub fn relocate(d: u64, pattern: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+/// For a class whose parent is ours, so that the app's compiler did not know how many words the
+/// parent has: its own members come after those. Records where, and answers the class's words.
+priv fn set_bounds(d: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     let parent = swift.meta.class_of(swift.names.type_at(swift.abi.direct(d + 20), swift.names.Env {}))
     let above = if swift.abi.is_swift_class(parent) { (k.r32(parent + 56) - k.r32(parent + 60)).to_u64() / 8 } else { WORDS }
     let after = above + k.r32(d + 32).to_u64()
@@ -123,6 +138,12 @@ pub fn relocate(d: u64, pattern: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call }
     k.w64(bounds, above * 8)
     k.w32(bounds + 8, 2)
     k.w32(bounds + 12, after.to_u32())
+    after
+}
+
+/// Metadata of such a class if it has no parameters itself.
+pub fn relocate(d: u64, pattern: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let after = set_bounds(d)
     let m = world.statics(PREFIX + after * 8) + PREFIX
     k.w64(m - swift.abi.CLASS_DESTROY, swift.abi.direct(pattern + 4))
     k.w64(m - 8, k.r64(OBJECT))
@@ -136,19 +157,25 @@ pub fn relocate(d: u64, pattern: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call }
     m
 }
 
+/// Set in the flags of [[init]] if the compiler filled in all methods, inherited ones too.
+const HAS_METHODS: u64 = 0x100
+
 /// Gives a class its superclass and its fields their places. `layouts` points at the size words
 /// of each field's witness table, `offsets` at the 64-bit offsets to fill in.
-pub fn init(m: u64, n: u64, layouts: u64, offsets: u64) needs { std.Unsafe, k.Sys, k.Call } {
+pub fn init(m: u64, flags: u64, n: u64, layouts: u64, offsets: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let d = k.r64(m + swift.abi.CLASS_DESCRIPTOR)
     let above = swift.abi.direct(d + 20)
     let parent = if above == 0 { k.r64(ROOT) } else { swift.meta.class_of(swift.names.type_at(above, swift.names.Env { context: d, arguments: swift.abi.arguments(m) })) }
     k.w64(m + 8, parent)
+    if k.r64(m - 8) == 0 { k.w64(m - 8, k.r64(OBJECT)) }
     let meta = k.r64(m)
     k.w64(meta, k.r64(k.r64(parent)))
     k.w64(meta + 8, k.r64(parent))
     let own = swift.abi.is_swift_class(parent)
     let size = if own { k.r32(parent + swift.abi.CLASS_SIZE).to_u64() } else { objc.instance_size(parent) }
-    if own { inherit(m, parent) }
+    let whole = (flags & HAS_METHODS) != 0
+    if own { inherit(m, parent, whole) }
+    if !whole { install(m, d) }
     let start = size
     let mask: u64 = 15
     for i in 0..n {
@@ -166,11 +193,85 @@ pub fn init(m: u64, n: u64, layouts: u64, offsets: u64) needs { std.Unsafe, k.Sy
     objc.adopt(m)
 }
 
-/// A subclass starts with all the members of its parent: methods, field offsets, arguments.
-priv fn inherit(m: u64, parent: u64) needs { std.Unsafe, k.Sys } {
-    let end = swift.abi.class_arguments(k.r64(m + swift.abi.CLASS_DESCRIPTOR)) * 8
-    let have = k.r32(parent + 56).to_u64() - k.r32(parent + 60).to_u64()
-    if end > WORDS * 8 { let _ = k.Sys.memcpy(m + WORDS * 8, parent + WORDS * 8, std.num.min(end, have) - WORDS * 8) }
+// What a class's descriptor says about its members. The tables come after the generic header.
+const HAS_OVERRIDES: u32 = 1 << 30
+const HAS_VTABLE: u32 = 1 << 31
+
+struct Members {
+    /// Methods it declares: how many, their descriptors (flags, implementation), and the word of
+    /// the metadata where the first of them is.
+    pub count: u64 = 0
+    pub methods: u64 = 0
+    pub word: u64 = 0
+    /// Methods it overrides: how many, and for each its class, its descriptor there and the new
+    /// implementation.
+    pub overrides: u64 = 0
+    pub overridden: u64 = 0
+}
+
+/// Word `n` of a class's own, as the descriptor counts: from the start of the metadata, or from
+/// the end of a parent that may grow.
+priv fn own_word(d: u64, n: u64) -> u64 needs { std.Unsafe } {
+    if swift.abi.has_growing_parent(d) { swift.abi.class_arguments(d) + n } else { n }
+}
+
+priv fn members(d: u64) -> Members needs { std.Unsafe } {
+    let flags = k.r32(d)
+    let at = swift.abi.generics(d).end
+    if swift.abi.has_growing_parent(d) { at += 4 }
+    match flags >> 16 & 3 {
+        1 => { at += 12 }
+        2 => { at += 4 }
+        _ => {}
+    }
+    let out = Members {}
+    if (flags & HAS_VTABLE) != 0 {
+        out.word = own_word(d, k.r32(at).to_u64())
+        out.count = k.r32(at + 4).to_u64()
+        out.methods = at + 8
+        at += 8 + out.count * 8
+    }
+    if (flags & HAS_OVERRIDES) != 0 {
+        out.overrides = k.r32(at).to_u64()
+        out.overridden = at + 4
+    }
+    out
+}
+
+/// A subclass starts with the members of its parents: generic arguments, field offsets, and
+/// methods unless it already has them.
+priv fn inherit(m: u64, parent: u64, whole: bool) needs { std.Unsafe, k.Sys } {
+    let c = parent
+    while c != 0 && swift.abi.is_swift_class(c) && c != k.r64(ROOT) {
+        let d = k.r64(c + swift.abi.CLASS_DESCRIPTOR)
+        if d == 0 { break }
+        if swift.abi.is_generic(d) { copy(m, parent, swift.abi.class_arguments(d), swift.abi.generics(d).keys) }
+        let fields = k.r32(d + 40).to_u64()
+        if fields != 0 { copy(m, parent, own_word(d, fields), k.r32(d + 36).to_u64()) }
+        if !whole {
+            let own = members(d)
+            copy(m, parent, own.word, own.count)
+        }
+        c = objc.superclass(c)
+    }
+}
+
+priv fn copy(m: u64, parent: u64, word: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    if n > 0 { let _ = k.Sys.memcpy(m + word * 8, parent + word * 8, n * 8) }
+}
+
+/// Puts the methods a class declares and overrides in their places.
+priv fn install(m: u64, d: u64) needs { std.Unsafe, k.Sys } {
+    let own = members(d)
+    for i in 0..own.count { k.w64(m + (own.word + i) * 8, swift.abi.direct(own.methods + i * 8 + 4)) }
+    for i in 0..own.overrides {
+        let at = own.overridden + i * 12
+        let base = swift.abi.indirect(at)
+        let method = swift.abi.indirect(at + 4)
+        if base == 0 || method == 0 { continue }
+        let there = members(base)
+        k.w64(m + there.word * 8 + (method - there.methods), swift.abi.direct(at + 8))
+    }
 }
 
 // ---- shared tables ----
