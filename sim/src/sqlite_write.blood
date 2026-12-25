@@ -109,6 +109,12 @@ priv fn row_affinity(mut b: Build, t: u64, block: i32) needs { std.Unsafe, k.Sys
     if any { let _ = b.emit4(O_AFFINITY, block + 1, letters.len().to_i32(), 0, b.letters(letters), 0) }
 }
 
+/// Gives the values of a row the types of their columns, or refuses the row if the table is STRICT.
+/// `early`: before the generated columns are made.
+priv fn take_types(mut b: Build, t: u64, block: i32, early: bool) needs { std.Unsafe, k.Sys } {
+    if table_is(t, TF_STRICT) { let _ = b.emit4(O_TYPE_CHECK, block + 1, columns_of(t), if early { 1 } else { 0 }, strict_types(mut b, t), 0) } else { row_affinity(mut b, t, block) }
+}
+
 /// The register of a column in a block.
 @inline
 pub fn in_block(t: u64, block: i32, c: i32) -> i32 needs { std.Unsafe } { if c < 0 || c == pk_of(t) { block } else { block + 1 + c } }
@@ -151,39 +157,28 @@ priv fn unique_words(t: u64, x: u64) -> str needs { std.Unsafe, k.Sys } {
 pub fn check_row(mut b: Build, to: Target, block: i32, mut c: Checks) needs { guest.App } fails { Bad } {
     let t = to.table
     look_at(mut b, t, block)
-    let name = k.cstr(k.r64(t))
-    if table_is(t, TF_STRICT) { let _ = b.emit4(O_TYPE_CHECK, block + 1, columns_of(t), 0, strict_types(mut b, t), 0) } else { row_affinity(mut b, t, block) }
-    generate(mut b, t, block)?
-    look_at(mut b, t, block)
-    // NOT NULL.
-    for i in 0..columns_of(t) {
-        let column = column_of(t, i)
-        let says = k.r32(column + TC_NOT_NULL)
-        if says == 0 || i == pk_of(t) { continue }
-        let generated = (k.r32(column + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0
-        if c.old_key != 0 && !c.changed[i.to_u64()] && !generated { continue }
-        let on = if c.on != 0 { c.on } else { says }
-        let r = block + 1 + i
-        if on == T_REPLACE {
-            if k.r64(column + TC_DEFAULT) == 0 || generated { on = T_ABORT } else {
-                let there = b.emit(O_NOT_NULL, r, 0, 0)
-                b.in_place += 1
-                value_into(mut b, own_expression(mut b, t, k.r64(column + TC_DEFAULT), IN_DEFAULT)?, r)?
-                b.in_place -= 1
-                b.land(there)
-                on = T_ABORT
-            }
-        }
-        if on == T_IGNORE { let _ = b.emit(O_IS_NULL, r, c.skip, 0) } else {
-            if on == T_ABORT { b.may_abort = true }
-            let _ = b.emit4(O_HALT_IF_NULL, sqlite.codes.CONSTRAINT_NOTNULL.to_i32(), on.to_i32(), r, keep_text(b.arena, "$name.${k.cstr(k.r64(column))}"), P5_NOT_NULL)
-        }
+    let has_generated = table_is(t, TF_VIRTUAL | TF_STORED)
+    if has_generated {
+        take_types(mut b, t, block, true)
+        generate(mut b, t, block)?
     }
+    look_at(mut b, t, block)
+    // Columns that get their default instead of NULL, and generated ones, come after the others.
+    let replaced = not_null(mut b, to, block, c, false)?
+    if replaced && has_generated {
+        generate(mut b, t, block)?
+        look_at(mut b, t, block)
+    }
+    if replaced || has_generated { let _ = not_null(mut b, to, block, c, true)? }
+    // Types are looked at only when somebody needs them.
+    let typed = false
     // CHECK.
     let checks = k.r64(t + TB_CHECKS)
     if checks != 0 && !setting(b.db, CONN_IGNORE_CHECKS) { for i in 0..count(checks) {
         let e = own_expression(mut b, t, k.r64(item(checks, i)), IN_CHECK)?
         if !touches(mut b, t, e, c) { continue }
+        if !typed { take_types(mut b, t, block, false) }
+        typed = true
         let good = b.label()
         b.in_place += 1
         jump_if(mut b, e, good, true)?
@@ -201,16 +196,57 @@ pub fn check_row(mut b: Build, to: Target, block: i32, mut c: Checks) needs { gu
     let check_number = has_rowid(t) && !c.new_number && (c.old_key == 0 || c.key_changed)
     if check_number && row_on == T_REPLACE { for one in to.indexes { if index_is(one.0, XF_UNIQUE) && conflict_of(mut b, c, one.0, k.r32(one.0 + IX_CONFLICT)) != T_REPLACE { row_last = true } } }
     if check_number && !row_last { check_number_free(mut b, to, block, mut c, row_on)? }
-    if !has_rowid(t) && (c.old_key == 0 || c.key_changed) { check_index(mut b, to, block, mut c, k.r64(t + TB_PK_INDEX), to.cursor)? }
+    if !has_rowid(t) && (c.old_key == 0 || c.key_changed) {
+        if !typed { take_types(mut b, t, block, false) }
+        typed = true
+        check_index(mut b, to, block, mut c, k.r64(t + TB_PK_INDEX), to.cursor)?
+    }
     for one in to.indexes {
         let (x, cursor) = one
         if !index_touched(mut b, t, x, c)? {
             c.records.push(0)
             continue
         }
+        if !typed { take_types(mut b, t, block, false) }
+        typed = true
         check_index(mut b, to, block, mut c, x, cursor)?
     }
+    // The real one does not mind what is in generated columns if it comes to it only now.
+    if !typed { take_types(mut b, t, block, true) }
     if check_number && row_last { check_number_free(mut b, to, block, mut c, row_on)? }
+}
+
+/// Looks for NULL where there may be none, first in columns that have nothing else to offer, then
+/// (`second`) in those that got their default, and in generated ones. Whether there are of the former.
+priv fn not_null(mut b: Build, to: Target, block: i32, c: Checks, second: bool) -> bool needs { guest.App } fails { Bad } {
+    let t = to.table
+    let replaced = false
+    for i in 0..columns_of(t) {
+        let column = column_of(t, i)
+        let says = k.r32(column + TC_NOT_NULL)
+        if says == 0 || i == pk_of(t) { continue }
+        let generated = (k.r32(column + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0
+        if generated && !second || c.old_key != 0 && !c.changed[i.to_u64()] && !generated { continue }
+        let on = if c.on != 0 { c.on } else { says }
+        let r = block + 1 + i
+        if on == T_REPLACE {
+            if !second && k.r64(column + TC_DEFAULT) != 0 {
+                let there = b.emit(O_NOT_NULL, r, 0, 0)
+                b.in_place += 1
+                value_into(mut b, own_expression(mut b, t, k.r64(column + TC_DEFAULT), IN_DEFAULT)?, r)?
+                b.in_place -= 1
+                b.land(there)
+                replaced = true
+                continue
+            }
+            on = T_ABORT
+        } else if second && !generated { continue }
+        if on == T_IGNORE { let _ = b.emit(O_IS_NULL, r, c.skip, 0) } else {
+            if on == T_ABORT { b.may_abort = true }
+            let _ = b.emit4(O_HALT_IF_NULL, sqlite.codes.CONSTRAINT_NOTNULL.to_i32(), on.to_i32(), r, keep_text(b.arena, "${k.cstr(k.r64(t))}.${k.cstr(k.r64(column))}"), P5_NOT_NULL)
+        }
+    }
+    replaced
 }
 
 /// What to do if a row is there already: what the statement says, then an upsert, then the table.
@@ -355,6 +391,8 @@ priv fn check_index(mut b: Build, to: Target, block: i32, mut c: Checks, x: u64,
     b.place(good)
 }
 
+/// Added to the type of a generated column.
+pub const STRICT_GENERATED: u64 = 16
 /// The names and types a STRICT table's columns must have, for [[O_TYPE_CHECK]]: a head with, for each
 /// column, its type (0 any) and its name.
 priv fn strict_types(mut b: Build, t: u64) -> u64 needs { std.Unsafe, k.Sys } {
@@ -364,8 +402,9 @@ priv fn strict_types(mut b: Build, t: u64) -> u64 needs { std.Unsafe, k.Sys } {
     for i in 0..n {
         let c = column_of(t, i)
         let type = k.r64(c + TC_TYPE)
-        // Generated columns are not looked at.
-        let code: u64 = if (k.r32(c + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { 0 } else { strict_type(type) }
+        let flags = k.r32(c + TC_FLAGS)
+        // Nobody ever looks at what is not stored.
+        let code = if (flags & CF_VIRTUAL) != 0 { 0u64 } else { strict_type(type) + if (flags & CF_STORED) != 0 { STRICT_GENERATED } else { 0 } }
         k.w64(at + 8 + i.to_u64() * 16, code)
         k.w64(at + 16 + i.to_u64() * 16, keep_name(b.arena, k.r64(c)))
     }
@@ -377,7 +416,7 @@ priv fn strict_types(mut b: Build, t: u64) -> u64 needs { std.Unsafe, k.Sys } {
 /// Makes the record of the table itself.
 priv fn table_record(mut b: Build, t: u64, block: i32) -> i32 needs { std.Unsafe, k.Sys } {
     let n = columns_of(t)
-    let straight = pk_of(t) < 0 || true
+    let straight = true
     for c in 0..n { if k.r32(column_of(t, c) + TC_PLACE).to_i32() != c { straight = false } }
     let stored = k.r32(t + TB_STORED).to_u64()
     let first = block + 1
@@ -656,7 +695,7 @@ pub fn code_insert(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
             if !is_view(t) { let _ = b.emit(O_MUST_BE_INT, block, 0, 0) }
         } else { b.int_to(-1, block) }
         fill_columns(mut b, t, block, given, values, source)?
-        if !is_view(t) { row_affinity(mut b, t, block) }
+        if !is_view(t) { take_types(mut b, t, block, true) }
         generate(mut b, t, block)?
         fire(mut b, to, T_INSERT, T_BEFORE, old, on, next, [])?
     }
@@ -1024,13 +1063,13 @@ pub fn code_update(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
             let g = item(from, j)
             if k.r64(g + F_SELECT) != 0 {
                 resolve_select(mut b, -1, k.r64(g + F_SELECT))?
-                type_columns(mut b, k.r64(g + F_TABLE), k.r64(g + F_SELECT))?
+                type_columns(mut b, k.r64(g + F_TABLE), k.r64(g + F_SELECT), cell.A_NONE)?
             }
         }
     }
     if k.r64(f + F_SELECT) != 0 {
         resolve_select(mut b, -1, k.r64(f + F_SELECT))?
-        type_columns(mut b, t, k.r64(f + F_SELECT))?
+        type_columns(mut b, t, k.r64(f + F_SELECT), cell.A_NONE)?
     }
     let list = k.r64(s + 24)
     let at = b.scope(Scope { from })
@@ -1116,7 +1155,7 @@ priv fn update_one(mut b: Build, to: Target, set: Setting, list: u64, key: i32, 
     if triggers || foreign { load_row(mut b, t, to.cursor, old)? }
     new_values(mut b, t, to.cursor, set, list, old, block, triggers || foreign, false)?
     if has_triggers_when(to, T_UPDATE, T_BEFORE) {
-        row_affinity(mut b, t, block)
+        take_types(mut b, t, block, true)
         generate(mut b, t, block)?
         fire(mut b, to, T_UPDATE, T_BEFORE, old, on, next, set.names)?
         // The row may be gone, or other now.
@@ -1267,7 +1306,7 @@ pub fn code_delete(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
     if is_virtual(t) { return virtual_delete(mut b, s, t, from)? }
     if k.r64(f + F_SELECT) != 0 {
         resolve_select(mut b, -1, k.r64(f + F_SELECT))?
-        type_columns(mut b, t, k.r64(f + F_SELECT))?
+        type_columns(mut b, t, k.r64(f + F_SELECT), cell.A_NONE)?
     }
     let at = b.scope(Scope { from })
     resolve(mut b, at, k.r64(s + 32))?
