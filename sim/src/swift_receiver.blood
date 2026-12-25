@@ -1,0 +1,166 @@
+/// Whose method an app calls: the same algorithm serves arrays, sets, the app's own collections and
+/// witness tables, but `self` and its type come in different registers. The number beside a name in
+/// a table says how; the script that wrote the tables took it from the name's signature.
+///
+///     bits 0–3    register of the type of `self`, or where the words of `self` start
+///     bits 4–5    form: 0 `self` in x20 and its whole type; 1 `self` in x20 and the arguments of
+///                 its generic type; 2 `self` in registers, then those arguments
+///     bit 6       indices and slices are in registers, not at an address
+///     bit 7       `self` is given away: the function ends it
+///     bits 8–11   register of the method's own first type parameter
+///     bits 12–14  how many words `self` has, in form 2
+///     bits 16–    a number for the function itself
+namespace swift.receiver
+
+const DIRECT: u64 = 0x40
+const GIVEN: u64 = 0x80
+
+/// Register `i`, or the word on the stack that comes after the eighth.
+pub fn word(f: frame.Frame, i: u64) -> u64 needs { std.Unsafe } { k.r64(address(f, i)) }
+pub fn address(f: frame.Frame, i: u64) -> u64 { if i < 8 { f.at + i * 8 } else { f.stack() + (i - 8) * 8 } }
+
+/// Memory for one of four values of up to 32 bytes: where the floating-point registers were saved,
+/// which no function here needs after it has looked at its arguments.
+pub fn scratch(f: frame.Frame, i: u64) -> u64 { f.at + 80 + i * 32 }
+
+/// A method call taken apart.
+@derive(Copy)
+pub struct Call {
+    pub f: frame.Frame
+    /// Address of `self`, and its type.
+    pub p: u64
+    pub t: u64
+    pub direct: bool
+    n: u64
+}
+
+/// The declaration of the type a mangled method name starts with.
+priv fn declaration(name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let b: [u8] = name
+    let i: u64 = 0
+    let end: u64 = 0
+    if b[0] == 83 {
+        end = 2
+        i = 2
+    } else { i = 1 }
+    // Names inside: a length, the name, and a letter for its kind.
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        let n: u64 = 0
+        while b[i] >= 48 && b[i] <= 57 {
+            n = n * 10 + (b[i] - 48).to_u64()
+            i += 1
+        }
+        i += n
+        if i >= b.len() || !(b[i] == 86 || b[i] == 79 || b[i] == 67) { break }
+        i += 1
+        end = i
+    }
+    let d = swift.types.find(name[0..end].clone())
+    if d == 0 { k.die("the function $name belongs to an undeclared type") }
+    d
+}
+
+/// The type with the arguments that start at register `i`.
+pub fn applied(f: frame.Frame, number: u64, name: str, i: u64) -> u64 needs { guest.App } {
+    let first = word(f, i)
+    // Most have one parameter, and the same few types come again and again.
+    let have = swift.table.get(swift.table.RECEIVER, [number, first, 0])
+    if have != 0 { return have }
+    let d = swift.table.get(swift.table.RECEIVER, [number])
+    if d == 0 {
+        d = declaration(name)
+        let _ = swift.table.add(swift.table.RECEIVER, [number], d)
+    }
+    let n = swift.abi.generics(d).params
+    if n == 0 { return swift.meta.of(d) }
+    if n == 1 {
+        let t = swift.meta.generic(d, [first])
+        let _ = swift.table.add(swift.table.RECEIVER, [number, first, 0], t)
+        return t
+    }
+    let second = word(f, i + 1)
+    let both = swift.table.get(swift.table.RECEIVER, [number, first, second])
+    if both != 0 { return both }
+    let t = swift.meta.generic(d, [first, second])
+    let _ = swift.table.add(swift.table.RECEIVER, [number, first, second], t)
+    t
+}
+
+pub fn of(f: frame.Frame, number: u64, name: str, n: u64) -> Call needs { guest.App } {
+    let i = n & 15
+    let words = n >> 12 & 7
+    match n >> 4 & 3 {
+        0 => Call { f, p: f.x20(), t: word(f, i), direct: (n & DIRECT) != 0, n }
+        1 => Call { f, p: f.x20(), t: applied(f, number, name, i), direct: (n & DIRECT) != 0, n }
+        _ => {
+            let p = address(f, i)
+            if i < 8 && i + words > 8 {
+                p = scratch(f, 2)
+                for j in 0..words { k.w64(p + j * 8, word(f, i + j)) }
+            }
+            Call { f, p, t: applied(f, number, name, i + words), direct: (n & DIRECT) != 0, n }
+        }
+    }
+}
+
+/// The method's own type parameter `i`.
+pub fn Call.other(c: Call, i: u64) -> u64 needs { std.Unsafe } { word(c.f, (c.n >> 8 & 15) + i) }
+/// The number for the function itself.
+pub fn Call.code(c: Call) -> u64 { c.n >> 16 }
+
+/// Must be called at the end: gives up `self` if the function was given it.
+pub fn Call.done(c: Call) needs { guest.App } { if (c.n & GIVEN) != 0 { swift.values.destroy(c.p, c.t) } }
+
+// ---- indices ----
+
+/// Address of an index among the arguments.
+pub fn Call.index(c: Call, mut a: swift.args.Args, s: swift.items.Facts, slot: u64) -> u64 needs { std.Unsafe } {
+    if !c.direct { return a.next() }
+    if swift.types.kind(swift.abi.descriptor(s.index())) != swift.kind.HASH_INDEX { return a.here() }
+    // An index of a set or dictionary: place, age, and what kind of set it is.
+    let at = scratch(c.f, slot)
+    k.w64(at, a.next())
+    k.w32(at + 8, (a.next() & 0xffff_ffff).to_u32())
+    k.w8(at + 12, (a.next() & 0xff).to_u8())
+    at
+}
+
+/// The two ends of a range of indices among the arguments.
+pub fn Call.range(c: Call, mut a: swift.args.Args, s: swift.items.Facts, slot: u64) -> (u64, u64) needs { guest.App } {
+    if !c.direct {
+        let r = a.next()
+        return (r, r + swift.items.offset(swift.meta.apply("Sn", [s.index()]), 1))
+    }
+    let at = scratch(c.f, slot)
+    k.w64(at, a.next())
+    k.w64(at + 8, a.next())
+    (at, at + 8)
+}
+
+/// Where the function should put an index, a slice, or an optional one, before [[Call.give]].
+pub fn Call.out(c: Call) -> u64 needs { std.Unsafe } { if c.direct { scratch(c.f, 3) } else { c.f.x(8) } }
+
+/// Hands over what was put at [[Call.out]], a value of type `t`.
+pub fn Call.give(c: Call, t: u64) needs { std.Unsafe } { if c.direct { load(c.f, scratch(c.f, 3), t) } }
+
+/// Loads a small value into the registers it is returned in. All our types that go this way are
+/// words, except the index of a hash table and an optional word.
+pub fn load(f: frame.Frame, at: u64, t: u64) needs { std.Unsafe } {
+    let size = swift.abi.size(t)
+    if size == 13 {
+        f.set(2, k.r8(at + 12).to_u64())
+        f.set(1, k.r32(at + 8).to_u64())
+        f.set(0, k.r64(at))
+        return
+    }
+    if size == 9 {
+        f.set(1, k.r8(at + 8).to_u64())
+        f.set(0, k.r64(at))
+        return
+    }
+    if size < 8 {
+        f.set(0, swift.show.integer(at, size))
+        return
+    }
+    for i in 0..(size / 8) { f.set(i, k.r64(at + i * 8)) }
+}
