@@ -70,6 +70,10 @@ class Wrong(Exception):
     pass
 
 
+class Skipped(Exception):
+    pass
+
+
 largest = 0
 left = {"": 0, "-wal": 0, "-journal": 0}
 
@@ -595,7 +599,108 @@ def damage(o, seed, folder, steps):
         o.ask("table 0", f"vacuum 0 {r.randrange(3)}", f"clear 0 {d.trees[0].root}", f"drop 0 {d.trees[2].root}", "commit 0", "rollback 0", "close 0")
 
 
-KINDS = dict(write=write, turns=turns, damage=damage)
+def peers(o, seed, folder, steps):
+    """Connections to one file, in ours and in the real one the same: what each may do and what it
+    sees must be the same."""
+    r = random.Random(seed)
+    host = f"{folder}/p.db"
+    for x in ["", "-wal", "-journal", "-shm"]:
+        if os.path.exists(host + x):
+            os.remove(host + x)
+    c = sqlite3.connect(host, isolation_level=None)
+    mode = r.choice(["DELETE", "WAL", "WAL", "WAL"])
+    c.execute("PRAGMA page_size=1024")
+    c.execute("CREATE TABLE t(a)")
+    c.execute(f"PRAGMA journal_mode={mode}")
+    c.close()
+    o.do("wipe ~/p.db", f"put {host} ~/p.db")
+    n = r.randrange(2, 5)
+    real = [sqlite3.connect(host, isolation_level=None, timeout=0) for _ in range(n)]
+    for i, c in enumerate(real):
+        c.execute(f"PRAGMA wal_autocheckpoint={0 if mode == 'WAL' else 1000}")
+        o.do(f"open {i} ~/p.db", f"begin {i} 1", f"commit {i}")
+        c.execute("SELECT count(*) FROM t").fetchall()
+    state = [0] * n
+    did = []
+
+    def both(i, line, sql, *args, query=False):
+        """The same with both; whether it went well."""
+        got = o.ask(line)[0]
+        try:
+            rows = real[i].execute(sql, *args).fetchall()
+            want = "ok"
+        except sqlite3.Error as e:
+            rows = []
+            want = f"fault {e.sqlite_errorcode}"
+        # Rows come as lines too; what goes wrong is told apart by its first word.
+        said = got[0] if got and got[0].startswith("fault") else "ok"
+        if want == "fault 5898":
+            # The real one could not delete its journal: the file system's fault.
+            raise Skipped
+        did.append(f"{line[:60]}: {want} {rows if len(rows) < 2 else ''}")
+        if said != want:
+            raise Wrong(f"{line[:80]}: ours {said}, the real one {want}\n  " + "\n  ".join(did[-25:]))
+        if query and want == "ok":
+            return got, rows
+        return want == "ok"
+
+    for _ in range(steps):
+        i = r.randrange(n)
+        k = r.random()
+        if state[i] == 0:
+            if k < 0.45:
+                real[i].execute("BEGIN")
+                if both(i, f"begin {i} 1", "SELECT count(*) FROM t"):
+                    state[i] = 1
+                else:
+                    real[i].execute("ROLLBACK")
+            elif k < 0.9:
+                how = r.choice([2, 2, 2, 3])
+                if both(i, f"begin {i} {how}", "BEGIN IMMEDIATE" if how == 2 else "BEGIN EXCLUSIVE"):
+                    state[i] = 2
+            elif k < 0.95:
+                how = r.randrange(4)
+                answer = both(i, f"checkpoint {i} {how}", f"PRAGMA wal_checkpoint({['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'][how]})", query=True)
+                if not answer:
+                    continue
+                got, rows = answer
+                if got != [" ".join(map(str, rows[0]))]:
+                    raise Wrong(f"checkpoint {i} {how}: ours {got}, the real one {rows}\n  " + "\n  ".join(did[-25:]))
+            elif k < 0.98 and r.random() < 0.3:
+                to = r.choice([0, 5])
+                answer = both(i, f"mode {i} {to}", f"PRAGMA journal_mode={'WAL' if to else 'DELETE'}", query=True)
+                if answer is not False and answer[0] != ["5" if answer[1][0][0] == "wal" else "0"]:
+                    raise Wrong(f"mode {i} {to}: ours {answer[0]}, the real one {answer[1]}\n  " + "\n  ".join(did[-25:]))
+            continue
+        if k < 0.35:
+            got, rows = both(i, f"rows {i} 2", "SELECT rowid, a FROM t ORDER BY rowid", query=True)
+            want = [f"{a} {token(b)}" for a, b in rows]
+            if got != want:
+                raise Wrong(f"{i} sees {got[:3]} ({len(got)}) and not {want[:3]} ({len(want)})\n  " + "\n  ".join(did[-25:]))
+        elif k < 0.7:
+            if state[i] == 1:
+                # The first change is what asks for the right to write.
+                key = r.randrange(1, 200)
+                if not both(i, f"begin {i} 2", "DELETE FROM t WHERE rowid=-1"):
+                    continue
+                state[i] = 2
+            for _ in range(r.randrange(1, 20)):
+                key = r.randrange(1, 300)
+                v = random_value(r, 2000)
+                did.append(f"  row {i} {key}: {o.ask(f"row {i} 2 {key} {token(v)}")[0]}")
+                real[i].execute("INSERT OR REPLACE INTO t(rowid, a) VALUES(?,?)", (key, v))
+        elif k < 0.95:
+            if both(i, f"commit {i}", "COMMIT"):
+                state[i] = 0
+        else:
+            both(i, f"rollback {i}", "ROLLBACK")
+            state[i] = 0
+    for i in range(n):
+        o.do(f"rollback {i}", f"close {i}")
+        real[i].close()
+
+
+KINDS = dict(write=write, turns=turns, damage=damage, peers=peers)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
@@ -608,10 +713,14 @@ if __name__ == "__main__":
     a = a.parse_args()
     folder = tempfile.mkdtemp()
     o = Ours(a.bloody)
-    bad = 0
+    bad = skipped = 0
     for seed in range(a.first, a.first + a.count):
         try:
             KINDS[a.kind](o, seed, folder, a.steps)
+        except Skipped:
+            skipped += 1
+            o.close()
+            o.start()
         except (Wrong, sqlite3.Error) as e:
             signal.alarm(0)
             bad += 1
@@ -625,5 +734,5 @@ if __name__ == "__main__":
         o.log = []
     o.close()
     shutil.rmtree(folder)
-    print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad, up to {largest} pages, {left['-journal']} journals and {left['-wal']} logs left by killed apps")
+    print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad, {skipped} skipped, up to {largest} pages, {left['-journal']} journals and {left['-wal']} logs left by killed apps")
     sys.exit(bad != 0)
