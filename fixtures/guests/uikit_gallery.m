@@ -114,6 +114,23 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 - (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
 @end
 
+@interface FruitController : UITableViewController
+@end
+@implementation FruitController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Fruit";
+}
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return 3; }
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = path.row == 0 ? @"Apple" : path.row == 1 ? @"Pear" : @"Plum";
+    cell.detailTextLabel.text = @"Ripe";
+    cell.accessoryType = path.row == 1 ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+@end
+
 @interface GroupsController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @end
 @implementation GroupsController {
@@ -154,6 +171,11 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section == 1) {
+        FruitController *fruit = [[FruitController alloc] initWithStyle:UITableViewStylePlain];
+        fruit.hidesBottomBarWhenPushed = YES;
+        [self.navigationController pushViewController:fruit animated:YES];
+    }
     if (path.section != 0) return;
     if (path.row == 0) {
         [self presentViewController:[SheetController new] animated:YES completion:nil];

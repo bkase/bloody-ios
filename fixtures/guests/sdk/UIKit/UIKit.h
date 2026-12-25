@@ -528,6 +528,7 @@ typedef NS_ENUM(NSInteger, UITableViewScrollPosition) { UITableViewScrollPositio
 @property (nonatomic, strong) UITabBarItem *tabBarItem;
 @property (nonatomic, readonly) UIViewController *presentedViewController, *presentingViewController;
 @property (nonatomic) NSInteger modalPresentationStyle;
+@property (nonatomic) BOOL hidesBottomBarWhenPushed;
 - (void)loadView;
 - (void)viewDidLoad;
 - (void)viewWillAppear:(BOOL)animated;
@@ -537,6 +538,10 @@ typedef NS_ENUM(NSInteger, UITableViewScrollPosition) { UITableViewScrollPositio
 - (void)viewDidLayoutSubviews;
 - (void)presentViewController:(UIViewController *)controller animated:(BOOL)animated completion:(void (^)(void))completion;
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion;
+@end
+@interface UITableViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+- (instancetype)initWithStyle:(UITableViewStyle)style;
+@property (nonatomic, strong) UITableView *tableView;
 @end
 enum { UIModalPresentationFullScreen = 0, UIModalPresentationPageSheet = 1, UIModalPresentationAutomatic = -2 };
 @interface UINavigationBar : UIView
