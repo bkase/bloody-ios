@@ -70,7 +70,9 @@ const K_BLEND: u64 = 464
 const K_THROUGH: u64 = 472
 /// What the app keeps with the layer under keys of its own, a dictionary.
 const K_OWN: u64 = 480
-const K_BYTES: u64 = 488
+/// It is drawn again whenever it gets another size.
+const K_REDRAWS: u64 = 488
+const K_BYTES: u64 = 496
 
 /// The rare part of a layer, made if there is none yet.
 pub fn rare(l: u64) -> u64 needs { std.Unsafe, k.Sys } {
@@ -428,6 +430,9 @@ priv fn place_subs_as(l: u64, s: u64) needs { guest.App } {
     }
 }
 
+/// What a layer that belongs to no view asks for when it has another size.
+priv fn resized_asks(l: u64) -> u64 needs { std.Unsafe } { if k.r64(l + L_RARE) != 0 && k.r64(k.r64(l + L_RARE) + K_REDRAWS) != 0 { TO_LAY_OUT | TO_DRAW } else { TO_LAY_OUT } }
+
 pub fn set_bounds(l: u64, b: geo.Rect) needs { guest.App } {
     let old = bounds(l)
     if old == b { return }
@@ -435,7 +440,7 @@ pub fn set_bounds(l: u64, b: geo.Rect) needs { guest.App } {
     place(l)
     if old.size() != b.size() {
         refresh(l)
-        if k.r64(l + L_VIEW) == 0 { mark(l) }
+        if k.r64(l + L_VIEW) == 0 { mark(l, resized_asks(l)) }
     }
 }
 pub fn set_position(l: u64, p: geo.Point) needs { std.Unsafe, k.Sys } {
@@ -465,7 +470,7 @@ pub fn adopt(l: u64) needs { guest.App } {
     read_back(l)
     if old.size() != bounds(l).size() {
         refresh(l)
-        if k.r64(l + L_VIEW) == 0 { mark(l) }
+        if k.r64(l + L_VIEW) == 0 { mark(l, resized_asks(l)) }
     }
 }
 /// The place in the layer's own words of what its record shows.
@@ -499,6 +504,7 @@ priv fn copy_layer(from: u64, to: u64) needs { guest.App } {
     props.retain_all(to)
     let rares = k.r64(from + L_RARE)
     if rares != 0 {
+        objc.release(k.r64(rare(to) + K_OWN))
         let _ = k.Sys.memcpy(rare(to), rares, K_BYTES)
         for at in [K_INK, K_FILTER, K_BLEND] { let _ = objc.retain(k.r64(rares + at)) }
         k.w64(rare(to) + K_OWN, if k.r64(rares + K_OWN) == 0 { 0 } else { guest.tell(k.r64(rares + K_OWN), "mutableCopyWithZone:", [0]) })
@@ -804,23 +810,48 @@ const MOST_COPIES: u64 = 1000
 
 // ---- drawing by the app ----
 
-/// Asks for `display` or `layoutSublayers` in the next turn of the run loop.
-priv fn mark(l: u64) needs { std.Unsafe, k.Sys } {
-    if k.r64(l + L_DIRTY) != 0 { return }
-    k.w64(l + L_DIRTY, 1)
-    seq.push(DIRTY, objc.retain(l))
+/// What a layer has asked for: to lay out what is in it, to be drawn. And that it is in the list of those
+/// that have asked.
+const TO_LAY_OUT: u64 = 1
+const TO_DRAW: u64 = 2
+const LISTED: u64 = 4
+
+/// Asks for `layoutSublayers` or `display` in the next turn of the run loop.
+priv fn mark(l: u64, what: u64) needs { std.Unsafe, k.Sys } {
+    let had = k.r64(l + L_DIRTY)
+    k.w64(l + L_DIRTY, had | what | LISTED)
+    if (had & LISTED) == 0 { seq.push(DIRTY, objc.retain(l)) }
 }
+/// Does it now if it was asked for, and forgets that.
+priv fn serve(l: u64, what: u64) needs { guest.App } {
+    if (k.r64(l + L_DIRTY) & what) == 0 { return }
+    k.w64(l + L_DIRTY, k.r64(l + L_DIRTY) & ~what)
+    ask_event(l, if what == TO_DRAW { "onDraw" } else { "onLayout" })
+    let _ = guest.tell(l, if what == TO_DRAW { "display" } else { "layoutSublayers" }, [])
+}
+/// Asks a layer of the app's own class what it does when something happens to it. For others the answer
+/// is nothing.
+priv fn ask_event(l: u64, key: str) needs { guest.App } {
+    if objc.isa(l) < world.IMAGES && k.r64(l + L_DELEGATE) == 0 { return }
+    let name = foundation.string(key)
+    let a = guest.tell(l, "actionForKey:", [name])
+    if a != 0 { let _ = guest.tell(a, "runActionForKey:object:arguments:", [name, l, 0]) }
+}
+
+const ROUNDS: u64 = 8
 
 /// Serves the layers that asked, and brings everything that is animated to where it is now. Runs once per
 /// turn, before the picture is taken.
 pub fn update() needs { guest.App } {
-    if seq.len(DIRTY) != 0 {
+    // Laying out one may move another: a few rounds do, and a layer that always asks again has to wait.
+    for _ in 0..ROUNDS {
+        if seq.len(DIRTY) == 0 { break }
         let all = seq.items(DIRTY)
         seq.clear(DIRTY)
+        for l in all { k.w64(l + L_DIRTY, k.r64(l + L_DIRTY) & ~LISTED) }
+        for l in all { serve(l, TO_LAY_OUT) }
         for l in all {
-            k.w64(l + L_DIRTY, 0)
-            let _ = guest.tell(l, "layoutSublayers", [])
-            let _ = guest.tell(l, "display", [])
+            serve(l, TO_DRAW)
             objc.release(l)
         }
     }
@@ -836,13 +867,34 @@ priv fn display(l: u64) needs { guest.App } {
         let _ = guest.tell(d, "displayLayer:", [l])
         return
     }
+    changing(l, "contents") { =>
+        if draws_by_code(l) {
+            let b = bounds(l)
+            let c = new_context(b.size())
+            if b.x != 0.0 || b.y != 0.0 { concat(c, geo.translation(-b.x, -b.y)) }
+            let _ = guest.tell(l, "drawInContext:", [c])
+            layer.set_content(record(l), drawn(c))
+            objc.release(c)
+        }
+    }
+}
+/// Is there code of the app's that draws a layer: its own, or its delegate's?
+priv fn draws_by_code(l: u64) -> bool needs { std.Unsafe, k.Sys } {
     let draws = objc.sel("drawInContext:")
-    let own = objc.method(objc.isa(l), draws) != objc.method(part.class("CALayer"), draws)
-    if !own && !objc.responds(d, objc.sel("drawLayer:inContext:")) { return }
-    let c = new_context(bounds(l).size())
-    let _ = guest.tell(l, "drawInContext:", [c])
-    layer.set_content(record(l), drawn(c))
-    objc.release(c)
+    if objc.isa(l) >= world.IMAGES && objc.method(objc.isa(l), draws) != objc.method(part.class("CALayer"), draws) { return true }
+    let d = k.r64(l + L_DELEGATE)
+    if k.r64(l + L_VIEW) == 0 { return objc.responds(d, objc.sel("drawLayer:inContext:")) }
+    view_overrides(d, "drawLayer:inContext:")
+}
+priv fn view_overrides(v: u64, message: str) -> bool needs { std.Unsafe, k.Sys } {
+    let s = objc.sel(message)
+    objc.isa(v) >= world.IMAGES && objc.method(objc.isa(v), s) != objc.method(part.class("UIView"), s)
+}
+/// Is the layer of a view drawn by the app's code for layers rather than by `drawRect:`?
+pub fn draws_view(l: u64, v: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if objc.isa(l) < world.IMAGES && objc.isa(v) < world.IMAGES { return false }
+    let display = objc.sel("display")
+    draws_by_code(l) || view_overrides(v, "displayLayer:") || objc.isa(l) >= world.IMAGES && objc.method(objc.isa(l), display) != objc.method(part.class("CALayer"), display)
 }
 
 priv fn dealloc_layer(l: u64) needs { guest.App } {
@@ -1022,20 +1074,15 @@ pub fn layer_call(index: u64, f: frame.Frame) needs { guest.App } {
             insert_beside(l, f.x(3), f.x(2), 0)
             remove(f.x(2))
         }
-        .NeedsDisplay | .NeedsDisplayIn => if k.r64(l + L_VIEW) != 0 { uikit.redraw(k.r64(l + L_VIEW)) } else { mark(l) }
-        .DisplayNow => {
-            if k.r64(l + L_DIRTY) != 0 {
-                k.w64(l + L_DIRTY, 0)
-                let _ = guest.tell(l, "display", [])
-            }
-        }
+        .NeedsDisplay | .NeedsDisplayIn => if k.r64(l + L_VIEW) != 0 { uikit.redraw(k.r64(l + L_VIEW)) } else { mark(l, TO_DRAW) }
+        .DisplayNow => if k.r64(l + L_VIEW) != 0 { uikit.draw_now(k.r64(l + L_VIEW)) } else { serve(l, TO_DRAW) }
         .Display => display(l)
         .DrawIn => {
             let d = k.r64(l + L_DELEGATE)
             if objc.responds(d, objc.sel("drawLayer:inContext:")) { let _ = guest.tell(d, "drawLayer:inContext:", [l, f.x(2)]) }
         }
-        .NeedsLayout => if k.r64(l + L_VIEW) != 0 { uikit.needs_layout(k.r64(l + L_VIEW)) } else { mark(l) }
-        .LayoutNow => if k.r64(l + L_VIEW) != 0 { uikit.layout_now(k.r64(l + L_VIEW)) } else { let _ = guest.tell(l, "layoutSublayers", []) }
+        .NeedsLayout => if k.r64(l + L_VIEW) != 0 { uikit.needs_layout(k.r64(l + L_VIEW)) } else { mark(l, TO_LAY_OUT) }
+        .LayoutNow => if k.r64(l + L_VIEW) != 0 { uikit.layout_now(k.r64(l + L_VIEW)) } else { serve(l, TO_LAY_OUT) }
         .LayoutSubs => {
             let d = k.r64(l + L_DELEGATE)
             if objc.responds(d, objc.sel("layoutSublayersOfLayer:")) { let _ = guest.tell(d, "layoutSublayersOfLayer:", [l]) }
@@ -1066,12 +1113,8 @@ pub fn layer_call(index: u64, f: frame.Frame) needs { guest.App } {
         }
         .Mask => f.ret(k.r64(l + L_MASK))
         .SetMask => set_mask(l, f.x(2))
-        .OwnValue => f.ret(if k.r64(l + L_RARE) == 0 || k.r64(k.r64(l + L_RARE) + K_OWN) == 0 { 0 } else { foundation.dictionary_get(k.r64(k.r64(l + L_RARE) + K_OWN), f.x(2)) })
-        .SetOwnValue => {
-            let r = rare(l)
-            if k.r64(r + K_OWN) == 0 { k.w64(r + K_OWN, foundation.new_mutable_dictionary()) }
-            let _ = guest.tell(k.r64(r + K_OWN), "setValue:forKey:", [f.x(2), f.x(3)])
-        }
+        .OwnValue => f.ret(own_value(l, true, f.x(2)))
+        .SetOwnValue => keep_own(rare(l) + K_OWN, f.x(2), f.x(3))
     }
 }
 
