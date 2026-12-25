@@ -76,12 +76,29 @@ tests in `charts_tests.blood` and `fixtures/swift/Cha*` keep them:
   after rounding the domain, is closest to 4; of two, the smaller. Whole numbers have no step below 1.
 - Dates have a list of steps (`charts.dates.STEPS`). A label has the day or the year only if that is not
   the same for all ticks; the last tick does not count.
-- A label is left out if it would touch the one before. The last one may be cut at the edge of the plot.
+- A label the chart writes itself has the room up to the next tick; the last one ends with the plot. What
+  does not fit is cut with "…", and if not even that fits the text is clipped. A label the app writes
+  (`AxisValueLabel("…")`) may lie over its neighbour and is cut only at the end of the plot. Centered
+  ones stay inside the plot by the same amount on both sides. With `.greedy` a label that would touch one
+  with more priority is left out (`Axis.make_room` in `charts_axis.blood`).
+- A legend is a grid: the first row takes as many entries as fit, the columns are as wide as their widest
+  entry. Sizes, symbols and lines that go with a value have entries as colors do.
+- A function is sampled about once for a point, more closely where it bends, and broken where it jumps or
+  has a pole (`split` in `charts_plots.blood`).
 - A bar takes 70 % of its band, a bar at a number is 8 points wide, a line 2. Symbols have the area of a
   circle that is as large as the app says. The end of a stack is round by 2 points, the rest is not.
 - A `RuleMark`, a line and the numbers at an axis never take the style around the chart in the same way:
   marks without a style are blue or in that style, axes always gray.
 - Where nobody says how much of the domain is seen, a chart that scrolls shows a third of it.
+
+### What a chart sounds like
+
+`accessibilityChartDescriptor(_:)` and the framework Accessibility behind it (`kit_accessibility.blood`:
+`AXChartDescriptor`, its axes, series and points, `AXCustomContent`, `AccessibilityNotification`,
+`AccessibilitySettings`, `AXNameFromColor`) are there as objects that keep what they are given. Nobody
+asks for a descriptor, as on Apple's phone while VoiceOver is off: `makeChartDescriptor` is not called.
+UIKit's own side of it (`UIAccessibility.isReduceMotionEnabled`, `post(notification:argument:)`, traits,
+`UIAccessibilityElement`, custom actions and rotors) is `kit_spoken.blood`.
 
 ## Adding to it
 
@@ -111,5 +128,6 @@ changed costs nothing.
 - `Chart3D` and `SurfacePlot`, which came with iOS 26.
 - `compositingLayer(style:)` inside another layer: it is drawn without the style (and reported).
 - A label of an axis that is a view, not a text, does not take part in `chartXAxisStyle`.
-- The elements that are told for functions (`LinePlot(x:y:) { x in … }`): Apple tells its own samples.
+- The elements that are told for functions (`LinePlot(x:y:) { x in … }`) have Apple's names and places, but
+  other numbers of samples and other extremes: Apple's samples are not evenly spaced.
 - Annotations widen a scale that has `plotDimension(padding:)` by up to a point less than Apple's.

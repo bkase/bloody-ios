@@ -1,0 +1,649 @@
+/// What HealthKit does: makes types, units and samples, keeps what is saved, asks who may see it, and
+/// answers queries. See [[kits.health]] for the classes.
+namespace kits.health
+
+const DOMAIN: str = "com.apple.healthkit"
+// `HKErrorCode`.
+const INVALID: i64 = 3
+const DENIED: i64 = 4
+const NOT_ASKED: i64 = 5
+const NO_DATA: i64 = 11
+// `HKAuthorizationStatus`.
+const REFUSED: u64 = 1
+const ALLOWED: u64 = 2
+// `HKStatisticsOptions`.
+const BY_SOURCE: u64 = 1
+const AVERAGE: u64 = 2
+const LOWEST: u64 = 4
+const HIGHEST: u64 = 8
+const SUM: u64 = 16
+const RECENT: u64 = 32
+const LONG: u64 = 64
+
+// This library's words.
+const ROOT: u64 = world.PART_ROOTS + (kits.HEALTH - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The types there are so far, by identifier: each exists once.
+const TYPES: u64 = ROOT
+/// What is saved, in that order, and what was deleted.
+const SAMPLES: u64 = ROOT + 8
+const DELETED: u64 = ROOT + 16
+/// How often something was saved or deleted. Each object has the number it had then, and an anchor is one.
+const TURN: u64 = ROOT + 24
+/// Queries that go on being told.
+const RUNNING: u64 = ROOT + 32
+/// What the person has said about each type, as numbers by identifier.
+const SHARES: u64 = ROOT + 40
+const READS: u64 = ROOT + 48
+/// 0 not looked yet, 1 the app was built without the entitlement, 2 with it.
+const ENTITLED: u64 = ROOT + 56
+const HOME: u64 = ROOT + 64
+
+/// How long the answer of another process takes.
+const SOON: u64 = 5_000_000
+
+fn get(o: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } { kits.objects.get(o, name) }
+fn put(o: u64, name: str, v: u64) needs { guest.App } { kits.objects.put(o, name, v) }
+fn words(o: u64, name: str) -> str needs { std.Unsafe, k.Sys } { kits.objects.text(o, name) }
+fn seconds(o: u64, name: str) -> f64 needs { std.Unsafe, k.Sys } { foundation.seconds_of(get(o, name)) }
+fn new(name: str) -> u64 needs { guest.App } { objc.autorelease(kits.objects.new(name)) }
+fn address(run: Fn) -> u64 { part.address(kits.HEALTH, TABLE, run) }
+fn date(at: f64) -> u64 needs { guest.App } { objc.autorelease(foundation.new_date(at)) }
+fn list(at: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(at) == 0 { k.w64(at, foundation.new_mutable_array(8)) }
+    k.r64(at)
+}
+fn table(at: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(at) == 0 { k.w64(at, foundation.new_mutable_dictionary()) }
+    k.r64(at)
+}
+fn failure(code: i64, says: str) -> u64 needs { guest.App } { kits.objects.error(DOMAIN, code, says) }
+fn refuse(says: str) needs { guest.App } { foundation.raise("NSInvalidArgumentException", says) }
+
+/// The argument of a method that a part of its name stands before: `given(f, "+[A b:c:]", "c")`.
+fn given(f: frame.Frame, method: str, part: str) -> u64 needs { std.Unsafe } {
+    let i: u64 = 2
+    for one in method.split(":") {
+        if one.ends_with(part) { return if i < 8 { f.x(i) } else { k.r64(f.stack() + (i - 8) * 8) } }
+        // A duration is a double, which has registers of its own.
+        if one != "duration" { i += 1 }
+    }
+    0
+}
+
+// ---- types ----
+
+/// The one type with an identifier, of a class. Quantities know what they are measured in.
+fn type_of(class: str, id: str) -> u64 needs { guest.App } {
+    let known = foundation.dictionary_get(table(TYPES), foundation.string(id))
+    if known != 0 { return known }
+    let t = new(class)
+    put(t, "identifier", foundation.string(id))
+    if class == "HKQuantityType" {
+        for (unit, style, names) in kits.health.names.QUANTITIES {
+            if !names.split(" ").any({ n => n == id[24..] }) { continue }
+            put(t, "_unit", foundation.string(unit))
+            put(t, "aggregationStyle", style)
+        }
+        if words(t, "_unit").is_empty() { return 0 }
+    }
+    foundation.table_put(table(TYPES), foundation.string(id), t)
+    t
+}
+fn type_named(method: str, id: str) -> u64 needs { guest.App } {
+    for (word, class, names) in kits.health.names.KINDS {
+        if !method.contains(word) { continue }
+        if !names.is_empty() && !names.split(" ").any({ n => id.ends_with(n) }) { return 0 }
+        return type_of(class, id)
+    }
+    0
+}
+fn type_known(method: str) -> u64 needs { guest.App } {
+    for (word, class, id) in kits.health.names.SINGLE { if method.contains(word) { return type_of(class, id) } }
+    0
+}
+fn is_cumulative(t: u64) -> bool needs { std.Unsafe, k.Sys } { get(t, "aggregationStyle") == 0 }
+
+// ---- units and quantities ----
+
+fn unit_of(factors: Vec<health.units.Factor>) -> u64 needs { guest.App } {
+    let u = new("HKUnit")
+    put(u, "unitString", foundation.string(health.units.text(factors)))
+    u
+}
+fn factors(u: u64) -> Vec<health.units.Factor> needs { std.Unsafe, k.Sys } { health.units.parse(words(u, "unitString")) ?? [] }
+/// A unit an app has written.
+fn unit(s: str) -> u64 needs { guest.App } {
+    match health.units.parse(s) {
+        .Some(all) => unit_of(all)
+        .None => {
+            refuse("Unable to parse factorization string $s")
+            0
+        }
+    }
+}
+/// `+gramUnitWithMetricPrefix:`, `+mileUnit`: a unit by its method.
+fn unit_by(method: str, prefix: u64) -> u64 needs { guest.App } {
+    for (name, symbol) in kits.health.names.UNITS {
+        if !method.contains(" ${name}Unit") { continue }
+        return unit("${if method.contains("Prefix:") && prefix < health.units.PREFIXES.len() { health.units.PREFIXES[prefix].0 } else { "" }}$symbol")
+    }
+    0
+}
+fn quantity(v: f64, u: u64) -> u64 needs { guest.App } {
+    let q = new("HKQuantity")
+    put(q, "_unit", u)
+    kits.objects.put_real(q, "_value", v)
+    q
+}
+fn is_alike(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } { health.units.alike(health.units.scale(factors(a)), health.units.scale(factors(b))) }
+/// How much a quantity is in a unit.
+fn value_in(q: u64, u: u64) -> f64 needs { guest.App } {
+    let (v, own) = (kits.objects.real(q, "_value"), get(q, "_unit"))
+    if own == u || words(own, "unitString") == words(u, "unitString") { return v }
+    let (from, to) = (health.units.scale(factors(own)), health.units.scale(factors(u)))
+    if !health.units.alike(from, to) { refuse("Attempt to convert incompatible units: ${words(own, "unitString")}, ${words(u, "unitString")}") }
+    health.units.convert(v, from, to)
+}
+fn quantity_text(q: u64) -> str needs { guest.App } { "${foundation.text(guest.tell(objc.autorelease(foundation.new_double(kits.objects.real(q, "_value"))), "stringValue", []))} ${words(get(q, "_unit"), "unitString")}" }
+
+// ---- samples ----
+
+/// The app is the only source there is.
+fn home() -> u64 needs { guest.App } {
+    if k.r64(HOME) == 0 {
+        let info = foundation.bundle_info(foundation.main_bundle())
+        let s = new("HKSource")
+        put(s, "name", foundation.string(kits.asks.app_name()))
+        put(s, "bundleIdentifier", foundation.string(foundation.text(foundation.get_text(info, "CFBundleIdentifier"))))
+        let r = kits.objects.new("HKSourceRevision")
+        put(r, "source", s)
+        put(r, "version", foundation.string(foundation.text(foundation.get_text(info, "CFBundleVersion"))))
+        put(r, "productType", foundation.string("iPhone17,1"))
+        put(r, "_major", 18)
+        put(r, "_minor", 6)
+        k.w64(HOME, r)
+    }
+    k.r64(HOME)
+}
+/// A set of the source, if there is something of it.
+fn sources(some: bool) -> u64 needs { guest.App } {
+    let all: Vec<u64> = []
+    if some { all.push(get(home(), "source")) }
+    objc.autorelease(foundation.new_set(all))
+}
+/// A sample of a class, with what the method that makes it was given.
+fn sample(class: str, t: u64, start: u64, end: u64, device: u64, metadata: u64) -> u64 needs { guest.App } {
+    let s = new(class)
+    if foundation.seconds_of(end) < foundation.seconds_of(start) { refuse("Attempt to create a sample whose end date is before its start date") }
+    put(s, "UUID", objc.autorelease(foundation.new_uuid()))
+    put(s, "sourceRevision", home())
+    put(s, "_type", t)
+    put(s, "startDate", start)
+    put(s, "endDate", end)
+    put(s, "device", device)
+    put(s, "metadata", metadata)
+    s
+}
+fn sample_by(class: str, f: frame.Frame, method: str) -> u64 needs { guest.App } { sample(class, given(f, method, "Type"), given(f, method, "startDate"), given(f, method, "endDate"), given(f, method, "device"), given(f, method, "metadata")) }
+fn quantity_sample(f: frame.Frame, method: str) -> u64 needs { guest.App } {
+    let (t, q) = (given(f, method, "Type"), given(f, method, "quantity"))
+    if !health.units.alike(health.units.scale(health.units.parse(words(t, "_unit")) ?? []), health.units.scale(factors(get(q, "_unit")))) {
+        refuse("HKQuantitySample ${quantity_text(q)} is not compatible with a type of ${words(t, "identifier")}")
+    }
+    let s = sample_by(if is_cumulative(t) { "HKCumulativeQuantitySample" } else { "HKDiscreteQuantitySample" }, f, method)
+    put(s, "quantity", q)
+    s
+}
+/// The feeling a number between -1 and 1 stands for, as `HKStateOfMindValenceClassification`.
+fn feeling(v: f64) -> u64 {
+    let i: u64 = 1
+    for end in [-0.7142857142857143f64, -0.42857142857142855, -0.14285714285714285, 0.14285714285714285, 0.42857142857142855, 0.7142857142857143] { if v > end { i += 1 } }
+    i
+}
+fn sample_text(s: u64) -> str needs { guest.App } {
+    let what = if part.is(s, "HKQuantitySample") { "${quantity_text(get(s, "quantity"))} " } else if part.is(s, "HKCategorySample") { "${get(s, "value")} " } else { "" }
+    let r = get(s, "sourceRevision")
+    let id = foundation.text(guest.tell(get(s, "UUID"), "UUIDString", []))
+    let (from, to) = (foundation.text(guest.tell(get(s, "startDate"), "description", [])), foundation.text(guest.tell(get(s, "endDate"), "description", [])))
+    "$what$id \"${words(get(r, "source"), "name")}\" (${words(r, "version")}), \"${words(r, "productType")}\" (${get(r, "_major")}.${get(r, "_minor")}) ($from - $to)"
+}
+
+// ---- who may do what ----
+
+/// Was the app built with the entitlement? On a simulator it is a text in the program itself.
+fn is_entitled() -> bool needs { std.Unsafe, k.Sys } {
+    if k.r64(ENTITLED) == 0 {
+        let (at, bytes) = loader.section(loader.image_base(0), "__TEXT", "__entitlements")
+        k.w64(ENTITLED, if at != 0 && k.text(at, bytes).contains("com.apple.developer.healthkit") { 2 } else { 1 })
+    }
+    k.r64(ENTITLED) == 2
+}
+fn not_entitled() -> u64 needs { guest.App } { if is_entitled() { 0 } else { failure(DENIED, "Missing com.apple.developer.healthkit entitlement.") } }
+fn said(at: u64, t: u64) -> u64 needs { guest.App } {
+    // Whoever may use a type in parts may use the whole.
+    if kits.asks.status(kits.asks.HEALTH) != 0 { return kits.asks.status(kits.asks.HEALTH) }
+    foundation.as_int(foundation.dictionary_get(table(at), get(t, "identifier"))).to_u64()
+}
+fn unsaid(at: u64, types: u64) -> Vec<u64> needs { guest.App } {
+    if types == 0 { return [] }
+    [t for t in foundation.items(guest.tell(types, "allObjects", [])) if said(at, t) == 0]
+}
+/// Asks for what nobody was asked yet. `done` is a block with a flag and an error, or 0.
+fn ask(shares: u64, reads: u64, done: u64) needs { guest.App } {
+    let e = not_entitled()
+    if e != 0 { return kits.objects.run_elsewhere(SOON, done, [0, e]) }
+    for (types, key, what) in [(reads, "NSHealthShareUsageDescription", "read"), (shares, "NSHealthUpdateUsageDescription", "write")] {
+        if types == 0 || foundation.count_of(types) == 0 || !kits.asks.reason(key).is_empty() { continue }
+        refuse("$key must be set in the app's Info.plist in order to request $what authorization.")
+    }
+    let (more, else_) = (unsaid(SHARES, shares), unsaid(READS, reads))
+    if more.is_empty() && else_.is_empty() { return kits.objects.run_elsewhere(SOON, done, [1, 0]) }
+    let about = foundation.new_array([foundation.array(more), foundation.array(else_)])
+    let at = heap.alloc(16)
+    k.w64(at, about)
+    k.w64(at + 8, if done == 0 { 0 } else { objc_api.block_copy(done) })
+    let why = if else_.is_empty() { kits.asks.reason("NSHealthUpdateUsageDescription") } else { kits.asks.reason("NSHealthShareUsageDescription") }
+    kits.asks.ask(kits.asks.Question { what: kits.asks.HEALTH, title: "“${kits.asks.app_name()}” Would Like to Access and Update Your Health Data", message: why, buttons: [("Don’t Allow", REFUSED), ("Allow", ALLOWED)] }, address(.Asked), at)
+}
+/// The answer is about these types; others are asked about again.
+fn answered(at: u64) needs { guest.App } {
+    let answer = kits.asks.status(kits.asks.HEALTH)
+    let about = k.r64(at)
+    for (i, to) in [(0u64, SHARES), (1, READS)] {
+        for t in foundation.items(foundation.item(about, i)) { foundation.table_put(table(to), get(t, "identifier"), objc.autorelease(foundation.new_int(answer.to_i64()))) }
+    }
+    kits.asks.set_status(kits.asks.HEALTH, 0)
+    kits.objects.run_elsewhere(0, k.r64(at + 8), [1, 0])
+    if k.r64(at + 8) != 0 { objc_api.block_release(k.r64(at + 8)) }
+    objc.release(about)
+    heap.free(at)
+}
+/// Why these objects cannot be saved or deleted, or 0.
+fn refusal(all: [u64]) -> u64 needs { guest.App } {
+    let e = not_entitled()
+    if e != 0 { return e }
+    for s in all {
+        match said(SHARES, get(s, "_type")) {
+            0 => { return failure(NOT_ASKED, "Authorization is not determined") }
+            REFUSED => { return failure(DENIED, "Not authorized") }
+            _ => ()
+        }
+    }
+    0
+}
+
+// ---- what is kept ----
+
+fn next_turn() -> u64 needs { std.Unsafe } {
+    k.w64(TURN, k.r64(TURN) + 1)
+    k.r64(TURN)
+}
+fn place_of(s: u64) -> Option<u64> needs { guest.App } {
+    let i: u64 = 0
+    for o in foundation.items(list(SAMPLES)) {
+        if o == s || guest.tell(get(o, "UUID"), "isEqual:", [get(s, "UUID")]) != 0 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+/// Saves samples; an error, or 0.
+fn save(all: [u64]) -> u64 needs { guest.App } {
+    let e = refusal(all)
+    if e != 0 { return e }
+    for s in all {
+        if place_of(s) is .Some(_) { continue }
+        put(s, "_row", next_turn())
+        foundation.push(list(SAMPLES), s)
+        if get(s, "objects") != 0 {
+            for o in foundation.items(guest.tell(get(s, "objects"), "allObjects", [])) {
+                put(o, "_row", next_turn())
+                foundation.push(list(SAMPLES), o)
+            }
+        }
+    }
+    tell_changes(all)
+    0
+}
+fn delete(all: [u64]) -> u64 needs { guest.App } {
+    let e = refusal(all)
+    if e != 0 { return e }
+    let gone: Vec<u64> = []
+    for s in all {
+        if place_of(s) is .Some(i) {
+            let d = new("HKDeletedObject")
+            put(d, "UUID", get(s, "UUID"))
+            put(d, "_type", get(s, "_type"))
+            put(d, "_row", next_turn())
+            foundation.push(list(DELETED), d)
+            gone.push(objc.autorelease(objc.retain(foundation.item(list(SAMPLES), i))))
+            foundation.splice_array(list(SAMPLES), i, 1, [])
+        } else { return failure(INVALID, "Object not found") }
+    }
+    tell_changes(gone)
+    0
+}
+/// Calls a block that hears how it went: a flag and an error.
+fn done(block: u64, e: u64) needs { guest.App } { kits.objects.run_elsewhere(SOON, block, [if e == 0 { 1 } else { 0 }, e]) }
+
+// ---- queries ----
+
+fn descriptor(t: u64, p: u64) -> u64 needs { guest.App } {
+    let d = new("HKQueryDescriptor")
+    put(d, "sampleType", t)
+    put(d, "predicate", p)
+    d
+}
+/// The query `q` of an app's `init`, which asks for one type.
+fn start_query(q: u64, t: u64, p: u64, block: u64) needs { guest.App } {
+    kits.objects.start(q)
+    put(q, "objectType", t)
+    put(q, "sampleType", if part.is(t, "HKSampleType") { t } else { 0 })
+    put(q, "predicate", p)
+    put(q, "_descriptors", foundation.array([descriptor(t, p)]))
+    put(q, "_done", block)
+}
+fn start_queries(q: u64, all: u64, block: u64) needs { guest.App } {
+    kits.objects.start(q)
+    put(q, "_descriptors", all)
+    put(q, "_done", block)
+}
+fn asks_for(q: u64, s: u64) -> bool needs { guest.App } {
+    for d in foundation.items(get(q, "_descriptors")) {
+        if get(d, "sampleType") == get(s, "_type") && (get(d, "predicate") == 0 || guest.tell(get(d, "predicate"), "evaluateWithObject:", [s]) & 0xff != 0) { return true }
+    }
+    false
+}
+/// Everything a query asks for that came after a turn, sorted and limited.
+fn found(q: u64, after: u64, limit: u64, order: u64) -> u64 needs { guest.App } {
+    let out = [s for s in foundation.items(list(SAMPLES)) if get(s, "_row") > after && asks_for(q, s)]
+    let sorted = if order == 0 || foundation.count_of(order) == 0 { foundation.array(out) } else { guest.tell(foundation.array(out), "sortedArrayUsingDescriptors:", [order]) }
+    if limit == 0 || foundation.count_of(sorted) <= limit { return sorted }
+    foundation.array(foundation.items(sorted)[..limit])
+}
+fn deleted(q: u64, after: u64) -> u64 needs { guest.App } {
+    let types = [get(d, "sampleType") for d in foundation.items(get(q, "_descriptors"))]
+    foundation.array([d for d in foundation.items(list(DELETED)) if get(d, "_row") > after && types.any({ t => t == get(d, "_type") })])
+}
+fn anchor(at: u64) -> u64 needs { guest.App } {
+    let a = new("HKQueryAnchor")
+    put(a, "_row", at)
+    a
+}
+/// Why a query cannot be answered, or 0.
+fn hindrance(q: u64) -> u64 needs { guest.App } {
+    let e = not_entitled()
+    if e != 0 { return e }
+    let types = [get(d, "sampleType") for d in foundation.items(get(q, "_descriptors"))]
+    for t in types {
+        if t != 0 && said(READS, t) == 0 && said(SHARES, t) == 0 { return failure(NOT_ASKED, "Authorization not determined") }
+    }
+    0
+}
+
+fn execute(q: u64) needs { guest.App } {
+    let block = get(q, "_done")
+    let e = hindrance(q)
+    if part.is(q, "HKSampleQuery") || part.is(q, "HKDocumentQuery") {
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { found(q, 0, get(q, "limit"), get(q, "sortDescriptors")) }, e])
+    } else if part.is(q, "HKAnchoredObjectQuery") {
+        if e != 0 { return kits.objects.run_elsewhere(SOON, block, [q, 0, 0, 0, e]) }
+        let more = found(q, get(q, "_anchor"), get(q, "_limit"), 0)
+        let gone = deleted(q, get(q, "_anchor"))
+        put(q, "_anchor", if get(q, "_limit") != 0 && foundation.count_of(more) == get(q, "_limit") { get(foundation.item(more, get(q, "_limit") - 1), "_row") } else { k.r64(TURN) })
+        kits.objects.run_elsewhere(SOON, block, [q, more, gone, anchor(get(q, "_anchor")), 0])
+        if get(q, "updateHandler") != 0 { foundation.push(list(RUNNING), q) }
+    } else if part.is(q, "HKObserverQuery") {
+        observed(q, e)
+        if e == 0 { foundation.push(list(RUNNING), q) }
+    } else if part.is(q, "HKStatisticsQuery") {
+        let all = found(q, 0, 0, 0)
+        let none = if e != 0 { e } else if foundation.count_of(all) == 0 { failure(NO_DATA, "No data available for the specified predicate.") } else { 0 }
+        kits.objects.run_elsewhere(SOON, block, [q, if none != 0 { 0 } else { facts(get(q, "objectType"), foundation.items(all), get(q, "_options"), .None) }, none])
+    } else if part.is(q, "HKStatisticsCollectionQuery") {
+        kits.objects.run_elsewhere(SOON, get(q, "initialResultsHandler"), [q, if e != 0 { 0 } else { days_of(q) }, e])
+        if e == 0 && get(q, "statisticsUpdateHandler") != 0 { foundation.push(list(RUNNING), q) }
+    } else if part.is(q, "HKCorrelationQuery") {
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { found(q, 0, 0, 0) }, e])
+    } else if part.is(q, "HKSourceQuery") {
+        let some = e == 0 && foundation.count_of(found(q, 0, 0, 0)) != 0
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { sources(some) }, e])
+    } else if part.is(q, "HKActivitySummaryQuery") {
+        // The rings are drawn by a watch, and there is none.
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { foundation.array([]) }, e])
+    } else if part.is(q, "HKWorkoutRouteQuery") {
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { foundation.array(parts_of(get(q, "_series"))) }, 1, e])
+    } else if part.is(q, "HKQuantitySeriesSampleQuery") {
+        // Each sample is a series of one.
+        for s in foundation.items(found(q, 0, 0, 0)) {
+            if e == 0 && (get(q, "_series") == 0 || get(q, "_series") == s) { kits.objects.run_elsewhere(SOON, block, [q, get(s, "quantity"), objc.autorelease(foundation.new_interval(seconds(s, "startDate"), seconds(s, "endDate"))), if get(q, "includeSample") != 0 { s } else { 0 }, 0, 0]) }
+        }
+        kits.objects.run_elsewhere(SOON, block, [q, 0, 0, 0, 1, e])
+    } else if part.is(q, "HKVerifiableClinicalRecordQuery") {
+        kits.objects.run_elsewhere(SOON, block, [q, if e != 0 { 0 } else { foundation.array([]) }, e])
+    } else { kits.objects.run_elsewhere(SOON, block, [q, 0, 1, if e != 0 { e } else { failure(NO_DATA, "No data available for the specified predicate.") }]) }
+}
+fn stop(q: u64) needs { guest.App } {
+    let i: u64 = 0
+    for one in foundation.items(list(RUNNING)) {
+        if one == q { return foundation.splice_array(list(RUNNING), i, 1, []) }
+        i += 1
+    }
+}
+/// An observer hears that something is different, and says when it is done with it, which nobody waits for.
+fn observed(q: u64, e: u64) needs { guest.App } {
+    let finished = objc.autorelease(swift.flow.block(address(.Tell), 0))
+    kits.objects.run_elsewhere(SOON, get(q, "_done"), [q, finished, e])
+}
+/// Tells the queries that go on what has changed.
+fn tell_changes(all: [u64]) needs { guest.App } {
+    if k.r64(RUNNING) == 0 { return }
+    for q in foundation.items(k.r64(RUNNING)) {
+        let one: u64 = 0
+        for s in all { if asks_for(q, s) { one = s } }
+        if one == 0 { continue }
+        if part.is(q, "HKObserverQuery") { observed(q, 0) }
+        if part.is(q, "HKAnchoredObjectQuery") {
+            let (more, gone) = (found(q, get(q, "_anchor"), 0, 0), deleted(q, get(q, "_anchor")))
+            put(q, "_anchor", k.r64(TURN))
+            kits.objects.run_elsewhere(SOON, get(q, "updateHandler"), [q, more, gone, anchor(k.r64(TURN)), 0])
+        }
+        if part.is(q, "HKStatisticsCollectionQuery") {
+            let days = days_of(q)
+            kits.objects.run_elsewhere(SOON, get(q, "statisticsUpdateHandler"), [q, day_at(days, seconds(one, "startDate")), days, 0])
+        }
+    }
+}
+
+/// What a series consists of so far.
+fn parts_of(o: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let all = get(o, "_parts")
+    if all == 0 { [] } else { foundation.items(all) }
+}
+
+// ---- summing up ----
+
+/// Seconds between two moments.
+@derive(Copy)
+struct Span { from: f64, to: f64 }
+
+/// How much of a sample is in a span: all of one that takes no time.
+fn share(s: u64, within: Option<Span>) -> f64 needs { std.Unsafe, k.Sys } {
+    let w = within ?? { return 1.0 }
+    let (from, to) = (seconds(s, "startDate"), seconds(s, "endDate"))
+    if to <= from { return if from >= w.from && from < w.to { 1.0 } else { 0.0 } }
+    std.num.max((std.num.min(to, w.to) - std.num.max(from, w.from)) / (to - from), 0.0)
+}
+/// What the samples of a type say together. In a span, what is counted is divided by time.
+fn facts(t: u64, all: [u64], options: u64, within: Option<Span>) -> u64 needs { guest.App } {
+    let u = unit(words(t, "_unit"))
+    let (n, sum, low, high, long) = (0u64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let (first, last, recent) = (0.0f64, 0.0f64, 0u64)
+    for s in all {
+        let part = share(s, within)
+        if part <= 0.0 { continue }
+        let v = value_in(get(s, "quantity"), u)
+        let (from, to) = (seconds(s, "startDate"), seconds(s, "endDate"))
+        if n == 0 || v < low { low = v }
+        if n == 0 || v > high { high = v }
+        if n == 0 || from < first { first = from }
+        if n == 0 || to > last { last = to }
+        if recent == 0 || to >= seconds(recent, "endDate") { recent = s }
+        sum += v * (if is_cumulative(t) { part } else { 1.0 })
+        long += (to - from) * part
+        n += 1
+    }
+    let out = new("HKStatistics")
+    put(out, "quantityType", t)
+    let span = within ?? Span { from: first, to: last }
+    put(out, "startDate", date(span.from))
+    put(out, "endDate", date(span.to))
+    if options & BY_SOURCE != 0 { put(out, "sources", guest.tell(sources(n != 0), "allObjects", [])) }
+    if n == 0 { return out }
+    if options & SUM != 0 { put(out, "sumQuantity", quantity(sum, u)) }
+    if options & AVERAGE != 0 { put(out, "averageQuantity", quantity(sum / n.to_f64(), u)) }
+    if options & LOWEST != 0 { put(out, "minimumQuantity", quantity(low, u)) }
+    if options & HIGHEST != 0 { put(out, "maximumQuantity", quantity(high, u)) }
+    if options & LONG != 0 { put(out, "duration", quantity(long, unit("s"))) }
+    if options & RECENT != 0 {
+        put(out, "mostRecentQuantity", get(recent, "quantity"))
+        put(out, "mostRecentQuantityDateInterval", objc.autorelease(foundation.new_interval(seconds(recent, "startDate"), seconds(recent, "endDate"))))
+    }
+    out
+}
+
+/// The moment `n` intervals after the anchor of a collection.
+fn boundary(q: u64, n: i64) -> f64 needs { guest.App } {
+    let parts = objc.autorelease(guest.tell(get(q, "intervalComponents"), "copy", []))
+    for (name, set) in [("year", "setYear:"), ("quarter", "setQuarter:"), ("month", "setMonth:"), ("weekOfYear", "setWeekOfYear:"), ("day", "setDay:"), ("hour", "setHour:"), ("minute", "setMinute:"), ("second", "setSecond:")] {
+        let v = guest.tell(parts, name, []).to_i64()
+        if v != NOT_SET { let _ = guest.tell(parts, set, [(v * n).to_u64()]) }
+    }
+    let calendar = guest.tell(parts, "calendar", [])
+    foundation.seconds_of(guest.tell(if calendar == 0 { guest.tell(objc.find("NSCalendar"), "currentCalendar", []) } else { calendar }, "dateByAddingComponents:toDate:options:", [parts, get(q, "anchorDate"), 0]))
+}
+/// `NSDateComponentUndefined`.
+const NOT_SET: i64 = 0x7fff_ffff_ffff_ffff
+/// In which interval of a collection a moment is.
+fn interval_at(q: u64, at: f64) -> i64 needs { guest.App } {
+    let from = seconds(q, "anchorDate")
+    let one = boundary(q, 1) - from
+    if one <= 0.0 { return 0 }
+    let n = std.f64.floor((at - from) / one).to_i64()
+    while boundary(q, n) > at { n -= 1 }
+    while boundary(q, n + 1) <= at { n += 1 }
+    n
+}
+/// The collection a query makes of all there is: only the intervals that have something in them.
+fn days_of(q: u64) -> u64 needs { guest.App } {
+    let all = foundation.items(found(q, 0, 0, 0))
+    all.sort_by { a, b => geo.order(seconds(a, "startDate"), seconds(b, "startDate")) }
+    let days = objc.autorelease(foundation.new_mutable_array(8))
+    let next: Option<i64> = .None
+    for s in all {
+        let n = interval_at(q, seconds(s, "startDate"))
+        if next is .Some(m) { n = std.num.max(n, m) }
+        while true {
+            let span = Span { from: boundary(q, n), to: boundary(q, n + 1) }
+            if span.from > seconds(s, "startDate") && span.from >= seconds(s, "endDate") { break }
+            foundation.push(days, facts(get(q, "objectType"), all, get(q, "options"), .Some(span)))
+            n += 1
+            next = .Some(n)
+        }
+    }
+    let c = new("HKStatisticsCollection")
+    put(c, "_list", days)
+    put(c, "_query", q)
+    c
+}
+/// The statistics of the interval a moment is in: of an empty one, if nothing is there.
+fn day_at(days: u64, at: f64) -> u64 needs { guest.App } {
+    for d in foundation.items(get(days, "_list")) { if seconds(d, "startDate") <= at && at < seconds(d, "endDate") { return d } }
+    let q = get(days, "_query")
+    let n = interval_at(q, at)
+    facts(get(q, "objectType"), [], get(q, "options"), .Some(Span { from: boundary(q, n), to: boundary(q, n + 1) }))
+}
+
+// ---- workouts ----
+
+/// How long a workout took: what was paused is not in it.
+fn active_time(events: u64, from: f64, to: f64) -> f64 needs { guest.App } {
+    let (sum, since) = (0.0f64, Option.Some(from))
+    if events != 0 {
+        for e in foundation.items(events) {
+            let at = foundation.interval_ends(get(e, "dateInterval")).0
+            if at > to { continue }
+            match get(e, "type") {
+                PAUSED | PAUSED_ITSELF => {
+                    if since is .Some(s) { sum += at - s }
+                    since = .None
+                }
+                RESUMED | RESUMED_ITSELF => { if since is .None { since = .Some(at) } }
+                _ => ()
+            }
+        }
+    }
+    if since is .Some(s) { sum += std.num.max(to - s, 0.0) }
+    sum
+}
+// `HKWorkoutEventType`.
+const PAUSED: u64 = 1
+const RESUMED: u64 = 2
+const PAUSED_ITSELF: u64 = 5
+const RESUMED_ITSELF: u64 = 6
+
+fn workout(f: frame.Frame, method: str) -> u64 needs { guest.App } {
+    let s = sample("HKWorkout", type_known(" workoutType"), given(f, method, "startDate"), given(f, method, "endDate"), given(f, method, "device"), given(f, method, "metadata"))
+    put(s, "workoutActivityType", given(f, method, "ActivityType"))
+    for name in ["workoutEvents", "totalEnergyBurned", "totalDistance", "totalSwimmingStrokeCount", "totalFlightsClimbed"] { put(s, name, given(f, method, name)) }
+    let long = if method.contains("duration:") { f.d(0) } else { active_time(get(s, "workoutEvents"), seconds(s, "startDate"), seconds(s, "endDate")) }
+    kits.objects.put_real(s, "duration", if method.contains("duration:") && long == 0.0 { seconds(s, "endDate") - seconds(s, "startDate") } else { long })
+    s
+}
+/// The samples of a workout or of its builder.
+fn samples_of(o: u64) -> Vec<u64> needs { guest.App } {
+    if !part.is(o, "HKWorkoutBuilder") { return [s for s in foundation.items(list(SAMPLES)) if get(s, "workout") == o] }
+    if get(o, "_samples") == 0 { [] } else { foundation.items(get(o, "_samples")) }
+}
+/// What they say about a type.
+fn work_facts(o: u64, t: u64) -> u64 needs { guest.App } {
+    let own = [s for s in samples_of(o) if get(s, "_type") == t]
+    if own.is_empty() { return 0 }
+    let out = facts(t, own, if is_cumulative(t) { SUM | BY_SOURCE } else { AVERAGE | LOWEST | HIGHEST | RECENT | BY_SOURCE }, .None)
+    put(out, "startDate", get(o, "startDate"))
+    if get(o, "endDate") != 0 { put(out, "endDate", get(o, "endDate")) }
+    out
+}
+fn all_facts(o: u64) -> u64 needs { guest.App } {
+    let out = objc.autorelease(foundation.new_mutable_dictionary())
+    for s in samples_of(o) {
+        let t = get(s, "_type")
+        if part.is(t, "HKQuantityType") && foundation.dictionary_get(out, t) == 0 { foundation.table_put(out, t, work_facts(o, t)) }
+    }
+    out
+}
+/// The builder has everything: the workout is saved, and its samples belong to it.
+fn finish(b: u64) -> (u64, u64) needs { guest.App } {
+    if get(b, "startDate") == 0 || get(b, "endDate") == 0 { return (0, failure(INVALID, "Workout builder has not finished collecting.")) }
+    let w = sample("HKWorkout", type_known(" workoutType"), get(b, "startDate"), get(b, "endDate"), get(b, "device"), if get(b, "metadata") == 0 { 0 } else { get(b, "metadata") })
+    put(w, "workoutActivityType", get(get(b, "workoutConfiguration"), "activityType"))
+    if get(b, "workoutEvents") != 0 { put(w, "workoutEvents", get(b, "workoutEvents")) }
+    let (from, to) = (seconds(b, "startDate"), seconds(b, "endDate"))
+    let long = active_time(get(b, "workoutEvents"), from, to)
+    kits.objects.put_real(w, "duration", long)
+    let own = new("HKWorkoutActivity")
+    put(own, "UUID", objc.autorelease(foundation.new_uuid()))
+    put(own, "workoutConfiguration", get(b, "workoutConfiguration"))
+    put(own, "startDate", get(b, "startDate"))
+    put(own, "endDate", get(b, "endDate"))
+    kits.objects.put_real(own, "duration", long)
+    put(w, "workoutActivities", if get(b, "workoutActivities") == 0 { foundation.array([own]) } else { get(b, "workoutActivities") })
+    for (id, name) in kits.health.names.TOTALS {
+        let s = work_facts(b, type_of("HKQuantityType", "HKQuantityTypeIdentifier$id"))
+        if s != 0 && get(w, name) == 0 { put(w, name, get(s, "sumQuantity")) }
+    }
+    let all = samples_of(b)
+    for s in all { put(s, "workout", w) }
+    all.push(w)
+    let e = save(all)
+    if e != 0 { (0, e) } else { (w, 0) }
+}
