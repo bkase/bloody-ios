@@ -220,19 +220,22 @@ priv struct Source {
     d: u64
     at: u64
     end: u64
+    /// JSON5: comments, names without quotes, and what else people write by hand.
+    relaxed: bool
 }
 
 /// The document is not JSON.
 pub struct NotJson {}
 
-/// Reads JSON in UTF-8 at `at`. The document keeps no reference to that memory.
-pub fn read_json(at: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } fails { NotJson } {
+/// Reads JSON in UTF-8 at `at`, or JSON5 if it is `relaxed`. The document keeps no reference to
+/// that memory.
+pub fn read_json(at: u64, bytes: u64, relaxed: bool) -> u64 needs { std.Unsafe, k.Sys } fails { NotJson } {
     let d = make()
     // Text without escapes and numbers stay where they are, in a copy the document owns.
     let copy = take(d, bytes + 1)
     let _ = k.Sys.memcpy(copy, at, bytes)
     k.w8(copy + bytes, 0)
-    let s = Source { d, at: copy, end: copy + bytes }
+    let s = Source { d, at: copy, end: copy + bytes, relaxed }
     read_top(mut s, d + TOP) catch { e => {
         free(d)
         fail e
@@ -249,8 +252,24 @@ priv fn read_top(mut s: Source, n: u64) needs { std.Unsafe, k.Sys } fails { NotJ
 priv fn skip(mut s: Source) needs { std.Unsafe } {
     while s.at < s.end {
         let c = k.r8(s.at)
-        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return }
+        // There is a zero behind the text, so looking one byte ahead is safe.
+        if s.relaxed && c == '/' && (k.r8(s.at + 1) == '/' || k.r8(s.at + 1) == '*') { skip_comment(mut s) }
+        else if c == ' ' || c == '\n' || c == '\t' || c == '\r' || (s.relaxed && (c == 11 || c == 12)) { s.at += 1 }
+        else { return }
+    }
+}
+
+priv fn skip_comment(mut s: Source) needs { std.Unsafe } {
+    let block = k.r8(s.at + 1) == '*'
+    s.at += 2
+    while s.at < s.end {
+        let c = k.r8(s.at)
         s.at += 1
+        if !block && c == '\n' { return }
+        if block && c == '*' && k.r8(s.at) == '/' {
+            s.at += 1
+            return
+        }
     }
 }
 
@@ -273,8 +292,7 @@ priv fn read_value(mut s: Source, n: u64, depth: u64) needs { std.Unsafe, k.Sys 
             s.at += 1
             k.w64(n + KIND, DICT)
             while peek(mut s) != '}' {
-                if k.r8(s.at) != '"' { fail NotJson {} }
-                let (at, bytes) = read_text(mut s)?
+                let (at, bytes) = if quotes(s) { read_text(mut s)? } else if s.relaxed { read_word(mut s)? } else { fail NotJson {} }
                 if peek(mut s) != ':' { fail NotJson {} }
                 s.at += 1
                 let before = k.r64(n + COUNT)
@@ -295,7 +313,8 @@ priv fn read_value(mut s: Source, n: u64, depth: u64) needs { std.Unsafe, k.Sys 
             }
             s.at += 1
         }
-        '"' => {
+        '"' | '\'' => {
+            if !quotes(s) { fail NotJson {} }
             let (at, bytes) = read_text(mut s)?
             set(n, TEXT, at)
             k.w64(n + B, bytes)
@@ -312,8 +331,81 @@ priv fn read_value(mut s: Source, n: u64, depth: u64) needs { std.Unsafe, k.Sys 
             word(mut s, "null")?
             k.w64(n + KIND, NULL)
         }
-        _ => read_number(mut s, n)?
+        _ => if s.relaxed { read_free_number(mut s, n)? } else { read_number(mut s, n)? }
     }
+}
+
+/// Does text in quotes start here?
+priv fn quotes(s: Source) -> bool needs { std.Unsafe } { k.r8(s.at) == '"' || (s.relaxed && k.r8(s.at) == '\'') }
+
+/// A name without quotes.
+priv fn read_word(mut s: Source) -> (u64, u64) needs { std.Unsafe } fails { NotJson } {
+    let from = s.at
+    while s.at < s.end {
+        let c = k.r8(s.at)
+        let digit = c >= '0' && c <= '9' && s.at > from
+        if !(digit || (c | 0x20 >= 'a' && c | 0x20 <= 'z') || c == '_' || c == '$' || c >= 0x80) { break }
+        s.at += 1
+    }
+    if s.at == from { fail NotJson {} }
+    (from, s.at - from)
+}
+
+/// A number of JSON5: with a plus, hexadecimal, a point at either end, or no number at all.
+priv fn read_free_number(mut s: Source, n: u64) needs { std.Unsafe, k.Sys } fails { NotJson } {
+    let from = s.at
+    let minus = k.r8(s.at) == '-'
+    if minus || k.r8(s.at) == '+' { s.at += 1 }
+    let c = k.r8(s.at)
+    if c == 'I' || c == 'N' {
+        word(mut s, if c == 'I' { "Infinity" } else { "NaN" })?
+        let zero = 0.0f64
+        let v = if c == 'I' { 1.0 / zero } else { zero / zero }
+        return set(n, DOUBLE, (if minus { -v } else { v }).to_bits())
+    }
+    if c == '0' && k.r8(s.at + 1) | 0x20 == 'x' {
+        s.at += 2
+        let first = s.at
+        let v: u64 = 0
+        while std.enc.hex_nibble(k.r8(s.at)) is .Some(d) {
+            if v >> 60 != 0 { fail NotJson {} }
+            v = v << 4 | d.to_u64()
+            s.at += 1
+        }
+        if s.at == first { fail NotJson {} }
+        return if minus { set(n, INT, 0u64.wrapping_sub(v)) } else { set(n, UINT, v) }
+    }
+    let first = s.at
+    while k.r8(s.at) >= '0' && k.r8(s.at) <= '9' { s.at += 1 }
+    let count = s.at - first
+    if k.r8(s.at) == '.' {
+        s.at += 1
+        while k.r8(s.at) >= '0' && k.r8(s.at) <= '9' {
+            s.at += 1
+            count += 1
+        }
+    }
+    if count == 0 { fail NotJson {} }
+    if k.r8(s.at) | 0x20 == 'e' {
+        s.at += 1
+        if k.r8(s.at) == '+' || k.r8(s.at) == '-' { s.at += 1 }
+        digits(mut s)?
+    }
+    // Neither the plus nor a point at an end is for those who read the text as a number.
+    if !minus && first > from || k.r8(first) == '.' || k.r8(s.at - 1) == '.' {
+        let v = std.num.parse_f64(plain_number(k.bytes(first, s.at - first))) catch { _ => fail NotJson {} }
+        return set(n, DOUBLE, (if minus { -v } else { v }).to_bits())
+    }
+    set(n, NUMBER, from)
+    k.w64(n + B, s.at - from)
+}
+
+/// With a zero wherever a point has no digit beside it.
+priv fn plain_number(b: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(b.to_vec())
+    let s = if s.starts_with(".") { "0$s" } else { s }
+    let s = s.replace(".e", ".0e").replace(".E", ".0e")
+    if s.ends_with(".") { "${s}0" } else { s }
 }
 
 priv fn digits(mut s: Source) needs { std.Unsafe } fails { NotJson } {
@@ -345,6 +437,7 @@ priv fn read_number(mut s: Source, n: u64) needs { std.Unsafe } fails { NotJson 
 /// Text in quotes: where its characters are, and how many bytes. Escapes are resolved in place,
 /// as what they stand for is never longer.
 priv fn read_text(mut s: Source) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { NotJson } {
+    let quote = k.r8(s.at)
     s.at += 1
     let from = s.at
     let to = from
@@ -352,8 +445,8 @@ priv fn read_text(mut s: Source) -> (u64, u64) needs { std.Unsafe, k.Sys } fails
         if s.at >= s.end { fail NotJson {} }
         let c = k.r8(s.at)
         s.at += 1
-        if c == '"' { break }
-        if c < 0x20 { fail NotJson {} }
+        if c == quote { break }
+        if c < 0x20 && !(s.relaxed && c == '\t') { fail NotJson {} }
         if c != '\\' {
             k.w8(to, c)
             to += 1
@@ -369,7 +462,27 @@ priv fn read_text(mut s: Source) -> (u64, u64) needs { std.Unsafe, k.Sys } fails
             'r' => '\r'
             't' => '\t'
             'u' => 0
-            _ => fail NotJson {}
+            _ => {
+                if !s.relaxed { fail NotJson {} }
+                if e == '\n' || e == '\r' {
+                    // The line goes on.
+                    if e == '\r' && k.r8(s.at) == '\n' { s.at += 1 }
+                    continue
+                }
+                if e == '0' || e == 'x' {
+                    let v: u32 = 0
+                    if e == 'x' {
+                        for _ in 0..2u64 {
+                            let .Some(d) = std.enc.hex_nibble(k.r8(s.at)) else { fail NotJson {} }
+                            v = v << 4 | d.to_u32()
+                            s.at += 1
+                        }
+                    }
+                    to += put_char(to, v)
+                    continue
+                }
+                if e == 'v' { 11 } else { e }
+            }
         }
         if plain != 0 {
             k.w8(to, plain)
