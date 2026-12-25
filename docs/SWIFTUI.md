@@ -718,8 +718,8 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width. Quick Look says "No Preview" for every file. `fileDialogURLEnabled` is missing,
-  for it takes a `Predicate`. Titles of tiles in menus are not hyphenated.
+  as in a compact width. Quick Look says "No Preview" for every file. Titles of tiles in menus are not
+  hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
