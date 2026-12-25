@@ -168,6 +168,7 @@ sh fixtures/guests/check.sh                            # run test apps with know
 printf 'tree\ntap Tap me\nexpect Count: 1\n' | timeout 20 ./build/bloody script APP
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
 BLOODY_TRACE=1 …    # print every call the app makes
+BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 ```
 

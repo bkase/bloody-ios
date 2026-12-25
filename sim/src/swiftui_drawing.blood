@@ -145,11 +145,11 @@ priv fn emit(c: u64, ops: Vec<draw.Op>, there: bool) needs { guest.App } {
     let blend = swiftui.boxes.word(c, C_BLEND).to_u32()
     let opacity = swiftui.boxes.number(c, C_OPACITY)
     let filters: Vec<draw.Filter> = []
-    let moves: Vec<geo.Affine> = []
+    let moves: Vec<draw.Op> = []
     let link = k.r64(c + swiftui.boxes.C)
     while link != 0 {
         let f = k.r64(link + swiftui.boxes.A)
-        if k.r64(f + swiftui.boxes.KIND) == F_PROJECTION { moves.push(geo.read_affine(f + swiftui.boxes.WORDS)) } else { filters.push(filter_of(f, k.r64(c + swiftui.boxes.B))) }
+        if k.r64(f + swiftui.boxes.KIND) == F_PROJECTION { moves.push(through_projection(read_projection(f + swiftui.boxes.WORDS))) } else { filters.push(filter_of(f, k.r64(c + swiftui.boxes.B))) }
         link = k.r64(link + swiftui.boxes.B)
     }
     if masks != 0 || blend != draw.NORMAL || opacity != 1.0 || !filters.is_empty() {
@@ -157,7 +157,7 @@ priv fn emit(c: u64, ops: Vec<draw.Op>, there: bool) needs { guest.App } {
         open += 1
     }
     for m in moves {
-        out.push(push(m))
+        out.push(m.clone())
         open += 1
     }
     let t = transform(c)
@@ -173,6 +173,36 @@ priv fn emit(c: u64, ops: Vec<draw.Op>, there: bool) needs { guest.App } {
     write_ops(k.r64(c + swiftui.boxes.A), out)
 }
 
+/// What begins a part of a drawing that is seen through a projection.
+priv fn through_projection(m: [f64; 9]) -> draw.Op {
+    if m[2] == 0.0 && m[5] == 0.0 && m[8] == 1.0 { return push(geo.Affine { a: m[0], b: m[1], c: m[3], d: m[4], tx: m[6], ty: m[7] }) }
+    let by: Vec<f32> = []
+    for v in m { by.push(v.to_f32()) }
+    .Warp { by }
+}
+
+/// A filter as it is for a context that has been moved, turned and stretched before it was added:
+/// its lengths are those of the context, not of the canvas. The caller keeps it.
+priv fn filter_in(t: geo.Affine, o: u64) -> u64 needs { guest.App } {
+    let kind = k.r64(o + swiftui.boxes.KIND)
+    if t == geo.IDENTITY || kind != F_SHADOW && kind != F_BLUR && kind != F_PROJECTION { return objc.retain(o) }
+    let made = swiftui.boxes.copy(o)
+    if kind == F_PROJECTION {
+        let (there, back) = (affine_projection(t), affine_projection(t.inverse()))
+        write_projection(made + swiftui.boxes.WORDS, concat(concat(back, read_projection(o + swiftui.boxes.WORDS)), there))
+        return made
+    }
+    swiftui.boxes.set_number(made, 0, swiftui.boxes.number(o, 0) * (t.a * t.d - t.b * t.c).abs().sqrt())
+    if kind == F_SHADOW {
+        let (x, y) = (swiftui.boxes.number(o, 1), swiftui.boxes.number(o, 2))
+        swiftui.boxes.set_number(made, 1, t.a * x + t.c * y)
+        swiftui.boxes.set_number(made, 2, t.b * x + t.d * y)
+    }
+    made
+}
+
+priv fn affine_projection(t: geo.Affine) -> [f64; 9] { [t.a, t.b, 0.0, t.c, t.d, 0.0, t.tx, t.ty, 1.0] }
+
 priv fn add_clip(at: u64, p: path.Path, even_odd: bool, inverse: bool) needs { guest.App } {
     let c = own_context(at)
     let there = p.transformed(transform(c))
@@ -182,8 +212,7 @@ priv fn add_clip(at: u64, p: path.Path, even_odd: bool, inverse: bool) needs { g
         let all = path.new()
         let s = geo.rect(0.0, 0.0, swiftui.boxes.number(c, C_WIDTH), swiftui.boxes.number(c, C_HEIGHT))
         all.add_rect(s.union(there.bounds(true)).inset(-1000.0, -1000.0))
-        if even_odd { all.append(there) } else { all = all.cut_by(there, false, false) }
-        ops.push(.Clip { path: all.points(false), even_odd: true })
+        ops.push(.Clip { path: all.joined(there, .Difference, even_odd).points(false), even_odd: false })
     } else {
         ops.push(.Clip { path: there.points(false), even_odd })
         geo.write_rect(c + swiftui.boxes.WORDS + C_VISIBLE * 8, visible(c).intersect(there.bounds(true)))
@@ -210,7 +239,9 @@ priv fn drawn_layer(c: u64, function: u64, context: u64) -> (Vec<draw.Op>, u64) 
 priv fn shading_color(o: u64) -> u64 needs { std.Unsafe, k.Sys } { swiftui.boxes.new(BOX, BY_COLOR, o, 0) }
 
 /// What a shading comes to: gradients run from point to point of the drawing, not of the shape.
-priv fn shade(o: u64, c: u64, bounds: geo.Rect) -> swiftui.styles.Look needs { guest.App } {
+/// They mix their colors by `mixing` unless their options say otherwise: areas as the screen does,
+/// but texts and pictures as the eye sees it, which Apple's pictures show.
+priv fn shade(o: u64, c: u64, bounds: geo.Rect, mixing: u32) -> swiftui.styles.Look needs { guest.App } {
     let env = k.r64(c + swiftui.boxes.B)
     let kind = k.r64(o + swiftui.boxes.KIND)
     let a = k.r64(o + swiftui.boxes.A)
@@ -220,7 +251,7 @@ priv fn shade(o: u64, c: u64, bounds: geo.Rect) -> swiftui.styles.Look needs { g
         BY_LINEAR | BY_RADIAL | BY_CONIC => {
             // GradientOptions: repeat 1, mirror 2, linearColor 4.
             let options = swiftui.boxes.word(o, 4)
-            let colors = swiftui.styles.colors_at(a, if (options & 4) != 0 { draw.LIGHT } else { draw.DEVICE }, env)
+            let colors = swiftui.styles.colors_at(a, if (options & 4) != 0 { draw.LIGHT } else { mixing }, env)
             let spread: u32 = if (options & 2) != 0 { draw.MIRROR } else if (options & 1) != 0 { draw.REPEAT } else { draw.PAD }
             let n = [swiftui.boxes.number(o, 0), swiftui.boxes.number(o, 1), swiftui.boxes.number(o, 2), swiftui.boxes.number(o, 3)]
             if kind == BY_LINEAR { return swiftui.styles.linear_between(move colors, n[0], n[1], n[2], n[3], spread) }
@@ -230,7 +261,7 @@ priv fn shade(o: u64, c: u64, bounds: geo.Rect) -> swiftui.styles.Look needs { g
         BY_TILES => tiles(a, geo.point(swiftui.boxes.number(o, 0), swiftui.boxes.number(o, 1)), geo.read_rect(o + swiftui.boxes.WORDS + 16), swiftui.boxes.number(o, 6))
         BY_PALETTE => {
             let t = swift.meta.apply("7SwiftUI15GraphicsContextV7ShadingV", [])
-            if swift.arrays.count(a) == 0 { swiftui.styles.foreground(env, bounds) } else { shade(k.r64(swift.arrays.element(a, t, 0)), c, bounds) }
+            if swift.arrays.count(a) == 0 { swiftui.styles.foreground(env, bounds) } else { shade(k.r64(swift.arrays.element(a, t, 0)), c, bounds, mixing) }
         }
         BY_BACKDROP => {
             api.report("a GraphicsContext shading that repeats what is behind it")
@@ -336,7 +367,7 @@ priv fn text_at(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + swiftui.boxes.A)
 priv fn put_image(c: u64, o: u64, r: geo.Rect, fills: bool) needs { guest.App } {
     let env = k.r64(o + swiftui.boxes.B)
     let own = k.r64(o + swiftui.boxes.C)
-    let ink = if own != 0 { shade(own, c, r) } else { swiftui.styles.foreground(env, r) }
+    let ink = if own != 0 { shade(own, c, r, draw.PERCEPTUAL) } else { swiftui.styles.foreground(env, r) }
     emit(c, image_ops(k.r64(o + swiftui.boxes.A), env, r, ink, fills), false)
 }
 
@@ -351,7 +382,7 @@ priv fn put_text(c: u64, o: u64, r: geo.Rect) needs { guest.App } {
     let black = swiftui.styles.with_foreground_word(env, 0x000000ff)
     let ops = swiftui.texts.ops(at, black, r)
     objc.release(black)
-    emit(c, swiftui.styles.through(ops, shade(own, c, r), r), false)
+    emit(c, swiftui.styles.through(ops, shade(own, c, r, draw.PERCEPTUAL), r), false)
 }
 
 /// The item of the canvas that carries a tag, or 0.
@@ -405,10 +436,10 @@ priv fn give_colors(f: frame.Frame, m: [f64]) needs { std.Unsafe, k.Sys } { put_
 
 priv fn read_path(at: u64) -> path.Path needs { std.Unsafe } { swiftui.paths.read(at) }
 
-priv fn fill(c: u64, p: path.Path, shading: u64, even_odd: bool) needs { guest.App } { emit(c, swiftui.styles.paint(p, even_odd, shade(shading, c, p.bounds(true))), false) }
+priv fn fill(c: u64, p: path.Path, shading: u64, even_odd: bool) needs { guest.App } { emit(c, swiftui.styles.paint(p, even_odd, shade(shading, c, p.bounds(true), draw.DEVICE)), false) }
 
 priv fn stroke(c: u64, p: path.Path, shading: u64, line: draw.Line) needs { guest.App } {
-    let l = shade(shading, c, p.bounds(true))
+    let l = shade(shading, c, p.bounds(true), draw.DEVICE)
     if l.shades.is_empty() && l.blend == draw.NORMAL && l.opacity >= 1.0 {
         if p.is_empty() { return }
         emit(c, [p.drawn_along(line, l.paint)], false)
@@ -433,7 +464,7 @@ pub fn draw_call(what: DrawFn, f: frame.Frame, n: u64) needs { guest.App } {
         }
         .AddFilter => {
             let c = own_context(f.x20())
-            k.w64(c + swiftui.boxes.C, chain(objc.retain(k.r64(f.x(0))), k.r64(c + swiftui.boxes.C)))
+            k.w64(c + swiftui.boxes.C, chain(filter_in(transform(c), k.r64(f.x(0))), k.r64(c + swiftui.boxes.C)))
         }
         .Clip => add_clip(f.x20(), read_path(f.x(0)), (f.x(1) & 1) != 0, (f.x(2) & 1) != 0)
         .ClipToLayer => {
@@ -600,7 +631,7 @@ pub fn draw_call(what: DrawFn, f: frame.Frame, n: u64) needs { guest.App } {
         .Palette => put_box(f, swiftui.boxes.new(BOX, BY_PALETTE, objc.retain(f.x(0)), 0))
         .Projection => {
             let o = swiftui.boxes.new(BOX, F_PROJECTION, 0, 0)
-            geo.write_affine(o + swiftui.boxes.WORDS, flat_projection(f.x(0)))
+            write_projection(o + swiftui.boxes.WORDS, read_projection(f.x(0)))
             put_box(f, o)
         }
         .Shadow => {
