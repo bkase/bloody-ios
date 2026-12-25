@@ -66,6 +66,19 @@ priv fn between(pairs: [(u32, u32)]) -> Vec<swift.regex.Node> {
     out
 }
 
+/// `"a"..."z"`.
+priv fn from_to(a: u32, b: u32) -> Vec<swift.regex.Node> needs { k.Sys } {
+    if a > b { swift.stops.fatal("Range requires lowerBound <= upperBound") }
+    between([(a, b)])
+}
+
+/// The character in two registers as the end of a range, for which it may be only one scalar.
+priv fn end_of_range(f: frame.Frame, i: u64) -> u32 needs { std.Unsafe, k.Sys, k.Call } {
+    let all = swift.unicode.scalars(std.bytes.of_str(swift.text.at(f.address_of(i))))
+    if all.len() != 1 { swift.stops.fatal("A range of characters needs ends of a single scalar") }
+    all[0]
+}
+
 priv fn class(n: u64) -> Vec<swift.regex.Node> {
     match n {
         HEX => between([('A', 'F'), ('a', 'f'), ('0', '9')])
@@ -359,14 +372,43 @@ priv fn put_any(out: u64, o: u64, e: u64) needs { guest.App } {
 }
 
 pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
-    let n = TABLE[i].2
+    let (_, what, n) = TABLE[i]
+    if n >> 62 != 1 { return perform(what, f, n) }
+    // What the builder makes comes first, as in the function for a component that is there already.
+    let (at, last) = (n >> 32 & 0xff, n >> 40 & 0xff)
+    let t = swift.receiver.word(f, last)
+    let made = swift.values.room(t)
+    build(f, at, made)
+    for j in 0..at { k.w64(swift.receiver.address(f, at - j), swift.receiver.word(f, at - j - 1)) }
+    for j in (at + 2)..(last + 1) { k.w64(swift.receiver.address(f, j - 1), swift.receiver.word(f, j)) }
+    f.set(0, made)
+    perform(what, f, n & 0xffff_ffff)
+    swift.values.drop(made, t)
+}
+
+priv fn perform(what: Fn, f: frame.Frame, n: u64) needs { guest.App } {
     let me = f.x20()
     let out = f.x(8)
-    match TABLE[i].1 {
+    match what {
         .EndProgram => swift.programs.destroy(me)
         .EndMatch => swift.matches.destroy(me)
         .Message => swift.text.ret(f, swift.text.at(me))
         .Component => k.w64(out, program_of(me, f.x(0)))
+        .Consumer => {
+            let t = f.x(0)
+            let value = swift.classes.box(t)
+            swift.values.copy(value + swift.abi.boxed_at(t), me, t)
+            let gives = swift.witness.member(t, swift.types.find(COMPONENT), "RegexOutput")
+            k.w64(out, swift.programs.one(swift.regex.Node { kind: swift.regex.CUSTOM }, swift.programs.Extra { code: f.x(1), context: value, gives }))
+            objc.release(value)
+        }
+        .OfText => k.w64(out, swift.programs.of(swift.regex.literal(swift.text.at(f.address_of(0)))))
+        .OfPiece => k.w64(out, swift.programs.of(swift.regex.literal(swift.show.describe(f.at, swift.meta.apply("Ss", []), false))))
+        .OfScalar => {
+            let text: Vec<u8> = []
+            swift.unicode.encode(mut text, (f.x(0) & 0x1f_ffff).to_u32())
+            k.w64(out, swift.programs.of(swift.regex.literal(std.text.from_utf8_lossy(text))))
+        }
 
         .Nothing => {}
         .Expression => swift.values.copy(out, f.x(0), f.x(1))
@@ -381,12 +423,12 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         .OfBuilder => {
             let t = f.x(3)
             let part = swift.values.room(t)
-            build(f, part)
+            build(f, 0, part)
             let program = program_of(part, t)
             swift.values.drop(part, t)
             k.w64(out, if n == 0 { program } else { wrap(program, swift.regex.Node { kind: swift.regex.GROUP, n: 1, a: n }) })
         }
-        .Run => build(f, out)
+        .Run => build(f, 0, out)
         .NewReference => k.w64(out, swift.programs.new_reference())
         .Word => f.ret(k.r64(me))
 
@@ -403,7 +445,7 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
             if from.to_i64() < 0 { swift.stops.fatal("Cannot specify a negative lower bound") }
             if from == to { swift.stops.fatal("Cannot specify an empty range") }
             let once = to - from == 1
-            repeated(f, f.x(3), f.x(5), from, if to == world.FOREVER { swift.regex.FOREVER } else { to - 1 }, if once { swift.regex.BY_OPTIONS } else { eagerness(f.x(2)) })
+            repeated(f, f.x(3), f.x(5), from, if to == INT_MAX { swift.regex.FOREVER } else { to - 1 }, if once { swift.regex.BY_OPTIONS } else { eagerness(f.x(2)) })
         }
         .Around => k.w64(out, wrap(program_of(f.x(0), f.x(2)), swift.regex.Node { kind: n & 0xff, n: 1, a: n >> 8 }))
         .CaptureFor => k.w64(out, wrap(program_of(f.x(0), f.x(3)), swift.regex.Node { kind: swift.regex.CAPTURE, n: 1, b: f.x(1) }))
@@ -432,6 +474,24 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
             w.done()
             members[0].n = members.len() - 1
             k.w64(out, swift.programs.of(members))
+        }
+        .FromTo => k.w64(out, swift.programs.of(from_to(end_of_range(f, 0), end_of_range(f, 2))))
+        .FromToScalar => k.w64(out, swift.programs.of(from_to((f.x(0) & 0x1f_ffff).to_u32(), (f.x(1) & 0x1f_ffff).to_u32())))
+        // `CharacterClass(first, rest...)`.
+        .UnionOf => {
+            let first = f.x(0)
+            let rest = swift.items.of(swift.meta.array(swift.meta.apply("12RegexBuilder14CharacterClassV", [])))
+            let parts: Vec<u64> = [k.r64(first)]
+            let w = rest.walk(f.at + 8)
+            while true {
+                let e = w.next()
+                if e == 0 { break }
+                parts.push(k.r64(e))
+            }
+            k.w64(out, swift.programs.over(swift.regex.Node { kind: swift.regex.SET, n: parts.len() }, parts))
+            w.done()
+            objc.release(k.r64(first))
+            objc.release(f.x(1))
         }
         .Place => {
             k.w8(out, n.to_u8())
@@ -585,7 +645,7 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         }
         .FirstMatch => {
             let (h, program) = hunt(f, f.x(1), f.x(3))
-            put_maybe(out, h, find_quietly(mut h, FIRST), f.x(2))
+            put_maybe(out, h, find_quietly(mut h, n), f.x(2))
             done(h, program)
         }
         .MatchOf => {
@@ -633,9 +693,9 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
     }
 }
 
-/// Runs the builder closure in x0 and x1 and puts what it makes at `out`.
-priv fn build(f: frame.Frame, out: u64) needs { guest.App } {
-    let run = swift.args.Closure.of(f.x(0), f.x(1))
+/// Runs the builder closure that is argument `at` and puts what it makes at `out`.
+priv fn build(f: frame.Frame, at: u64, out: u64) needs { guest.App } {
+    let run = swift.args.Closure.of(swift.receiver.word(f, at), swift.receiver.word(f, at + 1))
     try { run.make(out)? } catch { t => swift.args.leave(f, t) }
     run.done()
 }
