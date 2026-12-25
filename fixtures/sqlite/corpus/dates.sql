@@ -1,0 +1,15 @@
+SELECT date('2024-02-29'), time('12:34:56.789'), datetime('2024-02-29 12:34:56'), julianday('2024-02-29'), strftime('%s', '2024-02-29'), unixepoch('2024-02-29 01:02:03');
+SELECT date('2024-02-29', '+1 year'), date('2024-02-29', '-1 year'), date('2024-01-31', '+1 month'), date('2024-03-31', '-1 month'), date('2024-02-29', '+1 day'), date('2024-02-29', '-60 days');
+SELECT datetime('2024-02-29 12:00', '+90 minutes'), datetime('2024-02-29 12:00', '-1.5 hours'), datetime('2024-02-29 12:00', '+10 seconds'), datetime('2024-02-29 12:00', '+0.5 days');
+SELECT date('2024-02-15', 'start of month'), date('2024-02-15', 'start of year'), datetime('2024-02-15 13:00', 'start of day'), date('2024-02-15', 'start of month', '+1 month', '-1 day');
+SELECT date('2024-02-15', 'weekday 0'), date('2024-02-15', 'weekday 4'), date('2024-02-15', 'weekday 5'), date('2024-02-15', 'weekday 7');
+SELECT datetime(1704067200, 'unixepoch'), datetime(1704067200.5, 'unixepoch'), datetime(1704067200, 'auto'), datetime(2460000.5), datetime(2460000.5, 'auto'), datetime('1704067200', 'unixepoch'), datetime(-1, 'unixepoch');
+SELECT strftime('%Y %m %d %H %M %S %f %j %J %s %w %W %%', '2024-02-29 13:14:15.678');
+SELECT strftime('%Y-%m-%dT%H:%M:%SZ', '2024-02-29T13:14:15Z'), strftime('%H:%M', '2024-02-29T13:14:15+02:00'), strftime('%x', '2024-01-01'), strftime('', '2024-01-01'), strftime('%Y');
+SELECT date('nonsense'), date(NULL), date('2024-13-01'), date('2024-02-30'), date('2024-2-3'), date('12:00'), time('25:00'), date(''), date('2024-02-29', 'nonsense');
+SELECT date('0000-01-01'), date('9999-12-31'), date('9999-12-31', '+1 day'), date('-0001-01-01'), julianday('0000-01-01');
+SELECT datetime('2024-02-29 12:34:56.789', 'subsec'), unixepoch('2024-02-29 12:34:56.789', 'subsecond'), time('12:34:56.789', 'subsec');
+SELECT datetime('2024-02-29 12:00', '+01:30'), datetime('2024-02-29 12:00', '-01:30');
+SELECT typeof(CURRENT_DATE), length(CURRENT_TIMESTAMP), length(CURRENT_TIME), date('now') = CURRENT_DATE;
+SELECT julianday('2024-02-29 12:00') - julianday('2024-02-28 12:00'), (julianday('2024-03-01') - julianday('2024-02-01')) * 24;
+SELECT datetime('2024-07-01 12:00', 'utc') IS NOT NULL, datetime('2024-07-01 12:00', 'localtime') IS NOT NULL;

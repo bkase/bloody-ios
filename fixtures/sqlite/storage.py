@@ -9,8 +9,10 @@ KIND is one of
     turns   ours and the real one change the same file in turns, also with a write-ahead log
     damage  bytes of good files are changed; ours must answer, whatever it is
     peers   several connections to one file, at once
+    cursors several cursors in a tree that changes
+    copies  VACUUM, backups, databases in memory
 """
-import argparse, copy, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
+import argparse, copy, functools, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
 
 BUSY, CORRUPT, FULL, NOTADB = 5, 11, 13, 26
 
@@ -277,6 +279,40 @@ class Known:
                     if a != b:
                         raise Wrong(f"{t.name}: ours has {a[:200]}, not {b[:200]}; {len(got)} rows, not {len(want)}")
 
+    def check_finds(self, n):
+        """Looks for keys that are there and keys that are not, in every way there is."""
+        r = self.r
+        for _ in range(n if self.trees else 0):
+            t = r.choice(self.trees)
+            how = r.randrange(5)
+            if t.kind == "table":
+                if not t.rows:
+                    continue
+                keys = sorted(t.rows)
+                x = r.choice([r.choice(keys), r.choice(keys) + r.choice([-1, 1]), r.randrange(-5, 100005)])
+                x = max(-(1 << 63), min((1 << 63) - 1, x))
+                want = pick([(k > x) - (k < x) for k in keys], how)
+                got = self.o.one(f"find 0 {t.root} - {how} {x}")
+                want = [str(keys[i]) for i in want]
+            else:
+                if t.what == "index":
+                    letters = t.order.letters + "b"
+                    entries = [v[: len(t.order.letters)] + [k] for k, v in [x for x in self.trees if x.name == t.table][0].rows.items()]
+                else:
+                    letters = t.order.letters
+                    entries = list(t.rows.values())
+                key = functools.cmp_to_key(lambda a, b: compare(a, b, letters))
+                entries.sort(key=key)
+                x = list(r.choice(entries)) if entries and r.random() < 0.7 else [random_value(r, 50) for _ in letters]
+                x = x[: r.randrange(1, len(letters) + 1)]
+                if r.random() < 0.2:
+                    x[-1] = random_value(r, 50)
+                want = pick([compare(e, x, letters) for e in entries], how)
+                got = self.o.one(f"find 0 {t.root} {letters} {how} {' '.join(map(token, x))}")
+                want = [f"= {' '.join(map(token, entries[i]))}" for i in want]
+            if got not in (want or ["none"]):
+                raise Wrong(f"find {t.name} {how} {x}: ours {got[:200]}, not {want[:3]}")
+
     def check_real(self, path):
         c = sqlite3.connect(path)
         c.text_factory = bytes
@@ -298,6 +334,43 @@ class Known:
         global largest
         largest = max(largest, c.execute("PRAGMA page_count").fetchone()[0])
         c.close()
+
+
+def pick(order, how):
+    """Which entries may be found, if this is how each compares with the key."""
+    at = {
+        0: [i for i, x in enumerate(order) if x == 0],
+        1: [i for i, x in enumerate(order) if x >= 0][:1],
+        2: [i for i, x in enumerate(order) if x > 0][:1],
+        3: [i for i, x in enumerate(order) if x <= 0][-1:],
+        4: [i for i, x in enumerate(order) if x < 0][-1:],
+    }
+    return at[how]
+
+
+def compare(a, b, letters):
+    """Two keys as an index has them; only the columns both have count."""
+    rank = lambda v: 0 if v is None else 1 if isinstance(v, (int, float)) else 2 if isinstance(v, str) else 3
+    for x, y, l in zip(a, b, letters):
+        if rank(x) != rank(y):
+            c = -1 if rank(x) < rank(y) else 1
+        elif x is None:
+            c = 0
+        else:
+            if isinstance(x, str):
+                x, y = same(x, l)[1], same(y, l)[1]
+                if encoding_of_file[0] == 1 or l not in "bB":
+                    x, y = x.encode(), y.encode()
+                else:
+                    x, y = [v.encode("utf-16-le" if encoding_of_file[0] == 2 else "utf-16-be") for v in (x, y)]
+            c = (x > y) - (x < y)
+        if c:
+            return -c if l.isupper() else c
+    return 0
+
+
+# How texts are encoded in the file, which decides about their order.
+encoding_of_file = [1]
 
 
 def same(v, letter):
@@ -322,6 +395,7 @@ def write(o, seed, folder, steps):
     auto = r.choice([0, 0, 1, 2])
     mode = r.choice([0, 0, 1, 3, 4, 5])
     encoding = r.choice([1, 1, 1, 2, 3])
+    encoding_of_file[0] = encoding
     host = f"{folder}/w.db"
     o.do("wipe ~/w.db")
     d = Known(o, r, host)
@@ -370,6 +444,7 @@ def write(o, seed, folder, steps):
             o.do("commit 0")
         o.do("begin 0 1")
         d.check_ours()
+        d.check_finds(20)
         o.do("commit 0")
         for x in ["", "-wal", "-journal"]:
             if os.path.exists(host + x):
@@ -703,7 +778,158 @@ def peers(o, seed, folder, steps):
         real[i].close()
 
 
-KINDS = dict(write=write, turns=turns, damage=damage, peers=peers)
+def copies(o, seed, folder, steps):
+    """VACUUM, VACUUM INTO, backups and databases in memory."""
+    r = random.Random(seed)
+    host = f"{folder}/w.db"
+    o.do("wipe ~/w.db", "wipe ~/v.db")
+    d = Known(o, r, host)
+    d.big = r.choice([200, 3000, 20000])
+    shape = lambda: f"{r.choice([512, 1024, 4096, 16384, 65536])} {r.choice([0, 0, 0, 20])} {r.choice([0, 0, 1, 2])}"
+    o.do("open 0 ~/w.db", f"shape 0 {shape()} {r.choice([1, 1, 2, 3])}")
+    for _ in range(r.randrange(1, 4)):
+        d.create()
+    for _ in range(r.randrange(steps * 2)):
+        o.do(*d.ours(d.step()))
+    o.do("commit 0")
+    logged = r.random() < 0.3
+    if logged:
+        o.one("mode 0 5")
+    for _ in range(4):
+        k = r.randrange(4)
+        if k == 0:
+            if r.random() < 0.7:
+                o.do(f"size 0 {shape()}")
+            o.do("rewrite 0")
+        elif k == 1:
+            o.do("wipe ~/v.db", "open 1 ~/v.db", "into 0 1", "close 0", "close 1", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        elif k == 2:
+            o.do("wipe ~/v.db", "open 1 ~/v.db")
+            if r.random() < 0.3:
+                o.do(f"shape 1 {shape()} 1", "commit 1")
+            o.one(f"backup 0 1 {r.choice([1, 5, 100, 100000])}")
+            o.do("close 0", "close 1", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        else:
+            # One with a log cannot live in memory.
+            o.one("mode 0 0")
+            o.do("wipe ~/v.db", "image 0 1", "open 2 ~/v.db")
+            o.one("backup 1 2 7")
+            o.do("close 0", "close 1", "close 2", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        name = "~/w.db" if o.ask("get ~/w.db /dev/null")[0] == [] else "~/v.db"
+        for x in ["", "-wal", "-journal", "-shm"]:
+            if os.path.exists(host + x):
+                os.remove(host + x)
+            o.ask(f"get {name}{x} {host}{x}")
+        c = sqlite3.connect(host)
+        d.learn_roots(c)
+        c.close()
+        d.check_real(host)
+        o.do("begin 0 1")
+        d.check_ours()
+        o.do("commit 0", "begin 0 2")
+        for _ in range(r.randrange(steps)):
+            o.do(*d.ours(d.step()))
+        o.do("commit 0")
+    o.do("close 0")
+
+
+def cursors(o, seed, folder, steps):
+    """Cursors that stay in a tree while others change it: each goes on from the entry it was on, or
+    from where that was."""
+    r = random.Random(seed)
+    encoding_of_file[0] = 1
+    o.do("wipe ~/w.db", "open 0 ~/w.db", f"shape 0 {r.choice([512, 1024, 4096])} 0 {r.choice([0, 1])} 1")
+    table = r.random() < 0.5
+    root = int(o.one("table 0" if table else "index 0"))
+    letters = "-" if table else r.choice(["b", "B"])
+    keys = set()
+    n = r.choice([20, 200, 2000])
+    pad = lambda k: "x" * random.Random(k).choice([0, 5, 40, 40, 100, 600])
+    # An entry of an index is its key: a number and then something that makes it long.
+    entry = lambda k: f"i{k} {token(pad(k))}"
+    put = lambda k: f"row 0 {root} {k} {entry(k)}" if table else f"key 0 {root} {letters}b {entry(k)}"
+    take = lambda k: f"rm 0 {root} {k}" if table else f"rmkey 0 {root} {letters}b {entry(k)}"
+    for _ in range(r.randrange(n)):
+        k = r.randrange(n)
+        keys.add(k)
+        o.do(put(k))
+    down = letters == "B"
+    behind = lambda k: min((x for x in keys if x > k), default=None) if not down else max((x for x in keys if x < k), default=None)
+    before = lambda k: max((x for x in keys if x < k), default=None) if not down else min((x for x in keys if x > k), default=None)
+    at = {}
+    for i in range(3):
+        o.do(f"cursor 0 {i} {root} {letters}{'' if table else 'b'}")
+        at[i] = None
+    points = []
+    for _ in range(steps * 10):
+        k = r.random()
+        i = r.randrange(3)
+        if k < 0.3:
+            x = r.randrange(n)
+            if x in keys and r.random() < 0.7:
+                keys.remove(x)
+                o.do(take(x))
+            else:
+                # A cursor whose entry is gone is between two others. What comes there meanwhile it
+                # may see or not, with the real one too.
+                at = {i: y if y in keys else None for i, y in at.items()}
+                keys.add(x)
+                o.do(put(x))
+        elif k < 0.35:
+            j = r.randrange(3)
+            if j < len(points):
+                o.do(f"release 0 {j}")
+                points = points[:j]
+            points.append(set(keys))
+            o.do(f"points 0 {len(points)}")
+        elif k < 0.37 and points:
+            j = r.randrange(len(points))
+            points = points[: j + 1]
+            # A cursor whose entry is gone does not come back with it.
+            at = {i: x if x in keys else None for i, x in at.items()}
+            keys = set(points[j])
+            o.do(f"back 0 {j}")
+        elif k < 0.45:
+            x = r.randrange(n)
+            how = r.randrange(5)
+            order = sorted(keys, reverse=down)
+            want = pick([((k > x) - (k < x)) * (-1 if down else 1) for k in order], how)
+            at[i] = order[want[0]] if want else None
+            tell(o, i, f"{'row' if table else 'key'} {how} {'' if table else 'i'}{x}", at[i], entry)
+        elif k < 0.5:
+            at[i] = min(keys, default=None) if (r.random() < 0.5) != down else max(keys, default=None)
+            tell(o, i, "first" if (at[i] == (max if down else min)(keys, default=None)) else "last", at[i], entry)
+        elif at[i] is not None:
+            if k < 0.8:
+                at[i] = behind(at[i])
+                tell(o, i, "next", at[i], entry)
+            elif k < 0.85:
+                at[i] = before(at[i])
+                tell(o, i, "previous", at[i], entry)
+            elif k < 0.9:
+                tell(o, i, "stay", at[i] if at[i] in keys else None, entry)
+            elif at[i] in keys:
+                keys.remove(at[i])
+                o.do(f"go 0 {i} delete")
+    got = o.ask(f"check 0 1 {root}")[0]
+    if got != ["ok"]:
+        raise Wrong(f"our check: {got[:5]}")
+    for i in range(3):
+        o.do(f"leave 0 {i}")
+    o.do("commit 0", "close 0")
+
+
+def tell(o, i, how, want, entry):
+    got = o.one(f"go 0 {i} {how}")
+    want = "none" if want is None else entry(want)
+    if got.rstrip() != want:
+        raise Wrong(f"cursor {i} {how}: ours {got[:60]}, not {want[:60]}")
+
+
+KINDS = dict(cursors=cursors, write=write, turns=turns, damage=damage, peers=peers, copies=copies)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
@@ -716,10 +942,16 @@ if __name__ == "__main__":
     a = a.parse_args()
     folder = tempfile.mkdtemp()
     o = Ours(a.bloody)
-    bad = skipped = 0
+    bad = skipped = held = 0
+    grown = []
     for seed in range(a.first, a.first + a.count):
         try:
             KINDS[a.kind](o, seed, folder, a.steps)
+            o.do("wipe ~/w.db", "wipe ~/v.db", "wipe ~/d.db", "wipe ~/p.db")
+            now = int(o.one("heap"))
+            if held and now > held:
+                grown.append((now - held, seed))
+            held = now
         except Skipped:
             skipped += 1
             o.close()
@@ -730,11 +962,16 @@ if __name__ == "__main__":
             print(f"{a.kind} {seed}: {type(e).__name__} {e}")
             with open(f"{tempfile.gettempdir()}/storage-{a.kind}-{seed}.log", "w") as f:
                 f.write("\n".join(o.log) + "\n")
+            held = 0
             o.close()
             if bad >= a.most:
                 break
             o.start()
         o.log = []
+    # Where a file is found to be damaged some memory is lost.
+    if len(grown) > 3 and a.kind != "damage":
+        bad += 1
+        print(f"{a.kind}: what tests leave in memory: {grown[:10]}")
     o.close()
     shutil.rmtree(folder)
     print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad, {skipped} skipped, up to {largest} pages, {left['-journal']} journals and {left['-wal']} logs left by killed apps")

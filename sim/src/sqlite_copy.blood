@@ -1,0 +1,287 @@
+/// Whole databases: VACUUM, `sqlite3_backup`, and databases that are blocks of memory
+/// (`sqlite3_serialize` and `sqlite3_deserialize`).
+namespace sqlite.store
+
+// ---- a copy, tree by tree ----
+
+/// Writes everything `from` has into the empty database `to`, one tree behind the other and without
+/// free pages. Both have a transaction. Rows keep their numbers.
+priv fn rebuild(to: u64, from: u64) needs { guest.App } fails { Fault } {
+    if k.r64(from + S_PAGES) == 0 { return }
+    let head = look(from, 1)?
+    for field in [SCHEMA_META, FORMAT_META, CACHE_META, ENCODING_META, USER_VERSION_META, APPLICATION_META] {
+        sqlite.record.put_be32(own(to, 1)? + FREE_PAGES + field * 4, sqlite.record.be32(head + FREE_PAGES + field * 4))
+    }
+    let rows = open_cursor(from, 1, 0, false)?
+    defer close_cursor(rows)
+    let new_rows = open_cursor(to, 1, 0, true)?
+    defer close_cursor(new_rows)
+    let more = to_first(rows)?
+    while more {
+        let r = whole_record(rows)?
+        let columns = sqlite.record.fields(r.at, r.n)
+        for _ in 0..3 { let _ = columns.next() }
+        // The fourth column is the root page of the tree; views and triggers have none.
+        let place = columns.next()
+        let old = if sqlite.record.is_int(place.t) { sqlite.record.int_at(place.t, place.at).to_u64() } else { 0 }
+        let root: u64 = 0
+        if old != 0 {
+            if old > k.r64(from + S_PAGES) { fail corrupt() }
+            root = new_root(to, if page(from, old)?.is_table() { TABLE_LEAF } else { INDEX_LEAF })?
+            copy_tree(to, root, from, old)?
+        }
+        let (at, n) = with_root(r.at, r.n, root)
+        defer heap.free(at)
+        put_row(new_rows, rowid(rows)?, at, n, 0)?
+        more = to_next(rows)?
+    }
+}
+
+/// All entries of one tree into another one, which is empty.
+priv fn copy_tree(to: u64, to_root: u64, from: u64, from_root: u64) needs { guest.App } fails { Fault } {
+    let table = page(from, from_root)?.is_table()
+    // They come in their order, so nothing is ever compared, and any order will do.
+    let order = if table { 0 } else { sqlite.record.new_order([(0, 0)], sqlite.codes.UTF8) }
+    defer heap.free(order)
+    let a = open_cursor(from, from_root, order, false)?
+    defer close_cursor(a)
+    let b = open_cursor(to, to_root, order, true)?
+    defer close_cursor(b)
+    let more = to_first(a)?
+    while more {
+        let x = this_cell(a)?
+        let r = whole_record(a)?
+        let _ = to_last(b)?
+        let new = new_cell(to, table, x.rowid, r.at, r.n, 0)?
+        defer heap.free(new.at)
+        let _ = insert(b, -1, new)?
+        more = to_next(a)?
+    }
+}
+
+/// A row of the schema with another number in its fourth column, in a new block.
+priv fn with_root(at: u64, n: u64, root: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let to = heap.alloc(n + 24)
+    let (types, count) = (heap.alloc(64), 0u64)
+    defer heap.free(types)
+    let t = sqlite.record.serial_of_int(root.to_i64(), false)
+    let columns = sqlite.record.fields(at, n)
+    let i: u64 = 0
+    while i < 5 {
+        let c = columns.next()
+        if c.t == sqlite.record.NO_COLUMN { break }
+        count += sqlite.record.put_varint(types + count, if i == 3 && c.t != 0 { t } else { c.t })
+        i += 1
+    }
+    // The header is short, so its length is one byte.
+    k.w8(to, (count + 1).to_u8())
+    let _ = k.Sys.memcpy(to + 1, types, count)
+    let q = to + 1 + count
+    columns = sqlite.record.fields(at, n)
+    for j in 0..i {
+        let c = columns.next()
+        if j == 3 && c.t != 0 { q += sqlite.record.put_int(q, t, root.to_i64()) } else {
+            let _ = k.Sys.memcpy(q, c.at, c.n)
+            q += c.n
+        }
+    }
+    (to, q - to)
+}
+
+// ---- a copy, page by page ----
+
+/// `to`, which writes, is going to be as large as `from`, and to have pages of the same size.
+priv fn take_shape(to: u64, from: u64) needs { guest.App } fails { Fault } {
+    let size = k.r64(from + S_SIZE)
+    if size != k.r64(to + S_SIZE) {
+        if k.r64(to + S_WAS_PAGES) != 0 && (k.r64(to + S_LOGGED) != 0 || k.r64(k.r64(to + S_FILE) + F_KIND) != ON_DISK) { fail Fault { code: sqlite.codes.READONLY } }
+        drop_changed(to)
+    }
+    set_shape(to, size, k.r64(from + S_USABLE))
+    k.w64(to + S_PAGES, k.r64(from + S_PAGES))
+}
+priv fn copy_page(to: u64, from: u64, n: u64) needs { guest.App } fails { Fault } { let _ = k.Sys.memcpy(own_blank(to, n)?, look(from, n)?, k.r64(from + S_SIZE)) }
+
+/// `to` has all pages of `from` now: it becomes a database of its own, whose schema others have to
+/// read again. `schema` is the number that it has been at.
+priv fn finish_copy(to: u64, schema: u64) needs { guest.App } fails { Fault } {
+    let head = own(to, 1)?
+    let was_logged = k.r64(to + S_LOGGED) != 0
+    note_auto_vacuum(to, head)
+    sqlite.record.put_be32(head + 40, (schema + 1) & 0xffff_ffff)
+    if was_logged { k.w16(head + 18, 0x0202) }
+}
+
+// ---- VACUUM ----
+
+/// `VACUUM`: writes the database anew, with the page size and the auto_vacuum that were asked for.
+/// There must be no transaction and no cursor.
+pub fn vacuum(s: u64) needs { guest.App } fails { Fault } {
+    begin_transaction(s, EXCLUSIVE)?
+    try {
+        let schema = meta(s, SCHEMA_META)?
+        let t = compact(s)?
+        defer close(t)
+        take_shape(s, t)?
+        for n in 1..k.r64(t + S_PAGES) + 1 { if n != lock_page(t) { copy_page(s, t, n)? } }
+        finish_copy(s, schema)?
+        commit(s, false)?
+    } catch { Fault { code } => {
+        roll_back(s, false)
+        fail Fault { code }
+    } }
+}
+
+/// `VACUUM INTO`: writes the database anew into `to`, which is empty. `s` may be reading.
+pub fn vacuum_into(to: u64, s: u64) needs { guest.App } fails { Fault } {
+    let reading = k.r64(s + S_STATE) != NONE
+    begin_transaction(s, READ)?
+    try {
+        let t = compact(s)?
+        defer close(t)
+        begin_transaction(to, WRITE)?
+        take_shape(to, t)?
+        for n in 1..k.r64(t + S_PAGES) + 1 { if n != lock_page(t) { copy_page(to, t, n)? } }
+        finish_copy(to, meta(s, SCHEMA_META)?)?
+        commit(to, false)?
+        if !reading { end(s, false) }
+    } catch { Fault { code } => {
+        roll_back(to, false)
+        if !reading { end(s, false) }
+        fail Fault { code }
+    } }
+}
+
+/// A database in memory with everything `s` has, in a transaction of its own.
+priv fn compact(s: u64) -> u64 needs { guest.App } fails { Fault } {
+    let t = open_scratch()?
+    let fixed = k.r64(s + S_LOGGED) != 0 || k.r64(k.r64(s + S_FILE) + F_KIND) != ON_DISK || (k.r64(s + S_FLAGS) & HAS_NEW_SIZE) == 0
+    let size = if fixed { k.r64(s + S_SIZE) } else { k.r64(s + S_NEW_SIZE) }
+    let reserved = if fixed { k.r64(s + S_SIZE) - k.r64(s + S_USABLE) } else { k.r64(s + S_NEW_RESERVED) }
+    set_page_size(t, size, reserved)
+    k.w64(t + S_AUTO_VACUUM, if (k.r64(s + S_FLAGS) & HAS_NEW_AUTO) != 0 { k.r64(s + S_NEW_AUTO) } else { k.r64(s + S_AUTO_VACUUM) })
+    try {
+        begin_transaction(t, WRITE)?
+        rebuild(t, s)?
+        // What a commit would do.
+        sqlite.record.put_be32(own(t, 1)? + 28, k.r64(t + S_PAGES))
+        t
+    } catch { Fault { code } => {
+        close(t)
+        fail Fault { code }
+    } }
+}
+
+// ---- sqlite3_backup ----
+
+const B_TO: u64 = 0
+const B_FROM: u64 = 8
+/// The next page to copy.
+const B_NEXT: u64 = 16
+/// How many commits `from` had seen when page 1 was copied: another one, and all begins again.
+const B_COMMITS: u64 = 24
+const B_SCHEMA: u64 = 32
+const B_PAGES: u64 = 40
+/// Does `to` have the transaction for it, and is everything done?
+const B_BEGUN: u64 = 48
+const B_DONE: u64 = 56
+const B_BYTES: u64 = 64
+
+/// Begins to copy one database over another. The connections of both go on being used, `to` only
+/// after [[close_backup]].
+pub fn open_backup(to: u64, from: u64) -> u64 needs { guest.App } {
+    let b = heap.zalloc(B_BYTES)
+    k.w64(b + B_TO, to)
+    k.w64(b + B_FROM, from)
+    k.w64(b + B_NEXT, 1)
+    b
+}
+
+/// Copies up to `count` more pages. True when it is all done and `to` has it. If it fails with BUSY
+/// or LOCKED it may be tried again.
+pub fn step_backup(b: u64, count: u64) -> bool needs { guest.App } fails { Fault } {
+    if k.r64(b + B_DONE) != 0 { return true }
+    let to = k.r64(b + B_TO)
+    let from = k.r64(b + B_FROM)
+    if k.r64(from + S_STATE) == WRITE { fail Fault { code: sqlite.codes.BUSY } }
+    if k.r64(b + B_BEGUN) == 0 {
+        begin_transaction(to, EXCLUSIVE)?
+        k.w64(b + B_BEGUN, 1)
+        k.w64(b + B_SCHEMA, if k.r64(to + S_WAS_PAGES) == 0 { 0 } else { meta(to, SCHEMA_META)? })
+    }
+    let reading = k.r64(from + S_STATE) != NONE
+    begin_transaction(from, READ)?
+    try {
+        let done = copy_some(b, to, from, count)?
+        if !reading { end(from, false) }
+        done
+    } catch { Fault { code } => {
+        if !reading { end(from, false) }
+        fail Fault { code }
+    } }
+}
+priv fn copy_some(b: u64, to: u64, from: u64, count: u64) -> bool needs { guest.App } fails { Fault } {
+    let pages = k.r64(from + S_PAGES)
+    if k.r64(b + B_COMMITS) != k.r64(from + S_SEEN) {
+        k.w64(b + B_NEXT, 1)
+        k.w64(b + B_COMMITS, k.r64(from + S_SEEN))
+    }
+    k.w64(b + B_PAGES, pages)
+    let n = k.r64(b + B_NEXT)
+    if pages != 0 { take_shape(to, from)? }
+    let left = count
+    while n <= pages && left != 0 {
+        if n != lock_page(from) { copy_page(to, from, n)? }
+        n += 1
+        left -= 1
+    }
+    k.w64(b + B_NEXT, n)
+    if n <= pages { return false }
+    // Of a database without a page comes one that has only its first.
+    finish_copy(to, k.r64(b + B_SCHEMA))?
+    commit(to, false)?
+    k.w64(b + B_DONE, 1)
+    true
+}
+/// How many pages there are, and how many of them were still to be copied, at the last step.
+pub fn backup_pages(b: u64) -> u64 needs { guest.App } { k.r64(b + B_PAGES) }
+pub fn backup_left(b: u64) -> u64 needs { guest.App } { if k.r64(b + B_DONE) != 0 || k.r64(b + B_PAGES) == 0 { 0 } else { k.r64(b + B_PAGES) + 1 - k.r64(b + B_NEXT) } }
+/// Ends a backup. One that is not done leaves `to` as it was.
+pub fn close_backup(b: u64) needs { guest.App } {
+    if k.r64(b + B_BEGUN) != 0 && k.r64(b + B_DONE) == 0 { roll_back(k.r64(b + B_TO), false) }
+    heap.free(b)
+}
+
+// ---- databases as blocks of memory ----
+
+/// Everything a database file would have in it, in a new block. Nothing at all for a database
+/// without a page.
+pub fn image(s: u64) -> Bytes needs { guest.App } fails { Fault } {
+    let reading = k.r64(s + S_STATE) != NONE
+    begin_transaction(s, READ)?
+    let size = k.r64(s + S_SIZE)
+    let n = k.r64(s + S_PAGES) * size
+    let at = heap.alloc(std.num.max(n, 1))
+    for i in 1..k.r64(s + S_PAGES) + 1 { let _ = k.Sys.memcpy(at + (i - 1) * size, look(s, i)?, size) }
+    if !reading { end(s, false) }
+    Bytes { at, n }
+}
+
+/// A database in memory made of the `n` bytes at `at`, in whose place changes are written as well.
+/// `room` is how long it can become there; if `grows`, more is taken when it is needed. With `keeps`
+/// the block, which is one of the heap, belongs to the database from now on.
+pub fn open_image(at: u64, n: u64, room: u64, grows: bool, keeps: bool, read_only: bool) -> u64 needs { guest.App } fails { Fault } {
+    let s = open_scratch()?
+    let f = k.r64(s + S_FILE)
+    let c = k.r64(f + F_DATA)
+    heap.free(bytes_of(c))
+    k.w64(c + 8, n)
+    k.w64(c + 16, at)
+    if !keeps { k.w64(f + F_BORROWED, 1) }
+    if !grows {
+        let size = if n < HEAD_BYTES { 4096 } else { std.num.max(sqlite.record.be16(at + 16), 512) }
+        k.w64(s + S_MOST_PAGES, std.num.max(room, n) / size)
+    }
+    if read_only { k.w64(s + S_FLAGS, k.r64(s + S_FLAGS) | IS_READ_ONLY) }
+    s
+}
