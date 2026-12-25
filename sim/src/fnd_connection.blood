@@ -1,0 +1,136 @@
+/// NSURLConnection, the way to load URLs before NSURLSession; what it loads and how long that takes is
+/// the same ([[foundation]]'s tasks): each connection is a task of a session without a delegate, whose
+/// answer it hands to its own delegate in the parts and the order of old.
+namespace foundation
+
+/// A block of ours that calls one of these functions, with `about` to be found in it.
+priv fn answer_block(name: str, about: u64) -> u64 needs { guest.App } { rare.block(rare.OF_FOUNDATION, name, about) }
+
+/// A task of the shared session that hands its answer to a block. The caller owns the block.
+priv fn task_for(request: u64, block: u64) -> u64 needs { guest.App } { guest.tell(guest.tell(part.class("NSURLSession"), "sharedSession", []), "dataTaskWithRequest:completionHandler:", [request, block]) }
+
+/// Tells the delegate of a connection something, if it wants to know.
+priv fn tell_connection(c: u64, message: str, arguments: [u64]) needs { guest.App } {
+    let delegate = field(c, "delegate")
+    if objc.responds(delegate, objc.sel(message)) {
+        let all: Vec<u64> = [c]
+        for a in arguments { all.push(a) }
+        let _ = guest.tell(delegate, message, all)
+    }
+}
+
+/// What the task brought: the response, the data and the end, or the error.
+priv fn tell_all(c: u64, data: u64, response: u64, error: u64) needs { guest.App } {
+    if field(c, "cancelled") != 0 { return }
+    if error != 0 { tell_connection(c, "connection:didFailWithError:", [error]) } else {
+        tell_connection(c, "connection:didReceiveResponse:", [response])
+        if data_length(data) > 0 { tell_connection(c, "connection:didReceiveData:", [data]) }
+        tell_connection(c, "connectionDidFinishLoading:", [])
+    }
+    // A connection holds its delegate until it is over.
+    set_field(c, "delegate", 0)
+}
+
+/// What a task's block was given: `(data, response, error)`.
+priv fn keep_answer(c: u64, f: frame.Frame) needs { guest.App } {
+    let answer = objc.autorelease(new_mutable_dictionary())
+    if f.x(1) != 0 { put_text(answer, "data", f.x(1)) }
+    if f.x(2) != 0 { put_text(answer, "response", f.x(2)) }
+    if f.x(3) != 0 { put_text(answer, "error", f.x(3)) }
+    set_field(c, "answer", answer)
+}
+
+priv fn call_connection(name: str, f: frame.Frame) needs { guest.App } {
+    let me = f.x(0)
+    match message_of(name) {
+        "isReadable" => {
+            // The descriptor was held for this; its function hears once and has to ask again.
+            set_field(me, "waiting", 0)
+            if field(me, "valid") != 0 && (field(me, "enabled") & 1) != 0 {
+                set_field(me, "enabled", field(me, "enabled") & ~1)
+                if field(me, "isSocket") != 0 { let _ = guest.call8(field(me, "function"), [me, 1, 0, 0, field(me, "info"), 0, 0, 0]) } else { let _ = guest.call(field(me, "function"), me, 1, field(me, "info"), 0) }
+            }
+            objc.release(me)
+        }
+        "canHandleRequest:" => f.ret_bool(match "${std.text.ascii_lower_str(parse_url(url_text(guest.tell(f.x(2), "URL", []))).scheme ?? "")}" { "http" | "https" | "file" | "data" | "ftp" | "about" => true, _ => false })
+        "connectionWithRequest:delegate:" => f.ret(objc.autorelease(guest.tell(guest.tell(me, "alloc", []), "initWithRequest:delegate:", [f.x(2), f.x(3)])))
+        "initWithRequest:delegate:" | "initWithRequest:delegate:startImmediately:" => {
+            let own = objc.autorelease(guest.tell(f.x(2), "copy", []))
+            set_field(me, "originalRequest", own)
+            set_field(me, "delegate", f.x(3))
+            if message_of(name) == "initWithRequest:delegate:" || (f.x(4) & 0xff) != 0 { let _ = guest.tell(me, "start", []) }
+            f.ret(me)
+        }
+        "start" => {
+            if field(me, "task") != 0 { return }
+            let b = answer_block("-[NSURLConnection _done:]", objc.retain(me))
+            set_field(me, "loop", sched.current())
+            set_field(me, "task", task_for(field(me, "originalRequest"), b))
+            objc_api.block_release(b)
+            let _ = guest.tell(field(me, "task"), "resume", [])
+        }
+        "cancel" => {
+            set_field(me, "cancelled", 1)
+            let _ = guest.tell(field(me, "task"), "cancel", [])
+        }
+        // The task's block: `(data, response, error)`, on some thread. The delegate hears on the queue it
+        // gave, or where the connection was started.
+        "_done:" => {
+            let c = swift.flow.about(me)
+            keep_answer(c, f)
+            let code = rare.code(rare.OF_FOUNDATION, "-[NSURLConnection _tell]")
+            if field(c, "queue") != 0 {
+                let b = swift.flow.block(code, c)
+                let _ = guest.tell(field(c, "queue"), "addOperationWithBlock:", [b])
+                objc_api.block_release(b)
+            } else { let _ = runloop.after_on(field(c, "loop"), 0, runloop.FUNCTION, code, c, 0) }
+        }
+        "_tell" => {
+            // On a queue this is a block, on a run loop a function of the connection.
+            let c = if part.is(me, "NSURLConnection") { me } else { swift.flow.about(me) }
+            let answer = field(c, "answer")
+            tell_all(c, get_text(answer, "data"), get_text(answer, "response"), get_text(answer, "error"))
+            objc.release(c)
+        }
+        "sendAsynchronousRequest:queue:completionHandler:" => {
+            // The app's block wants the response first, and to run on the queue.
+            let wait = kits.objects.new("NSURLConnection")
+            set_field(wait, "queue", f.x(3))
+            set_field(wait, "block", f.x(4))
+            let b = answer_block("-[NSURLConnection _answered:]", wait)
+            let _ = guest.tell(task_for(f.x(2), b), "resume", [])
+            objc_api.block_release(b)
+        }
+        "_answered:" => {
+            let c = swift.flow.about(me)
+            keep_answer(c, f)
+            let b = swift.flow.block(rare.code(rare.OF_FOUNDATION, "-[NSURLConnection _hand]"), c)
+            let _ = guest.tell(field(c, "queue"), "addOperationWithBlock:", [b])
+            objc_api.block_release(b)
+        }
+        "_hand" => {
+            let c = swift.flow.about(me)
+            let answer = field(c, "answer")
+            let _ = guest.run_block(field(c, "block"), get_text(answer, "response"), get_text(answer, "data"), get_text(answer, "error"))
+            objc.release(c)
+        }
+        "sendSynchronousRequest:returningResponse:error:" => {
+            let wait = kits.objects.new("NSURLConnection")
+            let b = answer_block("-[NSURLConnection _signalled:]", wait)
+            let _ = guest.tell(task_for(f.x(2), b), "resume", [])
+            objc_api.block_release(b)
+            while field(wait, "answer") == 0 { sched.sleep(1_000_000) }
+            let answer = field(wait, "answer")
+            if f.x(3) != 0 { k.w64(f.x(3), objc.autorelease(objc.retain(get_text(answer, "response")))) }
+            if f.x(4) != 0 && get_text(answer, "error") != 0 { k.w64(f.x(4), objc.autorelease(objc.retain(get_text(answer, "error")))) }
+            f.ret(objc.autorelease(objc.retain(get_text(answer, "data"))))
+            objc.release(wait)
+        }
+        "_signalled:" => {
+            keep_answer(swift.flow.about(me), f)
+        }
+        // The delegate of a stream that stands for a C function.
+        "stream:handleEvent:" => { if (field(me, "events") & f.x(3)) != 0 { let _ = guest.call(field(me, "function"), f.x(2), f.x(3), field(me, "info"), 0) } }
+        _ => rare_method(name, f)
+    }
+}

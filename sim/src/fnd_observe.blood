@@ -53,7 +53,8 @@ priv fn plain_class(o: u64) -> u64 needs { std.Unsafe, k.Sys } {
 priv fn announce(o: u64, key: str) needs { std.Unsafe, k.Sys } {
     let c = plain_class(o)
     let setter = "set${capital(key)}:"
-    if objc.method(c, objc.sel(setter)) == 0 { return }
+    let pieces = pieces_of(c, key)
+    if objc.method(c, objc.sel(setter)) == 0 && pieces.is_empty() { return }
     let name = "$NOTIFYING${objc.name(c)}"
     let top = objc.isa(o)
     if top == c {
@@ -65,7 +66,62 @@ priv fn announce(o: u64, key: str) needs { std.Unsafe, k.Sys } {
         }
         k.w64(o, top)
     }
-    if objc.own_method(top, objc.sel(setter)) == 0 { objc.bind(top, "-$setter", observe_number(.Set)) }
+    if objc.method(c, objc.sel(setter)) != 0 && objc.own_method(top, objc.sel(setter)) == 0 { objc.bind(top, "-$setter", observe_number(.Set)) }
+    for message in pieces { if objc.own_method(top, objc.sel(message)) == 0 { objc.bind(top, "-$message", observe_number(.SetPiece)) } }
+}
+
+/// Methods an app writes to change a collection by its elements, where `#` is the collection's name with
+/// a capital: what kind of change each makes, which argument says where (an index, or indexes) or which
+/// elements (one, or a set of them).
+const PIECES: [(str, u64, Said); 12] = [
+    ("insertObject:in#AtIndex:", KIND_INSERTION, .IndexSecond), ("insert#:atIndexes:", KIND_INSERTION, .IndexesSecond)
+    ("removeObjectFrom#AtIndex:", KIND_REMOVAL, .IndexFirst), ("remove#AtIndexes:", KIND_REMOVAL, .IndexesFirst)
+    ("replaceObjectIn#AtIndex:withObject:", KIND_REPLACEMENT, .IndexFirst), ("replace#AtIndexes:with#:", KIND_REPLACEMENT, .IndexesFirst)
+    ("add#Object:", SET_UNION, .Member), ("add#:", SET_UNION, .Members), ("remove#Object:", SET_MINUS, .Member)
+    ("remove#:", SET_MINUS, .Members), ("intersect#:", SET_COMMON, .Members), ("set#:", SET_WHOLE, .Nothing)
+]
+@derive(Copy, Eq)
+priv enum Said { IndexFirst, IndexSecond, IndexesFirst, IndexesSecond, Member, Members, Nothing }
+
+/// Those of [[PIECES]] that a class has for a key.
+priv fn pieces_of(c: u64, key: str) -> Vec<str> needs { std.Unsafe, k.Sys } {
+    let out: Vec<str> = []
+    let name = capital(key)
+    for (message, _, said) in PIECES {
+        if said == Said.Nothing { continue }
+        let m = message.replace("#", name)
+        if objc.method(c, objc.sel(m)) != 0 { out.push(m) }
+    }
+    out
+}
+
+/// One of these methods of an observed object: the real one, between two announcements.
+priv fn piece_observed(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let o = objc.retain(f.x(0))
+    let message = k.cstr(f.x(1))
+    let key = ""
+    let c = Change {}
+    for r in items(observations(o)) {
+        let its = first_step(text(slot(r, R_PATH))).0
+        for (m, kind, said) in PIECES {
+            if m.replace("#", capital(its)) != message { continue }
+            key = its.clone()
+            c = match said {
+                .IndexFirst => Change { kind, indexes: objc.autorelease(new_index_set([f.x(2)], false)) }
+                .IndexSecond => Change { kind, indexes: objc.autorelease(new_index_set([f.x(3)], false)) }
+                .IndexesFirst => Change { kind, indexes: f.x(2) }
+                .IndexesSecond => Change { kind, indexes: f.x(3) }
+                .Member => change_of_set(kind, objc.autorelease(new_set([f.x(2)])))
+                _ => change_of_set(kind, f.x(2))
+            }
+        }
+    }
+    let automatic = !key.is_empty() && yes(guest.send(plain_class(o), objc.sel("automaticallyNotifiesObserversForKey:"), string(key), 0))
+    let real = objc.method(plain_class(o), f.x(1))
+    if automatic { will_change(o, key, c) }
+    f.ret(guest.call(real, o, f.x(1), f.x(2), f.x(3)))
+    if automatic { did_change(o, key, c) }
+    objc.release(o)
 }
 
 /// Starts an observation. `up` is the one it is a part of, or 0.
@@ -108,6 +164,9 @@ priv fn forget_observation(r: u64) needs { std.Unsafe, k.Sys, k.Call } {
     splice_array(slot(r, R_INNER), 0, count_of(slot(r, R_INNER)), [])
     let list = observations(slot(r, R_OBJECT))
     if list != 0 && index_of(list, r, true, 0, count_of(list)) is .Some(i) { splice_array(list, i, 1, []) }
+    // Nobody left: the object is again of the class it says it is.
+    let o = slot(r, R_OBJECT)
+    if list != 0 && count_of(list) == 0 { k.w64(o, plain_class(o)) }
     objc.release(r)
 }
 
@@ -248,6 +307,11 @@ priv fn new_proxy(class: u64, o: u64, key: str) -> u64 needs { std.Unsafe, k.Sys
 
 /// Gives a proxy the contents of the property's value, by the plain methods of its class.
 priv fn fill_proxy(p: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if is_a(p, ORDERED_SET) {
+        // An ordered set is filled as the collections of a copy are.
+        if value == 0 { refill(p, []) } else { refill(p, members(value)) }
+        return
+    }
     let s = objc.sel(if is_a(p, SET) { "setSet:" } else { "setArray:" })
     let given = if value == 0 { objc.autorelease(if is_a(p, SET) { new_set([]) } else { new_array([]) }) } else { value }
     let _ = guest.call(objc.method(objc.superclass(objc.isa(p)), s), p, s, given, 0)
@@ -266,6 +330,29 @@ priv fn proxy_at(o: u64, selector: str, path: str) -> u64 needs { std.Unsafe, k.
     0
 }
 
+/// Has the app's own methods make a change of an array, if it has them: they change what they like. False
+/// if there are none for it.
+priv fn by_pieces(o: u64, key: str, was: [u64], now: [u64]) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let name = capital(key)
+    let has = fn_of(o, "insertObject:in${name}AtIndex:")
+    let drops = fn_of(o, "removeObjectFrom${name}AtIndex:")
+    if has == 0 || drops == 0 { return false }
+    let (kind, places) = changed_places(was, now)
+    let swaps = fn_of(o, "replaceObjectIn${name}AtIndex:withObject:")
+    if kind == KIND_REPLACEMENT && swaps != 0 {
+        for i in places { let _ = guest.send(o, swaps, i, now[i]) }
+        return true
+    }
+    if places.is_empty() && kind != KIND_SETTING { return true }
+    let gone = if kind == KIND_REMOVAL || kind == KIND_REPLACEMENT { places.clone() } else if kind == KIND_INSERTION { [] } else { [i for i in 0..was.len()] }
+    let come = if kind == KIND_INSERTION || kind == KIND_REPLACEMENT { places.clone() } else if kind == KIND_REMOVAL { [] } else { [i for i in 0..now.len()] }
+    for i in 0..gone.len() { let _ = guest.send(o, drops, gone[gone.len() - 1 - i], 0) }
+    for i in come { let _ = guest.send(o, has, now[i], i) }
+    true
+}
+/// The selector if the object has such a method, or 0.
+priv fn fn_of(o: u64, message: str) -> u64 needs { std.Unsafe, k.Sys } { if objc.any_method(objc.isa(o), objc.sel(message)) != 0 { objc.sel(message) } else { 0 } }
+
 /// A message that changes the array or set of a property: a copy gets the message, the property
 /// gets the copy, and who observes is told what the difference is.
 priv fn through_proxy(f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
@@ -273,13 +360,17 @@ priv fn through_proxy(f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys, k.Call }
     let (o, key) = (slot(me, P_OBJECT), text(slot(me, P_KEY)))
     let was = value_for(o, key)
     let is_set = is_a(me, SET)
-    let now = objc.autorelease(if was == 0 { if is_set { new_set([]) } else { new_mutable_array(0) } } else { guest.send(was, objc.sel("mutableCopy"), 0, 0) })
+    let now = objc.autorelease(if was == 0 { if is_set { new_set([]) } else if is_a(me, ORDERED_SET) { new(ORDERED_SET_M) } else { new_mutable_array(0) } } else { guest.send(was, objc.sel("mutableCopy"), 0, 0) })
     let name = k.cstr(f.x(1))
     let c = if is_set { set_change(name, f.x(2)) } else { Change {} }
     let answer = guest.call8(stubs.MSG_SEND, [now, f.x(1), f.x(2), f.x(3), f.x(4), f.x(5), 0, 0])
     if !is_set {
         let before: Vec<u64> = if was == 0 { [] } else { members(was) }
         c = array_change(before, members(now))
+        if by_pieces(o, key, before, members(now)) {
+            fill_proxy(me, value_for(o, key))
+            return answer
+        }
     }
     will_change(o, key, c)
     let setter = objc.sel("set${capital(key)}:")
@@ -351,9 +442,9 @@ priv fn set_observed(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
 }
 
 @derive(Copy, Eq, Show)
-priv enum ObserveFn { None, Set, ClassOf, Add, Remove, RemoveContext, Received, Will, Did, WillAt, DidAt, WillSet, DidSet, ListProxy, SetProxy, ListProxyAt, SetProxyAt, ThroughProxy, EndProxy, Automatic, Affecting }
+priv enum ObserveFn { None, Set, ClassOf, Add, Remove, RemoveContext, Received, Will, Did, WillAt, DidAt, WillSet, DidSet, ListProxy, SetProxy, ListProxyAt, SetProxyAt, ThroughProxy, EndProxy, Automatic, Affecting, SetPiece, OrderedProxy, OrderedProxyAt, NotOnLists }
 
-const OBSERVE_TABLE: [(str, ObserveFn); 57] = [
+const OBSERVE_TABLE: [(str, ObserveFn); 99] = [
     ("", .None)
     ("", .Set)
     ("", .ClassOf)
@@ -411,9 +502,54 @@ const OBSERVE_TABLE: [(str, ObserveFn); 57] = [
     ("-[NSObject observationInfo]", .None)
     ("-[NSObject classForCoder]", .ClassOf)
     ("-[NSObject classForKeyedArchiver]", .ClassOf)
+    ("-[__NSKeyValueMutableOrderedSet addObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet insertObject:atIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeObjectAtIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet replaceObjectAtIndex:withObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet addObjectsFromArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet unionOrderedSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet unionSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeAllObjects]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet sortUsingComparator:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet addObjects:count:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet exchangeObjectAtIndex:withObjectAtIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet moveObjectsAtIndexes:toIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet insertObjects:atIndexes:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet setObject:atIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet setObject:atIndexedSubscript:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet replaceObjectsInRange:withObjects:count:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet replaceObjectsAtIndexes:withObjects:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeObjectsInRange:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeObjectsAtIndexes:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet removeObjectsInArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet intersectOrderedSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet minusOrderedSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet intersectSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet minusSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet sortWithOptions:usingComparator:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet sortRange:options:usingComparator:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet sortUsingDescriptors:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableOrderedSet filterUsingPredicate:]", .ThroughProxy)
+    ("", .SetPiece)
+    ("-[NSObject mutableOrderedSetValueForKey:]", .OrderedProxy)
+    ("-[NSObject mutableOrderedSetValueForKeyPath:]", .OrderedProxyAt)
+    ("-[__NSKeyValueMutableOrderedSet dealloc]", .EndProxy)
+    ("-[NSArray addObserver:forKeyPath:options:context:]", .NotOnLists)
+    ("-[NSArray removeObserver:forKeyPath:]", .NotOnLists)
+    ("-[NSArray removeObserver:forKeyPath:context:]", .NotOnLists)
+    ("-[NSSet addObserver:forKeyPath:options:context:]", .NotOnLists)
+    ("-[NSSet removeObserver:forKeyPath:]", .NotOnLists)
+    ("-[NSSet removeObserver:forKeyPath:context:]", .NotOnLists)
+    ("-[NSOrderedSet addObserver:forKeyPath:options:context:]", .NotOnLists)
+    ("-[NSOrderedSet removeObserver:forKeyPath:]", .NotOnLists)
+    ("-[NSOrderedSet removeObserver:forKeyPath:context:]", .NotOnLists)
 ]
 
 pub fn observe_name(i: u64) -> str { if OBSERVE_TABLE[i].0.is_empty() { "KVO ${OBSERVE_TABLE[i].1}" } else { OBSERVE_TABLE[i].0.clone() } }
+
+/// The code of `-class` in the classes that observing puts on top.
+pub fn observed_class_code() -> u64 { stubs.import(api.number(OBSERVING, 2)) }
 
 priv fn observe_number(run: ObserveFn) -> u64 {
     for i in 0..OBSERVE_TABLE.len() { if OBSERVE_TABLE[i].1 == run { return api.number(OBSERVING, i) } }
@@ -425,6 +561,13 @@ pub fn call_observe(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Cal
     match OBSERVE_TABLE[index].1 {
         .None => f.ret(0)
         .Set => set_observed(f)
+        .SetPiece => piece_observed(f)
+        .NotOnLists => {
+            let message = k.cstr(f.x(1))
+            raise("NSInvalidArgumentException", "[<${objc.shown(plain_class(me))} 0x${hex(me)}> $message] is not supported. Key path: ${text(f.x(3))}")
+        }
+        .OrderedProxy => f.ret(objc.autorelease(new_proxy(PROXY_ORDERED, me, text(f.x(2)))))
+        .OrderedProxyAt => f.ret(proxy_at(me, "mutableOrderedSetValueForKey:", text(f.x(2))))
         .ClassOf => f.ret(plain_class(me))
         .Add => {
             let r = observe(me, f.x(2), text(f.x(3)), f.x(4), f.x(5), 0)

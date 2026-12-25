@@ -1,0 +1,698 @@
+/// Functions of C's library that few apps call, for text: formats and lines, wide characters, patterns
+/// (`regex.h`), conversion between encodings (`iconv`), and the kinds of floating numbers. Most are said
+/// in terms of the functions every app calls. How they are found: [[rare]].
+namespace rare
+
+/// Calls one of C's functions by its name, ours or the host's.
+priv fn ask(name: str, x: [u64]) -> u64 needs { guest.App } {
+    let at = libsystem.ours(name)
+    if at == 0 { k.die("$name is not among C's functions") }
+    guest.call8(at, eight(x))
+}
+priv fn host(name: str, x: [u64]) -> u64 needs { guest.App } {
+    guest.call8(libsystem.host_function(name), eight(x))
+}
+/// Arguments, and zeros for those a function does not get.
+fn eight(x: [u64]) -> [u64; 8] {
+    let all: [u64; 8] = [0; 8]
+    for i in 0..x.len() { all[i] = x[i] }
+    all
+}
+/// Answers as C does when something went wrong: -1, with the reason in `errno`.
+priv fn refuse(f: frame.Frame, code: u32) needs { std.Unsafe } {
+    k.w32(sched.current() + sched.ERRNO, code)
+    f.ret(world.FOREVER)
+}
+
+/// A constant that is more than numbers: built when it is first linked.
+priv fn data(name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    match name {
+        "tzname" => constant([world.static_str("GMT"), world.static_str("GMT")])
+        "sys_siglist" => constant([world.static_str(SIGNALS[i].1) for i in 0..SIGNALS.len()])
+        "sys_signame" => constant([world.static_str(SIGNALS[i].0) for i in 0..SIGNALS.len()])
+        _ => constant([0])
+    }
+}
+const SIGNALS: [(str, str); 32] = [
+    ("Signal 0", "Unknown signal: 0"), ("hup", "Hangup"), ("int", "Interrupt"), ("quit", "Quit"), ("ill", "Illegal instruction"), ("trap", "Trace/BPT trap"), ("abrt", "Abort trap"), ("emt", "EMT trap"), ("fpe", "Floating point exception"), ("kill", "Killed"), ("bus", "Bus error")
+    ("segv", "Segmentation fault"), ("sys", "Bad system call"), ("pipe", "Broken pipe"), ("alrm", "Alarm clock"), ("term", "Terminated"), ("urg", "Urgent I/O condition"), ("stop", "Suspended (signal)"), ("tstp", "Suspended"), ("cont", "Continued"), ("chld", "Child exited")
+    ("ttin", "Stopped (tty input)"), ("ttou", "Stopped (tty output)"), ("io", "I/O possible"), ("xcpu", "Cputime limit exceeded"), ("xfsz", "Filesize limit exceeded"), ("vtalrm", "Virtual timer expired"), ("prof", "Profiling timer expired"), ("winch", "Window size changes")
+    ("info", "Information request"), ("usr1", "User defined signal 1"), ("usr2", "User defined signal 2")
+]
+
+// ---- formats ----
+
+/// The text a format makes of arguments that lie behind each other, 8 bytes each.
+priv fn said(format: u64, args: u64) -> Vec<u8> needs { guest.App } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    printf.format(mut b, format, args)
+    b.into_vec()
+}
+/// Puts bytes and a zero into the app's memory, as many as there is room for.
+priv fn put_bytes(to: u64, room: u64, b: [u8]) needs { std.Unsafe } {
+    if room == 0 { return }
+    let n = std.num.min(b.len(), room - 1)
+    for i in 0..n { k.w8(to + i, b[i]) }
+    k.w8(to + n, 0)
+}
+priv fn put_text(to: u64, s: str) needs { std.Unsafe } { put_bytes(to, s.len() + 1, s) }
+/// The app owns what this returns.
+priv fn new_text(s: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = heap.alloc(s.len() + 1)
+    k.put_cstr(p, s)
+    p
+}
+/// Writes to a stream; how many bytes, or -1.
+priv fn write_out(stream: u64, b: [u8]) -> u64 needs { guest.App } {
+    let at = heap.alloc(b.len() + 1)
+    for i in 0..b.len() { k.w8(at + i, b[i]) }
+    let _ = ask("fwrite", [at, 1, b.len(), stream])
+    heap.free(at)
+    b.len()
+}
+
+/// How many places a format of `scanf` fills: its `%`s but for `%%` and `%*`.
+fn places_in(format: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 1 < format.len() {
+        if format[i] == '%' {
+            if format[i + 1] != '%' && format[i + 1] != '*' { n += 1 }
+            i += 1
+        }
+        i += 1
+    }
+    n
+}
+/// `sscanf` with a list of arguments; also says how many bytes it took.
+priv fn scan(text: u64, format: u64, args: u64) -> (u64, u64) needs { guest.App } {
+    let fmt = k.bytes(format, k.cstr_len(format))
+    let places = places_in(fmt)
+    let list = heap.zalloc(32 + (places + 1) * 8)
+    let whole = heap.alloc(fmt.len() + 3)
+    k.put_cstr(whole, "${std.text.from_utf8_lossy(fmt)}%n")
+    let used = heap.zalloc(8)
+    for i in 0..places { k.w64(list + 32 + i * 8, k.r64(args + i * 8)) }
+    k.w64(list + 32 + places * 8, used)
+    k.w64(list, list + 32)
+    let n = host("vsscanf", [text, whole, list])
+    let took = k.r32(used).to_u64()
+    for p in [list, whole, used] { heap.free(p) }
+    (n, took)
+}
+/// `fscanf`: reads on to the end, and goes back to where the format stopped.
+priv fn scan_stream(s: u64, format: u64, args: u64) -> u64 needs { guest.App } {
+    let all: Vec<u8> = []
+    while true {
+        let c = ask("fgetc", [s])
+        if (c & 0xffff_ffff) == 0xffff_ffff { break }
+        all.push((c & 0xff).to_u8())
+    }
+    if all.is_empty() { return world.FOREVER }
+    let at = heap.alloc(all.len() + 1)
+    put_bytes(at, all.len() + 1, all)
+    let (n, took) = scan(at, format, args)
+    heap.free(at)
+    let _ = ask("fseek", [s, (took.to_i64() - all.len().to_i64()).to_u64(), 1])
+    n
+}
+
+// ---- wide characters: 32 bits each ----
+
+priv fn wide_length(at: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    while k.r32(at + n * 4) != 0 { n += 1 }
+    n
+}
+priv fn wide_text(at: u64) -> str needs { std.Unsafe } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = at
+    while k.r32(i) != 0 {
+        push_code(mut b, k.r32(i))
+        i += 4
+    }
+    std.text.from_utf8_lossy(b.into_vec())
+}
+/// A byte that is not the first: six bits of the character, from `shift` on.
+fn part(c: u32, shift: u32) -> u8 { ((c >> shift & 0x3f) | 0x80).to_u8() }
+/// Adds a character to UTF-8 text.
+fn push_code(mut b: std.bytes.Bytes, c: u32) { for x in bytes_of_code(c) { b.push_byte(x) } }
+fn bytes_of_code(c: u32) -> Vec<u8> {
+    if c < 0x80 { [c.to_u8()] } else if c < 0x800 { [(c >> 6 | 0xc0).to_u8(), part(c, 0)] } else if c < 0x1_0000 { [(c >> 12 | 0xe0).to_u8(), part(c, 6), part(c, 0)] } else { [((c >> 18 & 7) | 0xf0).to_u8(), part(c, 12), part(c, 6), part(c, 0)] }
+}
+/// The character at the start of some bytes and how many it takes: 0 bytes if more must follow, and
+/// nothing if this is no character.
+fn code_in(b: [u8]) -> Option<(u32, u64)> {
+    if b.is_empty() { return .Some((0, 0)) }
+    let first = b[0].to_u32()
+    if first < 0x80 { return .Some((first, 1)) }
+    let n: u64 = if first >= 0xc2 && first < 0xe0 { 2 } else if first >= 0xe0 && first < 0xf0 { 3 } else if first >= 0xf0 && first < 0xf5 { 4 } else { return .None }
+    let v = first & (if n == 2 { 0x1fu32 } else if n == 3 { 0xf } else { 7 })
+    for i in 1..n {
+        if i >= b.len() { return .Some((0, 0)) }
+        if (b[i] & 0xc0) != 0x80 { return .None }
+        v = v << 6 | (b[i] & 0x3f).to_u32()
+    }
+    .Some((v, n))
+}
+/// Puts text as wide characters; how many there are, or nothing if there is no room.
+priv fn put_wide(to: u64, room: u64, s: str) -> Option<u64> needs { std.Unsafe } {
+    let n: u64 = 0
+    for c in s.chars() {
+        if n + 1 >= room { return .None }
+        k.w32(to + n * 4, c)
+        n += 1
+    }
+    if room > 0 { k.w32(to + n * 4, 0) }
+    .Some(n)
+}
+/// `wprintf` and its like: the format is wide, what `%s` means is not.
+priv fn said_wide(format: u64, args: u64) -> str needs { guest.App } {
+    let narrow = new_text(wide_text(format))
+    let b = said(narrow, args)
+    heap.free(narrow)
+    std.text.from_utf8_lossy(b)
+}
+/// Turns bytes at `*from` into wide characters, up to `most` of each; how many. Moves `*from` on, to
+/// zero at the end of the text.
+priv fn widen(to: u64, from: u64, bytes: u64, room: u64, moves: bool) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let at = k.r64(from)
+    let left = std.num.min(bytes, k.cstr_len(at) + 1)
+    let n: u64 = 0
+    while left > 0 && (to == 0 || n < room) {
+        let (c, took) = code_in(k.bytes(at, std.num.min(left, 4))) ?? return .None
+        if took == 0 { break }
+        if to != 0 { k.w32(to + n * 4, c) }
+        if c == 0 {
+            if moves && to != 0 { k.w64(from, 0) }
+            return .Some(n)
+        }
+        n += 1
+        at += took
+        left -= took
+    }
+    if moves && to != 0 { k.w64(from, at) }
+    .Some(n)
+}
+/// The other way.
+priv fn narrow(to: u64, from: u64, most: u64, room: u64, moves: bool) -> u64 needs { std.Unsafe } {
+    let at = k.r64(from)
+    let (n, read): (u64, u64) = (0, 0)
+    while read < most {
+        let c = k.r32(at)
+        let b = bytes_of_code(c)
+        if to != 0 && n + (if c == 0 { 1 } else { b.len() }) > room { break }
+        if to != 0 { for i in 0..b.len() { k.w8(to + n + i, b[i]) } }
+        if c == 0 {
+            if moves && to != 0 { k.w64(from, 0) }
+            return n
+        }
+        n += b.len()
+        at += 4
+        read += 1
+    }
+    if moves && to != 0 { k.w64(from, at) }
+    n
+}
+
+/// How many columns a character takes in a terminal.
+fn columns(c: u32) -> i64 {
+    if c == 0 { return 0 }
+    if c < 0x20 || c >= 0x7f && c < 0xa0 { return -1 }
+    if c >= 0x300 && c < 0x370 || c == 0x200b { return 0 }
+    if c >= 0x1100 && c < 0x1160 || c >= 0x2e80 && c < 0xa4d0 || c >= 0xac00 && c < 0xd7a4 || c >= 0xf900 && c < 0xfb00 || c >= 0xfe30 && c < 0xfe70 || c >= 0xff00 && c < 0xff61 || c >= 0x1f300 && c < 0x1f700 || c >= 0x20000 && c < 0x40000 { 2 } else { 1 }
+}
+
+// ---- patterns: Apple's `regex_t` has 32 bytes and Linux's 64, so ours points to the host's ----
+
+const R_GROUPS: u64 = 8
+const R_HOST: u64 = 24
+const HOST_BYTES: u64 = 64
+/// Where glibc keeps the number of groups.
+const HOST_GROUPS: u64 = 48
+const NO_POSITIONS: u64 = 4
+const BY_LINES: u64 = 8
+
+/// Apple's flag 0x100 brings `\d` and `\D`, which the host does not know.
+fn plain_pattern(p: str) -> str { p.replace("\\d", "[0-9]").replace("\\D", "[^0-9]") }
+
+priv fn compile_pattern(to: u64, pattern: str, flags: u64) -> u64 needs { guest.App } {
+    let at = new_text(if (flags & 0x100) != 0 { plain_pattern(pattern) } else { pattern })
+    let own = heap.zalloc(HOST_BYTES)
+    let theirs = flags & 3 | (if (flags & NO_POSITIONS) != 0 { BY_LINES } else { 0 }) | (if (flags & BY_LINES) != 0 { NO_POSITIONS } else { 0 })
+    let bad = host("regcomp", [own, at, theirs]) & 0xffff_ffff
+    heap.free(at)
+    if bad != 0 { heap.free(own) } else {
+        k.w32(to, 0xf265)
+        k.w64(to + R_GROUPS, k.r64(own + HOST_GROUPS))
+        k.w64(to + R_HOST, own)
+    }
+    bad
+}
+/// Places are pairs of 8 bytes with Apple, of 4 on Linux.
+priv fn match_pattern(r: u64, text: u64, room: u64, places: u64, flags: u64) -> u64 needs { guest.App } {
+    let own = heap.zalloc(room * 8 + 8)
+    // With flag 4 the first place says where in the text to look.
+    if (flags & 4) != 0 {
+        k.w32(own, (k.r64(places) & 0xffff_ffff).to_u32())
+        k.w32(own + 4, (k.r64(places + 8) & 0xffff_ffff).to_u32())
+    }
+    let no = host("regexec", [k.r64(r + R_HOST), text, room, own, flags & 7]) & 0xffff_ffff
+    if no == 0 && places != 0 { for i in 0..(room * 2) { k.w64(places + i * 8, k.r32(own + i * 4).to_i32().to_i64().to_u64()) } }
+    heap.free(own)
+    no
+}
+
+// ---- encodings by name ----
+
+// An `iconv_t`: the encodings it reads and writes, as Foundation numbers them, and what stays for later.
+const I_FROM: u64 = 0
+const I_TO: u64 = 8
+const I_LOSSY: u64 = 16
+
+/// `iconv(cd, &in, &inleft, &out, &outleft)`: takes whole characters as long as there is room.
+priv fn convert(f: frame.Frame) needs { guest.App } {
+    let (cd, from, left, to, room) = (f.x(0), f.x(1), f.x(2), f.x(3), f.x(4))
+    if from == 0 || k.r64(from) == 0 { return f.ret(0) }
+    let bytes = k.bytes(k.r64(from), k.r64(left))
+    // The longest front that is text: a character may be cut off at the end.
+    let n = bytes.len()
+    let text: Option<str> = .None
+    while text is .None && n > 0 && bytes.len() - n < 8 {
+        text = foundation.text_from(bytes[..n], k.r64(cd + I_FROM))
+        if text is .None { n -= 1 }
+    }
+    let .Some(s) = text else { return refuse(f, 92) }
+    let out = foundation.bytes_in(s, k.r64(cd + I_TO), k.r64(cd + I_LOSSY) != 0) ?? {
+        refuse(f, 92)
+        return
+    }
+    if out.len() > k.r64(room) { return refuse(f, 7) }
+    let at = k.r64(to)
+    for i in 0..out.len() { k.w8(at + i, out[i]) }
+    k.w64(to, at + out.len())
+    k.w64(room, k.r64(room) - out.len())
+    k.w64(from, k.r64(from) + n)
+    k.w64(left, k.r64(left) - n)
+    if n < bytes.len() { refuse(f, 22) } else { f.ret(0) }
+}
+
+// ---- kinds of numbers ----
+
+/// FP_NAN, FP_INFINITE, FP_ZERO, FP_NORMAL, FP_SUBNORMAL.
+fn kind_of(v: f64, least: f64) -> u64 { if v != v { 1 } else if std.f64.abs(v) > 1.7976931348623157e308 { 2 } else if v == 0.0 { 3 } else if std.f64.abs(v) < least { 5 } else { 4 } }
+const LEAST: f64 = 2.2250738585072014e-308
+const LEAST_FLOAT: f64 = 1.1754943508222875e-38
+
+/// Sine and cosine of so many half turns, exact at the quarters.
+fn half_turns(v: f64) -> (f64, f64) {
+    let r = v - 2.0 * std.f64.floor(v / 2.0)
+    if r == 0.0 { return (0.0, 1.0) }
+    if r == 0.5 { return (1.0, 0.0) }
+    if r == 1.0 { return (0.0, -1.0) }
+    if r == 1.5 { return (-1.0, 0.0) }
+    (std.f64.sin(r * 3.141592653589793), std.f64.cos(r * 3.141592653589793))
+}
+
+/// Runs a function of C's by its name.
+priv fn c_call(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c, d): (u64, u64, u64, u64) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    match name {
+        "sscanf_l" => f.ret(scan(a, c, f.stack()).0)
+        "vsscanf" => f.ret(scan(a, b, c).0)
+        "vsscanf_l" => f.ret(scan(a, c, d).0)
+        "fscanf" => f.ret(scan_stream(a, b, f.stack()))
+        "vfscanf" => f.ret(scan_stream(a, b, c))
+        "gets" => f.ret(0)
+        "vsprintf" => {
+            let s = said(b, c)
+            put_bytes(a, s.len() + 1, s)
+            f.ret(s.len())
+        }
+        "__vsprintf_chk" | "vsnprintf_l" | "snprintf_l" | "sprintf_l" => {
+            let (format, args, room) = match name { "__vsprintf_chk" => (d, f.x(4), world.FOREVER), "vsnprintf_l" => (d, f.x(4), b), "snprintf_l" => (d, f.stack(), b), _ => (c, f.stack(), world.FOREVER) }
+            let s = said(format, args)
+            put_bytes(a, if room == world.FOREVER { s.len() + 1 } else { room }, s)
+            f.ret(s.len())
+        }
+        "asprintf_l" => {
+            let s = said(c, f.stack())
+            let at = heap.alloc(s.len() + 1)
+            put_bytes(at, s.len() + 1, s)
+            k.w64(a, at)
+            f.ret(s.len())
+        }
+        "printf_l" => f.ret(write_out(foundation.standard_stream(1), said(b, f.stack())))
+        "fprintf_l" => f.ret(write_out(a, said(c, f.stack())))
+        "dprintf" | "vdprintf" => {
+            let s = said(b, if name == "dprintf" { f.stack() } else { c })
+            let at = heap.alloc(s.len() + 1)
+            put_bytes(at, s.len() + 1, s)
+            f.ret(ask("write", [a, at, s.len()]))
+            heap.free(at)
+        }
+        "fmtcheck" => f.ret(if a == 0 { b } else { a })
+
+        // What a program says before it ends, or goes on.
+        "err" | "errx" | "warn" | "warnx" | "verr" | "verrx" | "vwarn" | "vwarnx" => {
+            let ends = name.contains("err")
+            let listed = name.starts_with("v")
+            let format = if ends { b } else { a }
+            let args = if !listed { f.stack() } else if ends { c } else { b }
+            let why = if name.ends_with("x") { "" } else { libsystem.error_text(k.r32(sched.current() + sched.ERRNO).to_u64()) }
+            let words = if format == 0 { "" } else { std.text.from_utf8_lossy(said(format, args)) }
+            let own = k.cstr(ask("getprogname", []))
+            let _ = write_out(foundation.standard_stream(2), std.bytes.of_str("$own: $words${if why.is_empty() || words.is_empty() { "" } else { ": " }}$why\n"))
+            if ends { let _ = ask("exit", [a & 0xff]) }
+        }
+        "syslog" | "syslog$$DARWIN_EXTSN" | "vsyslog" => { let _ = write_out(foundation.standard_stream(2), std.bytes.of_str("${std.text.trim(std.text.from_utf8_lossy(said(b, if name == "vsyslog" { c } else { f.stack() })))}\n")) }
+        "asl_log" => {
+            let _ = write_out(foundation.standard_stream(2), std.bytes.of_str("${std.text.trim(std.text.from_utf8_lossy(said(d, f.stack())))}\n"))
+            f.ret(0)
+        }
+        "asl_log_message" => {
+            let _ = write_out(foundation.standard_stream(2), std.bytes.of_str("${std.text.trim(std.text.from_utf8_lossy(said(b, f.stack())))}\n"))
+            f.ret(0)
+        }
+        "asl_open" | "asl_new" => f.ret(objc.sel("asl"))
+
+        "fgetpos" => {
+            k.w64(b, ask("ftell", [a]))
+            f.ret(0)
+        }
+        "fsetpos" => f.ret(ask("fseek", [a, k.r64(b), 0]))
+        "getc_unlocked" | "__srget" => f.ret(ask("fgetc", [a]))
+        "putc_unlocked" | "__swbuf" => f.ret(ask("fputc", [a, b]))
+        "putchar_unlocked" => f.ret(ask("putchar", [a]))
+        "clearerr_unlocked" => { let _ = ask("clearerr", [a]) }
+        "feof_unlocked" => f.ret(ask("feof", [a]))
+        "ferror_unlocked" => f.ret(ask("ferror", [a]))
+        "fileno_unlocked" => f.ret(ask("fileno", [a]))
+        "getw" => {
+            let at = heap.zalloc(8)
+            let n = ask("fread", [at, 4, 1, a])
+            f.ret(if n == 1 { k.r32(at).to_i32().to_i64().to_u64() } else { world.FOREVER })
+            heap.free(at)
+        }
+        "putw" => f.ret(if ask("fwrite", [f.address_of(0), 4, 1, b]) == 1 { 0 } else { world.FOREVER })
+        // The line without its end, in memory the stream keeps.
+        "fgetln" => {
+            let line = heap.zalloc(16)
+            let n = ask("getline", [line, line + 8, a])
+            if n.to_i64() <= 0 { f.ret(0) } else {
+                k.w64(b, n)
+                f.ret(objc.sel(k.cstr(k.r64(line))))
+            }
+            heap.free(k.r64(line))
+            heap.free(line)
+        }
+        "tmpnam" | "tempnam" | "mktemp" | "tmpfile" | "fmemopen" => temporary(name, f)
+        "mkstemps" => {
+            // The pattern ends before an ending of so many bytes.
+            let whole = k.cstr(a)
+            let end = whole[(whole.len() - b)..].clone()
+            k.w8(a + whole.len() - b, 0)
+            let _ = ask("mktemp", [a])
+            k.put_cstr(a, "${k.cstr(a)}$end")
+            f.ret(ask("open", [a, 0xa02, 0x180]))
+        }
+        "ctermid" => f.ret(objc.sel("/dev/tty"))
+
+        "wcwidth" => f.ret_i(columns((a & 0xffff_ffff).to_u32()))
+        "wcswidth" => {
+            let n: i64 = 0
+            let i: u64 = 0
+            while i < b && k.r32(a + i * 4) != 0 {
+                let one = columns(k.r32(a + i * 4))
+                if one < 0 {
+                    n = -1
+                    break
+                }
+                n += one
+                i += 1
+            }
+            f.ret_i(n)
+        }
+        "wcsdup" => {
+            let n = wide_length(a) * 4 + 4
+            let p = heap.alloc(n)
+            let _ = k.Sys.memcpy(p, a, n)
+            f.ret(p)
+        }
+        "wcslcpy" | "wcslcat" => {
+            let had = if name == "wcslcat" { wide_length(a) } else { 0 }
+            let more = wide_length(b)
+            if had + 1 < c || had == 0 && c > 0 {
+                let n = std.num.min(more, c - had - 1)
+                let _ = k.Sys.memmove(a + had * 4, b, n * 4)
+                k.w32(a + (had + n) * 4, 0)
+            }
+            f.ret(had + more)
+        }
+        "btowc" | "btowc_l" => f.ret(if (a & 0xffff_ffff) < 0x80 { a & 0x7f } else { 0xffff_ffff })
+        "wctob" | "wctob_l" => f.ret(if (a & 0xffff_ffff) < 0x80 { a & 0x7f } else { 0xffff_ffff })
+        "mbtowc" | "mbtowc_l" | "mblen" | "mbrtowc" | "mbrtowc_l" | "mbrlen" | "mbrlen_l" => {
+            let measures = name.contains("len")
+            let (at, most) = if measures { (a, b) } else { (b, c) }
+            if at == 0 { return f.ret(0) }
+            let old = name.starts_with("mbt") || name == "mblen"
+            match code_in(k.bytes(at, std.num.min(most, 4))) {
+                .Some((v, n)) => {
+                    if n == 0 { return f.ret(if old { world.FOREVER } else { world.FOREVER - 1 }) }
+                    if !measures && a != 0 { k.w32(a, v) }
+                    f.ret(if v == 0 { 0 } else { n })
+                }
+                .None => refuse(f, 92)
+            }
+        }
+        "wctomb" | "wcrtomb" | "wcrtomb_l" => {
+            if a == 0 { return f.ret(if name == "wctomb" { 0 } else { 1 }) }
+            let bytes = bytes_of_code((b & 0xffff_ffff).to_u32())
+            for i in 0..bytes.len() { k.w8(a + i, bytes[i]) }
+            f.ret(bytes.len())
+        }
+        "mbstowcs" => { if widen(a, f.address_of(1), world.FOREVER, c, false) is .Some(n) {
+            if a != 0 && n < c { k.w32(a + n * 4, 0) }
+            f.ret(n)
+        } else { refuse(f, 92) } }
+        "mbsrtowcs" | "mbsrtowcs_l" => { if widen(a, b, world.FOREVER, c, true) is .Some(n) { f.ret(n) } else { refuse(f, 92) } }
+        "mbsnrtowcs" | "mbsnrtowcs_l" => { if widen(a, b, c, d, true) is .Some(n) { f.ret(n) } else { refuse(f, 92) } }
+        "wcstombs" => {
+            let n = narrow(a, f.address_of(1), world.FOREVER, c, false)
+            if a != 0 && n < c { k.w8(a + n, 0) }
+            f.ret(n)
+        }
+        "wcsrtombs" | "wcsrtombs_l" => f.ret(narrow(a, b, world.FOREVER, c, true))
+        "wcsnrtombs" | "wcsnrtombs_l" => f.ret(narrow(a, b, c, d, true))
+        "fgetwc" | "getwc" => f.ret(read_wide(a))
+        "fgetws" => {
+            let n: u64 = 0
+            while n + 1 < b {
+                let v = read_wide(c)
+                if v == 0xffff_ffff { break }
+                k.w32(a + n * 4, v.to_u32())
+                n += 1
+                if v == 10 { break }
+            }
+            if n > 0 { k.w32(a + n * 4, 0) }
+            f.ret(if n == 0 { 0 } else { a })
+        }
+        "fputwc" | "putwc" | "putwchar" => {
+            let _ = write_out(if name == "putwchar" { foundation.standard_stream(1) } else { b }, bytes_of_code((a & 0xffff_ffff).to_u32()))
+            f.ret(a)
+        }
+        "fputws" => f.ret(write_out(b, std.bytes.of_str(wide_text(a))))
+        "ungetwc" => {
+            let bytes = bytes_of_code((a & 0xffff_ffff).to_u32())
+            for i in 0..bytes.len() { let _ = ask("ungetc", [bytes[bytes.len() - 1 - i].to_u64(), b]) }
+            f.ret(a)
+        }
+        "fwide" => f.ret(b)
+        "wprintf" | "vwprintf" => f.ret(write_out(foundation.standard_stream(1), std.bytes.of_str(said_wide(a, if name == "wprintf" { f.stack() } else { b }))))
+        "fwprintf" | "vfwprintf" => f.ret(write_out(a, std.bytes.of_str(said_wide(b, if name == "fwprintf" { f.stack() } else { c }))))
+        "swprintf" | "vswprintf" => { if put_wide(a, b, said_wide(c, if name == "swprintf" { f.stack() } else { d })) is .Some(n) { f.ret(n) } else { f.ret(world.FOREVER) } }
+        "swscanf" | "vswscanf" => {
+            let (text, format) = (new_text(wide_text(a)), new_text(wide_text(b)))
+            f.ret(scan(text, format, if name == "swscanf" { f.stack() } else { c }).0)
+            heap.free(text)
+            heap.free(format)
+        }
+        "wcsftime" => {
+            let format = new_text(wide_text(c))
+            let at = heap.alloc(1024)
+            let n = host("strftime", [at, 1024, format, d])
+            f.ret(if n == 0 { 0 } else { put_wide(a, b, k.cstr(at)) ?? 0 })
+            heap.free(at)
+            heap.free(format)
+        }
+        "localeconv_l" => f.ret(ask("localeconv", []))
+        "nl_langinfo_l" => f.ret(ask("nl_langinfo", [a]))
+        "querylocale" | "_c_locale" => f.ret(objc.sel("C"))
+
+        "regcomp" => f.ret(compile_pattern(a, k.cstr(b), c))
+        "regncomp" => f.ret(compile_pattern(a, std.text.from_utf8_lossy(k.bytes(b, c)), d))
+        "regexec" => f.ret(match_pattern(a, b, c, d, f.x(4)))
+        "regnexec" => {
+            let part = heap.alloc(c + 1)
+            put_bytes(part, c + 1, k.bytes(b, c))
+            f.ret(match_pattern(a, part, d, f.x(4), f.x(5)))
+            heap.free(part)
+        }
+        "regerror" => {
+            let code = a & 0xffff_ffff
+            let s = if code < PATTERN_ERRORS.len() { PATTERN_ERRORS[code].clone() } else { "unknown regexp error code" }
+            put_bytes(c, d, std.bytes.of_str(s))
+            f.ret(s.len() + 1)
+        }
+        "regfree" => {
+            if k.r64(a + R_HOST) != 0 {
+                let _ = host("regfree", [k.r64(a + R_HOST)])
+                heap.free(k.r64(a + R_HOST))
+                k.w64(a + R_HOST, 0)
+            }
+        }
+
+        "iconv_open" | "libiconv_open" => {
+            let into = k.cstr(a).split("//")
+            let (to, from) = (foundation.encoding_named(into[0]), foundation.encoding_named(k.cstr(b).split("//")[0]))
+            if to == 0 || from == 0 { return refuse(f, 22) }
+            let cd = heap.alloc(24)
+            k.w64(cd + I_FROM, from)
+            k.w64(cd + I_TO, to)
+            k.w64(cd + I_LOSSY, if into.len() > 1 { 1 } else { 0 })
+            f.ret(cd)
+        }
+        "iconv" | "libiconv" => convert(f)
+        "iconv_close" | "libiconv_close" => {
+            heap.free(a)
+            f.ret(0)
+        }
+        "catgets" => f.ret(d)
+
+        "nan" | "nanl" => f.ret_d(std.f64.from_bits(0x7ff8_0000_0000_0000))
+        "nanf" => f.set_s(0, std.f64.from_bits(0x7ff8_0000_0000_0000).to_f32())
+        "nexttowardf" => {
+            let to = libsystem.host_function("nextafterf")
+            f.set_s(1, f.d(1).to_f32())
+            f.jump(to)
+        }
+        "__fpclassifyd" | "__fpclassifyl" => f.ret(kind_of(f.d(0), LEAST))
+        "__fpclassifyf" => f.ret(kind_of(f.s(0).to_f64(), LEAST_FLOAT))
+        "__isnand" | "__isnanl" | "isnan" => f.ret_bool(kind_of(f.d(0), LEAST) == 1)
+        "__isnanf" | "isnanf" => f.ret_bool(f.s(0) != f.s(0))
+        "__isinfd" | "__isinfl" | "isinf" => f.ret_bool(kind_of(f.d(0), LEAST) == 2)
+        "__isinff" | "isinff" => f.ret_bool(kind_of(f.s(0).to_f64(), LEAST_FLOAT) == 2)
+        "__isfinited" | "__isfinitel" => f.ret_bool(kind_of(f.d(0), LEAST) > 2)
+        "__isfinitef" => f.ret_bool(kind_of(f.s(0).to_f64(), LEAST_FLOAT) > 2)
+        "__isnormald" | "__isnormall" => f.ret_bool(kind_of(f.d(0), LEAST) == 4)
+        "__isnormalf" => f.ret_bool(kind_of(f.s(0).to_f64(), LEAST_FLOAT) == 4)
+        "__signbitd" | "__signbitl" => f.ret(f.d(0).to_bits() >> 63)
+        "__signbitf" => f.ret(f.s(0).to_f64().to_bits() >> 63)
+        "__sinpi" => f.ret_d(half_turns(f.d(0)).0)
+        "__cospi" => f.ret_d(half_turns(f.d(0)).1)
+        "__tanpi" => f.ret_d(half_turns(f.d(0)).0 / half_turns(f.d(0)).1)
+        "__sinpif" => f.set_s(0, half_turns(f.s(0).to_f64()).0.to_f32())
+        "__cospif" => f.set_s(0, half_turns(f.s(0).to_f64()).1.to_f32())
+        "__tanpif" => f.set_s(0, (half_turns(f.s(0).to_f64()).0 / half_turns(f.s(0).to_f64()).1).to_f32())
+        "__sincospi_stret" => {
+            let (s, c) = half_turns(f.d(0))
+            f.set_d(0, s)
+            f.set_d(1, c)
+        }
+        "__sincospif_stret" => {
+            let (s, c) = half_turns(f.s(0).to_f64())
+            f.set_s(0, s.to_f32())
+            f.set_s(1, c.to_f32())
+        }
+        "__muldc3" => {
+            let (x, y, u, v) = (f.d(0), f.d(1), f.d(2), f.d(3))
+            f.set_d(0, x * u - y * v)
+            f.set_d(1, x * v + y * u)
+        }
+        "__mulsc3" => {
+            let (x, y, u, v) = (f.s(0), f.s(1), f.s(2), f.s(3))
+            f.set_s(0, x * u - y * v)
+            f.set_s(1, x * v + y * u)
+        }
+        "__powidf2" => f.ret_d(whole_power(f.d(0), f.w(0)))
+        "__powisf2" => f.set_s(0, whole_power(f.s(0).to_f64(), f.w(0)).to_f32())
+        // How the processor rounds and which exceptions it raises: always as it starts.
+        "fegetenv" | "feholdexcept" => {
+            k.w64(a, 0)
+            k.w64(a + 8, 0)
+            f.ret(0)
+        }
+        "fesetenv" | "feupdateenv" | "fesetexceptflag" => f.ret(0)
+        "fegetexceptflag" => {
+            k.w16(a, 0)
+            f.ret(0)
+        }
+        _ => c_system(name, f)
+    }
+}
+const PATTERN_ERRORS: [str; 14] = [
+    "success", "regexec() failed to match", "invalid regular expression", "invalid collating element", "invalid character class", "trailing backslash (\\)", "invalid backreference number", "brackets ([ ]) not balanced", "parentheses not balanced", "braces not balanced"
+    "invalid repetition count(s)", "invalid character range", "out of memory", "repetition-operator operand invalid"
+]
+/// Any product of a number with itself, also of so many times less than none.
+fn whole_power(v: f64, n: i64) -> f64 {
+    let out: f64 = 1.0
+    let base = v
+    let left = (if n < 0 { -n } else { n })
+    while left > 0 {
+        if left % 2 == 1 { out *= base }
+        base *= base
+        left /= 2
+    }
+    if n < 0 { 1.0 / out } else { out }
+}
+/// The next character of a stream, 0xffffffff at its end.
+priv fn read_wide(s: u64) -> u64 needs { guest.App } {
+    let bytes: Vec<u8> = []
+    while bytes.len() < 4 {
+        let c = ask("fgetc", [s]) & 0xffff_ffff
+        if c == 0xffff_ffff { return c }
+        bytes.push(c.to_u8())
+        match code_in(bytes) {
+            .Some((v, n)) => { if n > 0 { return v.to_u64() } }
+            .None => return 0xfffd
+        }
+    }
+    0xfffd
+}
+/// Files nobody else has the name of.
+priv fn temporary(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b): (u64, u64) = (f.x(0), f.x(1))
+    if name == "fmemopen" || name == "tmpfile" {
+        // A file in the folder for such, filled with the memory; what is written stays there.
+        let path = new_text("${foundation.home_folder()}/tmp/memory.XXXXXX")
+        let _ = ask("close", [ask("mkstemp", [path])])
+        let s = ask("fopen", [path, objc.sel("w+")])
+        if name == "fmemopen" {
+            let mode = k.cstr(f.x(2))
+            if a != 0 && !mode.starts_with("w") {
+                let _ = ask("fwrite", [a, 1, b, s])
+                let _ = ask("rewind", [s])
+            }
+        }
+        let _ = ask("unlink", [path])
+        heap.free(path)
+        return f.ret(s)
+    }
+    let pattern = if name == "mktemp" { k.cstr(a) } else if name == "tempnam" { "${if a == 0 { "/tmp" } else { k.cstr(a) }}/${if b == 0 { "" } else { k.cstr(b) }}XXXXXX" } else { "/tmp/tmp.0.XXXXXX" }
+    let letters = std.bytes.of_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    let out: Vec<u8> = std.bytes.of_str(pattern)
+    let i = out.len()
+    while i > 0 && out[i - 1] == 'X' {
+        i -= 1
+        out[i] = letters[(ask("arc4random", []) & 0xffff_ffff) % letters.len()]
+    }
+    let made = std.text.from_utf8_lossy(out)
+    if name == "mktemp" {
+        k.put_cstr(a, made)
+        f.ret(a)
+    } else if name == "tempnam" { f.ret(new_text(made)) } else if a != 0 {
+        k.put_cstr(a, made)
+        f.ret(a)
+    } else { f.ret(objc.sel(made)) }
+}
