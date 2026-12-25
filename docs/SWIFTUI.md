@@ -548,7 +548,8 @@ calls `swiftui.items.invalidate(own item)` if what it found is something else th
 A view that belongs to one place and is shown in another, such as a button in a `toolbar`, stays a
 part of the modifier's node, whose `EACH` does not show it. The bar takes its item with
 `swiftui.items.joined(swiftui.nodes.child(n, SLOT), swiftui.items.IN_HSTACK)` and puts it into its own
-item with `refill`, while it is laid out.
+item with `refill`, while it is laid out. (`find_all`, `listen` and `settled` are there for this, but
+nothing uses the three together yet: whoever builds the first bar should expect to adjust them.)
 
 ## 13. State, bindings, objects
 
