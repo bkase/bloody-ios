@@ -37,14 +37,11 @@ const ROLLBACK: u64 = 4
 
 // ---- beginning and ending ----
 
-/// The context whose block runs right now on a queue of its own, not held; and the last one made for
-/// the main queue. `-[NSFetchRequest execute:]` means one of them.
+/// The context whose block runs right now, not held: `-[NSFetchRequest execute:]` means it.
 const RUNNING: u64 = coredata.ROOT + 96
-const OF_MAIN: u64 = coredata.ROOT + 104
-pub fn current() -> u64 needs { std.Unsafe } { if k.r64(RUNNING) != 0 { k.r64(RUNNING) } else { k.r64(OF_MAIN) } }
+pub fn current() -> u64 needs { std.Unsafe } { k.r64(RUNNING) }
 
 pub fn start(o: u64, concurrency: u64) needs { guest.App } {
-    if concurrency != PRIVATE { k.w64(OF_MAIN, o) }
     kits.objects.start(o)
     kits.objects.put(o, "concurrencyType", concurrency)
     kits.objects.put(o, "mergePolicy", coredata.policies.shared(BY_ERROR))
@@ -72,7 +69,6 @@ fn leave(o: u64) needs { guest.App } {
     store.context.end_context(x)
 }
 pub fn end(o: u64) needs { guest.App } {
-    if k.r64(OF_MAIN) == o { k.w64(OF_MAIN, 0) }
     leave(o)
     let q = kits.objects.get(o, "_queue")
     if q != 0 {
@@ -230,7 +226,7 @@ pub fn process(o: u64) needs { guest.App } {
             let gone = (state & (store.context.GONE | store.context.DELETED)) != 0
             // What came and went at once was never there.
             if gone && ((state & store.context.NEW) != 0 || (state & store.context.LOST) == 0) { continue }
-            if !gone && (state & (store.context.NEW | store.context.LOST)) == 0 && store.context.thing(r) == 0 { continue }
+            if !gone && (state & (store.context.NEW | store.context.LOST | store.context.OTHER)) == 0 && store.context.thing(r) == 0 { continue }
             let thing = store.context.need_thing(r)
             if gone { news.deleted.push(thing) } else if (state & store.context.NEW) != 0 { news.inserted.push(thing) } else if (state & store.context.OTHER) != 0 { news.updated.push(thing) } else { news.refreshed.push(thing) }
         }
@@ -255,14 +251,44 @@ fn post_with(o: u64, name: str, news: News, more: [(str, u64)]) needs { guest.Ap
     foundation.post(foundation.string(name), o, objc.autorelease(foundation.new_dictionary(facts)))
 }
 
-/// The same with ids for objects, of what was saved or merged.
-fn post_ids(o: u64, name: str, news: store.context.Saved) needs { guest.App } {
-    if news.is_empty() || !foundation.is_heard(foundation.string(name), o) { return }
+/// The same with ids for objects, of what was saved or merged, in the name of `whom`: the context or
+/// its coordinator.
+fn post_ids(o: u64, whom: u64, name: str, news: store.context.Saved, refreshed: [u64]) needs { guest.App } {
+    if news.is_empty() || whom == 0 || !foundation.is_heard(foundation.string(name), whom) { return }
     let facts: Vec<(u64, u64)> = [(foundation.string("managedObjectContext"), o)]
-    for (key, list) in [("inserted_objectIDs", news.inserted.clone()), ("updated_objectIDs", news.updated.clone()), ("deleted_objectIDs", news.deleted.clone())] {
+    for (key, list) in [("inserted_objectIDs", news.inserted.clone()), ("updated_objectIDs", news.updated.clone()), ("deleted_objectIDs", news.deleted.clone()), ("refreshed_objectIDs", refreshed.to_vec())] {
         if !list.is_empty() { facts.push((foundation.string(key), objc.autorelease(foundation.new_set([objc.autorelease(coredata.ids.new(store.context.container(engine(o)), id)) for id in list])))) }
     }
-    foundation.post(foundation.string(name), o, objc.autorelease(foundation.new_dictionary(facts)))
+    foundation.post(foundation.string(name), whom, objc.autorelease(foundation.new_dictionary(facts)))
+}
+const SAVED_IDS: str = "NSManagedObjectContextDidSaveObjectIDsNotification"
+const FROM_AFAR: str = "NSPersistentStoreRemoteChangeNotification"
+/// Tells, on another thread, who asked for it that stores have been written to: the coordinators that
+/// have opened them with the option for it.
+fn post_written(x: u64, news: store.context.Saved) needs { guest.App } {
+    let container = store.context.container(x)
+    let written: Vec<u64> = []
+    for list in [news.inserted.clone(), news.updated.clone(), news.deleted.clone()] {
+        for id in list {
+            let t = store.tables.table_for(container, id)
+            if t != 0 && !written.contains(store.tables.store_of(t)) { written.push(store.tables.store_of(t)) }
+        }
+    }
+    let told: Vec<u64> = []
+    for s in written {
+        for i in 0..seq.len(s + store.tables.S_CONTEXTS) {
+            let from = store.context.container(seq.get(s + store.tables.S_CONTEXTS, i))
+            let coordinator = if from == 0 || told.contains(from) { 0 } else { k.r64(from + store.tables.D_OWNER) }
+            if coordinator == 0 { continue }
+            told.push(from)
+            let o = coredata.stack.front(from, s)
+            if o == 0 || !coredata.stack.option(kits.objects.get(o, "options"), "NSPersistentStoreRemoteChangeNotificationOptionKey") || !foundation.is_heard(foundation.string(FROM_AFAR), coordinator) { continue }
+            let token = coredata.history.current(coordinator, 0)
+            let facts: Vec<(u64, u64)> = [(foundation.string("NSStoreUUID"), kits.objects.get(o, "identifier")), (foundation.string("storeURL"), kits.objects.get(o, "URL"))]
+            if token != 0 { facts.push((foundation.string("historyToken"), token)) }
+            kits.objects.tell_on(0, 0, guest.tell(objc.find("NSNotificationCenter"), "defaultCenter", []), "postNotificationName:object:userInfo:", [foundation.string(FROM_AFAR), coordinator, objc.autorelease(foundation.new_dictionary(facts))])
+        }
+    }
 }
 
 // ---- asking ----
@@ -397,8 +423,13 @@ pub fn save(o: u64) -> (u64, Vec<u64>) needs { guest.App } {
     sign(o, x)
     let saved = store.context.save(x)
     for group in [told.deleted.clone(), told.inserted.clone(), told.updated.clone()] { for thing in group { let _ = guest.send(thing, objc.sel("didSave"), 0, 0) } }
-    post_with(o, "NSManagingContextDidSaveChangesNotification", told, [("newChangeToken", if store.context.is_logged(x) { coredata.history.current(kits.objects.get(o, "persistentStoreCoordinator"), 0) } else { 0 })])
-    post_ids(o, "NSManagedObjectContextDidSaveObjectIDsNotification", saved)
+    let is_child = k.r64(x + store.context.X_PARENT) != 0
+    if is_child { process(kits.objects.get(o, "parentContext")) } else {
+        post_ids(o, kits.objects.get(o, "persistentStoreCoordinator"), SAVED_IDS, saved, [])
+        post_written(x, saved)
+    }
+    post_ids(o, o, SAVED_IDS, saved, [])
+    post_with(o, "NSManagingContextDidSaveChangesNotification", told, [("newChangeToken", if !is_child && store.context.is_logged(x) { coredata.history.current(kits.objects.get(o, "persistentStoreCoordinator"), 0) } else { 0 })])
     process(o)
     for group in [told.deleted.clone(), told.inserted.clone(), told.updated.clone()] { for thing in group { objc.release(thing) } }
     (0, saved.inserted)
@@ -583,9 +614,14 @@ fn merge(o: u64, news: store.context.Saved) needs { guest.App } {
         let r = store.context.need_record(x, id)
         if r != 0 { held.push(r) }
     }
+    let known: Vec<u64> = []
+    for id in news.updated {
+        let r = store.context.record_with(x, id)
+        if r != 0 && store.context.thing(r) != 0 { known.push(id) }
+    }
     store.context.merge(x, news)
     process(o)
-    post_ids(o, "NSManagedObjectContextDidMergeChangesObjectIDsNotification", news)
+    post_ids(o, o, "NSManagedObjectContextDidMergeChangesObjectIDsNotification", news, known)
     for r in held { objc.release(r) }
 }
 /// `-mergeChangesFromContextDidSaveNotification:` and `+mergeChangesFromRemoteContextSave:intoContexts:`:
