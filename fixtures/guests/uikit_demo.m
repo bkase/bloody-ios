@@ -1,4 +1,4 @@
-// flags: -fobjc-arc
+// flags: -fobjc-arc -fno-objc-exceptions
 // A small shopping list, the way such an app is usually written: a navigation controller, a table
 // with reused cells, a screen for one item, a field that adds items, a switch, and animations.
 #import <UIKit/UIKit.h>
@@ -120,7 +120,8 @@ enum { kMost = 500 };
 
     UIButtonConfiguration *look = [UIButtonConfiguration filledButtonConfiguration];
     look.title = @"Show note";
-    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:[UIAction actionWithHandler:^(UIAction *action) { [self showNote]; }]];
+    __weak DetailController *weak = self;
+    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:[UIAction actionWithHandler:^(UIAction *action) { [weak showNote]; }]];
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ _ring, _amount, stepper, row, button ]];
     stack.axis = UILayoutConstraintAxisVertical;

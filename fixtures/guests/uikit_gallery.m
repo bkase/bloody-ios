@@ -1,6 +1,6 @@
 // flags: -fobjc-arc -fno-objc-exceptions
-// One of everything UIKit apps are made of, over three tabs: controls, a grouped list under a large
-// title with a sheet and a menu, and views the app moves and draws itself.
+// One of everything UIKit apps are made of, over four tabs: controls, a grouped list under a large
+// title with a sheet and a menu, views the app moves and draws itself, and writing, day or night.
 #import <UIKit/UIKit.h>
 
 static UILabel *makeLabel(NSString *text, UIFontTextStyle style) {
@@ -285,6 +285,49 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)view { _said.text = [NSString stringWithFormat:@"On page %d", (int)(view.contentOffset.x / 362 + 1.5)]; }
 @end
 
+// ---- writing ----
+
+@interface WriteController : UIViewController <UITextViewDelegate, UISearchBarDelegate>
+@end
+@implementation WriteController {
+    UILabel *_said;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    UISearchBar *search = [UISearchBar new];
+    search.placeholder = @"Find";
+    search.showsCancelButton = YES;
+    search.delegate = self;
+    _said = makeLabel(@"Write", UIFontTextStyleHeadline);
+    UITextView *text = [UITextView new];
+    text.text = @"Notes";
+    text.accessibilityLabel = @"Notes field";
+    text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    text.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    text.layer.cornerRadius = 10;
+    text.delegate = self;
+    [text.heightAnchor constraintEqualToConstant:160].active = YES;
+    UISwitch *dark = [UISwitch new];
+    dark.accessibilityLabel = @"Dark switch";
+    [dark addTarget:self action:@selector(dark:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[ makeLabel(@"Dark", UIFontTextStyleBody), dark ]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ search, _said, text, row ]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    [self.view addSubview:stack];
+    fill(stack, self.view.safeAreaLayoutGuide, 16);
+}
+- (void)textViewDidChange:(UITextView *)view { _said.text = [NSString stringWithFormat:@"%lu written", (unsigned long)view.text.length]; }
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text { _said.text = text.length ? text : @"No search"; }
+- (void)searchBarCancelButtonClicked:(UISearchBar *)bar {
+    bar.text = @"";
+    [self.view endEditing:YES];
+    _said.text = @"Cancelled";
+}
+- (void)dark:(UISwitch *)sender { self.view.window.overrideUserInterfaceStyle = sender.on ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight; }
+@end
+
 // ---- the application ----
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
@@ -300,8 +343,10 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
     groups.tabBarItem.badgeValue = @"3";
     PlayController *play = [PlayController new];
     play.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Views" image:[UIImage systemImageNamed:@"star"] tag:2];
+    WriteController *writing = [WriteController new];
+    writing.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Writing" image:[UIImage systemImageNamed:@"pencil"] tag:3];
     UITabBarController *tabs = [UITabBarController new];
-    tabs.viewControllers = @[ controls, groups, play ];
+    tabs.viewControllers = @[ controls, groups, play, writing ];
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];

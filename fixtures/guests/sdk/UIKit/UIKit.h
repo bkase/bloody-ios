@@ -239,6 +239,7 @@ typedef NS_OPTIONS(NSUInteger, UIViewAnimationOptions) { UIViewAnimationOptionRe
 @property (nonatomic) UIViewAutoresizing autoresizingMask;
 @property (nonatomic) NSInteger tag;
 @property (nonatomic, copy) NSString *accessibilityLabel;
+@property (nonatomic) NSInteger overrideUserInterfaceStyle;
 @property (nonatomic, readonly) CALayer *layer;
 @property (nonatomic, readonly) UIView *superview;
 @property (nonatomic, readonly) UIWindow *window;
@@ -298,6 +299,8 @@ typedef NS_ENUM(NSInteger, UIGestureRecognizerState) { UIGestureRecognizerStateP
 @interface UILongPressGestureRecognizer : UIGestureRecognizer
 @property (nonatomic) NSTimeInterval minimumPressDuration;
 @end
+
+enum { UIUserInterfaceStyleUnspecified, UIUserInterfaceStyleLight, UIUserInterfaceStyleDark };
 
 // ---- labels and controls ----
 
@@ -402,6 +405,20 @@ typedef NS_ENUM(NSInteger, UITextFieldViewMode) { UITextFieldViewModeNever, UITe
 @property (nonatomic, getter=isSecureTextEntry) BOOL secureTextEntry;
 @property (nonatomic, weak) id<UITextFieldDelegate> delegate;
 @end
+@interface UISearchTextField : UITextField
+@end
+@class UISearchBar;
+@protocol UISearchBarDelegate <NSObject>
+@optional
+- (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text;
+- (void)searchBarSearchButtonClicked:(UISearchBar *)bar;
+- (void)searchBarCancelButtonClicked:(UISearchBar *)bar;
+@end
+@interface UISearchBar : UIView
+@property (nonatomic, copy) NSString *text, *placeholder;
+@property (nonatomic, weak) id<UISearchBarDelegate> delegate;
+@property (nonatomic) BOOL showsCancelButton;
+@end
 @interface UIStackView : UIView
 - (instancetype)initWithArrangedSubviews:(NSArray<UIView *> *)views;
 @property (nonatomic) UILayoutConstraintAxis axis;
@@ -433,6 +450,16 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 @property (nonatomic, weak) id<UIScrollViewDelegate> delegate;
 @property (nonatomic, readonly) UILayoutGuide *contentLayoutGuide, *frameLayoutGuide;
 - (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated;
+@end
+@protocol UITextViewDelegate <UIScrollViewDelegate>
+@optional
+- (void)textViewDidChange:(UITextView *)view;
+@end
+@interface UITextView : UIScrollView
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic) BOOL editable;
+@property (nonatomic, weak) id<UITextViewDelegate> delegate;
 @end
 @interface NSIndexPath (BloodyUIKit)
 + (NSIndexPath *)indexPathForRow:(NSInteger)row inSection:(NSInteger)section;
