@@ -1,0 +1,606 @@
+/// What moves layers: animation blocks, CAAnimation objects, CATransaction and CADisplayLink.
+namespace graphics
+
+// An animation block, while the app's code in it runs: every change of a layer becomes a movement.
+const A_OUTER: u64 = 0
+const A_LENGTH: u64 = 8
+const A_DELAY: u64 = 16
+const A_KIND: u64 = 24
+const A_P: u64 = 32
+const A_Q: u64 = 40
+const A_COUNT: u64 = 48
+/// 0 once, 1 over and over, 2 there and back over and over.
+const A_AGAIN: u64 = 56
+const A_BYTES: u64 = 64
+
+/// Starts a block whose changes take `length` nanoseconds, after `delay`. A length of 0 makes
+/// changes inside take effect at once, whatever block is around it.
+pub fn begin(length: u64, delay: u64, curve: layer.Curve) needs { std.Unsafe, k.Sys } {
+    let a = heap.zalloc(A_BYTES)
+    k.w64(a + A_OUTER, k.r64(ANIMATION))
+    k.w64(a + A_LENGTH, length)
+    k.w64(a + A_DELAY, delay)
+    match curve {
+        .Linear => {}
+        .EaseInOut => k.w64(a + A_KIND, 1)
+        .EaseIn => k.w64(a + A_KIND, 2)
+        .EaseOut => k.w64(a + A_KIND, 3)
+        .Spring { response, damping } => {
+            k.w64(a + A_KIND, 4)
+            k.wf64(a + A_P, response)
+            k.wf64(a + A_Q, damping)
+        }
+    }
+    k.w64(ANIMATION, a)
+}
+
+/// Makes the movements of the block just started repeat until they are replaced, every other time
+/// backward if `back`.
+pub fn again(back: bool) needs { std.Unsafe } { k.w64(k.r64(ANIMATION) + A_AGAIN, if back { 2 } else { 1 }) }
+
+/// How long the changes made right now take, in nanoseconds.
+pub fn length_now() -> u64 needs { std.Unsafe } { if k.r64(ANIMATION) == 0 { 0 } else { k.r64(k.r64(ANIMATION) + A_LENGTH) } }
+
+/// Ends the innermost block. Returns how many numbers it set in motion.
+pub fn end() -> u64 needs { std.Unsafe, k.Sys } {
+    let a = k.r64(ANIMATION)
+    if a == 0 { return 0 }
+    k.w64(ANIMATION, k.r64(a + A_OUTER))
+    let n = k.r64(a + A_COUNT)
+    heap.free(a)
+    n
+}
+
+/// True while changes are being turned into movements.
+pub fn animating() -> bool needs { std.Unsafe } {
+    let a = k.r64(ANIMATION)
+    a != 0 && k.r64(a + A_LENGTH) != 0
+}
+
+/// Runs on, or starts, or ends with the block: sets a number of a record.
+pub fn put(r: u64, field: u64, v: f64) needs { std.Unsafe, k.Sys } {
+    // Setting what is already there must not stop a movement toward it.
+    if layer.target(r, field) == v { return }
+    if !animating() {
+        layer.set(r, field, v)
+        return
+    }
+    let a = k.r64(ANIMATION)
+    let curve: layer.Curve = match k.r64(a + A_KIND) {
+        0 => .Linear
+        1 => .EaseInOut
+        2 => .EaseIn
+        3 => .EaseOut
+        _ => .Spring { response: k.rf64(a + A_P), damping: k.rf64(a + A_Q) }
+    }
+    layer.animate(r, field, v, k.r64(a + A_DELAY), k.r64(a + A_LENGTH), curve)
+    if k.r64(a + A_AGAIN) != 0 { layer.repeat(r, field, k.r64(a + A_AGAIN) == 2) }
+    k.w64(a + A_COUNT, k.r64(a + A_COUNT) + 1)
+}
+
+pub fn put_color(r: u64, field: u64, word: u32) needs { std.Unsafe, k.Sys } {
+    if layer.target(r, field) == word.to_f64() { return }
+    if animating() { put(r, field, word.to_f64()) } else { layer.color(r, field, word) }
+}
+
+/// The spring that comes to rest after about `seconds`: how UIKit describes one.
+pub fn settling(seconds: f64, damping: f64) -> layer.Curve {
+    let z = std.num.clamp(damping, 0.05, 1.0)
+    // Overshoot fades as e^(-z·w·t); at `seconds` a thousandth is left. Without overshoot the
+    // end comes a little later for the same w.
+    let left = if z >= 1.0 { 9.23 } else { 6.91 }
+    .Spring { response: 6.283185307179586 * z * seconds / left, damping: z }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MoveFn {
+    New, Init, WithPath, Copy, Dealloc, Timing, TimingPoints, TransactionBegin, TransactionCommit, TransactionLength,
+    TransactionQuiet, TransactionIsQuiet, TransactionDone, Nothing, LinkNew, LinkAdd, LinkStop, LinkPaused, LinkSetPaused, LinkTime,
+    LinkNext, LinkLength, SettlingLength, Step, LinkTick
+}
+
+const MOVE_TABLE: [(str, MoveFn); 28] = [
+    ("", .Step)
+    ("", .LinkTick)
+    ("+[CAAnimation animation]", .New)
+    ("-[CAAnimation init]", .Init)
+    ("-[CAAnimation copyWithZone:]", .Copy)
+    ("-[CAAnimation dealloc]", .Dealloc)
+    ("+[CAPropertyAnimation animationWithKeyPath:]", .WithPath)
+    ("-[CASpringAnimation settlingDuration]", .SettlingLength)
+    ("+[CAMediaTimingFunction functionWithName:]", .Timing)
+    ("+[CAMediaTimingFunction functionWithControlPoints::::]", .TimingPoints)
+    ("+[CATransaction begin]", .TransactionBegin)
+    ("+[CATransaction commit]", .TransactionCommit)
+    ("+[CATransaction flush]", .Nothing)
+    ("+[CATransaction setAnimationDuration:]", .TransactionLength)
+    ("+[CATransaction setAnimationTimingFunction:]", .Nothing)
+    ("+[CATransaction setDisableActions:]", .TransactionQuiet)
+    ("+[CATransaction disableActions]", .TransactionIsQuiet)
+    ("+[CATransaction setCompletionBlock:]", .TransactionDone)
+    ("+[CADisplayLink displayLinkWithTarget:selector:]", .LinkNew)
+    ("-[CADisplayLink addToRunLoop:forMode:]", .LinkAdd)
+    ("-[CADisplayLink removeFromRunLoop:forMode:]", .LinkStop)
+    ("-[CADisplayLink invalidate]", .LinkStop)
+    ("-[CADisplayLink isPaused]", .LinkPaused)
+    ("-[CADisplayLink setPaused:]", .LinkSetPaused)
+    ("-[CADisplayLink timestamp]", .LinkTime)
+    ("-[CADisplayLink targetTimestamp]", .LinkNext)
+    ("-[CADisplayLink duration]", .LinkLength)
+    ("-[CADisplayLink dealloc]", .Dealloc)
+]
+
+const MOVE_CLASSES: [part.Class; 10] = [
+    part.Class { name: "CAAnimation", parent: "NSObject", size: M_BYTES }
+    part.Class { name: "CAPropertyAnimation", parent: "CAAnimation", size: M_BYTES }
+    part.Class { name: "CABasicAnimation", parent: "CAPropertyAnimation", size: M_BYTES }
+    part.Class { name: "CASpringAnimation", parent: "CABasicAnimation", size: M_BYTES }
+    part.Class { name: "CAKeyframeAnimation", parent: "CAPropertyAnimation", size: M_BYTES }
+    part.Class { name: "CAAnimationGroup", parent: "CAAnimation", size: M_BYTES }
+    part.Class { name: "CATransition", parent: "CAAnimation", size: M_BYTES }
+    part.Class { name: "CAMediaTimingFunction", parent: "NSObject", size: 32 }
+    part.Class { name: "CATransaction", parent: "NSObject", size: 8 }
+    part.Class { name: "CADisplayLink", parent: "NSObject", size: 64 }
+]
+
+// A CAAnimation; every kind has room for all the fields.
+pub const M_LENGTH: u64 = 8
+pub const M_BEGIN: u64 = 16
+pub const M_SPEED: u64 = 24
+pub const M_REPEAT: u64 = 32
+pub const M_REVERSES: u64 = 40
+pub const M_FILL: u64 = 48
+pub const M_REMOVED: u64 = 56
+pub const M_CURVE: u64 = 64
+pub const M_DELEGATE: u64 = 72
+pub const M_PATH: u64 = 80
+pub const M_FROM: u64 = 88
+pub const M_TO: u64 = 96
+pub const M_BY: u64 = 104
+pub const M_VALUES: u64 = 112
+pub const M_TIMES: u64 = 120
+pub const M_MODE: u64 = 128
+pub const M_MASS: u64 = 136
+pub const M_STIFFNESS: u64 = 144
+pub const M_DAMPING: u64 = 152
+pub const M_VELOCITY: u64 = 160
+pub const M_GROUP: u64 = 168
+pub const M_ADDITIVE: u64 = 176
+pub const M_CUMULATIVE: u64 = 184
+pub const M_OFFSET: u64 = 192
+pub const M_REPEAT_LENGTH: u64 = 200
+pub const M_KIND: u64 = 208
+pub const M_SUBKIND: u64 = 216
+pub const M_MOTION_PATH: u64 = 224
+const M_BYTES: u64 = 232
+
+pub fn create_animations(library: u64) needs { std.Unsafe, k.Sys } {
+    part.define(MOVE_CLASSES)
+    part.bind(library, MOVE_TABLE)
+}
+pub fn move_name(i: u64) -> str { MOVE_TABLE[i].0.clone() }
+
+// ---- a CAAnimation under way ----
+//
+// Every kind becomes a list of values and the parts of the time at which they are reached. A run
+// walks through it, one straight or eased movement per step, then puts the layer's own value back.
+
+const R_LAYER: u64 = 0
+const R_ANIMATION: u64 = 8
+const R_KEY: u64 = 16
+const R_VALUES: u64 = 24
+const R_TIMES: u64 = 32
+const R_STEP: u64 = 40
+const R_LEFT: u64 = 48
+const R_FIELD: u64 = 56
+const R_LENGTH: u64 = 64
+const R_WORK: u64 = 72
+const R_BYTES: u64 = 80
+
+/// Stands for "turn around the z axis", which is four fields at once.
+const TURN: u64 = 1
+/// Scale both ways.
+const ZOOM: u64 = 2
+
+/// Which number of a record a key path names, or 0.
+priv fn field_of(key: str) -> u64 {
+    match key {
+        "opacity" => layer.OPACITY
+        "cornerRadius" => layer.RADIUS
+        "borderWidth" => layer.BORDER
+        "position.x" => layer.X
+        "position.y" => layer.Y
+        "bounds.size.width" => layer.W
+        "bounds.size.height" => layer.H
+        "transform.scale" | "transform.scale.xy" => ZOOM
+        "transform.scale.x" => layer.A
+        "transform.scale.y" => layer.D
+        "transform.translation.x" => layer.TX
+        "transform.translation.y" => layer.TY
+        "transform.rotation" | "transform.rotation.z" => TURN
+        "backgroundColor" => layer.BACKGROUND
+        "borderColor" => layer.BORDER_COLOR
+        _ => 0
+    }
+}
+
+/// What the app set, for a key path of the layer.
+priv fn value_at(l: u64, key: str) -> f64 needs { std.Unsafe } {
+    let field = field_of(key)
+    if field == TURN {
+        let t = transform(l)
+        return t.b.atan2(t.a)
+    }
+    if field == ZOOM { return transform(l).a }
+    if field == layer.X { return position(l).x }
+    if field == layer.Y { return position(l).y }
+    if field == 0 { 0.0 } else { layer.target(record(l), field) }
+}
+
+priv fn set_key_path(l: u64, key: str, value: u64) needs { guest.App } {
+    let v = uikit.number_of(value)
+    let t = transform(l)
+    match key {
+        "transform.scale" | "transform.scale.xy" => set_transform(l, flat3(geo.scaling(v, v)))
+        "transform.rotation" | "transform.rotation.z" => set_transform(l, flat3(geo.rotation(v)))
+        "transform.translation.x" => set_transform(l, flat3(geo.Affine { tx: v, ..t }))
+        "transform.translation.y" => set_transform(l, flat3(geo.Affine { ty: v, ..t }))
+        "opacity" => put(record(l), layer.OPACITY, v)
+        "cornerRadius" => put(record(l), layer.RADIUS, v)
+        _ => {}
+    }
+}
+
+/// Puts a value on the screen without telling the layer.
+priv fn show(l: u64, field: u64, v: f64, length: u64, curve: layer.Curve) needs { std.Unsafe, k.Sys } {
+    let r = record(l)
+    if field == TURN {
+        let t = geo.rotation(v)
+        move_field(r, layer.A, t.a, length, curve)
+        move_field(r, layer.B, t.b, length, curve)
+        move_field(r, layer.C, t.c, length, curve)
+        move_field(r, layer.D, t.d, length, curve)
+        return
+    }
+    if field == ZOOM {
+        move_field(r, layer.A, v, length, curve)
+        move_field(r, layer.D, v, length, curve)
+        return
+    }
+    let b = bounds(l)
+    let a = geo.read_point(l + L_ANCHOR)
+    let to = if field == layer.X { v - a.x * b.w } else if field == layer.Y { v - a.y * b.h } else { v }
+    move_field(r, field, to, length, curve)
+}
+priv fn move_field(r: u64, field: u64, to: f64, length: u64, curve: layer.Curve) needs { std.Unsafe, k.Sys } {
+    if length == 0 {
+        if field >= layer.BACKGROUND { layer.color(r, field, to.to_u32()) } else { layer.set(r, field, to) }
+    } else { layer.animate(r, field, to, 0, length, curve) }
+}
+
+/// A number, or a color as its word.
+priv fn value_of(o: u64) -> f64 needs { guest.App } {
+    if o != 0 && part.is(o, "CGColor") { color_word(o).to_f64() } else { uikit.number_of(o) }
+}
+
+priv fn curve_of(animation: u64) -> layer.Curve needs { std.Unsafe, k.Sys } {
+    let t = k.r64(animation + M_CURVE)
+    if t == 0 { return .Linear }
+    match k.r64(t + 8) {
+        0 => .Linear
+        1 => .EaseIn
+        2 => .EaseOut
+        _ => .EaseInOut
+    }
+}
+
+priv fn length_of(animation: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    let v = k.rf64(animation + M_LENGTH)
+    let speed = k.rf64(animation + M_SPEED)
+    (if v <= 0.0 { 0.25 } else { v }) / (if speed <= 0.0 { 1.0 } else { speed })
+}
+
+pub fn add_animation(l: u64, animation: u64, key: u64) needs { guest.App } {
+    if animation == 0 { return }
+    let name = foundation.text(key)
+    if !name.is_empty() { remove_animation(l, name) }
+    seq.push(l + L_ANIMATIONS, if key == 0 { 0 } else { foundation.new_string(name) })
+    seq.push(l + L_ANIMATIONS, objc.retain(animation))
+    let _ = play(l, animation, animation, key)
+}
+
+/// Starts an animation, or each one of a group. `whole` is the one the app added.
+priv fn play(l: u64, whole: u64, animation: u64, key: u64) -> bool needs { guest.App } {
+    if part.is(animation, "CAAnimationGroup") {
+        let any = false
+        for a in foundation.items(k.r64(animation + M_GROUP)) {
+            if k.rf64(a + M_LENGTH) <= 0.0 { k.wf64(a + M_LENGTH, k.rf64(animation + M_LENGTH)) }
+            if play(l, if any { a } else { whole }, a, key) { any = true }
+        }
+        return any
+    }
+    let path = foundation.text(k.r64(animation + M_PATH))
+    let field = field_of(path)
+    let values: Vec<f64> = []
+    let times: Vec<f64> = []
+    let now = value_at(l, path)
+    if field == 0 {
+        // Nothing we can move, but the app may be waiting for the end.
+        values = [0.0, 0.0]
+    } else if part.is(animation, "CAKeyframeAnimation") {
+        for o in foundation.items(k.r64(animation + M_VALUES)) { values.push(value_of(o)) }
+        for o in foundation.items(k.r64(animation + M_TIMES)) { times.push(uikit.number_of(o)) }
+        if values.len() < 2 { return false }
+    } else {
+        let from = if k.r64(animation + M_FROM) != 0 { value_of(k.r64(animation + M_FROM)) } else { now }
+        let to = if k.r64(animation + M_TO) != 0 { value_of(k.r64(animation + M_TO)) } else if k.r64(animation + M_BY) != 0 { from + value_of(k.r64(animation + M_BY)) } else { now }
+        values = [from, to]
+    }
+    if times.len() != values.len() {
+        times = []
+        for i in 0..values.len() { times.push(even(i, values.len())) }
+    }
+    if field == TURN { divide_turns(mut values, mut times) }
+    let length = length_of(animation)
+    if k.r64(animation + M_REVERSES) != 0 {
+        let n = values.len()
+        for i in 0..n { times[i] = times[i] / 2.0 }
+        for back in 1..n {
+            values.push(values[n - 1 - back])
+            times.push(1.0 - times[n - 1 - back])
+        }
+        length *= 2.0
+    }
+    let r = heap.zalloc(R_BYTES)
+    k.w64(r + R_LAYER, objc.retain(l))
+    k.w64(r + R_ANIMATION, objc.retain(whole))
+    k.w64(r + R_KEY, if key == 0 { 0 } else { foundation.new_string(foundation.text(key)) })
+    for v in values { seq.push(r + R_VALUES, v.to_bits()) }
+    for t in times { seq.push(r + R_TIMES, t.to_bits()) }
+    let count = k.rf64(animation + M_REPEAT)
+    k.wf64(r + R_LEFT, if count <= 0.0 { 1.0 } else { count })
+    k.w64(r + R_FIELD, field)
+    k.w64(r + R_LENGTH, (length * 1.0e9).to_u64())
+    let wait = k.rf64(animation + M_BEGIN) - sched.now().to_f64() / 1.0e9
+    schedule(r, if k.rf64(animation + M_BEGIN) > 0.0 && wait > 0.0 { (wait * 1.0e9).to_u64() } else { 0 }, .Step)
+    if wait <= 0.0 || k.rf64(animation + M_BEGIN) == 0.0 { show(l, field, values[0], 0, .Linear) }
+    true
+}
+
+/// Straight lines between the corners of a turn only look like a turn when they are short.
+priv fn divide_turns(mut values: Vec<f64>, mut times: Vec<f64>) {
+    let v: Vec<f64> = [values[0]]
+    let t: Vec<f64> = [times[0]]
+    for i in 1..values.len() {
+        let n = std.num.max(((values[i] - values[i - 1]).abs() / 0.5236).ceil().to_u64(), 1)
+        for j in 1..(n + 1) {
+            let part = j.to_f64() / n.to_f64()
+            v.push(values[i - 1] + (values[i] - values[i - 1]) * part)
+            t.push(times[i - 1] + (times[i] - times[i - 1]) * part)
+        }
+    }
+    values = move v
+    times = move t
+}
+
+priv fn schedule(r: u64, delay: u64, what: MoveFn) needs { std.Unsafe, k.Sys } { k.w64(r + R_WORK, runloop.after(delay, runloop.FUNCTION, part.address(uikit.MOVES, MOVE_TABLE, what), r, 0)) }
+
+/// The next step of a run: moves toward the next value, or starts over, or ends.
+priv fn step(r: u64) needs { guest.App } {
+    let l = k.r64(r + R_LAYER)
+    let animation = k.r64(r + R_ANIMATION)
+    let current = false
+    for i in 0..(seq.len(l + L_ANIMATIONS) / 2) {
+        if seq.get(l + L_ANIMATIONS, i * 2 + 1) == animation { current = true }
+    }
+    if !current || record(l) == 0 {
+        finish(r, false)
+        return
+    }
+    let i = k.r64(r + R_STEP)
+    let n = seq.len(r + R_VALUES)
+    let field = k.r64(r + R_FIELD)
+    if i + 1 >= n {
+        let left = k.rf64(r + R_LEFT) - 1.0
+        k.wf64(r + R_LEFT, left)
+        if left <= 0.0 {
+            finish(r, true)
+            return
+        }
+        k.w64(r + R_STEP, 0)
+        i = 0
+        if field != 0 { show(l, field, f64.from_bits(seq.get(r + R_VALUES, 0)), 0, .Linear) }
+    }
+    let part = f64.from_bits(seq.get(r + R_TIMES, i + 1)) - f64.from_bits(seq.get(r + R_TIMES, i))
+    let length = (k.r64(r + R_LENGTH).to_f64() * std.num.max(part, 0.0)).to_u64()
+    if field != 0 { show(l, field, f64.from_bits(seq.get(r + R_VALUES, i + 1)), length, if n == 2 { curve_of(animation) } else { .Linear }) }
+    k.w64(r + R_STEP, i + 1)
+    schedule(r, std.num.max(length, 1), .Step)
+}
+
+priv fn finish(r: u64, whole: bool) needs { guest.App } {
+    let l = k.r64(r + R_LAYER)
+    let animation = k.r64(r + R_ANIMATION)
+    if whole {
+        // Unless told to stay, the layer goes back to the value the app set.
+        if k.r64(animation + M_REMOVED) != 0 {
+            forget(l, animation)
+            restore_model(l, k.r64(r + R_FIELD))
+        }
+        let d = k.r64(animation + M_DELEGATE)
+        if objc.responds(d, objc.sel("animationDidStop:finished:")) { let _ = guest.tell(d, "animationDidStop:finished:", [animation, 1]) }
+    }
+    seq.clear(r + R_VALUES)
+    seq.clear(r + R_TIMES)
+    objc.release(k.r64(r + R_KEY))
+    heap.free(r)
+    objc.release(animation)
+    objc.release(l)
+}
+
+/// Shows the values the app set again.
+priv fn restore_model(l: u64, field: u64) needs { guest.App } {
+    if field == 0 || record(l) == 0 { return }
+    place(l)
+    if field == layer.BACKGROUND { layer.color(record(l), field, color_word(k.r64(l + L_BACK))) }
+    if field == layer.BORDER_COLOR { layer.color(record(l), field, color_word(k.r64(l + L_BORDER))) }
+}
+
+priv fn forget(l: u64, animation: u64) needs { guest.App } {
+    for i in 0..(seq.len(l + L_ANIMATIONS) / 2) {
+        if seq.get(l + L_ANIMATIONS, i * 2 + 1) != animation { continue }
+        let key = seq.get(l + L_ANIMATIONS, i * 2)
+        seq.remove_at(l + L_ANIMATIONS, i * 2)
+        seq.remove_at(l + L_ANIMATIONS, i * 2)
+        objc.release(key)
+        objc.release(animation)
+        return
+    }
+}
+
+pub fn animation_for(l: u64, key: str) -> u64 needs { std.Unsafe, k.Sys } {
+    for i in 0..(seq.len(l + L_ANIMATIONS) / 2) {
+        if foundation.text(seq.get(l + L_ANIMATIONS, i * 2)) == key { return seq.get(l + L_ANIMATIONS, i * 2 + 1) }
+    }
+    0
+}
+
+pub fn remove_animation(l: u64, key: str) needs { guest.App } {
+    let a = animation_for(l, key)
+    if a == 0 { return }
+    let field = field_of(foundation.text(k.r64(a + M_PATH)))
+    forget(l, a)
+    restore_model(l, field)
+}
+
+pub fn remove_animations(l: u64) needs { guest.App } {
+    while seq.len(l + L_ANIMATIONS) > 0 {
+        let a = seq.get(l + L_ANIMATIONS, 1)
+        forget(l, a)
+    }
+    if record(l) != 0 {
+        layer.stop(record(l))
+        place(l)
+    }
+}
+
+// ---- CATransaction ----
+
+/// Blocks waiting for the end of the open transactions, innermost last; 0 where there is none.
+const TRANSACTIONS: u64 = ROOTS + 48
+/// Nonzero while implicit animations are turned off.
+const QUIET: u64 = ROOTS + 56
+
+// ---- CADisplayLink: target, selector, work number, paused ----
+
+const D_TARGET: u64 = 8
+const D_ACTION: u64 = 16
+const D_WORK: u64 = 24
+const D_PAUSED: u64 = 32
+
+priv fn link_run(link: u64, on: bool) needs { guest.App } {
+    if k.r64(link + D_WORK) != 0 {
+        runloop.cancel(k.r64(link + D_WORK))
+        k.w64(link + D_WORK, 0)
+    }
+    if on && k.r64(link + D_PAUSED) == 0 { k.w64(link + D_WORK, runloop.after(LINK_FRAME, runloop.FUNCTION, part.address(uikit.MOVES, MOVE_TABLE, .LinkTick), link, LINK_FRAME)) }
+}
+/// Display links run at 60 per second unless an app asks for more, which we do not offer.
+const LINK_FRAME: u64 = 16_666_667
+
+pub fn move_call(index: u64, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    match MOVE_TABLE[index].1 {
+        .Step => step(o)
+        .New => f.ret(objc.autorelease(guest.tell(guest.tell(o, "alloc", []), "init", [])))
+        .Init => {
+            k.w64(o + M_REMOVED, 1)
+            k.wf64(o + M_SPEED, 1.0)
+            k.wf64(o + M_MASS, 1.0)
+            k.wf64(o + M_STIFFNESS, 100.0)
+            k.wf64(o + M_DAMPING, 10.0)
+        }
+        .WithPath => {
+            let a = guest.tell(guest.tell(o, "alloc", []), "init", [])
+            k.w64(a + M_PATH, foundation.new_string(foundation.text(f.x(2))))
+            f.ret(objc.autorelease(a))
+        }
+        .Copy => {
+            let c = objc.create(objc.isa(o), 0)
+            let _ = k.Sys.memcpy(c + 8, o + 8, M_BYTES - 8)
+            props.retain_all(c)
+            f.ret(c)
+        }
+        .Dealloc => {
+            props.release_all(o)
+            objc.dispose(o)
+        }
+        .SettlingLength => f.ret_d(std.num.clamp(13.8 * k.rf64(o + M_MASS) / std.num.max(k.rf64(o + M_DAMPING), 0.1), 0.1, 10.0))
+        .Timing => {
+            let t = objc.create(o, 0)
+            k.w64(t + 8, match foundation.text(f.x(2)) {
+                "linear" => 0
+                "easeIn" => 1
+                "easeOut" => 2
+                _ => 3
+            })
+            f.ret(objc.autorelease(t))
+        }
+        .TimingPoints => {
+            let t = objc.create(o, 0)
+            // Of the four numbers only how flat each end is matters here.
+            let slow_start = f.s(0) > f.s(1) + 0.05
+            let slow_end = f.s(3) > f.s(2) + 0.05
+            k.w64(t + 8, if slow_start && slow_end { 3 } else if slow_start { 1 } else if slow_end { 2 } else { 0 })
+            f.ret(objc.autorelease(t))
+        }
+        .TransactionBegin => seq.push(TRANSACTIONS, 0)
+        .TransactionCommit => {
+            let n = seq.len(TRANSACTIONS)
+            if n > 0 {
+                let done = seq.last(TRANSACTIONS)
+                seq.remove_at(TRANSACTIONS, n - 1)
+                if done != 0 { let _ = runloop.after(layer.time_left(), runloop.BLOCK, done, 0, 0) }
+            }
+            if n <= 1 { k.w64(QUIET, 0) }
+        }
+        // Layers made by the app change at once here, so there is no length to set.
+        .TransactionLength | .Nothing => {}
+        .TransactionQuiet => k.w64(QUIET, f.x(2) & 0xff)
+        .TransactionIsQuiet => f.ret(k.r64(QUIET))
+        .TransactionDone => {
+            let block = objc_api.block_copy(f.x(2))
+            let n = seq.len(TRANSACTIONS)
+            if n == 0 { let _ = runloop.after(0, runloop.BLOCK, block, 0, 0) } else {
+                objc_api.block_release(seq.last(TRANSACTIONS))
+                k.w64(seq.slot(TRANSACTIONS, n - 1), block)
+            }
+        }
+        .LinkNew => {
+            let link = objc.create(o, 0)
+            k.w64(link + D_TARGET, objc.retain(f.x(2)))
+            k.w64(link + D_ACTION, f.x(3))
+            f.ret(objc.autorelease(link))
+        }
+        .LinkAdd => {
+            let _ = objc.retain(o)
+            link_run(o, true)
+        }
+        .LinkStop => {
+            let was = k.r64(o + D_TARGET)
+            link_run(o, false)
+            k.w64(o + D_TARGET, 0)
+            objc.release(was)
+            if was != 0 { objc.release(o) }
+        }
+        .LinkTick => if k.r64(o + D_TARGET) != 0 { let _ = guest.send(k.r64(o + D_TARGET), k.r64(o + D_ACTION), o, 0) }
+        .LinkPaused => f.ret(k.r64(o + D_PAUSED))
+        .LinkSetPaused => {
+            k.w64(o + D_PAUSED, f.x(2) & 0xff)
+            link_run(o, true)
+        }
+        .LinkTime => f.ret_d(sched.now().to_f64() / 1.0e9)
+        .LinkNext => f.ret_d((sched.now() + LINK_FRAME).to_f64() / 1.0e9)
+        .LinkLength => f.ret_d(LINK_FRAME.to_f64() / 1.0e9)
+    }
+}
