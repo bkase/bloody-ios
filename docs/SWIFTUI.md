@@ -833,6 +833,25 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
 - Cells are measured when they come into sight. If something above what one looks at turns out to be
   longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
 - Colors with a name are equal only to themselves, as on Apple's, however alike they are.
+- What a subclass written in Swift overrides with a bridged struct (`updateConfiguration(using:)`,
+  `configurationState`) has another name in Objective-C, `_bridged…`: ask with `cell_override`.
+
+### UIKit's bars and searching
+
+| what | where |
+|---|---|
+| navigation, tab and tool bars | `uikit_bars` |
+| `UISearchBar`, `UISearchController`: the bar, what lies over the screen meanwhile | `uikit_search` |
+| `UISearchTextField`, its glass and its tokens | `uikit_search_field` |
+| suggestions | `uikit_offers` |
+
+- `bar_parts(bar, item)` says where everything of a navigation bar is, `bar_rests` how high it is
+  before anything scrolls and how much of that can go. Whoever adds a part adds it there: layout,
+  scrolling and the way from one screen to the next all ask these two.
+- What a search lays over a screen is one view, `SE_COVER`: the veil, the controller with results, the
+  list of suggestions, in this order. It has the screen's safe area and goes where the screen goes.
+- What is asked of a text field's subclass (`textRect(forBounds:)`, `leftViewRect(forBounds:)`, …) is
+  asked each time it is laid out, because an app may override any of them: `asked_rect`.
 
 ## 18. What moves, and what fingers do
 
