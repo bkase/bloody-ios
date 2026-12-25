@@ -195,6 +195,9 @@ python3 -I fixtures/serve_test.py                      # test the server like a 
 BLOODY_TRACE=1 …    # print every call the app makes
 BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
+BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
+BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
+BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 
 To measure, and for a program that others use, add `--lto thin` to `blood build`: it takes a minute
