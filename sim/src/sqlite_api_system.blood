@@ -1,0 +1,196 @@
+/// What the C interface says about the system below: `sqlite3_file_control`, the file systems (`sqlite3_vfs`),
+/// snapshots of a write-ahead log, and data an app keeps with a connection.
+namespace sqlite
+
+// ---- One database's file -------------------------------------------------------------------------------------------
+
+/// `sqlite3_file_control`: the questions that mean something for a file we keep ourselves.
+pub fn file_control(db: u64, name: u64, what: i64, p: u64) -> u64 needs { guest.App } {
+    let i = if name == 0 { 0i64 } else { database_named(db, name) }
+    let store = if i < 0 { 0u64 } else { store_of(db, i.to_u64()) }
+    if store == 0 { return sqlite.codes.ERROR }
+    match what {
+        // How it is locked: 0 not, 1 shared, 2 reserved.
+        1 => k.w32(p, sqlite.store.state(store).to_u32())
+        4 => {
+            let was = k.r64(db + DB_SYSTEM_ERROR)
+            k.w32(p, was.to_u32())
+        }
+        // How large it will be, that a commit begins, that one has ended: nobody has to know.
+        5 | 8 | 21 | 22 => {}
+        6 => return grow_by(p)
+        // The file itself, its journal, the file system: there are none of C's.
+        7 | 27 | 28 => k.w64(p, 0)
+        // Whether the log stays when the last connection closes, whether pages are written whole.
+        10 => k.w32(p, 1)
+        13 => k.w32(p, 0)
+        12 => k.w64(p, copied_text(objc.sel("unix")))
+        16 => {
+            let path = sqlite.store.path(store)
+            k.w64(p, copied_text(objc.sel("$path-tmp")))
+        }
+        18 => k.w64(p, 0)
+        20 => k.w32(p, 0)
+        35 => {
+            let version: u64 = 0
+            try { version = sqlite.store.meta(store, sqlite.store.DATA_VERSION_META)? } catch { sqlite.store.Fault { code } => return code }
+            k.w32(p, version.to_u32())
+        }
+        38 => {}
+        _ => return sqlite.codes.NOTFOUND
+    }
+    0
+}
+/// How many bytes a file grows by at a time: ours have room for more anyway.
+priv fn grow_by(p: u64) -> u64 needs { std.Unsafe } { if p == 0 { sqlite.codes.ERROR } else { 0 } }
+
+// ---- File systems -----------------------------------------------------------------------------------------------------
+
+/// A `sqlite3_vfs`: version, bytes of a file's record, longest path, the next one, its name, and its functions.
+const VF_NEXT: u64 = 16
+const VF_NAME: u64 = 24
+const VF_CALLS: u64 = 40
+const VF_BYTES: u64 = 168
+/// Which of our functions each word from [[VF_CALLS]] on is; 99 for none.
+const VF_OURS: [u64; 16] = [0, 1, 2, 3, 99, 99, 99, 99, 4, 5, 6, 7, 8, 99, 99, 99]
+
+/// The chain of file systems, ours among them; the first is the one that is used.
+priv fn file_systems() -> u64 needs { std.Unsafe, k.Sys } {
+    let at = globals() + GL_VFS
+    if k.r64(at) == 0 {
+        let v = heap.zalloc(VF_BYTES)
+        k.w32(v, 3)
+        k.w32(v + 4, 1024)
+        k.w32(v + 8, 1024)
+        k.w64(v + VF_NAME, objc.sel("unix"))
+        for i in 0..VF_OURS.len() { if VF_OURS[i] != 99 { k.w64(v + VF_CALLS + i * 8, part.address(kits.SQLITE, API, .VfsCall(VF_OURS[i]))) } }
+        k.w64(at, v)
+    }
+    at
+}
+pub fn find_vfs(name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let v = k.r64(file_systems())
+    while v != 0 && name != 0 && !k.cstr_eq(k.r64(v + VF_NAME), name) { v = k.r64(v + VF_NEXT) }
+    v
+}
+/// An app's own file system can be found again; databases do not go through it.
+pub fn register_vfs(v: u64, first: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if v == 0 { return sqlite.codes.MISUSE }
+    let _ = unregister_vfs(v)
+    let at = file_systems()
+    if !first && k.r64(at) != 0 { at = k.r64(at) + VF_NEXT }
+    k.w64(v + VF_NEXT, k.r64(at))
+    k.w64(at, v)
+    0
+}
+pub fn unregister_vfs(v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = file_systems()
+    while k.r64(at) != 0 && k.r64(at) != v { at = k.r64(at) + VF_NEXT }
+    if k.r64(at) == v && v != 0 { k.w64(at, k.r64(v + VF_NEXT)) }
+    0
+}
+/// Our own file system's functions, for apps that call them directly.
+pub fn call_vfs(which: u64, f: frame.Frame) needs { guest.App } {
+    match which {
+        // xOpen: files are only opened by databases.
+        0 => f.ret(sqlite.codes.CANTOPEN)
+        1 => {
+            let path = foundation.one_path(k.cstr(f.x(1)))
+            if !foundation.exists(path) { return f.ret(sqlite.codes.IOERR_DELETE_NOENT) }
+            foundation.take_file(path)
+            f.ret(0)
+        }
+        2 => {
+            k.w32(f.x(3), if foundation.exists(foundation.one_path(k.cstr(f.x(1)))) { 1 } else { 0 })
+            f.ret(0)
+        }
+        3 => {
+            let path = foundation.one_path(k.cstr(f.x(1)))
+            if path.len().to_i64() >= f.w(2) { return f.ret(sqlite.codes.CANTOPEN) }
+            k.put_cstr(f.x(3), path)
+            f.ret(0)
+        }
+        4 => {
+            for i in 0..std.num.max(f.w(1), 0).to_u64() { k.w8(f.x(2) + i, (world.random() & 255).to_u8()) }
+            f.ret_i(f.w(1))
+        }
+        5 => {
+            sched.sleep(std.num.max(f.w(1), 0).to_u64() * 1000)
+            f.ret_i(f.w(1))
+        }
+        6 => {
+            k.wf64(f.x(1), julian_now().to_f64() / 86400000.0)
+            f.ret(0)
+        }
+        7 => f.ret(0)
+        _ => {
+            k.w64(f.x(1), julian_now().to_u64())
+            f.ret(0)
+        }
+    }
+}
+
+// ---- Snapshots ----------------------------------------------------------------------------------------------------------
+
+pub fn get_snapshot(db: u64, name: u64, to: u64) -> u64 needs { guest.App } {
+    let store = logged_store(db, name)
+    if store == 0 { return note_code(db, sqlite.codes.ERROR) }
+    try {
+        sqlite.store.begin(store, sqlite.store.READ)?
+        let at = heap.zalloc(sqlite.store.SNAPSHOT_BYTES)
+        try { sqlite.store.take_snapshot(store, at)? } catch { sqlite.store.Fault { code } => {
+            heap.free(at)
+            return note_code(db, code)
+        } }
+        k.w64(to, at)
+        note_code(db, 0)
+    } catch { sqlite.store.Fault { code } => note_code(db, code) }
+}
+/// The connection reads the database as it was when the snapshot was taken.
+pub fn open_snapshot(db: u64, name: u64, from: u64) -> u64 needs { guest.App } {
+    let store = logged_store(db, name)
+    if store == 0 || k.r64(db + DB_READING) != 0 { return note_code(db, sqlite.codes.ERROR) }
+    try {
+        sqlite.store.open_snapshot(store, from)?
+        note_code(db, 0)
+    } catch { sqlite.store.Fault { code } => note_code(db, code) }
+}
+/// The store of a database if there is a transaction that has not written to it.
+priv fn logged_store(db: u64, name: u64) -> u64 needs { guest.App } {
+    let i = if name == 0 { 0i64 } else { database_named(db, name) }
+    if i < 0 || k.r64(db + DB_AUTOCOMMIT) != 0 { return 0 }
+    let store = store_of(db, i.to_u64())
+    if store == 0 || sqlite.store.state(store) == sqlite.store.WRITE { 0 } else { store }
+}
+
+// ---- Data an app keeps with a connection ------------------------------------------------------------------------------------
+
+/// A chain of blocks: the next, the name, the data, who to tell when it goes, and the name's letters.
+priv fn data_slot(db: u64, name: u64) -> u64 needs { std.Unsafe } {
+    let at = db + DB_CLIENT_DATA
+    while k.r64(at) != 0 && !k.cstr_eq(k.r64(k.r64(at) + 8), name) { at = k.r64(at) }
+    at
+}
+pub fn client_data(db: u64, name: u64) -> u64 needs { std.Unsafe } {
+    let one = k.r64(data_slot(db, name))
+    if one == 0 { 0 } else { k.r64(one + 16) }
+}
+pub fn set_client_data(db: u64, name: u64, data: u64, destroy: u64) -> u64 needs { guest.App } {
+    let at = data_slot(db, name)
+    let one = k.r64(at)
+    if one != 0 {
+        k.w64(at, k.r64(one))
+        if k.r64(one + 24) != 0 { let _ = guest.call(k.r64(one + 24), k.r64(one + 16), 0, 0, 0) }
+        heap.free(one)
+    }
+    if data == 0 { return 0 }
+    let n = k.cstr_len(name)
+    let new = heap.zalloc(33 + n)
+    let _ = k.Sys.memcpy(new + 32, name, n)
+    k.w64(new, k.r64(db + DB_CLIENT_DATA))
+    k.w64(new + 8, new + 32)
+    k.w64(new + 16, data)
+    k.w64(new + 24, destroy)
+    k.w64(db + DB_CLIENT_DATA, new)
+    0
+}
