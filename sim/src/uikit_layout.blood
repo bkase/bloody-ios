@@ -233,11 +233,14 @@ priv fn layout_tree(v: u64) needs { guest.App } {
     }
     if has(v, NEEDS_LAYOUT) {
         unmark(v, NEEDS_LAYOUT)
+        let around = has(v, LAYING)
+        mark(v, LAYING)
         let c = k.r64(v + V_CONTROLLER)
         if c != 0 {
             arrange(c)
             ask_empty(c)
             let _ = guest.tell(c, "viewWillLayoutSubviews", [])
+            solve_before(v)
         }
         if objc.isa(v) != part.class("UIView") { let _ = guest.tell(v, "layoutSubviews", []) }
         let l = layer_of(v)
@@ -246,6 +249,7 @@ priv fn layout_tree(v: u64) needs { guest.App } {
             lay_empty(c)
             let _ = guest.tell(c, "viewDidLayoutSubviews", [])
         }
+        if !around { unmark(v, LAYING) }
     }
     if has(v, CHILD_NEEDS) {
         unmark(v, CHILD_NEEDS)
@@ -254,6 +258,17 @@ priv fn layout_tree(v: u64) needs { guest.App } {
         }
     }
     objc.release(v)
+}
+
+/// Constraints that the app has changed just before a view lays out its own take part in that: they are
+/// no reason for another round.
+priv fn solve_before(v: u64) needs { guest.App } {
+    let root = scope_root(v)
+    if !has(root, SCOPE_DIRTY) { return }
+    let asked = has(v, NEEDS_LAYOUT)
+    unmark(root, SCOPE_DIRTY)
+    solve_scope(root)
+    if !asked { unmark(v, NEEDS_LAYOUT) }
 }
 
 priv fn update_constraints(v: u64) needs { guest.App } {
@@ -360,8 +375,8 @@ priv fn activate(c: u64) needs { guest.App } {
     seq.push(holder + V_RULES, objc.retain(c))
     mark(a, REFERENCED)
     if b != 0 { mark(b, REFERENCED) }
+    // Views are laid out again only if this moves something: see `put_view`.
     wants(held_scope(holder), SCOPE_DIRTY, CHILD_NEEDS)
-    needs_layout(holder)
 }
 
 priv fn deactivate(c: u64) needs { guest.App } {
@@ -370,7 +385,6 @@ priv fn deactivate(c: u64) needs { guest.App } {
     k.w64(c + C_HOLDER, 0)
     let _ = seq.remove(holder + V_RULES, c)
     wants(held_scope(holder), SCOPE_DIRTY, CHILD_NEEDS)
-    needs_layout(holder)
     objc.release(c)
 }
 
@@ -655,7 +669,7 @@ priv fn baseline(v: u64, last: bool) -> (f64, f64) needs { std.Unsafe, k.Sys } {
 
 priv fn rule(mut s: Scope, move e: Sum, relation: autolayout.Relation, priority: f64) {
     let e = move e
-    s.rules.push(autolayout.Rule { terms: move e.terms, constant: e.c, relation, priority })
+    s.rules.push(autolayout.Rule { terms: move e.terms, constant: e.c, relation, priority: if priority == autolayout.REQUIRED { autolayout.FIRMEST } else { priority } })
 }
 
 priv fn add_constraint(mut s: Scope, holder: u64, c: u64) needs { guest.App } {
@@ -685,7 +699,48 @@ priv fn add_constraint(mut s: Scope, holder: u64, c: u64) needs { guest.App } {
         1 => .Eq
         _ => .Ge
     }
-    rule(mut s, move e, relation, k.rf64(c + C_PRIORITY))
+    let priority = k.rf64(c + C_PRIORITY)
+    rule(mut s, move e, relation, if priority < autolayout.REQUIRED { priority } else { autolayout.REQUIRED + firmness(c, holder, a, b) })
+}
+
+/// Which of the constraints that must hold gives way if they contradict each other: the one for which
+/// this is the least. As far as fixtures CoreBreak and CoreBreakB ask, it is Apple's choice: first what a
+/// view deeper inside holds, so its own size before its edges; of what the same view holds inequalities,
+/// then distances between neighbors, middles, the far edges, and last sizes and near edges; of two of a
+/// kind the one with the larger number, and of two that say the same with other factors the older one.
+priv fn firmness(c: u64, holder: u64, a: u64, b: u64) -> f64 needs { std.Unsafe } {
+    let attr = k.r64(c + C_ATTR)
+    let other = k.r64(c + C_OTHER)
+    let relation = k.r64(c + C_RELATION)
+    let factor = k.rf64(c + C_FACTOR)
+    let first = k.r64(c + C_FIRST)
+    let second = k.r64(c + C_SECOND)
+    let beside = b != 0 && first != holder && second != holder && !is_size(attr)
+    let kind: f64 = if relation == 0 { 1.0 } else if relation != 1 { 2.0 } else if b == 0 {
+        if attr == HEIGHT { 8.0 } else { 8.3 }
+    } else if a == b && is_size(attr) {
+        if factor > 1.0 { 3.0 } else { 8.6 }
+    } else if beside && attr != other { 4.0 } else if is_middle(attr) || is_middle(other) {
+        if beside { 4.2 } else { 6.0 }
+    } else if is_size(attr) { if factor == 1.0 { 8.0 } else { 8.1 } } else if is_near(attr) && is_near(other) {
+        if beside { 4.6 } else if first == holder { 7.9 } else { 8.0 }
+    } else if beside { 4.4 } else if first == holder { 7.2 } else { 7.0 }
+    let number = std.num.clamp(k.rf64(c + C_CONSTANT), -1.0e6, 1.0e6)
+    let place = if parent_of(holder) == 0 { 0 } else { std.num.min(seq.index_of(parent_of(holder) + V_SUBS, holder), 30) }
+    (40 - std.num.min(depth(holder), 40)).to_f64() * 20.0 + kind - number / 1.0e8 - place.to_f64() / 1.0e10
+}
+priv fn is_middle(attr: u64) -> bool { attr == 9 || attr == 10 }
+priv fn is_near(attr: u64) -> bool { attr == 1 || attr == LEADING || attr == 3 }
+
+/// How many views are around this one.
+priv fn depth(v: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    let at = parent_of(v)
+    while at != 0 {
+        n += 1
+        at = parent_of(at)
+    }
+    n
 }
 
 /// No view is smaller than nothing, and most want the size of what they show.
@@ -1099,7 +1154,7 @@ priv fn layout_call(index: u64, f: frame.Frame) needs { guest.App } {
         .SetMargins => {
             geo.write_insets(o + V_MARGINS, geo.arg_insets(f, 0))
             if k.r64(o + V_GUIDE_MARGIN) != 0 { wants(held_scope(o), SCOPE_DIRTY, CHILD_NEEDS) }
-            needs_layout(o)
+            if kind_of(o) != VIEW { needs_layout(o) }
             let _ = guest.tell(o, "layoutMarginsDidChange", [])
         }
         .NeedsConstraints => wants(o, NEEDS_CONSTRAINTS, CHILD_NEEDS)
@@ -1144,7 +1199,6 @@ priv fn rule_changed(c: u64) needs { guest.App } {
     let holder = k.r64(c + C_HOLDER)
     if holder == 0 { return }
     wants(held_scope(holder), SCOPE_DIRTY, CHILD_NEEDS)
-    needs_layout(holder)
 }
 
 priv fn guide_frame(g: u64) -> geo.Rect needs { std.Unsafe } {
