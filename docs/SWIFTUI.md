@@ -239,7 +239,7 @@ field it fills; without it the arguments are the fields in their order.
 | `-:TYPE` | an argument nobody needs: `-:q_m` is a metatype |
 | `field=2` | no argument: the field is 2 |
 | `keyPath=21248` | no argument: the field is the key path of the environment value with this key |
-| `keyPath>q_` | the argument is a key path, and `q_` the type it leads to |
+| `keyPath>q_`, `keyPath>q_Sg` | the argument is a key path, and `q_` (or an optional `q_`) the type it leads to; Swift does not pass that type then |
 
 `does` is `.Modify` (default), `.Create` for an `init` of a whole view, `.Contain` for a function
 whose result has the view in its first field, and `.Nothing` when the work is done by a row of
