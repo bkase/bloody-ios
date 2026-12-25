@@ -710,9 +710,7 @@ Mistakes that cost time:
   `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button,
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
-  The bar at the bottom of a stack keeps what the
-  first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
-  each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
+  A `.status` beside nothing but a `Spacer` and a button is 5 points off. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
   any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
@@ -1006,7 +1004,14 @@ What other parts use of it:
   around several tabs.
 - `Into.under` says how far something covers the edges although views around ignore that: whatever is
   UIKit's on Apple's, as pages are, keeps clear of it all the same. `Into.kept` is what the app itself keeps
-  at the lower edge with `safeAreaInset`: the bar of a stack in there goes below it.
+  at an edge with `safeAreaInset`: the screens of a stack in there and their bars take no notice of it.
+- `swiftui.bars.keeps(e)`: does a finger at the left edge leave this screen alone? So it does without a bar
+  or without the button back. UIKit's own stacks ask their recognizer's delegate, which is the
+  recognizer itself until an app sets another (`uikit_bars.leads_back`).
+- `swiftui.styles.is_said(env)`: has the app itself, not the system, said how what is here is painted? Buttons,
+  links, menus and labels of groups have that color then, not the tint. `swiftui.toolbars.is_symbol(n)`:
+  a button that is a symbol and a whole item of a bar; that takes the tint all the same.
+- `swiftui.cells.follow_links(i)`: rows whose link is open stay gray while it is.
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
@@ -1016,8 +1021,16 @@ What other parts use of it:
 
 Rules that were measured, and that are easy to break:
 
-- In a row of a bar what a `toolbar` has with no place of its own comes first, then what is to be at the
-  right edge, then what is important (`primaryAction`, `confirmationAction`).
+- On the right of a bar what a `toolbar` has with no place of its own comes first, then what is to be at
+  the edge (`topBarTrailing` and `navigationBarItems`, those of the outer modifier first), `navigation`
+  if a button leads back, `primaryAction`, and what confirms or destroys. On the left are what is to be
+  at that edge, what cancels, and `navigation` if nothing leads back.
+- The bar at the bottom of a stack keeps the first `toolbarBackground` that any screen has for it, with its
+  visibility and `toolbarColorScheme`, for good (`swiftui.pages.first_foot`); without `.visible` nothing is
+  behind it, ever.
+- The arrow of a link is the row's if the link is all there is in the row; beside other views it is the
+  link's own, which is then as wide as it can be (`swiftui.cells.points`). It has a quarter of the color
+  the app has given the link.
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
