@@ -1023,8 +1023,8 @@ Rules that were measured, and that are easy to break:
   if a button leads back, `primaryAction`, and what confirms or destroys. On the left are what is to be
   at that edge, what cancels, and `navigation` if nothing leads back.
 - The bar at the bottom of a stack keeps the first `toolbarBackground` that any screen has for it, with its
-  visibility, for good (`swiftui.pages.first_foot`); without `.visible` nothing is behind it, ever. A
-  `toolbarColorScheme` means nothing to it.
+  visibility and `toolbarColorScheme`, for good (`swiftui.pages.first_foot`); without `.visible` nothing is
+  behind it, ever.
 - The arrow of a link is the row's if the link is all there is in the row; beside other views it is the
   link's own, which is then as wide as it can be (`swiftui.cells.points`). It has a quarter of the color
   the app has given the link.
