@@ -32,41 +32,156 @@ def check(ok, what):
 Picture = collections.namedtuple("Picture", "node version texts boxes images")
 
 
+MARK = b"BDL2"
+PUSH_ID, PUSH_MATRIX, PUSH_OPACITY, PUSH_RADIUS = 1, 2, 4, 16
+LINE_MITER, LINE_DASHES, PART = 16, 32, 4
+
+
+class Reader:
+    """The small pieces of an encoded draw.List: see draw/src/list.blood."""
+
+    def __init__(self, b, at):
+        self.b, self.at = b, at
+
+    def raw(self, form):
+        v = struct.unpack_from("<" + form, self.b, self.at)
+        self.at += struct.calcsize("<" + form)
+        return v[0]
+
+    def byte(self): return self.raw("B")
+    def color(self): return self.raw("I")
+
+    def whole(self):
+        out = shift = 0
+        while True:
+            v = self.byte()
+            out |= (v & 127) << shift
+            if v < 128:
+                return out
+            shift += 7
+
+    def number(self):
+        n = self.whole()
+        if n == 0:
+            return self.raw("f")
+        n -= 1
+        return (-(n >> 1) - 1 if n & 1 else n >> 1) / 48
+
+    def numbers(self, n): return [self.number() for _ in range(n)]
+
+    def path(self):
+        far = self.byte()
+        while True:
+            verb = self.byte()
+            if verb == 255:
+                return
+            check(verb <= 4, "a path has only pieces we know")
+            for _ in range(2 * {0: 1, 1: 1, 2: 3}.get(verb, 0)):
+                self.raw("f") if far else self.whole()
+
+    def paint(self):
+        kind = self.byte()
+        if kind == 0:
+            self.color()
+        elif kind == 1:
+            self.byte(), self.numbers(8)
+            for _ in range(self.whole()):
+                self.number(), self.color()
+        elif kind == 2:
+            self.raw("Q"), self.numbers(6)
+            flags = self.byte()
+            self.color()
+            if flags & PART:
+                self.numbers(4)
+        elif kind == 3:
+            self.numbers(3), self.numbers(self.whole())
+        elif kind == 4:
+            self.whole(), self.whole(), self.numbers(self.whole())
+            for _ in range(self.whole()):
+                self.color()
+        else:
+            raise Failure("paint of kind %d" % kind)
+
+    def line(self):
+        flags = self.byte()
+        self.number()
+        if flags & LINE_MITER:
+            self.number()
+        if flags & LINE_DASHES:
+            self.numbers(self.whole()), self.number()
+
+    def filter(self):
+        kind = self.byte()
+        if kind in (0, 4):
+            self.number()
+        elif kind == 1:
+            self.numbers(self.whole())
+        elif kind in (2, 3):
+            self.numbers(3 if kind == 2 else 2), self.color()
+        else:
+            raise Failure("filter of kind %d" % kind)
+
+
 def read_picture(b):
     """The texts, rectangles and images of an encoded draw.List, with their place on the screen."""
     node, version = struct.unpack_from("<II", b, 1)
-    at = 9
-    check(b[at:at + 4] == b"BLDL", "a picture starts with BLDL")
-    count = struct.unpack_from("<I", b, at + 12)[0]
-    at += 16
+    check(b[9:13] == MARK, "a picture starts with its mark, not %r" % b[9:13])
+    count = struct.unpack_from("<I", b, 21)[0]
+    r = Reader(b, 25)
     texts, boxes, images, origin = [], [], [], [(0.0, 0.0)]
-    # Bytes after the kind, for kinds without texts or lists.
-    fixed = {2: 0, 3: 24, 4: 28, 5: 28, 8: 44, 9: 28}
     for _ in range(count):
-        kind = b[at]
-        at += 1
+        kind = r.byte()
         ox, oy = origin[-1]
         if kind == 1:
-            x, y = struct.unpack_from("<ff", b, at + 8)
+            flags = r.byte()
+            if flags & PUSH_ID:
+                r.whole()
+            x, y, _, _ = r.numbers(4)
             origin.append((ox + x, oy + y))
-            at += 49
+            r.numbers((4 if flags & PUSH_MATRIX else 0) + (1 if flags & PUSH_OPACITY else 0) + (1 if flags & PUSH_RADIUS else 0))
+        elif kind == 2:
+            origin.pop()
+        elif kind == 3:
+            x, y, w, h, _ = r.numbers(5)
+            boxes.append((ox + x, oy + y, w, h, r.color()))
+        elif kind in (4, 5, 9):
+            r.numbers(6), r.color()
         elif kind == 6:
-            n = struct.unpack_from("<I", b, at + 20)[0]
-            texts.append(b[at + 24:at + 24 + n].decode())
-            at += 24 + n
+            r.numbers(3), r.whole(), r.color()
+            n = r.whole()
+            texts.append(b[r.at:r.at + n].decode())
+            r.at += n
         elif kind == 7:
-            at += 12 + 4 * struct.unpack_from("<I", b, at + 8)[0]
+            r.number(), r.color(), r.path()
+        elif kind == 8:
+            r.numbers(9), r.color(), r.color()
         elif kind == 10:
-            images.append(struct.unpack_from("<Q", b, at + 16)[0])
-            at += 24
+            r.numbers(4)
+            images.append(r.raw("Q"))
+        elif kind == 11:
+            origin.append((ox, oy))
+            r.number(), r.whole()
+            for _ in range(r.whole()):
+                r.filter()
+        elif kind in (12, 13):
+            origin.append((ox, oy))
+            r.path()
+        elif kind in (14, 15):
+            r.path(), r.paint()
+        elif kind == 16:
+            r.path(), r.line(), r.paint()
+        elif kind == 17:
+            origin.append((ox, oy))
+            r.numbers(r.whole())
+        elif kind == 18:
+            r.numbers(4), r.raw("Q"), r.color(), r.whole()
+            for _ in range(r.whole()):
+                r.whole()
+            for _ in range(r.whole()):
+                r.whole(), r.whole(), r.whole()
         else:
-            if kind == 2:
-                origin.pop()
-            if kind == 3:
-                x, y, w, h, _, color = struct.unpack_from("<fffffI", b, at)
-                boxes.append((ox + x, oy + y, w, h, color))
-            at += fixed[kind]
-    check(at == len(b), "a picture ends where its last operation does")
+            raise Failure("operation of kind %d" % kind)
+    check(r.at == len(b), "a picture ends where its last operation does")
     return Picture(node, version, texts, boxes, images)
 
 
@@ -808,7 +923,7 @@ def test_animation_keeps_time(folder):
     before = c.seen["picture", 0]
     c.quiet(1)
     print(f"    pictures per second: {c.seen['picture', 0] - before}")
-    check(80 <= c.seen["picture", 0] - before <= 125, "about 120 pictures a second")
+    check(45 <= c.seen["picture", 0] - before <= 63, "about 60 pictures a second")
     # Copies in the middle of the animation go on from where it is, and all of them at full speed.
     at = c.square(0)
     check(20 < at < 320, f"the square is on its way: {at}")
@@ -823,7 +938,7 @@ def test_animation_keeps_time(folder):
     c.quiet(1)
     rates = [c.seen["picture", n] - before["picture", n] for n in range(9)]
     print(f"    nine at once: {rates}")
-    check(min(rates) > 60, "nine animations at once")
+    check(min(rates) > 35, "nine animations at once")
     check(c.square(4) < c.square(5) - 5, "the one that turned back goes the other way")
     others = [c.square(n) for n in range(9) if n != 4]
     check(max(others) - min(others) < 8, f"the others stay together: {others}")
@@ -854,7 +969,7 @@ def test_slow_browser(folder):
     rate = (quick.seen["picture", 0] - before) / 4
     grown = server_memory(s) - memory
     print(f"    next to a browser that reads nothing: {rate:.0f} pictures per second per node, server memory {grown:+d} KB")
-    check(rate > 60, "the quick one does not notice")
+    check(rate > 40, "the quick one does not notice")
     check(grown < 4096, "what the slow one misses is dropped, not kept")
     began = time.monotonic()
     quick.tap(0)
@@ -1023,6 +1138,64 @@ def test_reload_of_a_bundle(folder):
     s.stop()
 
 
+def place(outline, label):
+    """The middle of the first layer of an outline with this label."""
+    if outline["hidden"]:
+        return None
+    if outline["label"] == label:
+        x, y, w, h = outline["frame"]
+        return x + w / 2, y + h / 2
+    for child in outline["children"]:
+        found = place(child, label)
+        if found:
+            return found
+
+
+def reload_swiftui(folder, old, new, taps, word, start=0):
+    """Runs the app `old`, taps on what has these labels, forks it, taps once more in one fork, and
+    puts the app `new` in its place: every copy must be where it was, screen for screen. `word` is
+    on the screen from the start, and the app needs `start` seconds to get ready."""
+    app = os.path.join(folder, os.path.basename(old))
+    shutil.copytree(old, app)
+    s = Server(folder, app=app)
+    c = Canvas(s.port)
+    everywhere = lambda n: " ".join(c.pictures[n].texts) if n in c.pictures else ""
+    c.until(lambda: word in everywhere(0), f"{word} on the screen, not {everywhere(0)!r}")
+    c.quiet(start)
+
+    def tap(node, label):
+        at = place(c.outline(node), label)
+        check(at, f"{label!r} is on the screen of node {node}")
+        c.tap(node, *at)
+        c.quiet(1.2)
+
+    for label in taps[:-1]:
+        tap(0, label)
+    c.fork(0, 5)
+    for n in range(1, 6):
+        c.watch(n)
+    c.until(lambda: len(c.pictures) == 6, "six pictures")
+    tap(3, taps[-1])
+    c.quiet(0.3)
+    before = {n: sorted(c.pictures[n].texts) for n in range(6)}
+    check(before[3] != before[0] and before[1] == before[0], f"one fork is somewhere else: {before}")
+    shutil.copytree(new, app, dirs_exist_ok=True)
+    reloaded(c, 1)
+    took = c.status["reload_ms"]
+    c.quiet(1)
+    for n in range(6):
+        now = sorted(c.pictures[n].texts)
+        check(now == before[n], f"node {n} is where it was: {now} instead of {before[n]}")
+    print(f"    six copies on the new build after {took} ms")
+    s.stop()
+
+
+def test_reload_of_swiftui(folder):
+    """From a build for the store to one for finding mistakes: other code, the same app."""
+    build = lambda how: os.path.join(REPO, "fixtures/swiftui/Tasks", how, "Tasks.app")
+    reload_swiftui(folder, build("release"), build("debug"), ["Finish Buy milk", "Write the report"], "Buy milk")
+
+
 def test_reload_waits_for_slow_writes(folder):
     new = build_variant(folder, WORD)
     s = Server(folder)
@@ -1123,12 +1296,12 @@ def test_crash_during_reload(folder):
         end = time.perf_counter() + rng.random() * 0.0006
         while time.perf_counter() < end:
             pass
-        os.kill(node, signal.SIGSTOP)
-        c.quiet(0.03)
         try:
+            os.kill(node, signal.SIGSTOP)
+            c.quiet(0.03)
             os.kill(node, signal.SIGCONT)
         except ProcessLookupError:
-            pass
+            pass  # It is through with the crash already.
         c.until(lambda: c.status["reloads"] > reloads, f"reload {i}", 5)
         check(c.nodes[0]["state"] == CRASHED, "the crash is part of the past")
         c.restart(0)

@@ -1018,12 +1018,17 @@ Rules that were measured, and that are easy to break:
 - What a view says to its container (tag, badge, insets, background, container values) counts more than
   what its section or a group around it says; among modifiers on one view the inner one.
 - A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
-  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so. It
+  starts where the last move of the finger was, one frame before the finger went up, with the mean speed
+  of the last four moves.
 - Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
 - `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
   bars do not cover; and a large title is out of the way by then.
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
-- A row is deleted by a full swipe if the finger let go far enough across; in edit mode the red circle
-  only shows the button.
+- An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
+  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
+  of the row. In edit mode the red circle only shows the button.
+- Rows of plain and inset lists have the background of the screen behind them, and what `.background`
+  puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
