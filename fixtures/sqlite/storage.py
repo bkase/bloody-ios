@@ -9,8 +9,9 @@ KIND is one of
     turns   ours and the real one change the same file in turns, also with a write-ahead log
     damage  bytes of good files are changed; ours must answer, whatever it is
     peers   several connections to one file, at once
+    copies  VACUUM, backups, databases in memory
 """
-import argparse, copy, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
+import argparse, copy, functools, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
 
 BUSY, CORRUPT, FULL, NOTADB = 5, 11, 13, 26
 
@@ -277,6 +278,40 @@ class Known:
                     if a != b:
                         raise Wrong(f"{t.name}: ours has {a[:200]}, not {b[:200]}; {len(got)} rows, not {len(want)}")
 
+    def check_finds(self, n):
+        """Looks for keys that are there and keys that are not, in every way there is."""
+        r = self.r
+        for _ in range(n if self.trees else 0):
+            t = r.choice(self.trees)
+            how = r.randrange(5)
+            if t.kind == "table":
+                if not t.rows:
+                    continue
+                keys = sorted(t.rows)
+                x = r.choice([r.choice(keys), r.choice(keys) + r.choice([-1, 1]), r.randrange(-5, 100005)])
+                x = max(-(1 << 63), min((1 << 63) - 1, x))
+                want = pick([(k > x) - (k < x) for k in keys], how)
+                got = self.o.one(f"find 0 {t.root} - {how} {x}")
+                want = [str(keys[i]) for i in want]
+            else:
+                if t.what == "index":
+                    letters = t.order.letters + "b"
+                    entries = [v[: len(t.order.letters)] + [k] for k, v in [x for x in self.trees if x.name == t.table][0].rows.items()]
+                else:
+                    letters = t.order.letters
+                    entries = list(t.rows.values())
+                key = functools.cmp_to_key(lambda a, b: compare(a, b, letters))
+                entries.sort(key=key)
+                x = list(r.choice(entries)) if entries and r.random() < 0.7 else [random_value(r, 50) for _ in letters]
+                x = x[: r.randrange(1, len(letters) + 1)]
+                if r.random() < 0.2:
+                    x[-1] = random_value(r, 50)
+                want = pick([compare(e, x, letters) for e in entries], how)
+                got = self.o.one(f"find 0 {t.root} {letters} {how} {' '.join(map(token, x))}")
+                want = [f"= {' '.join(map(token, entries[i]))}" for i in want]
+            if got not in (want or ["none"]):
+                raise Wrong(f"find {t.name} {how} {x}: ours {got[:200]}, not {want[:3]}")
+
     def check_real(self, path):
         c = sqlite3.connect(path)
         c.text_factory = bytes
@@ -298,6 +333,43 @@ class Known:
         global largest
         largest = max(largest, c.execute("PRAGMA page_count").fetchone()[0])
         c.close()
+
+
+def pick(order, how):
+    """Which entries may be found, if this is how each compares with the key."""
+    at = {
+        0: [i for i, x in enumerate(order) if x == 0],
+        1: [i for i, x in enumerate(order) if x >= 0][:1],
+        2: [i for i, x in enumerate(order) if x > 0][:1],
+        3: [i for i, x in enumerate(order) if x <= 0][-1:],
+        4: [i for i, x in enumerate(order) if x < 0][-1:],
+    }
+    return at[how]
+
+
+def compare(a, b, letters):
+    """Two keys as an index has them; only the columns both have count."""
+    rank = lambda v: 0 if v is None else 1 if isinstance(v, (int, float)) else 2 if isinstance(v, str) else 3
+    for x, y, l in zip(a, b, letters):
+        if rank(x) != rank(y):
+            c = -1 if rank(x) < rank(y) else 1
+        elif x is None:
+            c = 0
+        else:
+            if isinstance(x, str):
+                x, y = same(x, l)[1], same(y, l)[1]
+                if encoding_of_file[0] == 1 or l not in "bB":
+                    x, y = x.encode(), y.encode()
+                else:
+                    x, y = [v.encode("utf-16-le" if encoding_of_file[0] == 2 else "utf-16-be") for v in (x, y)]
+            c = (x > y) - (x < y)
+        if c:
+            return -c if l.isupper() else c
+    return 0
+
+
+# How texts are encoded in the file, which decides about their order.
+encoding_of_file = [1]
 
 
 def same(v, letter):
@@ -322,6 +394,7 @@ def write(o, seed, folder, steps):
     auto = r.choice([0, 0, 1, 2])
     mode = r.choice([0, 0, 1, 3, 4, 5])
     encoding = r.choice([1, 1, 1, 2, 3])
+    encoding_of_file[0] = encoding
     host = f"{folder}/w.db"
     o.do("wipe ~/w.db")
     d = Known(o, r, host)
@@ -370,6 +443,7 @@ def write(o, seed, folder, steps):
             o.do("commit 0")
         o.do("begin 0 1")
         d.check_ours()
+        d.check_finds(20)
         o.do("commit 0")
         for x in ["", "-wal", "-journal"]:
             if os.path.exists(host + x):
@@ -703,7 +777,65 @@ def peers(o, seed, folder, steps):
         real[i].close()
 
 
-KINDS = dict(write=write, turns=turns, damage=damage, peers=peers)
+def copies(o, seed, folder, steps):
+    """VACUUM, VACUUM INTO, backups and databases in memory."""
+    r = random.Random(seed)
+    host = f"{folder}/w.db"
+    o.do("wipe ~/w.db", "wipe ~/v.db")
+    d = Known(o, r, host)
+    d.big = r.choice([200, 3000, 20000])
+    shape = lambda: f"{r.choice([512, 1024, 4096, 16384, 65536])} {r.choice([0, 0, 0, 20])} {r.choice([0, 0, 1, 2])}"
+    o.do("open 0 ~/w.db", f"shape 0 {shape()} {r.choice([1, 1, 2, 3])}")
+    for _ in range(r.randrange(1, 4)):
+        d.create()
+    for _ in range(r.randrange(steps * 2)):
+        o.do(*d.ours(d.step()))
+    o.do("commit 0")
+    logged = r.random() < 0.3
+    if logged:
+        o.one("mode 0 5")
+    for _ in range(4):
+        k = r.randrange(4)
+        if k == 0:
+            if r.random() < 0.7:
+                o.do(f"size 0 {shape()}")
+            o.do("rewrite 0")
+        elif k == 1:
+            o.do("wipe ~/v.db", "open 1 ~/v.db", "into 0 1", "close 0", "close 1", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        elif k == 2:
+            o.do("wipe ~/v.db", "open 1 ~/v.db")
+            if r.random() < 0.3:
+                o.do(f"shape 1 {shape()} 1", "commit 1")
+            o.one(f"backup 0 1 {r.choice([1, 5, 100, 100000])}")
+            o.do("close 0", "close 1", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        else:
+            # One with a log cannot live in memory.
+            o.one("mode 0 0")
+            o.do("wipe ~/v.db", "image 0 1", "open 2 ~/v.db")
+            o.one("backup 1 2 7")
+            o.do("close 0", "close 1", "close 2", "open 0 ~/v.db")
+            o.do("wipe ~/w.db")
+        name = "~/w.db" if o.ask("get ~/w.db /dev/null")[0] == [] else "~/v.db"
+        for x in ["", "-wal", "-journal", "-shm"]:
+            if os.path.exists(host + x):
+                os.remove(host + x)
+            o.ask(f"get {name}{x} {host}{x}")
+        c = sqlite3.connect(host)
+        d.learn_roots(c)
+        c.close()
+        d.check_real(host)
+        o.do("begin 0 1")
+        d.check_ours()
+        o.do("commit 0", "begin 0 2")
+        for _ in range(r.randrange(steps)):
+            o.do(*d.ours(d.step()))
+        o.do("commit 0")
+    o.do("close 0")
+
+
+KINDS = dict(write=write, turns=turns, damage=damage, peers=peers, copies=copies)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
