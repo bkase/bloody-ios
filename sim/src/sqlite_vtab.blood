@@ -1,0 +1,709 @@
+/// Virtual tables while they run: tables whose rows a module makes, one of the app's or one of ours.
+///
+/// The app describes its module with a C struct of functions (`sqlite3_module`); ours have a number and
+/// are in sqlite_module.blood. Whatever happens to a table goes through here and is sent to one or the
+/// other. How statements about them are compiled is in sqlite_vtab_code.blood.
+///
+/// A table's object lives as long as anybody uses it: the schema, a compiled statement, or the
+/// transaction in which it was written to.
+namespace sqlite
+
+// ---- Modules --------------------------------------------------------------------------------------------------
+
+const MO_NEXT: u64 = 0
+pub const MO_NAME: u64 = 8
+/// The app's `sqlite3_module`, what it wants to be told, and how to free that.
+pub const MO_CALLS: u64 = 16
+const MO_DATA: u64 = 24
+const MO_DESTROY: u64 = 32
+/// The number of one of ours, or 0; [[GONE]] for one of ours that the app does not want.
+pub const MO_KIND: u64 = 40
+/// How many tables it has, and one more while its name is known.
+const MO_USES: u64 = 48
+/// The table that is there without having been created, and the arena it lies in.
+const MO_TABLE: u64 = 56
+const MO_ARENA: u64 = 64
+const MO_BYTES: u64 = 72
+const GONE: u64 = 0xffff
+
+// Where the functions are in a `sqlite3_module`; before them its version.
+const M_CREATE: u64 = 8
+pub const M_CONNECT: u64 = 16
+pub const M_BEST: u64 = 24
+const M_DISCONNECT: u64 = 32
+const M_DESTROY: u64 = 40
+const M_OPEN: u64 = 48
+const M_CLOSE: u64 = 56
+const M_FILTER: u64 = 64
+const M_NEXT: u64 = 72
+const M_EOF: u64 = 80
+const M_COLUMN: u64 = 88
+const M_ROWID: u64 = 96
+pub const M_UPDATE: u64 = 104
+const M_BEGIN: u64 = 112
+const M_SYNC: u64 = 120
+const M_COMMIT: u64 = 128
+const M_ROLLBACK: u64 = 136
+pub const M_FIND: u64 = 144
+const M_RENAME: u64 = 152
+const M_SAVEPOINT: u64 = 160
+const M_RELEASE: u64 = 168
+const M_ROLLBACK_TO: u64 = 176
+const M_SHADOW: u64 = 184
+
+/// The module with this name, or 0. One of ours is written down when somebody first asks for it.
+pub fn module_of(db: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let m = k.r64(db + DB_MODULES)
+    while m != 0 {
+        if same_name(k.r64(m + MO_NAME), name) { return if k.r64(m + MO_KIND) == GONE { 0 } else { m } }
+        m = k.r64(m + MO_NEXT)
+    }
+    let kind = own_module(k.cstr(name))
+    if kind == 0 { return 0 }
+    let new = new_module(db, name)
+    k.w64(new + MO_KIND, kind.to_u64())
+    new
+}
+priv fn new_module(db: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let m = heap.zalloc(MO_BYTES)
+    let n = k.cstr_len(name)
+    let own = heap.alloc(n + 1)
+    let _ = k.Sys.memcpy(own, name, n + 1)
+    k.w64(m + MO_NAME, own)
+    k.w64(m + MO_USES, 1)
+    k.w64(m + MO_NEXT, k.r64(db + DB_MODULES))
+    k.w64(db + DB_MODULES, m)
+    m
+}
+/// One user less; the last one takes the module along.
+priv fn let_module_go(m: u64) needs { guest.App } {
+    let left = k.r64(m + MO_USES) - 1
+    k.w64(m + MO_USES, left)
+    if left > 0 { return }
+    if k.r64(m + MO_DESTROY) != 0 { let _ = guest.call(k.r64(m + MO_DESTROY), k.r64(m + MO_DATA), 0, 0, 0) }
+    if k.r64(m + MO_ARENA) != 0 { arena_free(k.r64(m + MO_ARENA)) }
+    heap.free(k.r64(m + MO_NAME))
+    heap.free(m)
+}
+/// Takes a module out of the list, with the table that has its name.
+priv fn forget_module(db: u64, m: u64) needs { guest.App } {
+    let at = db + DB_MODULES
+    while k.r64(at) != 0 && k.r64(at) != m { at = k.r64(at) + MO_NEXT }
+    if k.r64(at) == m { k.w64(at, k.r64(m + MO_NEXT)) }
+    let t = k.r64(m + MO_TABLE)
+    if t != 0 {
+        k.w64(m + MO_TABLE, 0)
+        if k.r64(t + TB_VTAB) != 0 { release_virtual(db, k.r64(t + TB_VTAB)) }
+    }
+    let_module_go(m)
+}
+pub fn drop_modules(db: u64) needs { guest.App } { while k.r64(db + DB_MODULES) != 0 { forget_module(db, k.r64(db + DB_MODULES)) } }
+
+/// `sqlite3_create_module_v2`; without functions it takes the name away.
+pub fn create_module(db: u64, name: u64, calls: u64, data: u64, destroy: u64) -> u64 needs { guest.App } {
+    if name == 0 { return sqlite.codes.MISUSE }
+    let m = k.r64(db + DB_MODULES)
+    while m != 0 {
+        let next = k.r64(m + MO_NEXT)
+        if same_name(k.r64(m + MO_NAME), name) { forget_module(db, m) }
+        m = next
+    }
+    let new = new_module(db, name)
+    if calls == 0 { k.w64(new + MO_KIND, GONE) } else {
+        k.w64(new + MO_CALLS, calls)
+        k.w64(new + MO_DATA, data)
+        k.w64(new + MO_DESTROY, destroy)
+    }
+    expire_all(db)
+    0
+}
+/// `sqlite3_drop_modules`: all but those named in a list that ends with 0.
+pub fn drop_modules_but(db: u64, names: u64) -> u64 needs { guest.App } {
+    let m = k.r64(db + DB_MODULES)
+    while m != 0 {
+        let next = k.r64(m + MO_NEXT)
+        if !listed(names, k.r64(m + MO_NAME)) { forget_module(db, m) }
+        m = next
+    }
+    // Ours come back when somebody asks, unless it is written down that they are gone.
+    for one in OWN_MODULES {
+        let name = heap.alloc(one.0.len() + 1)
+        k.put_cstr(name, one.0)
+        if !listed(names, name) { k.w64(new_module(db, name) + MO_KIND, GONE) }
+        heap.free(name)
+    }
+    expire_all(db)
+    0
+}
+priv fn listed(names: u64, name: u64) -> bool needs { std.Unsafe } {
+    if names == 0 { return false }
+    let at = names
+    while k.r64(at) != 0 {
+        if k.cstr_eq(k.r64(at), name) { return true }
+        at += 8
+    }
+    false
+}
+pub fn module_names(db: u64) -> Vec<str> needs { std.Unsafe, k.Sys } {
+    let names: Vec<str> = []
+    let m = k.r64(db + DB_MODULES)
+    while m != 0 {
+        if k.r64(m + MO_KIND) != GONE && own_module(k.cstr(k.r64(m + MO_NAME))) == 0 { names.push(k.cstr(k.r64(m + MO_NAME))) }
+        m = k.r64(m + MO_NEXT)
+    }
+    for one in OWN_MODULES { names.push(one.0.clone()) }
+    names
+}
+
+/// The table that a module has without a `CREATE`, such as `json_each`, or 0. An app's module has one
+/// if creating it would be the same as connecting to it, or cannot be done.
+pub fn eponymous(db: u64, name: u64) -> u64 needs { guest.App } {
+    let m = module_of(db, name)
+    if m == 0 { return 0 }
+    if k.r64(m + MO_TABLE) != 0 { return k.r64(m + MO_TABLE) }
+    let calls = k.r64(m + MO_CALLS)
+    if calls != 0 { if k.r64(calls + M_CREATE) != 0 && k.r64(calls + M_CREATE) != k.r64(calls + M_CONNECT) { return 0 } } else if !own_is_table(k.r64(m + MO_KIND)) { return 0 }
+    let arena = arena_new()
+    k.w64(m + MO_ARENA, arena)
+    let t = take(arena, TB_BYTES)
+    k.w64(t + TB_NAME, keep_name(arena, k.r64(m + MO_NAME)))
+    k.w32(t + TB_KIND, TK_VIRTUAL)
+    k.w32(t + TB_FLAGS, TF_EPONYMOUS)
+    k.w32(t + TB_PK, 0xffff_ffff)
+    k.w16(t + TB_ROWS, 200)
+    k.w64(t + TB_MODULE, k.r64(t + TB_NAME))
+    k.w64(m + MO_TABLE, t)
+    t
+}
+
+/// Is a table one that belongs to a virtual table, as its module says of names like `docs_content`?
+pub fn is_shadow(db: u64, i: u64, name: u64) -> bool needs { guest.App } {
+    let n = k.cstr_len(name)
+    let cut = n
+    while cut > 0 && k.r8(name + cut - 1) != '_' { cut -= 1 }
+    if cut < 2 { return false }
+    let head = heap.alloc(n + 1)
+    let _ = k.Sys.memcpy(head, name, n + 1)
+    k.w8(head + cut - 1, 0)
+    let t = table_in(db, i, head)
+    heap.free(head)
+    if t == 0 || !is_virtual(t) { return false }
+    let m = module_of(db, k.r64(t + TB_MODULE))
+    if m == 0 { return false }
+    let calls = k.r64(m + MO_CALLS)
+    if calls == 0 { return own_shadow(k.r64(m + MO_KIND), k.cstr(name + cut)) }
+    k.r32(calls) >= 3 && k.r64(calls + M_SHADOW) != 0 && guest.call(k.r64(calls + M_SHADOW), name + cut, 0, 0, 0).to_u32() != 0
+}
+
+// ---- Tables ---------------------------------------------------------------------------------------------------
+
+pub const VT_DB: u64 = 0
+pub const VT_MODULE: u64 = 8
+/// The app's `sqlite3_vtab`, or what our module made.
+pub const VT_OBJECT: u64 = 16
+const VT_USES: u64 = 24
+/// In the list of those that are part of the transaction.
+const VT_NEXT: u64 = 32
+const VT_IN: u64 = 40
+/// One more than the last savepoint it was told of.
+const VT_SAVEPOINT: u64 = 48
+/// What `sqlite3_vtab_config` said.
+pub const VT_FLAGS: u64 = 56
+/// The module's functions, or the number of one of ours.
+pub const VT_CALLS: u64 = 64
+pub const VT_KIND: u64 = 72
+const VT_CURSORS: u64 = 80
+const VT_BYTES: u64 = 88
+
+/// It keeps to `ON CONFLICT` by itself.
+pub const VF_CONFLICTS: u64 = 1
+pub const VF_INNOCUOUS: u64 = 2
+pub const VF_DIRECT: u64 = 4
+
+/// A `sqlite3_vtab`: its module, how many use it, and words about the last error.
+const AV_USES: u64 = 8
+const AV_MESSAGE: u64 = 16
+
+/// What a constructor is working on, while `sqlite3_declare_vtab` may be called.
+const DC_TABLE: u64 = 0
+const DC_VTAB: u64 = 8
+const DC_BEFORE: u64 = 16
+const DC_DECLARED: u64 = 24
+const DC_ARENA: u64 = 32
+const DC_BYTES: u64 = 40
+
+/// Makes the object of a table, new (`M_CREATE`) or for one that is there. The code of an error, and
+/// what to say about it.
+priv fn construct(db: u64, t: u64, m: u64, how: u64) -> (u64, str) needs { guest.App } {
+    let name = k.cstr(k.r64(t))
+    let before = k.r64(db + DB_DECLARING)
+    let outer = before
+    while outer != 0 {
+        if k.r64(outer + DC_TABLE) == t { return (sqlite.codes.LOCKED, "vtable constructor called recursively: $name") }
+        outer = k.r64(outer + DC_BEFORE)
+    }
+    let v = heap.zalloc(VT_BYTES)
+    k.w64(v + VT_DB, db)
+    k.w64(v + VT_MODULE, m)
+    k.w64(v + VT_USES, 1)
+    k.w64(v + VT_CALLS, k.r64(m + MO_CALLS))
+    k.w64(v + VT_KIND, k.r64(m + MO_KIND))
+    let args = k.r64(t + TB_ARGS)
+    let n = count(args) + 3
+    let list = heap.zalloc(n * 8 + 24 + DC_BYTES)
+    defer heap.free(list)
+    k.w64(list, k.r64(t + TB_MODULE))
+    k.w64(list + 8, k.r64(attached(db, k.r32(t + TB_DB).to_u64()) + AT_NAME))
+    k.w64(list + 16, k.r64(t))
+    for i in 0..count(args) { k.w64(list + 24 + i * 8, k.r64(item(args, i))) }
+    let out = list + n * 8 + 8
+    let context = out + 16
+    k.w64(context + DC_TABLE, t)
+    k.w64(context + DC_VTAB, v)
+    k.w64(context + DC_BEFORE, before)
+    k.w64(context + DC_ARENA, if table_is(t, TF_EPONYMOUS) { k.r64(m + MO_ARENA) } else { k.r64(schema_of(db, k.r32(t + TB_DB).to_u64()) + SC_ARENA) })
+    k.w64(db + DB_DECLARING, context)
+    k.w64(m + MO_USES, k.r64(m + MO_USES) + 1)
+    let calls = k.r64(m + MO_CALLS)
+    let code: u64 = 0
+    let said = ""
+    if calls != 0 {
+        code = (guest.call8(k.r64(calls + how), [db, k.r64(m + MO_DATA), n, list, out, out + 8, 0, 0]) & 0xffff_ffff)
+        k.w64(v + VT_OBJECT, k.r64(out))
+        if k.r64(out + 8) != 0 {
+            said = k.cstr(k.r64(out + 8))
+            heap.free(k.r64(out + 8))
+        }
+    } else {
+        try { k.w64(v + VT_OBJECT, own_connect(db, v, how == M_CREATE, list, n)?) } catch { sqlite.store.Fault { code: c } => {
+            code = c
+            said = error_text(db)
+        } }
+    }
+    k.w64(db + DB_DECLARING, before)
+    if code != 0 {
+        heap.free(v)
+        let_module_go(m)
+        return (code, if said.is_empty() { "vtable constructor failed: $name" } else { said })
+    }
+    if calls != 0 {
+        let object = k.r64(v + VT_OBJECT)
+        k.w64(object, calls)
+        k.w32(object + AV_USES, 1)
+        k.w64(object + AV_MESSAGE, 0)
+    }
+    if k.r64(context + DC_DECLARED) == 0 {
+        release_virtual(db, v)
+        return (sqlite.codes.ERROR, "vtable constructor did not declare schema: $name")
+    }
+    k.w64(t + TB_VTAB, v)
+    (0, "")
+}
+
+/// `sqlite3_declare_vtab`: the columns, in the words of a `CREATE TABLE`.
+pub fn declare_table(db: u64, sql: u64) -> u64 needs { guest.App } {
+    let context = k.r64(db + DB_DECLARING)
+    if context == 0 || k.r64(context + DC_DECLARED) != 0 {
+        set_error(db, sqlite.codes.MISUSE)
+        return sqlite.codes.MISUSE
+    }
+    let t = k.r64(context + DC_TABLE)
+    let v = k.r64(context + DC_VTAB)
+    let arena = k.r64(context + DC_ARENA)
+    let n = k.cstr_len(sql)
+    let text = keep(arena, sql, n)
+    let b = new_build(db)
+    b.reading = true
+    let p = parser(arena, text, text + n)
+    let made: u64 = 0
+    let why = ""
+    try {
+        let s = parse(mut p)?
+        if k.r32(s) != K_CREATE_TABLE || k.r64(s + 40) != 0 { b.bad("syntax error")? }
+        made = make_table(mut b, arena, s, k.r32(t + TB_DB).to_u64(), text)?
+        if !has_rowid(made) && k.r32(k.r64(made + TB_PK_INDEX) + IX_NKEY) != 1 && writes_to(v) { b.bad("SQL logic error")? }
+    } catch { Bad { code } => {
+        let _ = code
+        made = 0
+        why = if p.message.is_empty() { b.message.clone() } else { p.message.clone() }
+    } }
+    arena_free(b.trees)
+    arena_free(b.arena)
+    if made == 0 {
+        set_error_text(db, sqlite.codes.ERROR, why)
+        return sqlite.codes.ERROR
+    }
+    k.w64(t + TB_COLUMNS, k.r64(made + TB_COLUMNS))
+    k.w32(t + TB_NCOLUMNS, k.r32(made + TB_NCOLUMNS))
+    k.w32(t + TB_STORED, k.r32(made + TB_STORED))
+    k.w64(t + TB_PK_INDEX, k.r64(made + TB_PK_INDEX))
+    let flags = k.r32(t + TB_FLAGS) | k.r32(made + TB_FLAGS) & TF_WITHOUT_ROWID
+    for c in 0..columns_of(t) { if hide(column_of(t, c)) { flags = flags | TF_HIDDEN } }
+    k.w32(t + TB_FLAGS, flags)
+    k.w64(context + DC_DECLARED, 1)
+    set_error(db, 0)
+    0
+}
+/// A column whose type has the word `HIDDEN` is one that `*` does not show; the word is not part of the type.
+priv fn hide(column: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let type = k.r64(column + TC_TYPE)
+    if type == 0 { return false }
+    let n = k.cstr_len(type)
+    let i: u64 = 0
+    while i < n {
+        if starts_with(type + i, "hidden") && (i == 0 || k.r8(type + i - 1) == ' ') && (k.r8(type + i + 6) == 0 || k.r8(type + i + 6) == ' ') { break }
+        i += 1
+    }
+    if i >= n { return false }
+    let cut: u64 = if k.r8(type + i + 6) == 0 { 6 } else { 7 }
+    for j in i..n - cut + 1 { k.w8(type + j, k.r8(type + j + cut)) }
+    if k.r8(type + i) == 0 && i > 0 { k.w8(type + i - 1, 0) }
+    k.w32(column + TC_FLAGS, k.r32(column + TC_FLAGS) | CF_HIDDEN)
+    true
+}
+/// `sqlite3_vtab_config`.
+pub fn configure_table(db: u64, what: i64, value: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let context = k.r64(db + DB_DECLARING)
+    if context == 0 {
+        set_error(db, sqlite.codes.MISUSE)
+        return sqlite.codes.MISUSE
+    }
+    let at = k.r64(context + DC_VTAB) + VT_FLAGS
+    match what {
+        1 => k.w64(at, k.r64(at) & ~VF_CONFLICTS | (if value.to_u32() != 0 { VF_CONFLICTS } else { 0 }))
+        2 => k.w64(at, k.r64(at) & ~VF_DIRECT | VF_INNOCUOUS)
+        3 => k.w64(at, k.r64(at) & ~VF_INNOCUOUS | VF_DIRECT)
+        4 => {}
+        _ => {
+            set_error(db, sqlite.codes.MISUSE)
+            return sqlite.codes.MISUSE
+        }
+    }
+    0
+}
+
+/// Makes sure that a table has its object, and with it its columns.
+pub fn connect_virtual(mut b: Build, t: u64) needs { guest.App } fails { Bad } {
+    if k.r64(t + TB_VTAB) != 0 { return }
+    let m = module_of(b.db, k.r64(t + TB_MODULE))
+    if m == 0 { b.bad("no such module: ${k.cstr(k.r64(t + TB_MODULE))}")? }
+    let (code, said) = construct(b.db, t, m, M_CONNECT)
+    if code != 0 { b.bad_code(code, said)? }
+}
+
+/// Can its rows be changed?
+pub fn virtual_writes(t: u64) -> bool needs { std.Unsafe } { k.r64(t + TB_VTAB) != 0 && writes_to(k.r64(t + TB_VTAB)) }
+priv fn writes_to(v: u64) -> bool needs { std.Unsafe } { if k.r64(v + VT_CALLS) != 0 { k.r64(k.r64(v + VT_CALLS) + M_UPDATE) != 0 } else { own_writes(k.r64(v + VT_KIND)) } }
+
+pub fn hold_virtual(v: u64) needs { std.Unsafe } { k.w64(v + VT_USES, k.r64(v + VT_USES) + 1) }
+pub fn release_virtual(db: u64, v: u64) needs { guest.App } {
+    let left = k.r64(v + VT_USES) - 1
+    k.w64(v + VT_USES, left)
+    if left > 0 { return }
+    let object = k.r64(v + VT_OBJECT)
+    if object != 0 { if k.r64(v + VT_CALLS) != 0 { let _ = guest.call(k.r64(k.r64(v + VT_CALLS) + M_DISCONNECT), object, 0, 0, 0) } else { own_disconnect(db, k.r64(v + VT_KIND), object) } }
+    let m = k.r64(v + VT_MODULE)
+    heap.free(v)
+    let_module_go(m)
+}
+
+/// Passes an error of a table's module on, in its words if it has any.
+priv fn module_failed(v: u64, code: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let db = k.r64(v + VT_DB)
+    if k.r64(v + VT_CALLS) != 0 {
+        let at = k.r64(v + VT_OBJECT) + AV_MESSAGE
+        if k.r64(at) != 0 {
+            set_error_text(db, code, k.cstr(k.r64(at)))
+            heap.free(k.r64(at))
+            k.w64(at, 0)
+        } else { set_error(db, code) }
+    }
+    fail sqlite.store.Fault { code }
+}
+/// Calls one of the functions of an app's module, if it has that one.
+priv fn ask_module(v: u64, function: u64, a: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let f = k.r64(k.r64(v + VT_CALLS) + function)
+    if f == 0 { return }
+    let code = guest.call(f, k.r64(v + VT_OBJECT), a, 0, 0) & 0xffff_ffff
+    if code != 0 { module_failed(v, code)? }
+}
+
+// ---- Creating and dropping ----------------------------------------------------------------------------------
+
+/// Makes a table that a statement has just written into the schema.
+pub fn create_virtual_now(db: u64, i: u64, name: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let t = table_in(db, i, name)
+    if t == 0 { return }
+    let m = module_of(db, k.r64(t + TB_MODULE))
+    let calls = if m == 0 { 0u64 } else { k.r64(m + MO_CALLS) }
+    if m == 0 || calls != 0 && (k.r64(calls + M_CREATE) == 0 || k.r64(calls + M_DESTROY) == 0) || calls == 0 && !own_creates(k.r64(m + MO_KIND)) { raise(db, "no such module: ${k.cstr(k.r64(t + TB_MODULE))}")? }
+    let (code, said) = construct(db, t, m, M_CREATE)
+    if code != 0 { raise_code(db, code, said)? }
+    join_transaction(db, k.r64(t + TB_VTAB))
+}
+/// And takes one away for good.
+pub fn destroy_virtual(db: u64, i: u64, name: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let t = table_in(db, i, name)
+    if t == 0 || k.r64(t + TB_VTAB) == 0 { return }
+    let v = k.r64(t + TB_VTAB)
+    if k.r64(v + VT_CURSORS) != 0 { raise_code(db, sqlite.codes.LOCKED, words_of(sqlite.codes.LOCKED))? }
+    let calls = k.r64(v + VT_CALLS)
+    if calls != 0 { ask_module(v, if k.r64(calls + M_DESTROY) != 0 { M_DESTROY } else { M_DISCONNECT }, 0)? } else { own_destroy(db, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT))? }
+    k.w64(v + VT_OBJECT, 0)
+    k.w64(t + TB_VTAB, 0)
+    release_virtual(db, v)
+}
+pub fn rename_virtual(db: u64, t: u64, name: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(t + TB_VTAB)
+    if v == 0 { return }
+    if k.r64(v + VT_CALLS) != 0 { ask_module(v, M_RENAME, name)? } else { own_rename(db, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT), name)? }
+}
+
+// ---- Transactions ---------------------------------------------------------------------------------------------
+
+priv fn join_transaction(db: u64, v: u64) needs { std.Unsafe } {
+    if k.r64(v + VT_IN) != 0 { return }
+    k.w64(v + VT_IN, 1)
+    k.w64(v + VT_NEXT, k.r64(db + DB_VTABS))
+    k.w64(db + DB_VTABS, v)
+    hold_virtual(v)
+}
+/// Before the first change of a table in a transaction.
+pub fn begin_virtual(db: u64, v: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    if k.r64(v + VT_IN) != 0 { return }
+    let calls = k.r64(v + VT_CALLS)
+    if calls != 0 {
+        if k.r64(calls + M_BEGIN) == 0 { return }
+        ask_module(v, M_BEGIN, 0)?
+    }
+    join_transaction(db, v)
+    let open = k.r64(db + DB_NSAVEPOINTS)
+    if open > 0 { tell_savepoint(v, 0, open - 1)? }
+}
+/// Everybody writes down what is not written yet, while the transaction can still be taken back.
+pub fn virtual_sync(db: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(db + DB_VTABS)
+    while v != 0 {
+        let next = k.r64(v + VT_NEXT)
+        if k.r64(v + VT_CALLS) != 0 { ask_module(v, M_SYNC, 0)? } else { own_sync(db, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT))? }
+        v = next
+    }
+}
+pub fn virtual_end(db: u64, commit: bool) needs { guest.App } {
+    let v = k.r64(db + DB_VTABS)
+    k.w64(db + DB_VTABS, 0)
+    while v != 0 {
+        let next = k.r64(v + VT_NEXT)
+        k.w64(v + VT_NEXT, 0)
+        k.w64(v + VT_IN, 0)
+        k.w64(v + VT_SAVEPOINT, 0)
+        if k.r64(v + VT_OBJECT) != 0 { if k.r64(v + VT_CALLS) != 0 { let _ = try ask_module(v, if commit { M_COMMIT } else { M_ROLLBACK }, 0) } else if !commit { own_rollback(k.r64(v + VT_KIND), k.r64(v + VT_OBJECT)) } }
+        release_virtual(db, v)
+        v = next
+    }
+}
+/// `SAVEPOINT` (0), `RELEASE` (1) or `ROLLBACK TO` (2) number `n`.
+pub fn virtual_savepoint(db: u64, how: u64, n: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(db + DB_VTABS)
+    while v != 0 {
+        let next = k.r64(v + VT_NEXT)
+        if k.r64(v + VT_OBJECT) != 0 { tell_savepoint(v, how, n)? }
+        v = next
+    }
+}
+priv fn tell_savepoint(v: u64, how: u64, n: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let calls = k.r64(v + VT_CALLS)
+    if calls != 0 && (k.r32(calls) < 2 || k.r64(calls + M_SAVEPOINT) == 0) { return }
+    if how == 0 { k.w64(v + VT_SAVEPOINT, n + 1) } else if k.r64(v + VT_SAVEPOINT) <= n { return }
+    if calls != 0 { ask_module(v, if how == 0 { M_SAVEPOINT } else if how == 1 { M_RELEASE } else { M_ROLLBACK_TO }, n)? } else { own_savepoint(k.r64(v + VT_DB), k.r64(v + VT_KIND), k.r64(v + VT_OBJECT), how)? }
+}
+
+// ---- Cursors --------------------------------------------------------------------------------------------------
+
+pub fn open_virtual(st: u64, i: i32, v: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let c = new_cursor(st, i, CK_VIRTUAL, 0)
+    let made: u64 = 0
+    if k.r64(v + VT_CALLS) != 0 {
+        let out = heap.zalloc(8)
+        let code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_OPEN), k.r64(v + VT_OBJECT), out, 0, 0) & 0xffff_ffff
+        made = k.r64(out)
+        heap.free(out)
+        if code != 0 { module_failed(v, code)? }
+        k.w64(made, k.r64(v + VT_OBJECT))
+        k.w32(k.r64(v + VT_OBJECT) + AV_USES, k.r32(k.r64(v + VT_OBJECT) + AV_USES) + 1)
+    } else { made = own_open(st, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT))? }
+    k.w64(c + VC_HANDLE, made)
+    k.w64(c + VC_VTAB, v)
+    k.w64(v + VT_CURSORS, k.r64(v + VT_CURSORS) + 1)
+}
+pub fn close_virtual(c: u64) needs { guest.App } {
+    let handle = k.r64(c + VC_HANDLE)
+    if handle == 0 { return }
+    let v = k.r64(c + VC_VTAB)
+    if k.r64(v + VT_CALLS) != 0 {
+        let object = k.r64(v + VT_OBJECT)
+        let _ = guest.call(k.r64(k.r64(v + VT_CALLS) + M_CLOSE), handle, 0, 0, 0)
+        k.w32(object + AV_USES, k.r32(object + AV_USES) - 1)
+    } else { own_close(k.r64(v + VT_KIND), handle) }
+    k.w64(v + VT_CURSORS, k.r64(v + VT_CURSORS) - 1)
+}
+
+/// Goes to the first row that fits; is there one? `plan` has the number the module chose, how many
+/// arguments, and those.
+pub fn filter_virtual(st: u64, c: u64, plan: u64, text: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(c + VC_VTAB)
+    let handle = k.r64(c + VC_HANDLE)
+    let number = cell.int(plan)
+    let n = cell.int(plan + cell.BYTES).to_u64()
+    let args = plan + 2 * cell.BYTES
+    if k.r64(v + VT_CALLS) == 0 { return own_filter(st, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT), handle, number, text, args, n)? }
+    let code = guest.call8(k.r64(k.r64(v + VT_CALLS) + M_FILTER), [handle, number.to_u64() & 0xffff_ffff, text, n, pointers_to(st, args, n), 0, 0, 0]) & 0xffff_ffff
+    if code != 0 { module_failed(v, code)? }
+    guest.call(k.r64(k.r64(v + VT_CALLS) + M_EOF), handle, 0, 0, 0).to_u32() == 0
+}
+pub fn next_virtual(st: u64, c: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(c + VC_VTAB)
+    let handle = k.r64(c + VC_HANDLE)
+    if k.r64(v + VT_CALLS) == 0 { return own_next(st, k.r64(v + VT_KIND), handle)? }
+    let code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_NEXT), handle, 0, 0, 0) & 0xffff_ffff
+    if code != 0 { module_failed(v, code)? }
+    guest.call(k.r64(k.r64(v + VT_CALLS) + M_EOF), handle, 0, 0, 0).to_u32() == 0
+}
+/// Flag of [[O_VTAB_COLUMN]]: the value is for an `UPDATE` that does not change it.
+pub const P5_NO_CHANGE: u16 = 1
+pub fn virtual_column(st: u64, c: u64, i: i32, to: u64, flags: u16) needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(c + VC_VTAB)
+    let handle = k.r64(c + VC_HANDLE)
+    if k.r64(v + VT_CALLS) == 0 { return own_column(st, k.r64(v + VT_KIND), handle, i, to)? }
+    if (flags & P5_NO_CHANGE) != 0 { cell.set_unchanged(to) } else { cell.set_null(to) }
+    let context = context_for(st, 0, to, 0)
+    let code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_COLUMN), handle, context, i.to_u32().to_u64(), 0) & 0xffff_ffff
+    function_failed(st, context)?
+    if code != 0 { module_failed(v, code)? }
+}
+pub fn virtual_rowid(st: u64, c: u64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    let v = k.r64(c + VC_VTAB)
+    let handle = k.r64(c + VC_HANDLE)
+    if k.r64(v + VT_CALLS) == 0 { return own_rowid(st, k.r64(v + VT_KIND), handle)? }
+    let out = heap.zalloc(8)
+    let code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_ROWID), handle, out, 0, 0) & 0xffff_ffff
+    let row = k.r64(out).to_i64()
+    heap.free(out)
+    if code != 0 { module_failed(v, code)? }
+    row
+}
+
+/// `xUpdate`: deletes, inserts or changes the row that `n` values describe.
+pub fn update_virtual(st: u64, v: u64, args: u64, n: u64, note: bool, conflict: u32) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let was = k.r64(db + DB_VTAB_CONFLICT)
+    k.w64(db + DB_VTAB_CONFLICT, match conflict {
+        T_ROLLBACK => 1u64
+        T_IGNORE => 2
+        T_FAIL => 3
+        T_REPLACE => 5
+        _ => 4
+    })
+    let row: i64 = 0
+    let code: u64 = 0
+    if k.r64(v + VT_CALLS) != 0 {
+        let out = heap.zalloc(8)
+        code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_UPDATE), k.r64(v + VT_OBJECT), n, pointers_to(st, args, n), out) & 0xffff_ffff
+        row = k.r64(out).to_i64()
+        heap.free(out)
+    } else { try { row = own_update(st, k.r64(v + VT_KIND), k.r64(v + VT_OBJECT), args, n, conflict)? } catch { sqlite.store.Fault { code: c } => { code = c } } }
+    k.w64(db + DB_VTAB_CONFLICT, was)
+    if code == 0 {
+        if note { k.w64(db + DB_LAST_ROWID, row.to_u64()) }
+        k.w64(st + ST_CHANGES, k.r64(st + ST_CHANGES) + 1)
+        return
+    }
+    if (code & 0xff) == sqlite.codes.CONSTRAINT && (k.r64(v + VT_FLAGS) & VF_CONFLICTS) != 0 && conflict != 0 {
+        if conflict == T_IGNORE { return }
+        k.w64(st + ST_ACTION, if conflict == T_REPLACE { T_ABORT.to_u64() } else { conflict.to_u64() })
+    }
+    module_failed(v, code)?
+}
+
+// ---- What an `xBestIndex` may ask -------------------------------------------------------------------------------
+
+// Behind the `sqlite3_index_info` that the app sees: the values it is compared with (cells), the
+// collations' names, a byte for each constraint, and how the order is meant.
+pub const II_BYTES: u64 = 96
+pub const II_VALUES: u64 = 96
+pub const II_COLLATIONS: u64 = 104
+pub const II_SETS: u64 = 112
+pub const II_ORDER: u64 = 120
+pub const II_ALL: u64 = 128
+/// It comes from an `IN`; its values shall come all at once.
+pub const SET_IS: u8 = 1
+pub const SET_AT_ONCE: u8 = 2
+
+/// `sqlite3_vtab_collation`.
+pub fn wanted_collation(info: u64, i: i64) -> u64 needs { std.Unsafe } { if i < 0 || i >= k.r32(info).to_i64() { 0 } else { k.r64(k.r64(info + II_COLLATIONS) + i.to_u64() * 8) } }
+/// `sqlite3_vtab_distinct`.
+pub fn wanted_order(info: u64) -> u64 needs { std.Unsafe } { k.r64(info + II_ORDER) }
+/// `sqlite3_vtab_in`: is it an `IN`, and may its values come all at once?
+pub fn wants_all_in(info: u64, i: i64, how: i64) -> bool needs { std.Unsafe } {
+    if i < 0 || i >= k.r32(info).to_i64() { return false }
+    let at = k.r64(info + II_SETS) + i.to_u64()
+    let is = k.r8(at)
+    if (is & SET_IS) == 0 { return false }
+    if how == 0 { k.w8(at, SET_IS) } else if how > 0 { k.w8(at, SET_IS | SET_AT_ONCE) }
+    true
+}
+/// `sqlite3_vtab_rhs_value`: the value on the other side, if it is known already.
+pub fn wanted_value(info: u64, i: i64, to: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    k.w64(to, 0)
+    if i < 0 || i >= k.r32(info).to_i64() { return sqlite.codes.MISUSE }
+    let v = k.r64(info + II_VALUES) + i.to_u64() * cell.BYTES
+    // A kind that no value has marks those that nobody knows.
+    if k.r8(v) == 0 { return sqlite.codes.NOTFOUND }
+    k.w64(to, v)
+    0
+}
+
+// All values of an `IN` in one argument: which statement, cursor, and the value that was given last.
+const AI_STATEMENT: u64 = 0
+const AI_CURSOR: u64 = 8
+const AI_BY_ROW: u64 = 16
+const AI_VALUE: u64 = 24
+const AI_BYTES: u64 = 24 + cell.BYTES
+const ALL_IN: str = "ValueList"
+
+/// Puts the values under a cursor into one argument for `sqlite3_vtab_in_first`.
+pub fn all_in_one(st: u64, cursor: i32, by_row: bool, to: u64) needs { guest.App } {
+    let one = heap.zalloc(AI_BYTES + ALL_IN.len() + 1)
+    k.w64(one + AI_STATEMENT, st)
+    k.w64(one + AI_CURSOR, cursor.to_u64())
+    k.w64(one + AI_BY_ROW, if by_row { 1 } else { 0 })
+    cell.set_null(one + AI_VALUE)
+    k.put_cstr(one + AI_BYTES, ALL_IN)
+    cell.release(to)
+    cell.set_pointer(to, one, one + AI_BYTES, part.address(kits.SQLITE, API, .FreeAllIn))
+}
+pub fn free_all_in(one: u64) needs { guest.App } {
+    cell.release(one + AI_VALUE)
+    heap.free(one)
+}
+priv fn all_in(v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if v == 0 || (k.r8(v + cell.V_FLAGS) & cell.F_POINTER) == 0 { return 0 }
+    let at = k.r64(v + cell.V_ROOM)
+    if k.cstr(k.r64(at + 8)) == ALL_IN { k.r64(at) } else { 0 }
+}
+pub fn all_in_first(v: u64, to: u64) -> u64 needs { guest.App } { all_in_step(v, to, true) }
+pub fn all_in_next(v: u64, to: u64) -> u64 needs { guest.App } { all_in_step(v, to, false) }
+priv fn all_in_step(v: u64, to: u64, first: bool) -> u64 needs { guest.App } {
+    k.w64(to, 0)
+    let one = all_in(v)
+    if one == 0 { return sqlite.codes.ERROR }
+    let st = k.r64(one + AI_STATEMENT)
+    match try next_in_set(st, k.r64(one + AI_CURSOR).to_i32(), k.r64(one + AI_BY_ROW) != 0, first, one + AI_VALUE) {
+        .Ok(true) => {
+            k.w64(to, one + AI_VALUE)
+            0
+        }
+        .Ok(false) => sqlite.codes.DONE
+        .Err(e) => e.code
+    }
+}

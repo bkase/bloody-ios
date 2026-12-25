@@ -1,0 +1,561 @@
+/// Virtual tables in statements: asking a module which conditions it can use, the loop over its rows,
+/// and what `INSERT`, `UPDATE`, `DELETE` and `CREATE VIRTUAL TABLE` become. What happens then is in
+/// sqlite_vtab.blood.
+namespace sqlite
+
+/// What instructions call a table by. The program keeps it alive.
+pub fn virtual_reference(mut b: Build, t: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let v = k.r64(t + TB_VTAB)
+    let at = k.r64(b.arena + ARENA_HELD)
+    while at != 0 {
+        if k.r64(at + 8) == v { return v }
+        at = k.r64(at)
+    }
+    let link = take(b.arena, 16)
+    k.w64(link, k.r64(b.arena + ARENA_HELD))
+    k.w64(link + 8, v)
+    k.w64(b.arena + ARENA_HELD, link)
+    hold_virtual(v)
+    v
+}
+/// The tables that a program, or what was to be one, has held.
+pub fn let_tables_go(arena: u64) needs { guest.App } {
+    let at = k.r64(arena + ARENA_HELD)
+    k.w64(arena + ARENA_HELD, 0)
+    while at != 0 {
+        release_virtual(k.r64(k.r64(at + 8) + VT_DB), k.r64(at + 8))
+        at = k.r64(at)
+    }
+}
+
+pub fn open_virtual_table(mut b: Build, cursor: i32, t: u64) needs { guest.App } fails { Bad } {
+    b.use_db(k.r32(t + TB_DB).to_u64())
+    let _ = b.emit4(O_VTAB_OPEN, cursor, 0, 0, virtual_reference(mut b, t), 0)
+}
+
+// ---- Asking the module ----------------------------------------------------------------------------------------
+
+// Conditions as `sqlite3_index_constraint` counts them.
+pub const WANT_EQ: u32 = 2
+pub const WANT_GT: u32 = 4
+pub const WANT_LE: u32 = 8
+pub const WANT_LT: u32 = 16
+pub const WANT_GE: u32 = 32
+pub const WANT_MATCH: u32 = 64
+pub const WANT_LIKE: u32 = 65
+pub const WANT_GLOB: u32 = 66
+pub const WANT_REGEXP: u32 = 67
+pub const WANT_NE: u32 = 68
+pub const WANT_IS_NOT: u32 = 69
+pub const WANT_NOT_NULL: u32 = 70
+pub const WANT_NULL: u32 = 71
+pub const WANT_IS: u32 = 72
+/// The first number for functions of a module that are conditions ([[M_FIND]]).
+pub const WANT_FUNCTION: u32 = 150
+
+/// The operator of a [[Term]] that only a virtual table has a use for: this plus one of the above.
+pub const ONLY_VIRTUAL: u32 = 0x10_0000
+
+/// One condition: what it says about which column, and what the module makes of it.
+@derive(Copy)
+pub struct Want {
+    pub term: i32
+    pub column: i32
+    pub op: u32
+    pub usable: bool = false
+    /// Which argument it shall be, from 1, or 0.
+    pub place: i32 = 0
+    /// The module makes sure of it, so nobody has to look again.
+    pub omit: bool = false
+    /// It is an `IN`, and its values shall come all at once.
+    pub set: bool = false
+    pub at_once: bool = false
+}
+/// The question, `sqlite3_index_info`, and the answer.
+pub struct Best {
+    pub wants: Vec<Want> = []
+    /// The columns the rows shall be sorted by; true for descending.
+    pub order: Vec<(i32, bool)> = []
+    /// 0 sorted; 1 only grouped; 2 without doubles, in any order; 3 both.
+    pub order_kind: u64 = 0
+    pub used: u64 = 0
+    pub number: i32 = 0
+    pub text: u64 = 0
+    pub ordered: bool = false
+    pub cost: f64 = 5e98
+    pub rows: i64 = 25
+    pub unique: bool = false
+    /// The plan cannot be used with what is usable.
+    pub refused: bool = false
+}
+
+priv fn want_of(op: u32) -> u32 {
+    match op {
+        T_EQ | T_IN => WANT_EQ
+        T_GT => WANT_GT
+        T_LE => WANT_LE
+        T_LT => WANT_LT
+        T_GE => WANT_GE
+        X_IS => WANT_IS
+        X_ISNULL => WANT_NULL
+        _ => if op >= ONLY_VIRTUAL { op - ONLY_VIRTUAL } else { 0 }
+    }
+}
+
+/// All ways through virtual table `i`: with all other tables before it, with some, with none.
+pub fn virtual_ways(mut b: Build, mut p: Plan, i: u64, before: u64) needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let own = 1u64 << i
+    let q = Best { used: k.r64(f + F_USED) }
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    for j in 0..p.terms.len() {
+        let t = p.terms[j]
+        if t.op == 0 || t.op == T_OR || t.cursor != cursor || (t.needs & own) != 0 || t.column == EXPRESSION || !may_use(f, t) { continue }
+        q.wants.push(Want { term: j.to_i32(), column: t.column, op: want_of(t.op), set: t.op == T_IN })
+    }
+    if p.order != 0 { wanted_columns(mut b, p, f, mut q)? }
+    let all = std.u64.MAX
+    let first = ask_best(mut b, mut p, i, before, all, false, q)?
+    if first is .None { return }
+    let (needs, sets) = first ?? (0u64, false)
+    let best = needs & ~before
+    if best == 0 && !sets { return }
+    let zero = false
+    let zero_without = false
+    let best_without: u64 = 0
+    if sets {
+        let (n, _) = ask_best(mut b, mut p, i, before, all, true, q)? ?? (0u64, false)
+        best_without = n & ~before
+        if best_without == 0 {
+            zero = true
+            zero_without = true
+        }
+    }
+    // Fewer and fewer tables before it.
+    let last: u64 = 0
+    while true {
+        let next = all
+        for w in q.wants {
+            let one = p.terms[w.term.to_u64()].needs & ~before
+            if one > last && one < next { next = one }
+        }
+        last = next
+        if next == all { break }
+        if next == best || next == best_without { continue }
+        let (n, with_sets) = ask_best(mut b, mut p, i, before, next | before, false, q)? ?? (all, false)
+        if n == before {
+            zero = true
+            if !with_sets { zero_without = true }
+        }
+    }
+    if !zero {
+        let (_, with_sets) = ask_best(mut b, mut p, i, before, before, false, q)? ?? (0u64, true)
+        if !with_sets { zero_without = true }
+    }
+    if !zero_without { let _ = ask_best(mut b, mut p, i, before, before, true, q)? }
+}
+
+/// The order can be the module's business if it is only about columns of its table.
+priv fn wanted_columns(mut b: Build, p: Plan, f: u64, mut q: Best) needs { guest.App } fails { Bad } {
+    let out: Vec<(i32, bool)> = []
+    for i in 0..count(p.order) {
+        let one = item(p.order, i)
+        let e = k.r64(one)
+        if is_constant(e) { continue }
+        let x = bare(e)
+        let flags = k.r32(one + I_FLAGS)
+        if (flags & IF_NULLS_ODD) != 0 || op_of(x) != X_COLUMN || k.r32(x + E_CURSOR) != k.r32(f + F_CURSOR) { return }
+        if b.comparing(e, 0)? != b.comparing(x, 0)? { return }
+        out.push((k.r32(x + E_COLUMN).to_i32(), (flags & IF_DESC) != 0))
+    }
+    q.order = out
+    q.order_kind = if (p.flags & WF_DISTINCT) != 0 { 2 } else if (p.flags & WF_GROUP) != 0 { 1 } else { 0 }
+}
+
+/// Asks once, with the conditions whose other side is known when the tables in `ready` have a row, and
+/// adds the way there is then. Which tables that needs and whether it goes through an `IN` one by one;
+/// nothing if the module cannot do it.
+priv fn ask_best(mut b: Build, mut p: Plan, i: u64, before: u64, ready: u64, no_sets: bool, asked: Best) -> Option<(u64, bool)> needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let t = k.r64(f + F_TABLE)
+    let v = k.r64(t + TB_VTAB)
+    let q = Best { wants: asked.wants.clone(), order: asked.order.clone(), order_kind: asked.order_kind, used: asked.used }
+    for j in 0..q.wants.len() {
+        let term = p.terms[q.wants[j].term.to_u64()]
+        q.wants[j].usable = (term.needs & ~ready) == 0 && !(no_sets && q.wants[j].set)
+    }
+    if k.r64(v + VT_CALLS) != 0 { ask_app(mut b, p, v, mut q)? } else { own_best(b.db, v, mut q) }
+    if q.refused { return .None }
+    let way = Way { table: i, needs: before, flags: WAY_VIRTUAL, plan_number: q.number, plan_text: q.text, ordered: if q.ordered { 1 } else { 0 } }
+    let n: u64 = 0
+    for w in q.wants { if w.place > 0 { n = std.num.max(n, w.place.to_u64()) } }
+    let failed = n > q.wants.len()
+    if !failed { way.terms = Vec.filled(n, -1) }
+    let sets = false
+    for w in q.wants {
+        if w.place <= 0 || failed { continue }
+        let at = w.place.to_u64() - 1
+        if !w.usable || way.terms[at] >= 0 {
+            failed = true
+            continue
+        }
+        way.terms[at] = w.term
+        way.needs = way.needs | p.terms[w.term.to_u64()].needs
+        if w.omit && at < 64 { way.omit = way.omit | 1u64 << at }
+        if w.set && w.at_once && at < 64 { way.in_mask = way.in_mask | 1u64 << at } else if w.set {
+            // Its rows come once for each value, so in no order, and there may be more than one.
+            sets = true
+            way.ordered = 0
+            q.unique = false
+        }
+    }
+    for one in way.terms { if one < 0 { failed = true } }
+    if failed { b.bad("${k.cstr(k.r64(t))}.xBestIndex malfunction")? }
+    way.run = log_of_real(q.cost)
+    way.out = log_of(if q.rows < 0 { 0 } else { q.rows.to_u64() })
+    if q.unique { way.flags = way.flags | WAY_ONE }
+    insert_way(mut p, way)
+    .Some((way.needs, sets))
+}
+/// [[log_of]] for the costs that modules give.
+priv fn log_of_real(cost: f64) -> i32 {
+    if !(cost > 1.0) { return 0 }
+    if cost <= 2000000000.0 { return log_of(cost.to_u64()) }
+    (((cost.to_bits() >> 52).to_i64() - 1022) * 10).to_i32()
+}
+
+/// Asks an app's module: `xBestIndex` with a `sqlite3_index_info`.
+priv fn ask_app(mut b: Build, p: Plan, v: u64, mut q: Best) needs { guest.App } fails { Bad } {
+    let n = q.wants.len()
+    let m = q.order.len()
+    let constraints = II_ALL
+    let orders = constraints + (n * 12 + 7) / 8 * 8
+    let usage = orders + m * 8
+    let collations = usage + n * 8
+    let values = collations + n * 8
+    let sets = values + n * cell.BYTES
+    let info = heap.zalloc(sets + n + 8)
+    k.w32(info, n.to_u32())
+    k.w64(info + 8, info + constraints)
+    k.w32(info + 16, m.to_u32())
+    k.w64(info + 24, info + orders)
+    k.w64(info + 32, info + usage)
+    k.wf64(info + 64, q.cost)
+    k.w64(info + 72, q.rows.to_u64())
+    k.w64(info + 88, q.used)
+    k.w64(info + II_VALUES, info + values)
+    k.w64(info + II_COLLATIONS, info + collations)
+    k.w64(info + II_SETS, info + sets)
+    k.w64(info + II_ORDER, q.order_kind)
+    for i in 0..n {
+        let w = q.wants[i]
+        let t = p.terms[w.term.to_u64()]
+        let at = info + constraints + i * 12
+        k.w32(at, w.column.to_u32())
+        k.w8(at + 4, w.op.to_u8())
+        k.w8(at + 5, if w.usable { 1 } else { 0 })
+        k.w32(at + 8, i.to_u32())
+        let name = collation_in(t.left) ?? (if t.right == 0 { 0u64 } else { collation_in(t.right) ?? 0 })
+        k.w64(info + collations + i * 8, if name == 0 { keep_text(b.trees, "BINARY") } else { name })
+        if w.set { k.w8(info + sets + i, SET_IS) }
+        let value = info + values + i * cell.BYTES
+        cell.set_null(value)
+        // Kind 0 is that of no value.
+        if t.right == 0 || w.set || !constant_cell(t.right, value, b.trees) { k.w8(value, 0) }
+    }
+    for i in 0..m {
+        k.w32(info + orders + i * 8, q.order[i].0.to_u32())
+        k.w8(info + orders + i * 8 + 4, if q.order[i].1 { 1 } else { 0 })
+    }
+    let object = k.r64(v + VT_OBJECT)
+    let code = guest.call(k.r64(k.r64(v + VT_CALLS) + M_BEST), object, info, 0, 0) & 0xffff_ffff
+    for i in 0..n {
+        let at = info + usage + i * 8
+        q.wants[i].place = k.r32(at).to_i32()
+        q.wants[i].omit = k.r8(at + 4) != 0
+        q.wants[i].at_once = (k.r8(info + sets + i) & SET_AT_ONCE) != 0
+    }
+    q.number = k.r32(info + 40).to_i32()
+    let text = k.r64(info + 48)
+    q.text = text
+    if k.r32(info + 56) != 0 && text != 0 {
+        // What the module gives away we keep with the program. It need not be a text.
+        q.text = keep(b.arena, text, heap.size_of(text))
+        heap.free(text)
+    }
+    q.ordered = k.r32(info + 60) != 0
+    q.cost = k.rf64(info + 64)
+    q.rows = k.r64(info + 72).to_i64()
+    q.unique = (k.r32(info + 80) & 1) != 0
+    heap.free(info)
+    if code == sqlite.codes.CONSTRAINT {
+        q.refused = true
+        return
+    }
+    if code != 0 {
+        let said = k.r64(object + 16)
+        let message = if said != 0 { k.cstr(said) } else { words_of(code) }
+        if said != 0 {
+            heap.free(said)
+            k.w64(object + 16, 0)
+        }
+        b.bad_code(code, message)?
+    }
+}
+
+// ---- Conditions that only a module can use --------------------------------------------------------------------
+
+/// Notes what a condition says that no index could use: `x MATCH y`, `x <> y` and the like, about a
+/// column of a virtual table.
+pub fn virtual_terms(mut b: Build, mut p: Plan, e: u64, after: u64, all: u64, at: u64) needs { guest.App } fails { Bad } {
+    let found: Vec<(u32, u64, u64)> = []
+    let op = op_of(e)
+    if op == X_FUNCTION {
+        let list = k.r64(e + E_LIST)
+        if count(list) != 2 { return }
+        let x = k.r64(item(list, 0))
+        let y = k.r64(item(list, 1))
+        // `a MATCH b` is the function match(b, a).
+        let known = match k.r32(e + E_COLUMN) {
+            DO_MATCH => WANT_MATCH
+            DO_LIKE => WANT_LIKE
+            DO_GLOB => WANT_GLOB
+            _ => if is_named(k.r64(e + E_TEXT), "match") { WANT_MATCH } else if is_named(k.r64(e + E_TEXT), "like") { WANT_LIKE } else if is_named(k.r64(e + E_TEXT), "glob") { WANT_GLOB } else if is_named(k.r64(e + E_TEXT), "regexp") { WANT_REGEXP } else { 0 }
+        }
+        if known != 0 && virtual_side(p, y) { found.push((known, y, x)) } else if virtual_side(p, x) {
+            let (own, _, _) = overloaded(x, k.r64(e + E_TEXT), 2)
+            if own >= WANT_FUNCTION { found.push((own, x, y)) }
+        }
+    } else if op == T_NE || op == X_ISNOT || op == X_NOTNULL {
+        let left = k.r64(e + E_LEFT)
+        let right = if op == X_NOTNULL { 0u64 } else { k.r64(e + E_RIGHT) }
+        let want = if op == T_NE { WANT_NE } else if op == X_ISNOT { WANT_IS_NOT } else { WANT_NOT_NULL }
+        if virtual_side(p, left) { found.push((want, left, right)) }
+        if virtual_side(p, right) { found.push((want, right, left)) }
+    }
+    for one in found {
+        let (want, column, other) = one
+        let x = bare(column)
+        p.terms[at].children += 1
+        p.terms.push(Term { e, op: ONLY_VIRTUAL + want, cursor: k.r32(x + E_CURSOR).to_i32(), column: k.r32(x + E_COLUMN).to_i32(), left: column, right: other, needs: p.mask(other) | after, all, derived: true, parent: at.to_i32() })
+    }
+    let _ = b.depth
+}
+priv fn virtual_side(p: Plan, e: u64) -> bool needs { std.Unsafe } {
+    if e == 0 { return false }
+    let x = bare(e)
+    op_of(x) == X_COLUMN && has_flag(x, EF_RESOLVED) && k.r64(x + E_TABLE) != 0 && is_virtual(k.r64(x + E_TABLE)) && p.bit(k.r32(x + E_CURSOR).to_i32()) != 0
+}
+/// What the module of column `x` has instead of a function: how it can be used, its code and data.
+priv fn overloaded(x: u64, name: u64, n: u64) -> (u32, u64, u64) needs { guest.App } {
+    let v = k.r64(k.r64(x + E_TABLE) + TB_VTAB)
+    if v == 0 || k.r64(v + VT_CALLS) == 0 { return (0, 0, 0) }
+    let find = k.r64(k.r64(v + VT_CALLS) + M_FIND)
+    if find == 0 { return (0, 0, 0) }
+    let bytes = k.cstr_len(name)
+    let out = heap.zalloc(16 + bytes + 1)
+    for i in 0..bytes { k.w8(out + 16 + i, lower(k.r8(name + i))) }
+    let how = guest.call8(find, [k.r64(v + VT_OBJECT), n, out + 16, out, out + 8, 0, 0, 0]).to_u32()
+    let found = (how, k.r64(out), k.r64(out + 8))
+    heap.free(out)
+    if found.1 == 0 { (0, 0, 0) } else { found }
+}
+/// A function about a column of a virtual table may be the module's own: then the call is written here.
+pub fn in_table_function(mut b: Build, e: u64) -> u64 needs { guest.App } {
+    let list = k.r64(e + E_LIST)
+    let n = count(list)
+    if n == 0 { return 0 }
+    let id = k.r32(e + E_COLUMN)
+    // Operators have the column behind them.
+    let operator = n >= 2 && has_flag(e, EF_OPERATOR)
+    let x = k.r64(item(list, if operator { 1 } else { 0 }))
+    let _ = id
+    if op_of(x) != X_COLUMN || !has_flag(x, EF_RESOLVED) || k.r64(x + E_TABLE) == 0 || !is_virtual(k.r64(x + E_TABLE)) { return 0 }
+    let (how, code, data) = overloaded(x, k.r64(e + E_TEXT), n)
+    if how == 0 { return 0 }
+    let f = take(b.arena, FN_BYTES)
+    k.w64(f + FN_NAME, keep_name(b.arena, k.r64(e + E_TEXT)))
+    k.w64(f + FN_NARGS, n)
+    k.w64(f + FN_CALL, code)
+    k.w64(f + FN_DATA, data)
+    f
+}
+
+// ---- The loop -------------------------------------------------------------------------------------------------
+
+/// The loop over a virtual table's rows. Registers get the plan's number, how many arguments there are,
+/// and the arguments.
+pub fn code_virtual_level(mut b: Build, mut w: Where, n: u64) needs { guest.App } fails { Bad } {
+    let way = w.levels[n].way.clone()
+    let cursor = w.levels[n].cursor
+    let m = way.terms.len()
+    let first = b.regs(m + 2)
+    let looped: Vec<(i32, i32)> = []
+    for j in 0..m {
+        let at = way.terms[j]
+        let t = w.plan.terms[at.to_u64()]
+        let r = first + 2 + j.to_i32()
+        let omit = (way.omit >> j & 1) == 1
+        if t.op == T_IN {
+            if (way.in_mask >> j & 1) == 1 {
+                let set = in_set(mut b, t.e, false)?
+                let _ = b.emit4(O_VTAB_IN_FIRST, set.cursor, r, 0, 0, if set.rows { 1 } else { 0 })
+                if omit { w.plan.done(at) }
+            } else {
+                equal_value(mut b, mut w, n, at, r, false)?
+                if !omit { looped.push((at, r)) }
+            }
+            continue
+        }
+        if t.right == 0 { b.null_to(r) } else { value_into(mut b, t.right, r)? }
+        if omit { w.plan.done(at) }
+    }
+    b.int_to(way.plan_number.to_i64(), first)
+    b.int_to(m.to_i64(), first + 1)
+    let _ = b.emit4(O_VTAB_FILTER, cursor, w.levels[n].again, first, way.plan_text, 0)
+    w.levels[n].op = O_VTAB_NEXT
+    w.levels[n].p1 = cursor
+    w.levels[n].p2 = b.here()
+    // The module may give more rows than those that have the value of the `IN` whose turn it is.
+    for one in looped {
+        let t = w.plan.terms[one.0.to_u64()]
+        let x = value_to(mut b, t.left, b.reg())?
+        compare(mut b, t.e, t.left, 0, T_NE, x, one.1, w.levels[n].next, P5_JUMP_IF_NULL)?
+    }
+}
+
+// ---- Changing rows ----------------------------------------------------------------------------------------------
+
+/// Tells the module that it will be written to.
+priv fn begin_table(mut b: Build, t: u64) needs { guest.App } {
+    b.begin_write(true, k.r32(t + TB_DB).to_u64())
+    b.may_abort = true
+    let _ = b.emit4(O_VTAB_BEGIN, 0, 0, 0, virtual_reference(mut b, t), 0)
+}
+priv fn conflict_code(on: u32) -> u16 { if on == 0 { T_ABORT.to_u16() } else { on.to_u16() } }
+
+/// The row stands from register `first` on: NULL (there is no old one), its number, its columns.
+pub fn insert_virtual_row(mut b: Build, t: u64, first: i32, on: u32) needs { guest.App } {
+    let _ = b.emit4(O_VTAB_UPDATE, 1, columns_of(t) + 2, first, virtual_reference(mut b, t), conflict_code(on))
+}
+
+pub fn virtual_update(mut b: Build, s: u64, t: u64, from: u64) needs { guest.App } fails { Bad } {
+    if k.r64(s + 64) != 0 { b.bad("UPDATE RETURNING is not available on virtual tables")? }
+    let several = count(from) > 1
+    let list = k.r64(s + 24)
+    let q = take(b.trees, SELECT_BYTES)
+    k.w32(q, T_SELECT)
+    k.w64(q + S_FROM, from)
+    k.w64(q + S_WHERE, k.r64(s + 32))
+    if several {
+        k.w64(q + S_COLUMNS, append(b.trees, 0, expr_int(b.trees, 1)))
+        expand(mut b, q)?
+        for j in 1..count(from) {
+            let g = item(from, j)
+            if k.r64(g + F_SELECT) != 0 {
+                resolve_select(mut b, -1, k.r64(g + F_SELECT))?
+                type_columns(mut b, k.r64(g + F_TABLE), k.r64(g + F_SELECT))?
+            }
+        }
+    }
+    let at = b.scope(Scope { from })
+    let set = resolve_assignments(mut b, at, t, list)?
+    resolve(mut b, at, k.r64(q + S_WHERE))?
+    b.leave()
+    b.counts = true
+    begin_table(mut b, t)
+    let f = item(from, 0)
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    // The old key, the new one, the columns: all rows first, as the module may move them.
+    let n = columns_of(t).to_u64() + 2
+    let row = b.regs(n)
+    let rows = b.cursor()
+    let _ = b.emit(O_OPEN_EPHEMERAL, rows, n.to_i32(), 0)
+    for c in 0..columns_of(t) { if set.columns[c.to_u64()] < 0 { use_column(f, c) } }
+    let p = plan_for(mut b, from, k.r64(q + S_WHERE), 0, 0, 0, -1)?
+    let w = where_begin(mut b, mut p)?
+    b.in_place += 1
+    let key = if has_rowid(t) { ROW } else { k.r32(index_column(k.r64(t + TB_PK_INDEX), 0)).to_i32() }
+    read_into(mut b, t, key, cursor, row, 0)?
+    let new_key = if key == ROW { set.number } else { set.columns[key.to_u64()] }
+    if new_key >= 0 { value_into(mut b, k.r64(item(list, new_key.to_u64())), row + 1)? } else { let _ = b.emit(O_COPY, row, row + 1, 0) }
+    for c in 0..columns_of(t) {
+        let from = set.columns[c.to_u64()]
+        let r = row + 2 + c
+        if from >= 0 { value_into(mut b, k.r64(item(list, from.to_u64())), r)? } else { read_into(mut b, t, c, cursor, r, if several { 0 } else { P5_NO_CHANGE })? }
+    }
+    for i in 0..count(list) {
+        let e = k.r64(item(list, i))
+        if op_of(e) == X_SELECT_COLUMN { k.w32(k.r64(e + E_LEFT) + E_REG, 0) }
+    }
+    b.in_place -= 1
+    deliver(mut b, Dest { kind: TO_TABLE, at: rows }, row, n.to_i32())?
+    where_end(mut b, mut w)?
+    let done = b.emit(O_REWIND, rows, 0, 0)
+    let top = b.here()
+    for j in 0..n { let _ = b.emit(O_COLUMN, rows, j.to_i32(), row + j.to_i32()) }
+    let on = if b.conflict != 0 { b.conflict } else { k.r32(s + 72) }
+    let _ = b.emit4(O_VTAB_UPDATE, 0, n.to_i32(), row, virtual_reference(mut b, t), conflict_code(on))
+    let _ = b.emit(O_NEXT, rows, top, 0)
+    b.land(done)
+}
+priv fn read_into(mut b: Build, t: u64, c: i32, cursor: i32, r: i32, want: u16) needs { guest.App } fails { Bad } {
+    let at = column_to(mut b, t, c, cursor, r, want)?
+    if at != r { let _ = b.emit(O_COPY, at, r, 0) }
+}
+
+pub fn virtual_delete(mut b: Build, s: u64, t: u64, from: u64) needs { guest.App } fails { Bad } {
+    if k.r64(s + 64) != 0 { b.bad("DELETE RETURNING is not available on virtual tables")? }
+    let at = b.scope(Scope { from })
+    resolve(mut b, at, k.r64(s + 32))?
+    b.leave()
+    b.counts = true
+    begin_table(mut b, t)
+    let f = item(from, 0)
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let r = b.reg()
+    let reference = virtual_reference(mut b, t)
+    let on = conflict_code(b.conflict)
+    let p = plan_for(mut b, from, k.r64(s + 32), 0, 0, 0, -1)?
+    if has_rowid(t) {
+        let set = b.reg()
+        b.null_to(set)
+        let w = where_begin(mut b, mut p)?
+        read_into(mut b, t, ROW, cursor, r, 0)?
+        let _ = b.emit(O_ROW_SET_ADD, set, r, 0)
+        where_end(mut b, mut w)?
+        let done = b.label()
+        let top = b.emit(O_ROW_SET_READ, set, done, r)
+        let _ = b.emit4(O_VTAB_UPDATE, 0, 1, r, reference, on)
+        b.goto(top)
+        b.place(done)
+        return
+    }
+    let key = index_column(k.r64(t + TB_PK_INDEX), 0)
+    let rows = b.cursor()
+    let _ = b.emit4(O_OPEN_EPHEMERAL, rows, 1, 0, b.order([(b.collation(k.r64(key + IC_COLLATION))?, 0u64)]), 0)
+    let w = where_begin(mut b, mut p)?
+    read_into(mut b, t, k.r32(key).to_i32(), cursor, r, 0)?
+    deliver(mut b, Dest { kind: TO_UNION, at: rows }, r, 1)?
+    where_end(mut b, mut w)?
+    let done = b.emit(O_REWIND, rows, 0, 0)
+    let top = b.emit(O_COLUMN, rows, 0, r)
+    let _ = b.emit4(O_VTAB_UPDATE, 0, 1, r, reference, on)
+    let _ = b.emit(O_NEXT, rows, top, 0)
+    b.land(done)
+}
+
+// ---- CREATE -------------------------------------------------------------------------------------------------------
+
+pub fn code_create_virtual(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let i = match new_place(mut b, s, "table")? {
+        .Some(i) => i
+        .None => return
+    }
+    let name = k.r64(s + 16)
+    if ask_create(mut b, i, 29, 29, name, k.r64(s + 24))? { return }
+    begin_schema(mut b, i)
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), 0, schema_record(mut b, "table", name, name, definition(mut b, s, "CREATE VIRTUAL TABLE ")), 0)
+    end_schema(mut b, i, name)
+    let _ = b.emit4(O_VTAB_CREATE, i.to_i32(), 0, 0, keep_name(b.arena, name), 0)
+}
