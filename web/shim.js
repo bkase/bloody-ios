@@ -11,7 +11,8 @@ const fromUtf8 = new TextDecoder()
 const FACES = ['400 ', '500 ', '600 ', 'mono ']
 const INTERFACE = { 'Inter-Regular': 400, 'Inter-Medium': 500, 'Inter-SemiBold': 600 }
 const FONTS = ['Inter-Regular', 'Inter-Medium', 'Inter-SemiBold', 'Inter-Bold',
-  'InterDisplay-Regular', 'InterDisplay-Medium', 'InterDisplay-SemiBold', 'InterDisplay-Bold']
+  'InterDisplay-Regular', 'InterDisplay-Medium', 'InterDisplay-SemiBold', 'InterDisplay-Bold',
+  'Inter-Light', 'Inter-ExtraBold', 'Inter-Black', 'InterDisplay-Thin', 'InterDisplay-ExtraLight', 'InterDisplay-Light', 'InterDisplay-ExtraBold', 'InterDisplay-Black']
 const KEYS = { Backspace: 8, Tab: 9, Enter: 10, Escape: 27, Delete: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703 }
 const CURSORS = ['default', 'pointer', 'grab', 'grabbing', 'crosshair']
 
