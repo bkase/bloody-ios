@@ -164,6 +164,12 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
 `fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
 drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
 
+## Letters and words (`typeset.blood`, `faces.blood`, `uikit_rich.blood`, `draw/src/measures.blood`)
+
+Text is as wide as on an iPhone, in letters of free fonts that are drawn into Apple's measured widths. Fonts an
+app brings are read from their files. [LETTERS.md](LETTERS.md) explains both, how attributed strings,
+languages and formats work, how to measure Apple's letters again, and what is not there.
+
 ## Swift and SwiftUI (`swift*.blood`, `swiftui*.blood`)
 
 A Swift app expects its libraries to have been compiled by Apple's compiler: it refers to their
