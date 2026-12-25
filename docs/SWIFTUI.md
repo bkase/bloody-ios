@@ -734,11 +734,11 @@ Mistakes that cost time:
   it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
   "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
   `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
-- UIKit, alone or inside SwiftUI: nothing is loaded from nib files and storyboards (`UINib` says so);
-  rows and cells are not picked up and moved by a finger, except with the handles of a list that is
-  being edited; what a cell offers in a context menu is not asked for; the diffable data sources are
-  those of Swift, not the classes of Objective-C. A sideways section of a compositional layout comes to
-  rest up to 24 points short of where a fling takes it on Apple's.
+- UIKit, alone or inside SwiftUI: rows and cells are moved by hand within their table or collection
+  (`uikit_carry.blood`), but not dragged out of it or between two of them; an empty place of a
+  collection does not offer a context menu; the diffable data sources are those of Swift, not the
+  classes of Objective-C. A sideways section of a compositional layout comes to rest up to 24 points
+  short of where a fling takes it on Apple's.
 - Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
   `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
 
@@ -831,6 +831,25 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
 - Cells are measured when they come into sight. If something above what one looks at turns out to be
   longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
 - Colors with a name are equal only to themselves, as on Apple's, however alike they are.
+- What a subclass written in Swift overrides with a bridged struct (`updateConfiguration(using:)`,
+  `configurationState`) has another name in Objective-C, `_bridged…`: ask with `cell_override`.
+
+### UIKit's bars and searching
+
+| what | where |
+|---|---|
+| navigation, tab and tool bars | `uikit_bars` |
+| `UISearchBar`, `UISearchController`: the bar, what lies over the screen meanwhile | `uikit_search` |
+| `UISearchTextField`, its glass and its tokens | `uikit_search_field` |
+| suggestions | `uikit_offers` |
+
+- `bar_parts(bar, item)` says where everything of a navigation bar is, `bar_rests` how high it is
+  before anything scrolls and how much of that can go. Whoever adds a part adds it there: layout,
+  scrolling and the way from one screen to the next all ask these two.
+- What a search lays over a screen is one view, `SE_COVER`: the veil, the controller with results, the
+  list of suggestions, in this order. It has the screen's safe area and goes where the screen goes.
+- What is asked of a text field's subclass (`textRect(forBounds:)`, `leftViewRect(forBounds:)`, …) is
+  asked each time it is laid out, because an app may override any of them: `asked_rect`.
 
 ## 18. What moves, and what fingers do
 
