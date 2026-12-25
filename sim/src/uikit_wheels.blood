@@ -1,0 +1,436 @@
+/// UIPickerView: columns of rows on [[wheels]], of which the delegate says the texts or gives views.
+///
+/// Texts are drawn into a layer of the picker's own, a second time and a little larger on the plate
+/// in the middle, as if that were a glass. Views of the app's are subviews that are squashed and
+/// faded where the wheel has them; they come when they are seen and go when they are not.
+namespace uikit
+
+const PK_SOURCE: u64 = V_BYTES
+const PK_DELEGATE: u64 = V_BYTES + 8
+/// Columns, and the block with one after the other; see below.
+const PK_COUNT: u64 = V_BYTES + 16
+const PK_COLUMNS: u64 = V_BYTES + 24
+/// The columns have to be asked for again.
+const PK_STALE: u64 = V_BYTES + 32
+/// The column that has the finger.
+const PK_HELD: u64 = V_BYTES + 40
+/// The view whose layer the texts are drawn into, not retained.
+const PK_FACE: u64 = V_BYTES + 48
+/// Views of the app's: column, row, view (retained) by turns.
+const PK_VIEWS: u64 = V_BYTES + 56
+const PK_TIMER: u64 = V_BYTES + 64
+const PK_SHOWS: u64 = V_BYTES + 72
+const PK_BYTES: u64 = V_BYTES + 80
+
+// A column: its wheel, how many rows, which is chosen, where it is.
+const CO_ROWS: u64 = wheels.BYTES
+const CO_CHOSEN: u64 = wheels.BYTES + 8
+const CO_X: u64 = wheels.BYTES + 16
+const CO_W: u64 = wheels.BYTES + 24
+const CO_ROW: u64 = wheels.BYTES + 32
+const CO_BYTES: u64 = wheels.BYTES + 40
+
+const PICKER_ROW: f64 = 32.0
+const PICKER_PLATE: f64 = 34.0
+const PLATE_SIDE: f64 = 9.0
+const COLUMN_SPACE: f64 = 5.0
+const ROW_LETTERS: f64 = 23.5
+const GLASS: f64 = 1.1
+
+@derive(Copy, Eq)
+pub enum WheelFn { Turn, Panned, Tapped, Began, Ended, Layout, Fits, SetSource, SetDelegate, Source, Delegate, Columns, Rows, RowSize, ViewAt, ReloadAll, Reload, Select, Selected }
+
+const WHEEL_TABLE: [(str, WheelFn); 21] = [
+    ("", .Turn)
+    ("-[UIPickerView _panned:]", .Panned)
+    ("-[UIPickerView _tapped:]", .Tapped)
+    ("-[UIPickerView touchesBegan:withEvent:]", .Began)
+    ("-[UIPickerView touchesEnded:withEvent:]", .Ended)
+    ("-[UIPickerView touchesCancelled:withEvent:]", .Ended)
+    ("-[UIPickerView sizeThatFits:]", .Fits)
+    ("-[UIPickerView dataSource]", .Source)
+    ("-[UIPickerView setDataSource:]", .SetSource)
+    ("-[UIPickerView delegate]", .Delegate)
+    ("-[UIPickerView setDelegate:]", .SetDelegate)
+    ("-[UIPickerView numberOfComponents]", .Columns)
+    ("-[UIPickerView numberOfRowsInComponent:]", .Rows)
+    ("-[UIPickerView rowSizeForComponent:]", .RowSize)
+    ("-[UIPickerView viewForRow:forComponent:]", .ViewAt)
+    ("-[UIPickerView reloadAllComponents]", .ReloadAll)
+    ("-[UIPickerView reloadComponent:]", .Reload)
+    ("-[UIPickerView selectRow:inComponent:animated:]", .Select)
+    ("-[UIPickerView selectedRowInComponent:]", .Selected)
+    ("-[UIPickerView didMoveToWindow]", .Layout)
+    ("-[UIPickerView tintColorDidChange]", .Layout)
+]
+
+const WHEEL_CLASSES: [part.Class; 1] = [
+    part.Class { name: "UIPickerView", parent: "UIView", size: PK_BYTES }
+]
+
+priv fn start_picker(v: u64) needs { guest.App } {
+    layer.flag(record_of(v), layer.CLIP, true)
+    k.w64(v + PK_STALE, 1)
+    let face = give_view(v, new_view("UIView", bounds_of(v)))
+    k.w64(face + V_USER, 0)
+    k.w64(v + PK_FACE, face)
+    for (name, message) in [("UIPanGestureRecognizer", "_panned:"), ("UITapGestureRecognizer", "_tapped:")] {
+        let g = new_gesture(name, v, message)
+        attach_gesture(v, g)
+        objc.release(g)
+    }
+}
+priv fn end_picker(v: u64) needs { guest.App } {
+    stop_picker(v)
+    for i in 0..(seq.len(v + PK_VIEWS) / 3) { objc.release(seq.get(v + PK_VIEWS, i * 3 + 2)) }
+    seq.clear(v + PK_VIEWS)
+    heap.free(k.r64(v + PK_COLUMNS))
+}
+
+// ---- the columns ----
+
+priv fn column(v: u64, j: u64) -> u64 needs { std.Unsafe } { k.r64(v + PK_COLUMNS) + j * CO_BYTES }
+
+/// Asks how many columns and rows there are and how large, if that is out of date. A column that
+/// was there before stays turned as it is.
+priv fn plan_picker(v: u64) needs { guest.App } {
+    if k.r64(v + PK_STALE) == 0 { return }
+    k.w64(v + PK_STALE, 0)
+    let source = k.r64(v + PK_SOURCE)
+    let d = k.r64(v + PK_DELEGATE)
+    let count = if source == 0 { 0 } else { guest.tell(source, "numberOfComponentsInPickerView:", [v]) }
+    let was = k.r64(v + PK_COUNT)
+    let old = k.r64(v + PK_COLUMNS)
+    let all = heap.zalloc(std.num.max(count, 1) * CO_BYTES)
+    let _ = k.Sys.memcpy(all, old, std.num.min(was, count) * CO_BYTES)
+    heap.free(old)
+    k.w64(v + PK_COLUMNS, all)
+    k.w64(v + PK_COUNT, count)
+    let w = bounds_of(v).w
+    let given: Vec<f64> = []
+    let wide = 0.0
+    let widths = objc.sel("pickerView:widthForComponent:")
+    let heights = objc.sel("pickerView:rowHeightForComponent:")
+    let even = (w - PLATE_SIDE * 2.0 - COLUMN_SPACE * (std.num.max(count, 1) - 1).to_f64()) / std.num.max(count, 1).to_f64()
+    for j in 0..count {
+        given.push(if objc.responds(d, widths) { guest.ask(d, widths, [v, j], []).d[0] } else { even })
+        wide += given[j] + if j > 0 { COLUMN_SPACE } else { 0.0 }
+    }
+    let x = (w - wide) / 2.0
+    for j in 0..count {
+        let c = column(v, j)
+        let rows = guest.tell(source, "pickerView:numberOfRowsInComponent:", [v, j])
+        k.w64(c + CO_ROWS, rows)
+        if k.r64(c + CO_CHOSEN) >= rows { k.w64(c + CO_CHOSEN, std.num.max(rows, 1) - 1) }
+        k.wf64(c + CO_X, x)
+        k.wf64(c + CO_W, given[j])
+        k.wf64(c + CO_ROW, if objc.responds(d, heights) { guest.ask(d, heights, [v, j], []).d[0] } else { PICKER_ROW })
+        x += given[j] + COLUMN_SPACE
+    }
+    for i in 0..(seq.len(v + PK_VIEWS) / 3) {
+        remove_view(seq.get(v + PK_VIEWS, i * 3 + 2))
+        objc.release(seq.get(v + PK_VIEWS, i * 3 + 2))
+    }
+    seq.clear(v + PK_VIEWS)
+}
+
+priv fn picker_changed(v: u64) needs { guest.App } {
+    k.w64(v + PK_STALE, 1)
+    needs_layout(v)
+}
+
+/// Puts a row in the middle: at once, or by turning there.
+priv fn pick(v: u64, row: u64, j: u64, moving: bool) needs { guest.App } {
+    plan_picker(v)
+    if j >= k.r64(v + PK_COUNT) { return }
+    let c = column(v, j)
+    if row >= k.r64(c + CO_ROWS) { return }
+    k.w64(c + CO_CHOSEN, row)
+    let at = row.to_f64()
+    if !moving || window_of(v) == 0 { wheels.put(c, at, k.rf64(c + CO_ROW)) } else if wheels.show(c, at, at, k.rf64(c + CO_ROW)) { run_picker(v) }
+    needs_layout(v)
+}
+
+// ---- the picture ----
+
+/// A row's text, and whether it is one that has looks of its own.
+priv fn row_title(v: u64, row: u64, j: u64) -> (u64, bool) needs { guest.App } {
+    let d = k.r64(v + PK_DELEGATE)
+    let rich = ask_if(d, "pickerView:attributedTitleForRow:forComponent:", [v, row, j])
+    if rich != 0 { return (rich, true) }
+    (ask_if(d, "pickerView:titleForRow:forComponent:", [v, row, j]), false)
+}
+
+priv fn layout_picker(v: u64) needs { guest.App } {
+    let b = bounds_of(v)
+    if b.w <= 0.0 || window_of(v) == 0 { return }
+    if k.rf64(v + PK_SHOWS) != b.w {
+        k.wf64(v + PK_SHOWS, b.w)
+        k.w64(v + PK_STALE, 1)
+    }
+    plan_picker(v)
+    let face = k.r64(v + PK_FACE)
+    set_frame(face, geo.rect(0.0, 0.0, b.w, b.h))
+    let dark = is_dark(v)
+    let p = panes.on(record_of(face))
+    let plate = p.next("Chosen row", geo.rect(PLATE_SIDE, (b.h - PICKER_PLATE) / 2.0, b.w - PLATE_SIDE * 2.0, PICKER_PLATE))
+    layer.color(plate, layer.BACKGROUND, system_word("quaternarySystemFill", dark))
+    layer.set(plate, layer.RADIUS, 8.0)
+    let own = objc.responds(k.r64(v + PK_DELEGATE), objc.sel("pickerView:viewForRow:forComponent:reusingView:"))
+    if own { place_views(v) } else { draw_rows(v, mut p, dark) }
+    for j in 0..k.r64(v + PK_COUNT) {
+        let c = column(v, j)
+        let l = p.next("Wheel", geo.rect(k.rf64(c + CO_X), 0.0, k.rf64(c + CO_W), b.h))
+        let row = wheels.target(c, k.rf64(c + CO_ROW))
+        panes.label(l, if own || row < 0.0 || row.to_u64() >= k.r64(c + CO_ROWS) { "" } else { plain_text(row_title(v, row.to_u64(), j).0) })
+    }
+    p.finish()
+}
+
+/// The rows of a column that can be seen, with where each is.
+priv fn rows_seen(c: u64, h: f64) -> Vec<(u64, wheels.Seen)> needs { std.Unsafe } {
+    let out: Vec<(u64, wheels.Seen)> = []
+    let tall = k.rf64(c + CO_ROW)
+    let (from, to) = wheels.window(wheels.at(c), tall, h)
+    let r = std.num.max(from, 0.0)
+    while r < std.num.min(to, k.r64(c + CO_ROWS).to_f64()) {
+        if wheels.seen(r * tall - wheels.at(c), tall, h) is .Some(s) { out.push((r.to_u64(), s)) }
+        r += 1.0
+    }
+    out
+}
+
+/// Draws the texts above the plate, below it, and larger on it.
+priv fn draw_rows(v: u64, mut p: panes.Panes, dark: bool) needs { guest.App } {
+    let b = bounds_of(v)
+    let cut = (b.h - PICKER_PLATE) / 2.0
+    let ink = named_word("label", v)
+    for (name, y, high) in [("Above", 0.0f64, cut), ("Below", b.h - cut, cut), ("Glass", cut, PICKER_PLATE)] {
+        let clip = p.next(name, geo.rect(0.0, y, b.w, high))
+        layer.flag(clip, layer.CLIP, true)
+        let glass = name == "Glass"
+        let scale: f64 = if glass { GLASS } else { 1.0 }
+        let rows = panes.on(clip)
+        for j in 0..k.r64(v + PK_COUNT) {
+            let c = column(v, j)
+            let tall = k.rf64(c + CO_ROW)
+            let (x, w) = (k.rf64(c + CO_X), k.rf64(c + CO_W))
+            for (r, s) in rows_seen(c, b.h) {
+                let middle = b.h / 2.0 + s.y * scale - y
+                if middle + tall * s.squash * scale / 2.0 <= 0.0 || middle - tall * s.squash * scale / 2.0 >= high { continue }
+                let l = rows.next("Row", geo.rect(x, middle - tall / 2.0, w, tall))
+                let aside = x + w / 2.0 - b.w / 2.0
+                layer.set(l, layer.TX, aside * (s.far - 1.0))
+                layer.set(l, layer.A, s.far)
+                layer.set(l, layer.C, aside * s.lean)
+                layer.set(l, layer.D, s.squash)
+                layer.set(l, layer.OPACITY, if glass { wheels.MIDDLE_INK } else { wheels.SIDE_INK * s.fade })
+                let (title, rich) = row_title(v, r, j)
+                let size = if glass { ROW_LETTERS } else { ROW_LETTERS / GLASS }
+                if rich {
+                    let lines = set_lines(rich_spans(title, size, 400, ink, dark), w, 1, 4)
+                    panes.show(l, "$title $size", line_ops(lines, geo.rect(0.0, (tall - lines_size(lines).h) / 2.0, w, tall), CENTERED))
+                } else {
+                    let text = cut_to(foundation.text(title), size, w)
+                    panes.show(l, "$text $size $ink", [panes.written(text, size, 400, ink, w / 2.0, tall / 2.0)])
+                }
+            }
+        }
+        rows.finish()
+    }
+}
+/// As much of a text as fits a width, with dots if that is not all.
+priv fn cut_to(s: str, size: f64, w: f64) -> str needs { std.Unsafe, k.Sys } {
+    if typeset.width(s, size, 400) <= w { return s.clone() }
+    let n = s.len()
+    while n > 0 && typeset.width("${s[0..n]}…", size, 400) > w { n = editing.before(s, n) }
+    "${s[0..n]}…"
+}
+
+/// Puts the app's own views where the wheel has their rows.
+priv fn place_views(v: u64) needs { guest.App } {
+    let b = bounds_of(v)
+    let d = k.r64(v + PK_DELEGATE)
+    let old = seq.items(v + PK_VIEWS)
+    let used: Vec<bool> = []
+    for _ in 0..(old.len() / 3) { used.push(false) }
+    let now: Vec<u64> = []
+    for j in 0..k.r64(v + PK_COUNT) {
+        let c = column(v, j)
+        let tall = k.rf64(c + CO_ROW)
+        let seen = rows_seen(c, b.h)
+        for (r, _) in seen { for i in 0..used.len() { if old[i * 3] == j && old[i * 3 + 1] == r { used[i] = true } } }
+        for (r, s) in seen {
+            let o: u64 = 0
+            for i in 0..used.len() { if old[i * 3] == j && old[i * 3 + 1] == r { o = old[i * 3 + 2] } }
+            if o == 0 {
+                // A view whose row is out of sight may be used again.
+                let again: u64 = 0
+                for i in 0..used.len() {
+                    if used[i] || old[i * 3] != j { continue }
+                    used[i] = true
+                    again = old[i * 3 + 2]
+                    break
+                }
+                o = guest.tell(d, "pickerView:viewForRow:forComponent:reusingView:", [v, r, j, again])
+                if o != 0 { let _ = objc.retain(o) }
+                if again != 0 {
+                    if again != o { remove_view(again) }
+                    objc.release(again)
+                }
+                if o == 0 { continue }
+                k.w64(o + V_USER, 0)
+                if parent_of(o) != v { add_view(v, o) }
+            }
+            for w in [j, r, o] { now.push(w) }
+            let l = record_of(o)
+            layer.set(l, layer.D, 1.0)
+            layer.set(l, layer.A, 1.0)
+            set_frame(o, geo.rect(k.rf64(c + CO_X), b.h / 2.0 + s.y - tall / 2.0, k.rf64(c + CO_W), tall))
+            layer.set(l, layer.D, s.squash)
+            layer.set(l, layer.A, s.far)
+            layer.set(l, layer.OPACITY, (s.near + (1.0 - s.near) * 0.5) * s.fade)
+        }
+    }
+    for i in 0..used.len() {
+        if used[i] { continue }
+        remove_view(old[i * 3 + 2])
+        objc.release(old[i * 3 + 2])
+    }
+    seq.clear(v + PK_VIEWS)
+    for w in now { seq.push(v + PK_VIEWS, w) }
+}
+
+// ---- fingers ----
+
+priv fn run_picker(v: u64) needs { guest.App } { if k.r64(v + PK_TIMER) == 0 { k.w64(v + PK_TIMER, runloop.after(ui.FRAME, runloop.FUNCTION, part.address(api.WHEELS, WHEEL_TABLE, .Turn), v, ui.FRAME)) } }
+priv fn stop_picker(v: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(v + PK_TIMER) != 0 { runloop.cancel(k.r64(v + PK_TIMER)) }
+    k.w64(v + PK_TIMER, 0)
+}
+
+/// One frame of wheels that turn by themselves. A wheel that has come to rest on another row than
+/// was chosen has chosen it.
+priv fn turn_picker(v: u64) needs { guest.App } {
+    let busy = false
+    let _ = objc.retain(v)
+    for j in 0..k.r64(v + PK_COUNT) {
+        let c = column(v, j)
+        if !wheels.turns(c) { continue }
+        if !wheels.turn(c) {
+            busy = true
+            continue
+        }
+        let row = wheels.target(c, k.rf64(c + CO_ROW)).to_u64()
+        if row == k.r64(c + CO_CHOSEN) || row >= k.r64(c + CO_ROWS) { continue }
+        k.w64(c + CO_CHOSEN, row)
+        let _ = ask_if(k.r64(v + PK_DELEGATE), "pickerView:didSelectRow:inComponent:", [v, row, j])
+    }
+    if !busy { stop_picker(v) }
+    needs_layout(v)
+    objc.release(v)
+}
+
+/// The column at a point, or the nearest one.
+priv fn column_at(v: u64, x: f64) -> u64 needs { std.Unsafe } {
+    for j in 0..k.r64(v + PK_COUNT) { if x < k.rf64(column(v, j) + CO_X) + k.rf64(column(v, j) + CO_W) + COLUMN_SPACE / 2.0 { return j } }
+    std.num.max(k.r64(v + PK_COUNT), 1) - 1
+}
+
+priv fn pan_picker(v: u64, g: u64) needs { guest.App } {
+    if k.r64(v + PK_COUNT) == 0 { return }
+    let h = bounds_of(v).h
+    let y = point_in(geo.read_point(g + G_AT), v).y - h / 2.0
+    let state = k.r64(g + G_STATE)
+    if state == G_BEGAN {
+        let from = point_in(geo.read_point(g + G_FROM), v)
+        k.w64(v + PK_HELD, column_at(v, from.x))
+        wheels.grab(column(v, k.r64(v + PK_HELD)), y)
+        return
+    }
+    let c = column(v, k.r64(v + PK_HELD))
+    let last = (std.num.max(k.r64(c + CO_ROWS), 1) - 1).to_f64() * k.rf64(c + CO_ROW)
+    if state == G_CHANGED {
+        let _ = wheels.drag(c, y, 0.0, last, h)
+        needs_layout(v)
+        return
+    }
+    wheels.release(c, y, k.rf64(c + CO_ROW), 0.0, last, h)
+    run_picker(v)
+}
+/// A tap on a row beside the middle brings it there.
+priv fn tap_picker(v: u64, g: u64) needs { guest.App } {
+    if k.r64(v + PK_COUNT) == 0 { return }
+    let h = bounds_of(v).h
+    let p = point_in(geo.read_point(g + G_AT), v)
+    let c = column(v, column_at(v, p.x))
+    if wheels.turns(c) { return }
+    wheels.down(c, p.y - h / 2.0)
+    wheels.release(c, p.y - h / 2.0, k.rf64(c + CO_ROW), 0.0, (std.num.max(k.r64(c + CO_ROWS), 1) - 1).to_f64() * k.rf64(c + CO_ROW), h)
+    run_picker(v)
+}
+
+priv fn wheel_call(index: u64, f: frame.Frame) needs { guest.App } {
+    let v = f.x(0)
+    match WHEEL_TABLE[index].1 {
+        .Turn => turn_picker(v)
+        .Panned => pan_picker(v, f.x(2))
+        .Tapped => tap_picker(v, f.x(2))
+        // A finger stops a wheel that turns; if that is all it does, the wheel goes to the nearest row.
+        .Began => {
+            let t = touch_in(v)
+            if t == 0 || k.r64(v + PK_COUNT) == 0 { return }
+            let p = touch_point(t, v)
+            k.w64(v + PK_HELD, column_at(v, p.x))
+            let c = column(v, k.r64(v + PK_HELD))
+            if wheels.turns(c) { wheels.grab(c, p.y - bounds_of(v).h / 2.0) }
+        }
+        .Ended => {
+            if k.r64(v + PK_COUNT) == 0 { return }
+            let c = column(v, k.r64(v + PK_HELD))
+            if !wheels.is_held(c) { return }
+            wheels.release(c, 0.0, k.rf64(c + CO_ROW), 0.0, (std.num.max(k.r64(c + CO_ROWS), 1) - 1).to_f64() * k.rf64(c + CO_ROW), bounds_of(v).h)
+            run_picker(v)
+        }
+        .Layout => needs_layout(v)
+        .Fits => geo.ret_size(f, geo.size(320.0, 216.0))
+        .Source => f.ret(k.r64(v + PK_SOURCE))
+        .Delegate => f.ret(k.r64(v + PK_DELEGATE))
+        .SetSource => {
+            let _ = objc.store_weak(v + PK_SOURCE, f.x(2))
+            picker_changed(v)
+        }
+        .SetDelegate => {
+            let _ = objc.store_weak(v + PK_DELEGATE, f.x(2))
+            picker_changed(v)
+        }
+        .Columns => {
+            plan_picker(v)
+            f.ret(k.r64(v + PK_COUNT))
+        }
+        .Rows => {
+            plan_picker(v)
+            f.ret(if f.x(2) < k.r64(v + PK_COUNT) { k.r64(column(v, f.x(2)) + CO_ROWS) } else { 0 })
+        }
+        .RowSize => {
+            plan_picker(v)
+            let c = if f.x(2) < k.r64(v + PK_COUNT) { column(v, f.x(2)) } else { 0 }
+            geo.ret_size(f, if c == 0 { geo.size(0.0, 0.0) } else { geo.size(k.rf64(c + CO_W), k.rf64(c + CO_ROW)) })
+        }
+        .ViewAt => {
+            for i in 0..(seq.len(v + PK_VIEWS) / 3) {
+                if seq.get(v + PK_VIEWS, i * 3) == f.x(3) && seq.get(v + PK_VIEWS, i * 3 + 1) == f.x(2) {
+                    f.ret(seq.get(v + PK_VIEWS, i * 3 + 2))
+                    return
+                }
+            }
+            f.ret(0)
+        }
+        .ReloadAll | .Reload => picker_changed(v)
+        .Select => pick(v, f.x(2), f.x(3), flagged(f.x(4)))
+        .Selected => {
+            plan_picker(v)
+            f.ret(if f.x(2) < k.r64(v + PK_COUNT) { k.r64(column(v, f.x(2)) + CO_CHOSEN) } else { NOTHING })
+        }
+    }
+}

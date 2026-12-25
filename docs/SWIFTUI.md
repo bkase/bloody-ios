@@ -650,9 +650,6 @@ Mistakes that cost time:
 
 ## 16. What is not there
 
-- `List`, `Form`, `Navigation…`, `TabView`,
-  gestures, transitions other than fading,
-  matched geometry: their parts are empty or nearly so.
 - Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
