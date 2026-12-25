@@ -1138,6 +1138,64 @@ def test_reload_of_a_bundle(folder):
     s.stop()
 
 
+def place(outline, label):
+    """The middle of the first layer of an outline with this label."""
+    if outline["hidden"]:
+        return None
+    if outline["label"] == label:
+        x, y, w, h = outline["frame"]
+        return x + w / 2, y + h / 2
+    for child in outline["children"]:
+        found = place(child, label)
+        if found:
+            return found
+
+
+def reload_swiftui(folder, old, new, taps, word, start=0):
+    """Runs the app `old`, taps on what has these labels, forks it, taps once more in one fork, and
+    puts the app `new` in its place: every copy must be where it was, screen for screen. `word` is
+    on the screen from the start, and the app needs `start` seconds to get ready."""
+    app = os.path.join(folder, os.path.basename(old))
+    shutil.copytree(old, app)
+    s = Server(folder, app=app)
+    c = Canvas(s.port)
+    everywhere = lambda n: " ".join(c.pictures[n].texts) if n in c.pictures else ""
+    c.until(lambda: word in everywhere(0), f"{word} on the screen, not {everywhere(0)!r}")
+    c.quiet(start)
+
+    def tap(node, label):
+        at = place(c.outline(node), label)
+        check(at, f"{label!r} is on the screen of node {node}")
+        c.tap(node, *at)
+        c.quiet(1.2)
+
+    for label in taps[:-1]:
+        tap(0, label)
+    c.fork(0, 5)
+    for n in range(1, 6):
+        c.watch(n)
+    c.until(lambda: len(c.pictures) == 6, "six pictures")
+    tap(3, taps[-1])
+    c.quiet(0.3)
+    before = {n: sorted(c.pictures[n].texts) for n in range(6)}
+    check(before[3] != before[0] and before[1] == before[0], f"one fork is somewhere else: {before}")
+    shutil.copytree(new, app, dirs_exist_ok=True)
+    reloaded(c, 1)
+    took = c.status["reload_ms"]
+    c.quiet(1)
+    for n in range(6):
+        now = sorted(c.pictures[n].texts)
+        check(now == before[n], f"node {n} is where it was: {now} instead of {before[n]}")
+    print(f"    six copies on the new build after {took} ms")
+    s.stop()
+
+
+def test_reload_of_swiftui(folder):
+    """From a build for the store to one for finding mistakes: other code, the same app."""
+    build = lambda how: os.path.join(REPO, "fixtures/swiftui/Tasks", how, "Tasks.app")
+    reload_swiftui(folder, build("release"), build("debug"), ["Finish Buy milk", "Write the report"], "Buy milk")
+
+
 def test_reload_waits_for_slow_writes(folder):
     new = build_variant(folder, WORD)
     s = Server(folder)
