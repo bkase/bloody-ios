@@ -1,0 +1,906 @@
+/// `Predicate`, `Expression` and `PredicateExpressions`: a condition as a tree of structs that can
+/// be tried on values, printed, and looked into by [[swiftdata.query]].
+///
+/// The tree is the app's: each node is a struct whose type says what its operands are, all in one
+/// value. What we need to know about such a type, [[shape]] works out once, so that trying a
+/// predicate on thousands of values is a walk without lookups. An expression type of the app's own
+/// is asked through its witness table.
+///
+/// While a predicate is tried, what its variables stand for is a list of frames in memory. A
+/// variable may also stand for a row of a store: then `item.name` reads the column, and no model
+/// has to be made; see [[rows]].
+namespace predicates
+
+const ROOT: u64 = world.PART_ROOTS + (api.PREDICATES - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The number of the next variable.
+const NEXT_VARIABLE: u64 = ROOT
+/// `true` and `false` as expressions, their metadata and their tables: `Value<Bool>`.
+const TRUTH: u64 = ROOT + 8
+
+pub fn name(i: u64) -> str { predicates.names.TABLE[i].0.clone() }
+pub fn protocols(mut out: Vec<swift.types.Protocol>) { predicates.names.protocols(mut out) }
+pub fn types(mut out: Vec<(u64, swift.types.Type)>) { predicates.names.types(mut out) }
+/// Runs once, before the app is loaded, when everybody's types are declared.
+pub fn create() needs { std.Unsafe, k.Sys } {
+    swift.parts.witnesses(api.PREDICATES, predicates.names.TABLE)
+    predicates.names.conform()
+}
+pub fn symbols(mut out: Map<str, u64>) needs { guest.App } {
+    swift.parts.export(mut out, api.PREDICATES, "", predicates.names.TABLE)
+    swift.parts.cases(mut out, predicates.names.CASES)
+}
+
+fn meta(path: str, given: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } { swift.meta.apply(path, given) }
+
+// ---- errors ----
+
+// The cases of a `PredicateError`.
+const UNDEFINED: u64 = 0
+const NO_VALUE: u64 = 1
+const NO_CAST: u64 = 2
+const INVALID: u64 = 3
+const ERROR_TYPE: str = "10Foundation14PredicateErrorV"
+
+/// Writes a `PredicateError`: its case, then its message, which may be missing.
+fn put_failure(to: u64, which: u64, message: str) needs { std.Unsafe, k.Sys } {
+    k.w64(to, which)
+    k.w64(to + 8, 0)
+    k.w64(to + 16, 0)
+    if !message.is_empty() { swift.text.put(to + 8, message) }
+}
+
+fn failure(which: u64, message: str) -> swift.args.Thrown needs { guest.App } {
+    let t = meta(ERROR_TYPE, [])
+    let (o, at) = swift.errors.make(t, swift.witness.find(t, swift.types.find("s5ErrorP")))
+    put_failure(at, which, message)
+    swift.args.Thrown { error: o }
+}
+
+fn failure_text(p: u64) -> str needs { guest.App } {
+    if k.r64(p + 16) != 0 { return swift.text.at(p + 8) }
+    match k.r64(p) {
+        UNDEFINED => "Encountered an undefined variable"
+        NO_VALUE => "Attempted to force unwrap a nil value"
+        NO_CAST => "Failed to cast a value to the desired type"
+        _ => "The inputs to this expression are invalid"
+    }
+}
+
+// ---- what is known about a type of node ----
+
+// A shape: what the node does (0 for a type of the app's), its type, its result's, its operands
+// (where in the node, and their shapes), where its variable is, and whether its own operator is
+// first. For a type of the app's the first operand is its witness table.
+const SORT: u64 = 0
+const TYPE: u64 = 8
+const OUTPUT: u64 = 16
+const OPERANDS: u64 = 24
+const OPERAND_BYTES: u64 = 16
+const COUNT: u64 = 72
+const VARIABLE_AT: u64 = 80
+const SHAPE_BYTES: u64 = 88
+
+const EXPRESSION: str = "10Foundation19PredicateExpressionP"
+
+pub fn sort_of(t: u64) -> u64 needs { std.Unsafe } {
+    let d = swift.abi.descriptor(t)
+    if d == 0 || !swift.types.ours(d) { return 0 }
+    let kind = swift.types.kind(d)
+    if kind > predicates.names.KIND && kind < predicates.names.KIND + predicates.names.NODE_KINDS { kind - predicates.names.KIND } else { 0 }
+}
+
+/// What is known about nodes of type `t`; kept.
+pub fn shape(t: u64) -> u64 needs { guest.App } {
+    let have = swift.table.get(swift.table.PREDICATE_NODE, [t])
+    if have != 0 { return have }
+    let s = world.statics(SHAPE_BYTES)
+    let _ = swift.table.add(swift.table.PREDICATE_NODE, [t], s)
+    let sort = sort_of(t)
+    let p = swift.types.find(EXPRESSION)
+    k.w64(s + SORT, sort)
+    k.w64(s + TYPE, t)
+    k.w64(s + OUTPUT, swift.witness.member(t, p, "Output"))
+    if sort == 0 {
+        k.w64(s + OPERANDS, swift.witness.find(t, p))
+        return s
+    }
+    let block = swift.meta.fields(t)
+    let n: u64 = 0
+    for i in 0..k.r64(block) {
+        let f = swift.meta.field(block, i)
+        let name = k.cstr(f.name)
+        if name == "variable" { k.w64(s + VARIABLE_AT, f.offset) } else if sort == predicates.names.KEY_PATH && n == 1 {
+            // The path itself, which is no expression.
+            k.w64(s + VARIABLE_AT, f.offset)
+        } else if name == "op" || name == "key" || name == "value" || name == "input" && (sort == predicates.names.PREDICATE || sort == predicates.names.APPLY) {
+            k.w64(s + VARIABLE_AT, f.offset)
+        } else {
+            k.w64(s + OPERANDS + n * OPERAND_BYTES, f.offset)
+            k.w64(s + OPERANDS + n * OPERAND_BYTES + 8, shape(f.type_))
+            n += 1
+        }
+    }
+    k.w64(s + COUNT, n)
+    s
+}
+
+/// One node: what is known about its type, and where it is.
+@derive(Copy)
+pub struct Node {
+    pub s: u64
+    pub at: u64
+}
+
+pub fn Node.of(t: u64, at: u64) -> Node needs { guest.App } { Node { s: shape(t), at } }
+/// What it does: a constant of [[predicates.names]], or 0 for a type of the app's.
+pub fn Node.sort(n: Node) -> u64 needs { std.Unsafe } { k.r64(n.s + SORT) }
+pub fn Node.type_(n: Node) -> u64 needs { std.Unsafe } { k.r64(n.s + TYPE) }
+pub fn Node.output(n: Node) -> u64 needs { std.Unsafe } { k.r64(n.s + OUTPUT) }
+pub fn Node.count(n: Node) -> u64 needs { std.Unsafe } { k.r64(n.s + COUNT) }
+pub fn Node.operand(n: Node, i: u64) -> Node needs { std.Unsafe } {
+    let o = n.s + OPERANDS + i * OPERAND_BYTES
+    Node { s: k.r64(o + 8), at: n.at + k.r64(o) }
+}
+/// Where a node has what is no operand: its variable, its value, its key path, its operator or
+/// the inputs of what it applies.
+pub fn Node.own(n: Node) -> u64 needs { std.Unsafe } { n.at + k.r64(n.s + VARIABLE_AT) }
+
+// ---- variables ----
+
+// A frame: the variable's number, the type of its value and where that is, the frame before it,
+// and if the value is a row, which table it is of (then `type_` is the model's).
+const F_KEY: u64 = 0
+const F_TYPE: u64 = 8
+const F_VALUE: u64 = 16
+const F_NEXT: u64 = 24
+const F_ROW: u64 = 32
+pub const FRAME_BYTES: u64 = 40
+
+pub fn put_frame(at: u64, key: u64, t: u64, value: u64, next: u64, row: u64) needs { std.Unsafe } {
+    k.w64(at + F_KEY, key)
+    k.w64(at + F_TYPE, t)
+    k.w64(at + F_VALUE, value)
+    k.w64(at + F_NEXT, next)
+    k.w64(at + F_ROW, row)
+}
+/// Has a frame stand for another value of the same type.
+pub fn move_frame(at: u64, value: u64) needs { std.Unsafe } { k.w64(at + F_VALUE, value) }
+
+fn frame_of(frames: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let at = frames
+    while at != 0 && k.r64(at + F_KEY) != key { at = k.r64(at + F_NEXT) }
+    at
+}
+
+pub fn new_variable() -> u64 needs { std.Unsafe } {
+    let n = k.r64(NEXT_VARIABLE)
+    k.w64(NEXT_VARIABLE, n + 1)
+    n
+}
+
+// ---- trying ----
+
+/// A value a node came to: in place, or in a room of its own.
+@derive(Copy)
+pub struct Value {
+    pub at: u64
+    pub t: u64
+    owned: bool = false
+}
+
+pub fn Value.done(v: Value) needs { guest.App } { if v.owned { swift.values.drop(v.at, v.t) } }
+
+/// What a node comes to.
+pub fn value(n: Node, frames: u64) -> Value needs { guest.App } fails { swift.args.Thrown } {
+    let t = n.output()
+    match n.sort() {
+        predicates.names.VALUE => return Value { at: n.own(), t }
+        predicates.names.VARIABLE => {
+            let f = frame_of(frames, k.r64(n.own()))
+            if f == 0 { fail failure(UNDEFINED, "") }
+            if k.r64(f + F_ROW) == 0 { return Value { at: k.r64(f + F_VALUE), t } }
+        }
+        predicates.names.KEY_PATH => {
+            let column = row_value(n, frames)
+            if column != 0 { return Value { at: column, t } }
+        }
+        _ => {}
+    }
+    let room = swift.values.room(t)
+    evaluate(n, frames, room) catch { x => {
+        heap.free(room)
+        fail x
+    } }
+    Value { at: room, t, owned: true }
+}
+
+/// Where the column is that a key path of a row leads to; 0 if this is about no row.
+fn row_value(n: Node, frames: u64) -> u64 needs { guest.App } {
+    let from = n.operand(0)
+    if from.sort() != predicates.names.VARIABLE { return 0 }
+    let f = frame_of(frames, k.r64(from.own()))
+    if f == 0 || k.r64(f + F_ROW) == 0 { return 0 }
+    0
+}
+
+/// The answer of a node that is true or false.
+pub fn holds(n: Node, frames: u64) -> bool needs { guest.App } fails { swift.args.Thrown } {
+    match n.sort() {
+        predicates.names.AND => return holds(n.operand(0), frames)? && holds(n.operand(1), frames)?
+        predicates.names.OR => return holds(n.operand(0), frames)? || holds(n.operand(1), frames)?
+        predicates.names.NOT => return !holds(n.operand(0), frames)?
+        _ => {}
+    }
+    if has_two(n.sort()) {
+        let a = value(n.operand(0), frames)?
+        let b = value(n.operand(1), frames) catch { x => {
+            a.done()
+            fail x
+        } }
+        let out = compare(n, a, b)
+        a.done()
+        b.done()
+        return out
+    }
+    match n.sort() {
+        predicates.names.CONTAINS_WHERE | predicates.names.ALL_SATISFY => return over(n, frames)?
+        predicates.names.TYPE_CHECK => {
+            let v = value(n.operand(0), frames)?
+            let want = swift.abi.argument(n.type_(), 1)
+            let room = swift.values.room(want)
+            let good = swift.casts.dynamic(room, v.at, v.t, want, 0)
+            if good { swift.values.destroy(room, want) }
+            heap.free(room)
+            v.done()
+            return good
+        }
+        _ => {}
+    }
+    let at = heap.zalloc(16)
+    evaluate(n, frames, at) catch { x => {
+        heap.free(at)
+        fail x
+    } }
+    let out = (k.r8(at) & 1) != 0
+    heap.free(at)
+    out
+}
+
+/// Nodes that say whether something is true of two values.
+fn has_two(sort: u64) -> bool {
+    match sort {
+        predicates.names.EQUAL | predicates.names.NOT_EQUAL | predicates.names.COMPARISON | predicates.names.CONTAINS | predicates.names.STARTS_WITH
+            | predicates.names.CONTAINS_ALL | predicates.names.RANGE_CONTAINS | predicates.names.CONTAINS_STANDARD | predicates.names.CONTAINS_REGEX => true
+        _ => false
+    }
+}
+
+// The cases of a `ComparisonOperator`.
+const LESS: u8 = 0
+const LESS_OR_EQUAL: u8 = 1
+const GREATER: u8 = 2
+
+fn compare(n: Node, a: Value, b: Value) -> bool needs { guest.App } {
+    match n.sort() {
+        predicates.names.EQUAL => swift.hashing.equal(a.at, b.at, a.t)
+        predicates.names.NOT_EQUAL => !swift.hashing.equal(a.at, b.at, a.t)
+        predicates.names.COMPARISON => match k.r8(n.own()) {
+            LESS => swift.hashing.before(a.at, b.at, a.t)
+            LESS_OR_EQUAL => {
+                let (less, same) = swift.hashing.order(a.at, b.at, a.t)
+                less || same
+            }
+            GREATER => swift.hashing.before(b.at, a.at, a.t)
+            _ => {
+                let (less, same) = swift.hashing.order(b.at, a.at, a.t)
+                less || same
+            }
+        }
+        predicates.names.CONTAINS => {
+            let w = swift.items.of(a.t).walk(a.at)
+            let found = false
+            while !found {
+                let e = w.next()
+                if e == 0 { break }
+                found = swift.hashing.equal(e, b.at, b.t)
+            }
+            w.done()
+            found
+        }
+        // Comparing without a closure throws nothing.
+        predicates.names.STARTS_WITH => swift.sequences.matches(swift.items.of(a.t), a.at, swift.items.of(b.t), b.at, false, .None) catch { _ => false }
+        predicates.names.CONTAINS_ALL => contains_all(a, b)
+        predicates.names.RANGE_CONTAINS => {
+            let p = swift.types.find("SX")
+            (swift.items.ask(swift.witness.find(a.t, p), swift.types.slot(p, "8containsySb5BoundQzF"), a.t, a.at, 0, [b.at]) & 1) != 0
+        }
+        predicates.names.CONTAINS_STANDARD => foundation.contains_text(text(a), text(b))
+        _ => false
+    }
+}
+
+/// `collection.contains(other)`: whether the elements of `b` stand next to each other in `a`. For
+/// texts, elements are characters.
+fn contains_all(a: Value, b: Value) -> bool needs { guest.App } {
+    if swift.meta.is(a.t, "SS") && swift.meta.is(b.t, "SS") && swift.unicode.is_plain(text(a)) && swift.unicode.is_plain(text(b)) { return text(a).contains(text(b)) }
+    let x = swift.items.of(a.t)
+    let y = swift.items.of(b.t)
+    let left = swift.items.of(swift.meta.array(x.element()))
+    let slot = heap.alloc(16)
+    k.w64(slot, swift.lists.array_of(x, a.at))
+    k.w64(slot + 8, swift.lists.array_of(y, b.at))
+    let t = x.element()
+    let n = swift.arrays.count(k.r64(slot))
+    let m = swift.arrays.count(k.r64(slot + 8))
+    let _ = left
+    let found = m == 0
+    if m <= n {
+        for i in 0..(n - m + 1) {
+            if found { break }
+            found = true
+            for j in 0..m {
+                if !swift.hashing.equal(swift.arrays.element(k.r64(slot), t, i + j), swift.arrays.element(k.r64(slot + 8), t, j), t) {
+                    found = false
+                    break
+                }
+            }
+        }
+    }
+    objc.release(k.r64(slot))
+    objc.release(k.r64(slot + 8))
+    heap.free(slot)
+    found
+}
+
+/// A text of whatever kind.
+fn text(v: Value) -> str needs { guest.App } { if swift.meta.is(v.t, "SS") { swift.text.at(v.at) } else { swift.show.describe(v.at, v.t, false) } }
+
+/// `contains(where:)` and `allSatisfy`.
+fn over(n: Node, frames: u64) -> bool needs { guest.App } fails { swift.args.Thrown } {
+    let every = n.sort() == predicates.names.ALL_SATISFY
+    let list = value(n.operand(0), frames)?
+    let how = swift.items.of(list.t)
+    let own = heap.alloc(FRAME_BYTES)
+    put_frame(own, k.r64(n.own()), how.element(), 0, frames, 0)
+    let w = how.walk(list.at)
+    let good = every
+    while good == every {
+        let e = w.next()
+        if e == 0 { break }
+        move_frame(own, e)
+        good = holds(n.operand(1), own) catch { x => {
+            w.done()
+            list.done()
+            heap.free(own)
+            fail x
+        } }
+    }
+    w.done()
+    list.done()
+    heap.free(own)
+    good
+}
+
+/// Puts what a node comes to into `to`.
+pub fn evaluate(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let t = n.output()
+    match n.sort() {
+        0 => foreign(n, frames, to)?
+        predicates.names.VALUE => swift.values.copy(to, n.own(), t)
+        predicates.names.VARIABLE => {
+            let v = value(n, frames)?
+            swift.values.copy(to, v.at, t)
+        }
+        predicates.names.KEY_PATH => {
+            let column = row_value(n, frames)
+            if column != 0 { return swift.values.copy(to, column, t) }
+            let from = value(n.operand(0), frames)?
+            swift.keypaths.read(k.r64(n.own()), from.at, to)
+            from.done()
+        }
+        predicates.names.CONDITIONAL => evaluate(n.operand(if holds(n.operand(0), frames)? { 1 } else { 2 }), frames, to)?
+        predicates.names.ARITHMETIC | predicates.names.INT_DIVISION | predicates.names.REMAINDER | predicates.names.FLOAT_DIVISION => {
+            let a = value(n.operand(0), frames)?
+            let b = value(n.operand(1), frames) catch { x => {
+                a.done()
+                fail x
+            } }
+            calculate(n, to, a, b)
+            a.done()
+            b.done()
+        }
+        predicates.names.MINUS => {
+            let v = value(n.operand(0), frames)?
+            let p = swift.types.find("s13SignedNumericP")
+            let _ = swift.items.ask(swift.witness.find(t, p), swift.types.slot(p, "1sopyxxFZ"), t, t, to, [v.at])
+            v.done()
+        }
+        predicates.names.FILTER => filter(n, frames, to)?
+        predicates.names.MAXIMUM | predicates.names.MINIMUM => {
+            let list = value(n.operand(0), frames)?
+            swift.sequences.best(to, swift.items.of(list.t), list.at, .Own(swift.items.of(list.t).element()), n.sort() == predicates.names.MAXIMUM) catch { x => {
+                list.done()
+                fail x
+            } }
+            list.done()
+        }
+        predicates.names.AT_INDEX | predicates.names.AT_RANGE => part(n, frames, to)?
+        predicates.names.AT_KEY | predicates.names.AT_KEY_OR => lookup(n, frames, to)?
+        predicates.names.RANGE | predicates.names.CLOSED_RANGE => range(n, frames, to)?
+        predicates.names.CAST | predicates.names.FORCE_CAST => cast(n, frames, to)?
+        predicates.names.FLAT_MAP => flat_map(n, frames, to)?
+        predicates.names.COALESCE => {
+            let v = value(n.operand(0), frames)?
+            let empty = swift.values.case_of(v.at, v.t) != 0
+            if !empty { swift.values.copy(to, v.at, t) }
+            v.done()
+            if empty { evaluate(n.operand(1), frames, to)? }
+        }
+        predicates.names.UNWRAP => {
+            let v = value(n.operand(0), frames)?
+            let empty = swift.values.case_of(v.at, v.t) != 0
+            if !empty { swift.values.copy(to, v.at, t) }
+            v.done()
+            if empty { fail failure(NO_VALUE, "Found nil when unwrapping value of type '${swift.show.type_name(v.t)}'") }
+        }
+        predicates.names.NIL => swift.values.set_case(to, 1, t)
+        predicates.names.COMPARE_CASELESS | predicates.names.COMPARE_LOCALIZED => {
+            let a = value(n.operand(0), frames)?
+            let b = value(n.operand(1), frames) catch { x => {
+                a.done()
+                fail x
+            } }
+            let caseless = n.sort() == predicates.names.COMPARE_CASELESS
+            k.w64(to, foundation.compare_texts(text(a), text(b), if caseless { 1 } else { 0 }, !caseless).to_u64())
+            a.done()
+            b.done()
+        }
+        predicates.names.PREDICATE | predicates.names.APPLY => apply(n, frames, to)?
+        _ => k.w8(to, if holds(n, frames)? { 1 } else { 0 })
+    }
+}
+
+/// An expression of a type of the app's: it gets the variables as `PredicateBindings`.
+fn foreign(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let bindings = heap.alloc(8)
+    k.w64(bindings, bindings_of(frames))
+    let w = k.r64(n.s + OPERANDS)
+    let c = swift.code.Call.to(k.r64(w + swift.types.slot(swift.types.find(EXPRESSION), "8evaluatey6OutputQzAA0B8BindingsVKF") * 8))
+    c.x(0, bindings)
+    c.x(1, n.type_())
+    c.x(2, w)
+    c.self_(n.at)
+    c.result_at(to)
+    c.run()
+    let error = c.thrown()
+    c.done()
+    objc.release(k.r64(bindings))
+    heap.free(bindings)
+    if error != 0 { fail swift.args.Thrown { error } }
+}
+
+// The operators of an `ArithmeticOperator` as the standard library's protocols have them.
+const OPERATORS: [(str, str); 3] = [("s18AdditiveArithmeticP", "1poiyxx_xtFZ"), ("s18AdditiveArithmeticP", "1soiyxx_xtFZ"), ("Sj", "1moiyxx_xtFZ")]
+
+fn calculate(n: Node, to: u64, a: Value, b: Value) needs { guest.App } {
+    let (protocol, method) = match n.sort() {
+        predicates.names.INT_DIVISION => ("Sz", "1doiyxx_xtFZ")
+        predicates.names.REMAINDER => ("Sz", "1roiyxx_xtFZ")
+        predicates.names.FLOAT_DIVISION => ("SF", "1doiyxx_xtFZ")
+        _ => (OPERATORS[k.r8(n.own()).to_u64() % 3].0.clone(), OPERATORS[k.r8(n.own()).to_u64() % 3].1.clone())
+    }
+    let p = swift.types.find(protocol)
+    let _ = swift.items.ask(swift.witness.find(a.t, p), swift.types.slot(p, method), a.t, a.t, to, [a.at, b.at])
+}
+
+fn filter(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let list = value(n.operand(0), frames)?
+    let how = swift.items.of(list.t)
+    let own = heap.alloc(FRAME_BYTES)
+    put_frame(own, k.r64(n.own()), how.element(), 0, frames, 0)
+    let out = swift.lists.build(how.element(), 0)
+    let w = how.walk(list.at)
+    let failed: Option<swift.args.Thrown> = .None
+    while true {
+        let e = w.next()
+        if e == 0 { break }
+        move_frame(own, e)
+        let good = holds(n.operand(1), own) catch { x => {
+            failed = .Some(x)
+            break
+        } }
+        if good { out.push(e) }
+    }
+    w.done()
+    list.done()
+    heap.free(own)
+    let a = out.done()
+    if failed is .Some(x) {
+        objc.release(a)
+        fail x
+    }
+    k.w64(to, a)
+}
+
+fn is_between(at: u64, from: u64, end: u64, t: u64, last: bool) -> bool needs { guest.App } {
+    if swift.hashing.before(at, from, t) { return false }
+    if last { !swift.hashing.before(end, at, t) } else { swift.hashing.before(at, end, t) }
+}
+
+/// `collection[index]` and `collection[range]`.
+fn part(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let list = value(n.operand(0), frames)?
+    let i = value(n.operand(1), frames) catch { x => {
+        list.done()
+        fail x
+    } }
+    let how = swift.items.of(list.t)
+    let whole = n.sort() == predicates.names.AT_INDEX
+    let t = how.index()
+    let from = swift.values.room(t)
+    let end = swift.values.room(t)
+    how.start(from, list.at)
+    how.end(end, list.at)
+    let bad = 0u64
+    let upper = if whole { 0 } else { i.at + swift.abi.align_up(swift.abi.size(t), swift.abi.align_mask(t)) }
+    if !is_between(i.at, from, end, t, !whole) { bad = i.at } else if !whole && !is_between(upper, from, end, t, true) { bad = upper }
+    let message = if bad == 0 { "" } else {
+        "Index ${swift.show.describe(bad, t, false)} was not within the valid bounds of the collection (${swift.show.describe(from, t, false)} ${if whole { "..<" } else { "..." }} ${swift.show.describe(end, t, false)})"
+    }
+    if bad == 0 { if whole { how.read(to, list.at, i.at) } else { how.slice(to, list.at, i.at, upper) } }
+    swift.values.drop(from, t)
+    swift.values.drop(end, t)
+    i.done()
+    list.done()
+    if bad != 0 { fail failure(INVALID, message) }
+}
+
+/// `dictionary[key]`, with a default or not.
+fn lookup(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let all = value(n.operand(0), frames)?
+    let key = value(n.operand(1), frames) catch { x => {
+        all.done()
+        fail x
+    } }
+    let held = swift.abi.argument(all.t, 1)
+    let table = swift.sets.open(k.r64(all.at), key.t, held)
+    let (b, found) = table.find(key.at)
+    if found { swift.values.copy(to, table.value_at(b), held) }
+    key.done()
+    all.done()
+    if n.sort() == predicates.names.AT_KEY { swift.values.set_case(to, if found { 0 } else { 1 }, n.output()) } else if !found { evaluate(n.operand(2), frames, to)? }
+}
+
+fn range(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let a = value(n.operand(0), frames)?
+    let b = value(n.operand(1), frames) catch { x => {
+        a.done()
+        fail x
+    } }
+    let message = if !swift.hashing.before(b.at, a.at, a.t) { "" } else {
+        "Range requires that lowerBound (${swift.show.describe(a.at, a.t, false)}) <= upperBound (${swift.show.describe(b.at, b.t, false)})"
+    }
+    if message.is_empty() {
+        swift.values.copy(to, a.at, a.t)
+        swift.values.copy(to + swift.abi.align_up(swift.abi.size(a.t), swift.abi.align_mask(a.t)), b.at, b.t)
+    }
+    a.done()
+    b.done()
+    if message.is_empty() { return }
+    if n.sort() == predicates.names.CLOSED_RANGE { k.die("the app stopped: Fatal error: Range requires lowerBound <= upperBound") }
+    fail failure(INVALID, message)
+}
+
+fn cast(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let v = value(n.operand(0), frames)?
+    let want = swift.abi.argument(n.type_(), 1)
+    let good = swift.casts.dynamic(to, v.at, v.t, want, 0)
+    let from = if good { "" } else { swift.show.type_name(swift.casts.dynamic_type(v.at, v.t)) }
+    v.done()
+    if n.sort() == predicates.names.CAST { swift.values.set_case(to, if good { 0 } else { 1 }, n.output()) } else if !good {
+        fail failure(NO_CAST, "Failed to cast value of type '$from' to '${swift.show.type_name(want)}'")
+    }
+}
+
+/// `optional.flatMap { … }`, which is also what `if let` and `?.` become.
+fn flat_map(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let v = value(n.operand(0), frames)?
+    let out = n.output()
+    if swift.values.case_of(v.at, v.t) != 0 {
+        v.done()
+        return swift.values.set_case(to, 1, out)
+    }
+    let own = heap.alloc(FRAME_BYTES)
+    put_frame(own, k.r64(n.own()), swift.abi.argument(v.t, 0), v.at, frames, 0)
+    evaluate(n.operand(1), own, to) catch { x => {
+        heap.free(own)
+        v.done()
+        fail x
+    } }
+    heap.free(own)
+    v.done()
+    // The closure gave the value or the optional.
+    if n.operand(1).output() != out { swift.values.set_case(to, 0, out) }
+}
+
+// ---- predicates ----
+
+/// Where a predicate or an expression of type `t` has its expression, and where its variables.
+pub struct Whole {
+    pub body: Node
+    /// The numbers of the variables, one word each.
+    pub variables: u64
+    pub inputs: Vec<u64>
+}
+
+/// Looks into a `Predicate` or `Expression` of type `t` at `p`.
+pub fn open(p: u64, t: u64) -> Whole needs { guest.App } {
+    Whole {
+        body: Node.of(k.r64(p + 24), swift.values.any_value(p))
+        variables: p + EXISTENTIAL_BYTES
+        // How many there are comes first among the arguments.
+        inputs: swift.packs.members(swift.abi.argument(t, 1))
+    }
+}
+
+/// `any StandardPredicateExpression<Bool>`: a container and one table.
+const EXISTENTIAL_BYTES: u64 = 40
+
+/// Frames for the inputs, whose addresses are in a list at `inputs`.
+fn enter(w: Whole, inputs: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = w.inputs.len()
+    let own = heap.alloc(FRAME_BYTES * n + 8)
+    for i in 0..n { put_frame(own + i * FRAME_BYTES, k.r64(w.variables + i * 8), w.inputs[i], k.r64(inputs + i * 8), if i + 1 < n { own + (i + 1) * FRAME_BYTES } else { 0 }, 0) }
+    if n == 0 { 0 } else { own }
+}
+
+/// Tries a predicate of type `t` on values whose addresses are in a list.
+pub fn passes(p: u64, t: u64, inputs: u64) -> bool needs { guest.App } fails { swift.args.Thrown } {
+    let w = open(p, t)
+    let frames = enter(w, inputs)
+    let out = holds(w.body, frames) catch { x => {
+        heap.free(frames)
+        fail x
+    } }
+    heap.free(frames)
+    out
+}
+
+/// A predicate or an expression inside of another one.
+fn apply(n: Node, frames: u64, to: u64) needs { guest.App } fails { swift.args.Thrown } {
+    let what = value(n.operand(0), frames)?
+    let block = swift.meta.fields(n.type_())
+    let input = swift.meta.field(block, 1).type_
+    let count = swift.packs.count(swift.abi.argument(what.t, 1))
+    let list = heap.alloc(count * 8 + 8)
+    let made: Vec<Value> = []
+    let failed: Option<swift.args.Thrown> = .None
+    for i in 0..count {
+        // One input is the value itself, more are a tuple.
+        let single = swift.abi.kind(input) != swift.abi.TUPLE
+        let child = Node.of(if single { input } else { swift.meta.tuple_type(input, i) }, n.own() + (if single { 0 } else { swift.meta.tuple_offset(input, i) }))
+        let v = value(child, frames) catch { x => {
+            failed = .Some(x)
+            break
+        } }
+        k.w64(list + i * 8, v.at)
+        made.push(v)
+    }
+    if failed is .None {
+        let w = open(what.at, what.t)
+        let inner = enter(w, list)
+        evaluate(w.body, inner, to) catch { x => { failed = .Some(x) } }
+        heap.free(inner)
+    }
+    for v in made { v.done() }
+    heap.free(list)
+    what.done()
+    if failed is .Some(x) { fail x }
+}
+
+// ---- PredicateBindings ----
+
+const PAIR: str = "10Foundation20PredicateExpressionsO10VariableIDV"
+
+/// What an element of the array in a `PredicateBindings` is: a variable's number and an `Any`.
+fn pair() -> u64 needs { guest.App } { swift.meta.tuple([meta(PAIR, []), swift.meta.existential([], false, 0)], "id value ") }
+
+/// The array that says the same as some frames.
+fn bindings_of(frames: u64) -> u64 needs { guest.App } {
+    let out = swift.lists.build(pair(), 0)
+    let f = frames
+    while f != 0 {
+        let at = out.slot()
+        k.w64(at, k.r64(f + F_KEY))
+        swift.values.put_any(at + 8, k.r64(f + F_VALUE), k.r64(f + F_TYPE))
+        out.added()
+        f = k.r64(f + F_NEXT)
+    }
+    out.done()
+}
+
+/// Frames for what is in the array of a `PredicateBindings`.
+fn frames_of(a: u64) -> u64 needs { guest.App } {
+    let n = swift.arrays.count(a)
+    if n == 0 { return 0 }
+    let own = heap.alloc(n * FRAME_BYTES)
+    for i in 0..n {
+        let e = swift.arrays.element(a, pair(), i)
+        put_frame(own + i * FRAME_BYTES, k.r64(e), k.r64(e + 32), swift.values.any_value(e + 8), if i + 1 < n { own + (i + 1) * FRAME_BYTES } else { 0 }, 0)
+    }
+    own
+}
+
+// ---- making nodes ----
+
+/// Address of the value of field `i` of a new node of type `t` at `to`.
+fn field(t: u64, i: u64) -> swift.meta.Field needs { guest.App } { swift.meta.field(swift.meta.fields(t), i) }
+
+fn node_path(sort: u64) -> str { "10Foundation20PredicateExpressionsO${predicates.names.NODES[sort - 1].name}" }
+
+/// `build_Equal(lhs:rhs:)` and the like: the operands, an operator or a key path, then the types.
+fn build(f: frame.Frame, sort: u64) needs { guest.App } {
+    let a = swift.args.of(f)
+    let to = f.x(8)
+    let operands = operand_count(sort)
+    let given: Vec<u64> = [a.next() for _ in 0..operands]
+    let has_operator = sort == predicates.names.COMPARISON || sort == predicates.names.ARITHMETIC
+    let extra = if has_operator || sort == predicates.names.KEY_PATH { a.next() } else { 0 }
+    let types: Vec<u64> = [a.next() for _ in 0..operands]
+    match sort {
+        // Which type the key path leads to is known from the path.
+        predicates.names.KEY_PATH => types.push(swift.keypaths.value_type(extra))
+        predicates.names.CAST | predicates.names.FORCE_CAST | predicates.names.TYPE_CHECK | predicates.names.UNWRAP | predicates.names.AT_KEY => types.push(a.next())
+        _ => {}
+    }
+    let t = meta(node_path(sort), types)
+    let first: u64 = if has_operator { 1 } else { 0 }
+    if has_operator { k.w8(to, k.r8(extra)) }
+    for i in 0..operands { swift.values.copy(to + field(t, first + i).offset, given[i], types[i]) }
+    if sort == predicates.names.KEY_PATH { k.w64(to + field(t, 1).offset, objc.retain(extra)) }
+}
+
+fn operand_count(sort: u64) -> u64 {
+    match sort {
+        predicates.names.KEY_PATH | predicates.names.NOT | predicates.names.MINUS | predicates.names.MAXIMUM | predicates.names.MINIMUM | predicates.names.CAST | predicates.names.FORCE_CAST
+            | predicates.names.TYPE_CHECK | predicates.names.UNWRAP => 1
+        predicates.names.CONDITIONAL | predicates.names.AT_KEY_OR => 3
+        _ => 2
+    }
+}
+
+/// `build_filter(sequence) { variable in … }` and the others with a closure.
+fn build_over(f: frame.Frame, sort: u64) needs { guest.App } {
+    let a = swift.args.of(f)
+    let to = f.x(8)
+    let from = a.next()
+    let builder = a.closure()
+    let left = a.next()
+    let right = a.next()
+    let types: Vec<u64> = [left, right]
+    if sort == predicates.names.FLAT_MAP {
+        let wrapped = a.next()
+        types = [left, wrapped, right, a.next()]
+    }
+    let t = meta(node_path(sort), types)
+    swift.values.copy(to, from, left)
+    let variable = heap.alloc(8)
+    k.w64(variable, new_variable())
+    // The closures the macro makes throw nothing.
+    builder.into(to + field(t, 1).offset, variable) catch { _ => {} }
+    builder.done()
+    k.w64(to + field(t, 2).offset, k.r64(variable))
+    heap.free(variable)
+}
+
+/// `build_evaluate(predicate, input…)`: the inputs are a list of addresses.
+fn build_apply(f: frame.Frame, sort: u64) needs { guest.App } {
+    let to = f.x(8)
+    let what = f.x(2)
+    let count = what
+    let left = f.x(3)
+    let inputs = swift.packs.at(f.x(4), count)
+    let types: Vec<u64> = [left, inputs]
+    if sort == predicates.names.APPLY { types.push(f.x(5)) }
+    let t = meta(node_path(sort), types)
+    swift.values.copy(to, f.x(0), left)
+    let own = field(t, 1)
+    for i in 0..count {
+        let single = swift.abi.kind(own.type_) != swift.abi.TUPLE
+        swift.values.copy(to + own.offset + (if single { 0 } else { swift.meta.tuple_offset(own.type_, i) }), k.r64(f.x(1) + i * 8), swift.packs.member(inputs, i))
+    }
+}
+
+/// `Predicate { … }` and `Expression { … }`: variables for the inputs, then the closure's answer.
+fn make(f: frame.Frame) needs { guest.App } {
+    let to = f.x(8)
+    let n = f.x(2)
+    let list = heap.alloc(n * 8 + 8)
+    for i in 0..n {
+        let at = to + EXISTENTIAL_BYTES + i * 8
+        k.w64(at, new_variable())
+        k.w64(list + i * 8, at)
+    }
+    let c = swift.code.Call.to(f.x(0))
+    c.self_(f.x(1))
+    c.x(0, list)
+    c.result_at(to)
+    c.run()
+    c.done()
+    heap.free(list)
+}
+
+/// Writes `Value<Bool>` as `any StandardPredicateExpression<Bool>`.
+fn put_truth(to: u64, truth: bool) needs { guest.App } {
+    let t = k.r64(TRUTH)
+    if t == 0 {
+        t = meta(node_path(predicates.names.VALUE), [meta("Sb", [])])
+        k.w64(TRUTH, t)
+        k.w64(TRUTH + 8, swift.witness.find(t, swift.types.find("10Foundation27StandardPredicateExpressionP")))
+    }
+    k.w64(to, if truth { 1 } else { 0 })
+    k.w64(to + 24, t)
+    k.w64(to + 32, k.r64(TRUTH + 8))
+}
+
+/// `sequence.filter(predicate)`.
+fn filtered(f: frame.Frame) needs { guest.App } fails { swift.args.Thrown } {
+    let how = swift.items.of(f.x(1))
+    let t = meta("10Foundation9PredicateV", [swift.packs.of([how.element()])])
+    let w = open(f.x(0), t)
+    let own = heap.alloc(FRAME_BYTES)
+    put_frame(own, k.r64(w.variables), how.element(), 0, 0, 0)
+    let out = swift.lists.build(how.element(), 0)
+    let walk = how.walk(f.x20())
+    let failed: Option<swift.args.Thrown> = .None
+    while true {
+        let e = walk.next()
+        if e == 0 { break }
+        move_frame(own, e)
+        let good = holds(w.body, own) catch { x => {
+            failed = .Some(x)
+            break
+        } }
+        if good { out.push(e) }
+    }
+    walk.done()
+    heap.free(own)
+    let a = out.done()
+    if failed is .Some(x) {
+        objc.release(a)
+        fail x
+    }
+    f.ret(a)
+}
+
+pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
+    let (_, run, sort) = predicates.names.TABLE[i]
+    answer(run, sort, f) catch { x => swift.args.leave(f, x) }
+}
+
+fn answer(run: predicates.names.Fn, sort: u64, f: frame.Frame) needs { guest.App } fails { swift.args.Thrown } {
+    match run {
+        .NodeEvaluate => {
+            let frames = frames_of(k.r64(f.x(0)))
+            evaluate(Node.of(f.x(1), f.x20()), frames, f.x(8)) catch { x => {
+                heap.free(frames)
+                fail x
+            } }
+            heap.free(frames)
+        }
+        .Build => build(f, sort)
+        .BuildArg | .BuildItself => swift.values.copy(f.x(8), f.x(0), f.x(1))
+        .BuildNil => {}
+        .BuildOver => build_over(f, sort)
+        .BuildApply => build_apply(f, sort)
+        .Make => make(f)
+        .Test => f.ret_bool(passes(f.x20(), f.x(1), f.x(0))?)
+        .Constant => {
+            put_truth(f.x(8), sort != 0)
+            for i in 0..f.x(0) { k.w64(f.x(8) + EXISTENTIAL_BYTES + i * 8, new_variable()) }
+        }
+        .Expression => swift.values.copy(f.x(8), f.x20(), field(meta("10Foundation9PredicateV", [swift.packs.of([])]), 0).type_)
+        .Filter => filtered(f)?
+        _ => k.die("predicates: $run is not written")
+    }
+}
