@@ -1,0 +1,219 @@
+/// How the values of a type travel between functions.
+///
+/// Swift takes a value apart: whole numbers and pointers go into x registers, floating point
+/// numbers into d registers. What is smaller than a word shares one with its neighbours in the
+/// same eight bytes. A value that would need more than four registers is passed by address, and
+/// so is any value whose layout the caller does not know: that of a type parameter, or of a type
+/// that Apple's library keeps to itself ([[swift.types.Type]], `resilient`).
+namespace swift.passing
+
+/// Most registers one value is taken apart into.
+const MOST: u64 = 4
+
+// A plan is a kept block: how many registers, or 0 for by address; then a word for each: its
+// offset in the value, plus one of these.
+const DOUBLE: u64 = 1 << 32
+const SINGLE: u64 = 2 << 32
+
+priv struct Leaf {
+    at: u64
+    bytes: u64
+    class: u64
+}
+
+/// The plan for a type.
+priv fn plan(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let have = swift.table.get(swift.table.PASSING, [t])
+    if have != 0 { return have }
+    let leaves: Vec<Leaf> = []
+    let words: Vec<u64> = []
+    if take_apart(t, 0, mut leaves) {
+        for l in leaves {
+            let unit = l.at / 8
+            for u in unit..((l.at + l.bytes + 7) / 8) {
+                let last = words.len()
+                if last > 0 && (words[last - 1] & 0xffff_ffff) / 8 == u { words[last - 1] = u * 8 } else { words.push(if u == unit && l.class != 0 { l.at | l.class } else { u * 8 }) }
+            }
+        }
+    }
+    let direct = words.len() <= MOST && (words.len() > 0 || swift.abi.size(t) == 0)
+    let b = world.statics(16 + words.len() * 8)
+    k.w64(b, if direct { 1 } else { 0 })
+    k.w64(b + 8, if direct { words.len() } else { 0 })
+    if direct { for i in 0..words.len() { k.w64(b + 16 + i * 8, words[i]) } }
+    let _ = swift.table.add(swift.table.PASSING, [t], b)
+    b
+}
+
+/// Lists what a value consists of. Answers no if nobody outside its library knows.
+priv fn take_apart(t: u64, at: u64, mut out: Vec<Leaf>) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let bytes = swift.abi.size(t)
+    match swift.abi.kind(t) {
+        swift.abi.STRUCT => {
+            if swift.types.is_resilient(swift.abi.descriptor(t)) { return false }
+            let block = swift.meta.fields(t)
+            if k.r64(block) == 0 {
+                if bytes > 0 { out.push(Leaf { at, bytes, class: 0 }) }
+                return true
+            }
+            for i in 0..k.r64(block) {
+                let f = swift.meta.field(block, i)
+                if f.type_ == 0 || !take_apart(f.type_, at + f.offset, mut out) { return false }
+            }
+        }
+        swift.abi.TUPLE => {
+            for i in 0..swift.meta.tuple_count(t) {
+                if !take_apart(swift.meta.tuple_type(t, i), at + swift.meta.tuple_offset(t, i), mut out) { return false }
+            }
+        }
+        swift.abi.ENUM | swift.abi.OPTIONAL => {
+            if swift.types.is_resilient(swift.abi.descriptor(t)) { return false }
+            let block = swift.meta.fields(t)
+            for i in 0..k.r64(block) {
+                let f = swift.meta.field(block, i)
+                let inside: Vec<Leaf> = []
+                if f.type_ != 0 && !take_apart(f.type_, 0, mut inside) { return false }
+            }
+            // A payload and what tells the cases apart are bits, whatever they are made of.
+            if bytes > 0 { out.push(Leaf { at, bytes, class: 0 }) }
+        }
+        _ => {
+            if bytes > 0 { out.push(Leaf { at, bytes, class: if t == swift.meta.builtin("Bf64_") { DOUBLE } else if t == swift.meta.builtin("Bf32_") { SINGLE } else { 0 } }) }
+        }
+    }
+    true
+}
+
+pub fn is_direct(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { k.r64(plan(t)) == 1 }
+
+/// How many x and d registers a value takes as an argument.
+pub fn registers(t: u64) -> (u64, u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let p = plan(t)
+    if k.r64(p) == 0 { return (1, 0) }
+    let x: u64 = 0
+    let d: u64 = 0
+    for i in 0..k.r64(p + 8) {
+        if (k.r64(p + 16 + i * 8) >> 32) == 0 { x += 1 } else { d += 1 }
+    }
+    (x, d)
+}
+
+/// Takes the next argument, of type `t`. Returns where the value is: where the caller has it, or
+/// put together at `room`, which must be large enough. Either way it is still the caller's.
+pub fn argument(mut a: swift.args.Args, t: u64, room: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = plan(t)
+    if k.r64(p) == 0 { return a.next() }
+    let size = swift.abi.size(t)
+    for i in 0..k.r64(p + 8) {
+        let word = k.r64(p + 16 + i * 8)
+        let at = room + (word & 0xffff_ffff)
+        match word & ~0xffff_ffffu64 {
+            DOUBLE => k.wf64(at, a.double())
+            SINGLE => k.wf32(at, a.single())
+            _ => put(at, a.next(), std.num.min(size - (word & 0xffff_ffff), 8))
+        }
+    }
+    room
+}
+
+/// Writes the lowest `bytes` bytes of a word.
+priv fn put(at: u64, v: u64, bytes: u64) needs { std.Unsafe } {
+    match bytes {
+        8 => k.w64(at, v)
+        4 => k.w32(at, v.to_u32())
+        _ => {
+            for i in 0..bytes { k.w8(at + i, (v >> i * 8).to_u8()) }
+        }
+    }
+}
+
+priv fn get(at: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    let v: u64 = 0
+    match bytes {
+        8 => { v = k.r64(at) }
+        4 => { v = k.r32(at).to_u64() }
+        _ => {
+            for i in 0..bytes { v |= k.r8(at + i).to_u64() << i * 8 }
+        }
+    }
+    v
+}
+
+/// Returns the value at `from` from the function called with `f`, which takes it over: in
+/// registers, or where the caller has made room.
+pub fn give(f: frame.Frame, t: u64, from: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let p = plan(t)
+    if k.r64(p) == 0 {
+        swift.values.take(f.x(8), from, t)
+        return
+    }
+    let size = swift.abi.size(t)
+    let x: u64 = 0
+    let d: u64 = 0
+    for i in 0..k.r64(p + 8) {
+        let word = k.r64(p + 16 + i * 8)
+        let at = from + (word & 0xffff_ffff)
+        match word & ~0xffff_ffffu64 {
+            DOUBLE => {
+                f.set_d(d, k.rf64(at))
+                d += 1
+            }
+            SINGLE => {
+                f.set_s(d, k.rf32(at))
+                d += 1
+            }
+            _ => {
+                f.set(x, get(at, std.num.min(size - (word & 0xffff_ffff), 8)))
+                x += 1
+            }
+        }
+    }
+}
+
+/// Passes the value at `from` as the next argument of a call: `x` and `d` count the registers
+/// used so far.
+pub fn pass(c: swift.code.Call, mut x: u64, mut d: u64, t: u64, from: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let p = plan(t)
+    if k.r64(p) == 0 {
+        c.x(x, from)
+        x += 1
+        return
+    }
+    let size = swift.abi.size(t)
+    for i in 0..k.r64(p + 8) {
+        let word = k.r64(p + 16 + i * 8)
+        let at = from + (word & 0xffff_ffff)
+        match word & ~0xffff_ffffu64 {
+            DOUBLE => {
+                c.d(d, k.rf64(at))
+                d += 1
+            }
+            SINGLE => k.die("a Float argument in a call back into the app")
+            _ => {
+                c.x(x, get(at, std.num.min(size - (word & 0xffff_ffff), 8)))
+                x += 1
+            }
+        }
+    }
+}
+
+/// What a call returned, written to `out`. For a type that comes back by address the call must
+/// have been told `result_at(out)`.
+pub fn result(c: swift.code.Call, t: u64, out: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let p = plan(t)
+    if k.r64(p) == 0 { return }
+    let size = swift.abi.size(t)
+    let x: u64 = 0
+    let d: u64 = 0
+    for i in 0..k.r64(p + 8) {
+        let word = k.r64(p + 16 + i * 8)
+        let at = out + (word & 0xffff_ffff)
+        if (word & ~0xffff_ffffu64) == DOUBLE {
+            k.wf64(at, c.got_d(d))
+            d += 1
+        } else {
+            put(at, c.got(x), std.num.min(size - (word & 0xffff_ffff), 8))
+            x += 1
+        }
+    }
+}
