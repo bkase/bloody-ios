@@ -709,11 +709,9 @@ Mistakes that cost time:
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
   The title of a split view's middle column that came first can stay small on Apple's when somebody
-  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps the color
-  of the first screen that gives it one on Apple's; ours takes each screen's. Closures of
-  `userActivity` run once when a view appears, on Apple's three times. When a stack, a split view or a
-  tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
-  once more; ours stay silent.
+  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps what the
+  first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
+  each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
   any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
