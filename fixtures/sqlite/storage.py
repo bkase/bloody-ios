@@ -70,6 +70,10 @@ class Wrong(Exception):
     pass
 
 
+largest = 0
+left = {"": 0, "-wal": 0, "-journal": 0}
+
+
 def too_long(*_):
     raise Wrong("ours takes too long")
 
@@ -187,7 +191,8 @@ class Known:
         return [x for x in self.trees if x.table == t.name and x is not t]
 
     def step(self):
-        """One change to a table."""
+        """One change to a table, or a few: rows to put in, ("put", tree, key, row), and to take out,
+        ("drop", tree, key, row). A row that is put in replaces none."""
         tables = [t for t in self.trees if t.what == "table"]
         if not tables:
             return []
@@ -198,40 +203,53 @@ class Known:
             row = [random_value(r, self.big) for _ in range(3)]
             if t.kind == "table":
                 last = max(t.rows) if t.rows else 0
-                rowid = r.choice([last + 1 if last < (1 << 62) else r.randrange(1 << 40), last + 1 if last < (1 << 62) else 5, r.randrange(1, 2000), r.randrange(-(1 << 63), 1 << 63) if r.random() < 0.05 else r.randrange(1, 100000)])
-                out = self.forget(t, rowid) if rowid in t.rows else []
-                t.rows[rowid] = row
-                out.append(f"row 0 {t.root} {rowid} {' '.join(map(token, row))}")
-                for x in self.indexes(t):
-                    out.append(f"key 0 {x.root} {x.order.letters}b {' '.join(map(token, row[: len(x.order.letters)]))} i{rowid}")
-                return out
-            if row[0] is None:
-                row[0] = r.randrange(1 << 30)
-            # Keys that are equal for a collation or as numbers are one key; ours decides which stay.
-            key = same(row[0], t.order.letters)
+                after = last + 1 if last < (1 << 62) else r.randrange(1 << 40)
+                key = r.choice([after, after, r.randrange(1, 2000), r.randrange(-(1 << 63), 1 << 63) if r.random() < 0.05 else r.randrange(1, 100000)])
+            else:
+                if row[0] is None:
+                    row[0] = r.randrange(1 << 30)
+                # Keys that are equal for the collation are one key.
+                key = same(row[0], t.order.letters)
+            out = [("drop", t, key, t.rows[key])] if key in t.rows else []
             t.rows[key] = row
-            return [f"key 0 {t.root} {t.order.letters} {' '.join(map(token, row))}"]
+            return out + [("put", t, key, row)]
         if k < 0.97:
             key = r.choice(list(t.rows)) if len(t.rows) < 50 or r.random() < 0.5 else min(t.rows, key=repr)
-            if t.kind == "table":
-                return self.forget(t, key)
-            row = t.rows.pop(key)
-            return [f"rmkey 0 {t.root} {t.order.letters} {token(row[0])}"]
+            return [("drop", t, key, t.rows.pop(key))]
         # A lot at once.
+        return [("drop", t, key, t.rows.pop(key)) for key in list(t.rows)[:: r.choice([1, 2, 3])]]
+
+    def ours(self, changes):
+        """The same as instructions for ours."""
         out = []
-        for key in list(t.rows)[:: r.choice([1, 2, 3])]:
-            if t.kind == "table":
-                out += self.forget(t, key)
-            else:
-                out.append(f"rmkey 0 {t.root} {t.order.letters} {token(t.rows.pop(key)[0])}")
+        for i, (what, t, key, row) in enumerate(changes):
+            if t.kind == "without":
+                # What comes in the place of another needs no deletion first.
+                if what == "put":
+                    out.append(f"key 0 {t.root} {t.order.letters} {' '.join(map(token, row))}")
+                elif not (i + 1 < len(changes) and changes[i + 1][:3] == ("put", t, key)):
+                    out.append(f"rmkey 0 {t.root} {t.order.letters} {token(row[0])}")
+                continue
+            out.append(f"row 0 {t.root} {key} {' '.join(map(token, row))}" if what == "put" else f"rm 0 {t.root} {key}")
+            for x in self.indexes(t):
+                n = len(x.order.letters)
+                out.append(f"{'key' if what == 'put' else 'rmkey'} 0 {x.root} {x.order.letters}b {' '.join(map(token, row[:n]))} i{key}")
         return out
 
-    def forget(self, t, rowid):
-        row = t.rows.pop(rowid)
-        out = [f"rm 0 {t.root} {rowid}"]
-        for x in self.indexes(t):
-            out.append(f"rmkey 0 {x.root} {x.order.letters}b {' '.join(map(token, row[: len(x.order.letters)]))} i{rowid}")
-        return out
+    def real(self, c, changes):
+        """And for the real one."""
+        for what, t, key, row in changes:
+            if t.kind == "without":
+                c.execute(f"INSERT INTO {t.name} VALUES(?,?,?)", row) if what == "put" else c.execute(f"DELETE FROM {t.name} WHERE a IS ?", [row[0]])
+            elif what == "put":
+                c.execute(f"INSERT INTO {t.name}(rowid,a,b,c) VALUES(?,?,?,?)", [key] + row)
+            else:
+                c.execute(f"DELETE FROM {t.name} WHERE rowid=?", [key])
+
+    def learn_roots(self, c):
+        """After the real one has moved things."""
+        for t in self.trees:
+            t.row, t.root = c.execute("SELECT rowid, rootpage FROM sqlite_schema WHERE name=?", [t.name.encode().decode()]).fetchone()
 
     def check_ours(self):
         got = self.o.ask("check 0 1 " + " ".join(str(t.root) for t in self.trees))[0]
@@ -273,6 +291,8 @@ class Known:
                     for k in set(got) | set(t.rows):
                         if got.get(k) != t.rows.get(k):
                             raise Wrong(f"{t.name}: the real one has {k}: {str(got.get(k))[:200]}, not {str(t.rows.get(k))[:200]}")
+        global largest
+        largest = max(largest, c.execute("PRAGMA page_count").fetchone()[0])
         c.close()
 
 
@@ -332,7 +352,7 @@ def write(o, seed, folder, steps):
                 points = points[:i]
             lines = []
             for _ in range(r.randrange(steps)):
-                lines += d.step()
+                lines += d.ours(d.step())
             o.do(*lines)
             if r.random() < 0.3:
                 d.check_ours()
@@ -357,7 +377,124 @@ def write(o, seed, folder, steps):
     o.do("close 0")
 
 
-KINDS = dict(write=write)
+def fetch(o, host):
+    """The files of ours, for the real one."""
+    for x in ["", "-wal", "-journal", "-shm"]:
+        if os.path.exists(host + x):
+            os.remove(host + x)
+        o.ask(f"get ~/w.db{x} {host}{x}")
+
+
+def give(o, host):
+    o.do("wipe ~/w.db")
+    for x in ["", "-wal", "-journal"]:
+        if os.path.exists(host + x):
+            o.do(f"put {host}{x} ~/w.db{x}")
+            with open(host + x, "rb") as f:
+                if f.read(8) in (b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7", b"\x37\x7f\x06\x82\x00\x2d\xe2\x18", b"\x37\x7f\x06\x83\x00\x2d\xe2\x18"):
+                    left[x] += 1
+
+
+def turns(o, seed, folder, steps):
+    """The real one makes a file and changes it, then ours, and so on. The files are taken as they are
+    while the real one still has them open, in the middle of a transaction too: as if its app had
+    been killed."""
+    r = random.Random(seed)
+    host, copy_ = f"{folder}/w.db", f"{folder}/c.db"
+    for x in ["", "-wal", "-journal", "-shm"]:
+        if os.path.exists(host + x):
+            os.remove(host + x)
+    c = sqlite3.connect(host, isolation_level=None)
+    size = r.choice([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
+    auto = r.choice([0, 0, 1, 2])
+    c.execute(f"PRAGMA page_size={size}")
+    c.execute(f"PRAGMA auto_vacuum={auto}")
+    c.execute(f"PRAGMA encoding='{r.choice(['UTF-8', 'UTF-8', 'UTF-16le', 'UTF-16be'])}'")
+    logged = r.random() < 0.5
+    d = Known(o, r, host)
+    d.big = r.choice([200, 3000, 3 * size])
+    for i in range(r.randrange(2, 5)):
+        # The real one's turn.
+        c.execute(f"PRAGMA journal_mode={'WAL' if logged else r.choice(['DELETE', 'TRUNCATE', 'PERSIST'])}")
+        c.execute("PRAGMA synchronous=OFF")
+        c.execute(f"PRAGMA wal_autocheckpoint={r.choice([0, 0, 10, 1000])}")
+        # Little memory, so that it writes in the middle of a transaction.
+        c.execute(f"PRAGMA cache_size={r.choice([1, 5, 100])}")
+        for _ in range(r.randrange(1, 4)):
+            c.execute("BEGIN IMMEDIATE")
+            while not d.trees or r.random() < 0.3:
+                d.made += 1
+                name = f"t{d.made}"
+                if r.random() < 0.7:
+                    t = Tree(name, 0, f"CREATE TABLE {name}(a,b,c)", "table")
+                    n = r.randrange(3)
+                else:
+                    order = Order(r.choice("bBnr"))
+                    t = Tree(name, 0, f"CREATE TABLE {name}(a NOT NULL,b,c,PRIMARY KEY({order.sql('a')})) WITHOUT ROWID", "without", order)
+                    n = 0
+                t.what, t.table = "table", name
+                d.trees.append(t)
+                c.execute(t.sql)
+                for j in range(n):
+                    order = Order("".join(r.choice("bbbnrBNR") for _ in range(r.randrange(1, 4))))
+                    x = Tree(f"x{d.made}_{j}", 0, f"CREATE INDEX x{d.made}_{j} ON {name}({order.sql('abc')})", name, order)
+                    x.what, x.table = "index", name
+                    d.trees.append(x)
+                    c.execute(x.sql)
+            for _ in range(r.randrange(steps)):
+                d.real(c, d.step())
+            c.execute("COMMIT")
+        if r.random() < 0.2:
+            c.execute("VACUUM")
+            # That may give the rows new numbers, in the same order.
+            for t in d.trees:
+                if t.kind == "table":
+                    t.rows = {n: v for (n,), (_, v) in zip(c.execute(f"SELECT rowid FROM {t.name} ORDER BY rowid").fetchall(), sorted(t.rows.items()))}
+        d.learn_roots(c)
+        half = r.random() < 0.5
+        if half:
+            before = d.copy()
+            c.execute("BEGIN IMMEDIATE")
+            for _ in range(r.randrange(steps * 3)):
+                d.real(c, d.step())
+        give(o, host)
+        if half:
+            d.trees = before
+        # The app was killed: only the files are left.
+        c.close()
+        # Our turn.
+        o.do("open 0 ~/w.db", "begin 0 1")
+        d.check_ours()
+        o.do("commit 0")
+        if logged and o.one("mode 0") != "5":
+            raise Wrong("not in WAL mode")
+        for _ in range(r.randrange(4)):
+            o.do("begin 0 2")
+            if r.random() < 0.3:
+                d.create()
+            if r.random() < 0.1:
+                d.drop()
+            for _ in range(r.randrange(steps)):
+                o.do(*d.ours(d.step()))
+            o.do("commit 0")
+            if logged and r.random() < 0.3:
+                o.one(f"checkpoint 0 {r.randrange(4)}")
+        o.do("begin 0 1")
+        d.check_ours()
+        o.do("commit 0")
+        if r.random() < 0.3:
+            o.do("close 0")
+            fetch(o, host)
+        else:
+            fetch(o, host)
+            o.do("close 0")
+        shutil.copy(host, copy_)
+        d.check_real(host)
+        c = sqlite3.connect(host, isolation_level=None)
+    c.close()
+
+
+KINDS = dict(write=write, turns=turns)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
@@ -387,5 +524,5 @@ if __name__ == "__main__":
         o.log = []
     o.close()
     shutil.rmtree(folder)
-    print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad")
+    print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad, up to {largest} pages, {left['-journal']} journals and {left['-wal']} logs left by killed apps")
     sys.exit(bad != 0)
