@@ -197,5 +197,9 @@ BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 ```
 
+To measure, and for a program that others use, add `--lto thin` to `blood build`: it takes a minute
+instead of seconds, and our own code runs three times as fast, because without it every read of a
+word in the app's memory is a call (`k.r64`).
+
 Always use `timeout`. Do not run bare `ls` in scripts here: it may be an alias that waits.
 `git` may be a broken wrapper: use `/usr/bin/git`.
