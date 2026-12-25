@@ -1,0 +1,391 @@
+"""Tries the storage of databases (sim/src/sqlite_store.blood and what is behind it) without the
+language: makes random databases through `bloody store`, and lets the real SQLite, which Python has,
+judge them. Every test has a number; the same number does the same again.
+
+    python3 -I fixtures/sqlite/storage.py [--from N] [--count N] [--bloody PATH] [--steps N] KIND
+
+KIND is one of
+    write   ours writes in all page sizes, encodings and modes; the real one checks and reads
+    turns   ours and the real one change the same file in turns, also with a write-ahead log
+    damage  bytes of good files are changed; ours must answer, whatever it is
+    peers   several connections to one file, at once
+"""
+import argparse, copy, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
+
+BUSY, CORRUPT, FULL, NOTADB = 5, 11, 13, 26
+
+
+class Ours:
+    """A `bloody store` to talk to."""
+
+    def __init__(self, path):
+        self.path = path
+        self.log = []
+        self.start()
+
+    def start(self):
+        self.p = subprocess.Popen([self.path, "store", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        self.log = []
+
+    def ask(self, *lines):
+        """The answers to these instructions, each a list of lines."""
+        self.log += lines
+        self.p.stdin.write("".join(l + "\n" for l in lines))
+        self.p.stdin.flush()
+        out = []
+        signal.alarm(20)
+        for _ in lines:
+            got = []
+            while True:
+                l = self.p.stdout.readline()
+                if not l:
+                    raise Wrong("ours crashed:\n" + self.p.stderr.read()[-3000:])
+                l = l[:-1]
+                if l == ".":
+                    break
+                got.append(l)
+            out.append(got)
+        signal.alarm(0)
+        return out
+
+    def do(self, *lines):
+        """Instructions that must go well and say nothing."""
+        for i in range(0, len(lines), 50):
+            for l, got in zip(lines[i : i + 50], self.ask(*lines[i : i + 50])):
+                if got:
+                    raise Wrong(f"{l[:200]} -> {got[:5]}")
+
+    def one(self, line):
+        got = self.ask(line)[0]
+        if len(got) != 1 or got[0].startswith("fault"):
+            raise Wrong(f"{line[:200]} -> {got[:5]}")
+        return got[0]
+
+    def close(self):
+        self.p.kill()
+        self.p.wait()
+
+
+class Wrong(Exception):
+    pass
+
+
+def too_long(*_):
+    raise Wrong("ours takes too long")
+
+
+signal.signal(signal.SIGALRM, too_long)
+
+
+# ---- values ----
+
+def token(v):
+    if v is None:
+        return "n"
+    if isinstance(v, int):
+        return f"i{v}"
+    if isinstance(v, float):
+        return f"r{struct.unpack('<Q', struct.pack('<d', v))[0]}"
+    if isinstance(v, str):
+        return "t" + v.encode().hex()
+    return "b" + v.hex()
+
+
+def random_value(r, big):
+    k = r.randrange(12)
+    if k == 0:
+        return None
+    if k < 4:
+        return r.choice([0, 1, -1, r.randrange(-128, 128), r.randrange(-40000, 40000), r.randrange(-(1 << 23), 1 << 23), r.randrange(-(1 << 31), 1 << 31), r.randrange(-(1 << 47), 1 << 47), r.randrange(-(1 << 63), 1 << 63)])
+    if k == 4:
+        return r.choice([0.5, -1.25, 1e300, r.random(), r.random() * 1e10])
+    n = r.choice([0, 1, 3, 10, 30, 100]) if r.random() < 0.9 else r.randrange(big)
+    n = r.randrange(n + 1)
+    if k < 10:
+        return "".join(r.choice("abcABC xyzé€😀0123456789 ") for _ in range(n))
+    return r.randbytes(n)
+
+
+class Order:
+    """How an index is ordered: a letter for each column, as the driver has them."""
+
+    def __init__(self, letters):
+        self.letters = letters
+
+    def sql(self, names):
+        return ", ".join(f"{n} COLLATE {dict(b='BINARY', n='NOCASE', r='RTRIM')[l.lower()]}{' DESC' if l.isupper() else ''}" for n, l in zip(names, self.letters))
+
+
+# ---- a database we know the contents of ----
+
+class Tree:
+    def __init__(self, name, root, sql, kind, order=None):
+        self.name, self.root, self.sql, self.kind, self.order = name, root, sql, kind, order
+        self.rows = {}
+
+
+class Known:
+    """What database 0 of `ours` should have in it."""
+
+    def __init__(self, ours, r, path):
+        self.o, self.r, self.path = ours, r, path
+        self.trees = []
+        self.made = 0
+        self.big = 3000
+
+    def copy(self):
+        out = []
+        for t in self.trees:
+            c = copy.copy(t)
+            c.rows = dict(t.rows)
+            out.append(c)
+        return out
+
+    def create(self):
+        self.made += 1
+        n = self.made
+        kind = self.r.choice(["table", "table", "without"])
+        if kind == "table":
+            root = int(self.o.one("table 0"))
+            t = Tree(f"t{n}", root, f"CREATE TABLE t{n}(a,b,c)", kind)
+            self.note(t, n * 10, "table", t.name)
+            self.trees.append(t)
+            letters = "".join(self.r.choice("bbbnrBNR") for _ in range(self.r.randrange(1, 4)))
+            for j in range(self.r.randrange(3)):
+                order = Order(letters[j:] or "b")
+                x = Tree(f"x{n}_{j}", int(self.o.one("index 0")), f"CREATE INDEX x{n}_{j} ON t{n}({order.sql('abc')})", t.name, order)
+                self.note(x, n * 10 + 1 + j, "index", t.name)
+                self.trees.append(x)
+        else:
+            order = Order(self.r.choice("bBnr"))
+            t = Tree(f"t{n}", int(self.o.one("index 0")), f"CREATE TABLE t{n}(a NOT NULL,b,c,PRIMARY KEY({order.sql('a')})) WITHOUT ROWID", kind, order)
+            self.note(t, n * 10, "table", t.name)
+            self.trees.append(t)
+        self.o.do("schema 0")
+
+    def note(self, t, row, kind, table):
+        t.row, t.what, t.table = row, kind, table
+        self.o.do(f"row 0 1 {row} {token(kind)} {token(t.name)} {token(table)} i{t.root} {token(t.sql)}")
+
+    def drop(self):
+        tables = [t for t in self.trees if t.what == "table"]
+        if not tables:
+            return
+        t = self.r.choice(tables)
+        # The one with the largest root first, as moved roots would confuse the list.
+        for x in sorted([x for x in self.trees if x.table == t.name], key=lambda x: -x.root):
+            moved = int(self.o.one(f"drop 0 {x.root}"))
+            self.o.do(f"rm 0 1 {x.row}")
+            self.trees = [y for y in self.trees if y is not x]
+            if moved:
+                y = [y for y in self.trees if y.root == moved][0]
+                y.root = x.root
+                self.note(y, y.row, y.what, y.table)
+        self.o.do("schema 0")
+
+    def indexes(self, t):
+        return [x for x in self.trees if x.table == t.name and x is not t]
+
+    def step(self):
+        """One change to a table."""
+        tables = [t for t in self.trees if t.what == "table"]
+        if not tables:
+            return []
+        t = self.r.choice(tables)
+        r = self.r
+        k = r.random()
+        if k < 0.62 or not t.rows:
+            row = [random_value(r, self.big) for _ in range(3)]
+            if t.kind == "table":
+                last = max(t.rows) if t.rows else 0
+                rowid = r.choice([last + 1 if last < (1 << 62) else r.randrange(1 << 40), last + 1 if last < (1 << 62) else 5, r.randrange(1, 2000), r.randrange(-(1 << 63), 1 << 63) if r.random() < 0.05 else r.randrange(1, 100000)])
+                out = self.forget(t, rowid) if rowid in t.rows else []
+                t.rows[rowid] = row
+                out.append(f"row 0 {t.root} {rowid} {' '.join(map(token, row))}")
+                for x in self.indexes(t):
+                    out.append(f"key 0 {x.root} {x.order.letters}b {' '.join(map(token, row[: len(x.order.letters)]))} i{rowid}")
+                return out
+            if row[0] is None:
+                row[0] = r.randrange(1 << 30)
+            # Keys that are equal for a collation or as numbers are one key; ours decides which stay.
+            key = same(row[0], t.order.letters)
+            t.rows[key] = row
+            return [f"key 0 {t.root} {t.order.letters} {' '.join(map(token, row))}"]
+        if k < 0.97:
+            key = r.choice(list(t.rows)) if len(t.rows) < 50 or r.random() < 0.5 else min(t.rows, key=repr)
+            if t.kind == "table":
+                return self.forget(t, key)
+            row = t.rows.pop(key)
+            return [f"rmkey 0 {t.root} {t.order.letters} {token(row[0])}"]
+        # A lot at once.
+        out = []
+        for key in list(t.rows)[:: r.choice([1, 2, 3])]:
+            if t.kind == "table":
+                out += self.forget(t, key)
+            else:
+                out.append(f"rmkey 0 {t.root} {t.order.letters} {token(t.rows.pop(key)[0])}")
+        return out
+
+    def forget(self, t, rowid):
+        row = t.rows.pop(rowid)
+        out = [f"rm 0 {t.root} {rowid}"]
+        for x in self.indexes(t):
+            out.append(f"rmkey 0 {x.root} {x.order.letters}b {' '.join(map(token, row[: len(x.order.letters)]))} i{rowid}")
+        return out
+
+    def check_ours(self):
+        got = self.o.ask("check 0 1 " + " ".join(str(t.root) for t in self.trees))[0]
+        if got != ["ok"]:
+            raise Wrong(f"our check: {got[:10]}")
+        for t in self.trees:
+            if t.what != "table":
+                continue
+            back = self.r.random() < 0.3
+            got = self.o.ask((f"rows 0 {t.root}" if t.kind == "table" else f"keys 0 {t.root} {t.order.letters}") + (" back" if back else ""))[0]
+            if t.kind == "table":
+                want = [f"{k} {' '.join(map(token, v))}" for k, v in sorted(t.rows.items())]
+            else:
+                got.sort()
+                want = sorted(f"= {' '.join(map(token, v))}" for v in t.rows.values())
+                back = False
+            if back:
+                want.reverse()
+            if got != want:
+                for a, b in zip(got + ["-"], want + ["-"]):
+                    if a != b:
+                        raise Wrong(f"{t.name}: ours has {a[:200]}, not {b[:200]}; {len(got)} rows, not {len(want)}")
+
+    def check_real(self, path):
+        c = sqlite3.connect(path)
+        c.text_factory = bytes
+        got = c.execute("PRAGMA integrity_check").fetchall()
+        if got != [(b"ok",)]:
+            raise Wrong(f"the real check: {[g[0].decode() for g in got[:10]]}")
+        for t in self.trees:
+            if t.what != "table":
+                continue
+            for sql in [f"SELECT {'rowid' if t.kind == 'table' else 0}, typeof(a), a, typeof(b), b, typeof(c), c FROM {t.name}"]:
+                got = {}
+                for row in c.execute(sql):
+                    v = [x.decode() if ty == b"text" else x for ty, x in zip(row[1::2], row[2::2])]
+                    got[row[0] if t.kind == "table" else same(v[0], t.order.letters)] = v
+                if got != t.rows:
+                    for k in set(got) | set(t.rows):
+                        if got.get(k) != t.rows.get(k):
+                            raise Wrong(f"{t.name}: the real one has {k}: {str(got.get(k))[:200]}, not {str(t.rows.get(k))[:200]}")
+        c.close()
+
+
+def same(v, letter):
+    """What stands for all keys that an index holds for the same."""
+    if isinstance(v, str):
+        if letter in "nN":
+            v = "".join(c.lower() if c.isascii() else c for c in v)
+        elif letter in "rR":
+            v = v.rstrip(" ")
+        return ("t", v)
+    if isinstance(v, bytes):
+        return ("b", v)
+    return ("i", v)
+
+
+# ---- the tests ----
+
+def write(o, seed, folder, steps):
+    r = random.Random(seed)
+    size = r.choice([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
+    reserved = r.choice([0, 0, 0, 8, 32] if size == 512 else [0, 0, 0, 8, 32, 255])
+    auto = r.choice([0, 0, 1, 2])
+    mode = r.choice([0, 0, 1, 3, 4, 5])
+    encoding = r.choice([1, 1, 1, 2, 3])
+    host = f"{folder}/w.db"
+    o.do("wipe ~/w.db")
+    d = Known(o, r, host)
+    d.big = r.choice([200, 3000, 3 * size])
+    o.do("open 0 ~/w.db", f"shape 0 {size} {reserved} {auto} {encoding}")
+    d.create()
+    o.do("commit 0")
+    if mode != 0 and o.one(f"mode 0 {mode}") != str(mode):
+        raise Wrong(f"mode {mode} not taken")
+    for _ in range(r.randrange(1, 6)):
+        o.do("begin 0 2")
+        before = d.copy()
+        points = []
+        for _ in range(r.randrange(1, 5)):
+            k = r.random()
+            if k < 0.25:
+                d.create()
+            elif k < 0.3:
+                d.drop()
+            if k > 0.7:
+                points.append(d.copy())
+                o.do(f"points 0 {len(points)}")
+            elif points and k > 0.55:
+                i = r.randrange(len(points))
+                o.do(f"back 0 {i}")
+                d.trees = points[i]
+                points = points[: i + 1]
+                points[i] = d.copy()
+            elif points and k > 0.45:
+                i = r.randrange(len(points))
+                o.do(f"release 0 {i}")
+                points = points[:i]
+            lines = []
+            for _ in range(r.randrange(steps)):
+                lines += d.step()
+            o.do(*lines)
+            if r.random() < 0.3:
+                d.check_ours()
+        k = r.random()
+        if k < 0.2:
+            o.do("rollback 0")
+            d.trees = before
+        else:
+            if auto == 2 and r.random() < 0.5:
+                o.one(f"vacuum 0 {r.choice([0, 1, 5])}")
+            o.do("commit 0")
+        o.do("begin 0 1")
+        d.check_ours()
+        o.do("commit 0")
+        for x in ["", "-wal", "-journal"]:
+            if os.path.exists(host + x):
+                os.remove(host + x)
+            o.ask(f"get ~/w.db{x} {host}{x}")
+        d.check_real(host)
+        if r.random() < 0.2:
+            o.do("close 0", "open 0 ~/w.db")
+    o.do("close 0")
+
+
+KINDS = dict(write=write)
+
+if __name__ == "__main__":
+    a = argparse.ArgumentParser()
+    a.add_argument("kind", choices=sorted(KINDS))
+    a.add_argument("--from", type=int, default=1, dest="first")
+    a.add_argument("--count", type=int, default=100)
+    a.add_argument("--steps", type=int, default=60)
+    a.add_argument("--bloody", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../build/bloody"))
+    a.add_argument("--most", type=int, default=5, help="stop after so many failures")
+    a = a.parse_args()
+    folder = tempfile.mkdtemp()
+    o = Ours(a.bloody)
+    bad = 0
+    for seed in range(a.first, a.first + a.count):
+        try:
+            KINDS[a.kind](o, seed, folder, a.steps)
+        except (Wrong, sqlite3.Error) as e:
+            signal.alarm(0)
+            bad += 1
+            print(f"{a.kind} {seed}: {type(e).__name__} {e}")
+            with open(f"{tempfile.gettempdir()}/storage-{a.kind}-{seed}.log", "w") as f:
+                f.write("\n".join(o.log) + "\n")
+            o.close()
+            if bad >= a.most:
+                break
+            o.start()
+        o.log = []
+    o.close()
+    shutil.rmtree(folder)
+    print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad")
+    sys.exit(bad != 0)
