@@ -325,7 +325,7 @@ pub fn evaluate(n: u64, mut c: swiftui.nodes.Kids) -> u64 needs { guest.App } {
     let on = swiftui.state.follow(n, binding)
     let style = swiftui.styled.of(c.env, swiftui.controls.TOGGLE_STYLE_KEY)
     if style.is_custom() {
-        swiftui.styled.add(mut c, swiftui.nodes.CONTENT, style, "7SwiftUI11ToggleStyleP", "7SwiftUI24ToggleStyleConfigurationV", [("isOn", binding)])
+        swiftui.styled.add_control(mut c, style, "7SwiftUI11ToggleStyleP", "7SwiftUI24ToggleStyleConfigurationV", [("isOn", binding)])
         return swiftui.nodes.GROUP
     }
     let i = swiftui.items.own(n)
@@ -940,13 +940,25 @@ Rules that were measured, and that are easy to break:
 | `ShareLink`, `PasteButton`, `RenameButton` | `swiftui.sharing`; the sheet with activities `uikit_activity`, the pasteboard `uikit_boards` |
 | `Transferable`, `UTType` | `swift.transfer`, `swift.filetypes` |
 | styles of the app's, for any control | `swiftui.styled` |
+| `UISlider`, `UISwitch`, `UIProgressView`, `UIPageControl` | `uikit_control`; `UISegmentedControl`: `uikit_segments`, `UIStepper`: `uikit_stepper` |
 | one control for many things (`sources:`) | `swiftui.sources` |
 
 What other parts use of it:
 
 - `swiftui.styled.of(env, key)` is the style in an environment, `styled.add(…)` puts what a style of the
   app's makes of a control into the tree. In there the style *around* that one counts, so a style can
-  say `Label(configuration).border(.red)`.
+  say `Label(configuration).border(.red)`. `styled.add_control(…)` does the same for a control that is one
+  thing to whoever looks for it: all that the style has made of it goes by its texts.
+- `layer.set_seen(l, rect)` says that only a part of a layer, or more than it, shows something: a symbol
+  is smaller than its line, a button in a `ControlGroup` is as large as its cell, a circle's stroke
+  reaches beyond it. `layer.seen(l)` is what scripts, `tree` and taps by name go by, as Apple's
+  accessibility frames do; `layer.extent(l)` is all there is to see in a layer and what is in it.
+- `swiftui.shapes.painted_in(…)`: the rectangle a gradient in a shape goes by. One that is trimmed
+  counts as a whole, or every progress ring would have its colors elsewhere.
+- `uikit.mask_ops` draws a picture in one color whatever it is, `uikit.image_ops` only symbols and
+  templates; `symbols.said` is the name of a symbol in UIKit, `symbols.spoken` that in SwiftUI.
+- What is off: `paints.accent_off(env)` is the gray of the tint and of icons, `LABEL_OFF_KEY` the color
+  of a `Label`'s words in a button that is a row, which stay dark there.
 - `swiftui.controls.is_enabled(env)`, `hides_labels(env)`; `plate(env)` and `radius(env, w, h)` for what is
   behind a bordered button; `press(i, on)` makes a button look pressed. `OFF_KEY` in an environment is the
   color of buttons in there that cannot be used (`AS_OTHERS`: they look like the others); `VALUE_KEY` says that a view is
@@ -976,6 +988,10 @@ Rules that were measured, and that are easy to break:
 - Holding a stepper repeats after 0.5 s; holding a button does so only with `buttonRepeatBehavior(.enabled)`.
 - A wheel goes on by itself only if it was faster than 230 points a second; its speed is the mean of the
   last three moves of the finger.
+- Everything about a slider is at whole points, its knob as well. `UISlider`'s knob is 31 points wide, of
+  which one sees 27; the slider SwiftUI shows is 4 points narrower than the `UISlider` in it.
+- Segments that go by their content share the room in proportion to it, 17.6 points more for each.
+- What a style of the app's puts into a box of its own is in a box, too: a `GroupBox` in it is white.
 - A slider's track keeps the color it had at first when the phone turns dark.
 - Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
   `symbols.measure` works out other sizes and weights from those, within a pixel.
