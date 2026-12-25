@@ -1,0 +1,265 @@
+/// PNG files, both ways: pictures inside an app's bundle, and screenshots.
+///
+/// Xcode rewrites the PNGs it puts into an app: a `CgBI` piece comes first, the compressed data
+/// has no zlib frame around it, blue and red are swapped, and colors are multiplied by alpha.
+namespace draw
+
+/// A picture as pixels, colors multiplied by alpha, red first.
+pub struct Image {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+}
+
+const SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+/// More pixels than this are refused, so that a broken file cannot ask for all memory.
+const MOST_PIXELS: u64 = 0x1000_0000
+
+priv fn crc_table() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = if (c & 1) != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 } }
+        out[i] = c
+    }
+    out
+}
+const CRC: [u32; 256] = crc_table()
+
+/// The checksum at the end of every piece of a PNG.
+priv fn crc32(bytes: [u8]) -> u32 {
+    let c: u32 = 0xffff_ffff
+    for b in bytes { c = CRC[((c ^ b.to_u32()) & 255).to_u64()] ^ (c >> 8) }
+    ~c
+}
+
+// ---- reading ----
+
+priv struct Header {
+    w: u64
+    h: u64
+    depth: u64
+    kind: u8
+    apple: bool
+}
+
+/// Numbers per pixel for each color type; 0 for those that do not exist.
+priv fn channels(kind: u8) -> u64 {
+    match kind {
+        0 | 3 => 1
+        4 => 2
+        2 => 3
+        6 => 4
+        _ => 0
+    }
+}
+
+/// Reads a PNG. Interlaced files are refused.
+pub fn read_png(b: [u8]) -> Image fails { Malformed } {
+    if b.len() < 8 || b[0..8] != SIGNATURE[..] { fail Malformed {} }
+    let head = Header { w: 0, h: 0, depth: 0, kind: 0, apple: false }
+    let palette: Vec<u8> = []
+    let clear: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let n = b32(b, at)
+        if n > b.len() - at - 12 { fail Malformed {} }
+        let body = b[(at + 8)..(at + 8 + n)]
+        match std.bytes.load_u32_be(b, at + 4) {
+            0x4367_4249 => { head.apple = true }
+            // IHDR
+            0x4948_4452 => {
+                if n != 13 || body[12] != 0 { fail Malformed {} }
+                head.w = b32(body, 0)
+                head.h = b32(body, 4)
+                head.depth = body[8].to_u64()
+                head.kind = body[9]
+            }
+            // PLTE
+            0x504c_5445 => { palette = std.slice.to_vec(body) }
+            // tRNS
+            0x7452_4e53 => { clear = std.slice.to_vec(body) }
+            // IDAT
+            0x4944_4154 => { packed.push_bytes(body) }
+            // IEND
+            0x4945_4e44 => { break }
+            _ => {}
+        }
+        at += 12 + n
+    }
+    let per_pixel = channels(head.kind)
+    let sizes: [u64; 5] = [1, 2, 4, 8, 16]
+    if per_pixel == 0 || !std.slice.any(sizes[..], { d => d == head.depth }) || (per_pixel > 1 && head.depth < 8) { fail Malformed {} }
+    if head.w == 0 || head.h == 0 || head.w > MOST_PIXELS || head.h > MOST_PIXELS || head.w * head.h > MOST_PIXELS { fail Malformed {} }
+    let stride = (head.w * per_pixel * head.depth + 7) / 8
+    let want = (stride + 1) * head.h
+    let limits = std.compress.deflate.Options { max_out: want, max_blocks: std.u64.MAX, size_hint: want }
+    let raw = try { if head.apple { std.compress.deflate.inflate(packed, limits)? } else { std.compress.deflate.inflate_zlib(packed, limits)? } } catch { _ => fail Malformed {} }
+    if raw.len() < want { fail Malformed {} }
+    unfilter(mut raw, stride, head.h, std.num.max(per_pixel * head.depth / 8, 1))?
+    let out: Vec<u8> = Vec.filled(head.w * head.h * 4, 0)
+    for y in 0..head.h { spread(raw.view_of()[(y * (stride + 1) + 1)..((y + 1) * (stride + 1))], head, palette, clear, mut out, y * head.w) }
+    Image { w: head.w, h: head.h, pixels: out }
+}
+
+/// Undoes the prediction each row was stored with, in place.
+@overflow(wrap)
+priv fn unfilter(mut raw: Vec<u8>, stride: u64, rows: u64, step: u64) fails { Malformed } {
+    for y in 0..rows {
+        let at = y * (stride + 1) + 1
+        let above = at - stride - 1
+        let how = raw[at - 1]
+        if how > 4 { fail Malformed {} }
+        if how == 0 { continue }
+        for i in 0..stride {
+            let left: u8 = if i >= step { raw[at + i - step] } else { 0 }
+            let up: u8 = if y > 0 { raw[above + i] } else { 0 }
+            let corner: u8 = if y > 0 && i >= step { raw[above + i - step] } else { 0 }
+            let guess: u8 = match how {
+                1 => left
+                2 => up
+                3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                _ => nearest(left, up, corner)
+            }
+            raw[at + i] = raw[at + i] + guess
+        }
+    }
+}
+
+/// Paeth's choice: of three neighbours, the one closest to `left + up - corner`.
+@overflow(wrap)
+priv fn nearest(left: u8, up: u8, corner: u8) -> u8 {
+    let a = (up.to_i32() - corner.to_i32()).abs()
+    let b = (left.to_i32() - corner.to_i32()).abs()
+    let c = (up.to_i32() + left.to_i32() - 2 * corner.to_i32()).abs()
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+/// The `i`th number of a row, as eight bits.
+priv fn number(row: [u8], i: u64, depth: u64) -> u8 {
+    if depth == 8 { return row[i] }
+    if depth == 16 { return row[i * 2] }
+    let bits = row[i * depth / 8] >> (8 - depth - i * depth % 8).to_u8()
+    bits & ((1u64 << depth) - 1).to_u8()
+}
+
+/// Turns one row of any kind into pixels.
+priv fn spread(row: [u8], head: Header, palette: Vec<u8>, clear: Vec<u8>, mut out: Vec<u8>, first: u64) {
+    let d = head.depth
+    // Few-bit grays are stretched to the full range.
+    let gain: u8 = if d < 8 { 255 / ((1u64 << d) - 1).to_u8() } else { 1 }
+    let n = channels(head.kind)
+    // The one transparent color is given in 16-bit numbers; the byte we compare depends on depth.
+    let low: u64 = if d == 16 { 0 } else { 1 }
+    for x in 0..head.w {
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        let a: u8 = 255
+        let v = number(row, x * n, d)
+        match head.kind {
+            0 | 4 => {
+                r = v * gain
+                if head.kind == 4 { a = number(row, x * 2 + 1, d) } else if clear.len() >= 2 && clear[low] == v { a = 0 }
+                g = r
+                b = r
+            }
+            3 => {
+                let i = v.to_u64()
+                if i * 3 + 2 < palette.len() {
+                    r = palette[i * 3]
+                    g = palette[i * 3 + 1]
+                    b = palette[i * 3 + 2]
+                }
+                if i < clear.len() { a = clear[i] }
+            }
+            _ => {
+                r = v
+                g = number(row, x * n + 1, d)
+                b = number(row, x * n + 2, d)
+                if n == 4 { a = number(row, x * 4 + 3, d) } else if clear.len() >= 6 {
+                    if clear[low] == r && clear[2 + low] == g && clear[4 + low] == b { a = 0 }
+                }
+            }
+        }
+        let p = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | 0xff00_0000
+        if head.apple && n >= 3 {
+            p = b.to_u32() | (g.to_u32() << 8) | (r.to_u32() << 16) | (a.to_u32() << 24)
+        } else { p = faded(p, a.to_u32()) }
+        store(mut out, first + x, p)
+    }
+}
+
+// ---- writing ----
+
+/// Writes pixels, colors multiplied by alpha, as a PNG. A picture without transparency is
+/// written without an alpha channel.
+pub fn write_png(px: [u8], w: u64, h: u64) -> Vec<u8> {
+    let plain = std.slice.to_vec(px[0..(w * h * 4)])
+    unmultiply(mut plain)
+    let opaque = true
+    for i in 0..w * h {
+        if plain[i * 4 + 3] != 255 {
+            opaque = false
+            break
+        }
+    }
+    let n: u64 = if opaque { 3 } else { 4 }
+    let stride = w * n
+    let raw: Vec<u8> = Vec.with_capacity((stride + 1) * h)
+    let row: Vec<u8> = Vec.filled(stride, 0)
+    let above: Vec<u8> = Vec.filled(stride, 0)
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..n { row[x * n + c] = plain[(y * w + x) * 4 + c] }
+        }
+        filter_row(row, above, n, mut raw)
+        std.mem.swap(mut row, mut above)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE[..])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w.to_u32())
+    head.push_u32_be(h.to_u32())
+    head.push_bytes([8, if opaque { 2 } else { 6 }, 0, 0, 0])
+    put_piece(mut out, "IHDR", head)
+    // sRGB, perceptual: what our colors are.
+    put_piece(mut out, "sRGB", [0])
+    put_piece(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    put_piece(mut out, "IEND", [])
+    out.into_vec()
+}
+
+priv fn put_piece(mut out: std.bytes.Bytes, name: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_str(name)
+    out.push_bytes(body)
+    let sum = crc32(out.view_of()[from..out.len()])
+    out.push_u32_be(sum)
+}
+
+/// Stores a row as it is, as differences to the left, or to the row above: whichever has the
+/// smallest numbers, which compress best.
+@overflow(wrap)
+priv fn filter_row(row: [u8], above: [u8], step: u64, mut out: Vec<u8>) {
+    let cost: [u64; 3] = [0, 0, 0]
+    for i in 0..row.len() {
+        let left: u8 = if i >= step { row[i - step] } else { 0 }
+        cost[0] += size_of_byte(row[i])
+        cost[1] += size_of_byte(row[i] - left)
+        cost[2] += size_of_byte(row[i] - above[i])
+    }
+    let how: u8 = if cost[2] <= cost[1] && cost[2] <= cost[0] { 2 } else if cost[1] <= cost[0] { 1 } else { 0 }
+    out.push(how)
+    for i in 0..row.len() {
+        let left: u8 = if i >= step { row[i - step] } else { 0 }
+        let guess: u8 = if how == 2 { above[i] } else if how == 1 { left } else { 0 }
+        out.push(row[i] - guess)
+    }
+}
+
+/// Distance from zero of a byte read as a signed number.
+@inline
+priv fn size_of_byte(b: u8) -> u64 { if b < 128 { b.to_u64() } else { 256 - b.to_u64() } }
