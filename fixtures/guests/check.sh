@@ -39,7 +39,8 @@ run() {
 failed=0
 for g in "$@"; do
     if [ $accept = yes ] && [ -f "$here/$g.cpp" ]; then
-        sh "$here/build.sh" --linux "$g" && RUN="" ENDING=.linux run "$g" >"$here/$g.expected"
+        sh "$here/build.sh" --linux "$g" || { echo "FAIL $g: does not build"; failed=1; continue; }
+        RUN="" ENDING=.linux run "$g" >"$here/$g.expected"
         echo "accepted $g, as it is on Linux"
         continue
     fi
