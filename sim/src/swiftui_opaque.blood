@@ -19,6 +19,7 @@ pub struct Maker {
     /// Which fields of the modifier the arguments fill, in the order of the arguments; empty if
     /// they are the fields in their order. Beside a name can stand:
     ///
+    ///     label.title     a field of a field, if the row leaves no type parameter open in `makes`
     ///     content()       the argument is a builder, and the field gets what it returns
     ///     value?          the argument is not `Optional`, but the field is
     ///     title:TYPE      the argument has this mangled type; a `LocalizedStringKey` or a string
@@ -189,6 +190,32 @@ priv fn parameter(mangled: str) -> Option<u64> {
 }
 
 const KEY_TYPE: str = "7SwiftUI18LocalizedStringKeyV"
+
+/// Where in the number of a field its field stands, counted from 1.
+const INNER: u64 = 8
+
+/// Finds a field by its name in the row: the type that declares it, its number, and that of the
+/// field in it that is meant, counted from 1, or 0 for the whole.
+priv fn locate(m: Maker, d: u64, known: u64, name: str) -> (u64, u64, u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let steps = name.split(".")
+    let outer = numbered(m, d, steps[0])
+    if steps.len() == 1 { return (d, outer, 0) }
+    if known == 0 { k.die("${m.makes} has no known types for $name") }
+    let holder = swift.abi.descriptor(swift.meta.field(swift.meta.fields(known), outer).type_)
+    (holder, outer, numbered(m, holder, steps[1]) + 1)
+}
+priv fn numbered(m: Maker, d: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    for i in 0..swift.abi.field_count(d) { if k.cstr(swift.abi.field(d, i).name) == name { return i } }
+    k.die("${m.makes} has no field $name")
+    0
+}
+
+/// The field with a number in another, as if the outer type had it itself.
+priv fn nested(f: swift.meta.Field, inner: u64) -> swift.meta.Field needs { std.Unsafe, k.Sys, k.Call } {
+    if inner == 0 { return f }
+    let at = swift.meta.field(swift.meta.fields(f.type_), inner - 1)
+    swift.meta.Field { name: at.name, type_: at.type_, offset: f.offset + at.offset }
+}
 const HELD: str = "held:"
 
 priv fn plan(number: u64, m: Maker) -> u64 needs { guest.App } {
@@ -234,16 +261,15 @@ priv fn plan(number: u64, m: Maker) -> u64 needs { guest.App } {
             word = word[0..at].clone()
             what = NUMBER
         }
-        let field: u64 = 0
-        while word != "-" && field < fields.len() && fields[field] != word { field += 1 }
-        if word != "-" && field == fields.len() { k.die("${m.makes} has no field $word") }
+        let (holder, field, inner) = if word == "-" { (d, 0u64, 0u64) } else { locate(m, d, known, word) }
+        let index = if inner == 0 { field } else { inner - 1 }
         // A type written in the row is one of the function's, that of a field one of the modifier's.
         let own = type_.is_empty()
-        if own && what == COPY { type_ = k.cstr(swift.abi.field(d, field).type_name) }
+        if own && what == COPY { type_ = k.cstr(swift.abi.field(holder, index).type_name) }
         if wrapped && type_.ends_with("Sg") { type_ = type_[0..(type_.len() - 2)].clone() }
         let t: u64 = 0
         if own && what == COPY && known != 0 && is_open(type_) && !is_closure(type_) {
-            t = swift.meta.field(swift.meta.fields(known), field).type_
+            t = nested(swift.meta.field(swift.meta.fields(known), field), inner).type_
             if t == 0 { k.die("${m.makes} has a field $word of no known type") }
             if wrapped { t = swift.abi.argument(t, 0) }
             count = 0
@@ -278,11 +304,11 @@ priv fn plan(number: u64, m: Maker) -> u64 needs { guest.App } {
                 t = swift.names.type_named(type_, swift.names.Env { context: 0, arguments: 0 })
                 if t == 0 { k.die("${m.name} takes a $type_, which nobody has declared") }
             }
-            if word == "-" { what = SKIP } else if type_ == KEY_TYPE && !k.cstr(swift.abi.field(d, field).type_name).starts_with(KEY_TYPE) { what = KEY }
+            if word == "-" { what = SKIP } else if type_ == KEY_TYPE && !k.cstr(swift.abi.field(holder, index).type_name).starts_with(KEY_TYPE) { what = KEY }
             count = 0
             x += swift.passing.registers(t).0
         }
-        steps.push((what | (if wrapped { WRAPPED } else { 0 }), field, t, count))
+        steps.push((what | (if wrapped { WRAPPED } else { 0 }), field | inner << INNER, t, count))
     }
     let b = world.statics(HEAD + steps.len() * STEP)
     k.w64(b, steps.len())
@@ -366,8 +392,17 @@ priv fn fill(f: frame.Frame, p: u64, t: u64, at: u64, keys: Vec<u64>, behind: bo
             }
             continue
         }
-        let field = swift.meta.field(block, k.r64(step + 8))
-        filled |= 1u64 << k.r64(step + 8)
+        let outer = k.r64(step + 8) & 0xff
+        let inner = k.r64(step + 8) >> INNER
+        let field = swift.meta.field(block, outer)
+        if inner != 0 {
+            if (filled >> outer & 1) == 0 {
+                let parts = swift.meta.fields(field.type_)
+                for j in 0..k.r64(parts) { clear(at + field.offset, swift.meta.field(parts, j)) }
+            }
+            field = nested(field, inner)
+        }
+        filled |= 1u64 << outer
         let to = at + field.offset
         match what {
             NUMBER => {
@@ -432,9 +467,14 @@ priv fn fill(f: frame.Frame, p: u64, t: u64, at: u64, keys: Vec<u64>, behind: bo
         if (filled >> j & 1) != 0 { continue }
         let field = swift.meta.field(block, j)
         if j == 0 && behind { continue }
-        let _ = k.Sys.memset(at + field.offset, 0, swift.abi.size(field.type_))
-        if swift.abi.kind(field.type_) == swift.abi.OPTIONAL { swift.values.set_case(at + field.offset, 1, field.type_) }
+        clear(at, field)
     }
+}
+
+/// A field nobody says anything about.
+priv fn clear(at: u64, field: swift.meta.Field) needs { std.Unsafe, k.Sys, k.Call } {
+    let _ = k.Sys.memset(at + field.offset, 0, swift.abi.size(field.type_))
+    if swift.abi.kind(field.type_) == swift.abi.OPTIONAL { swift.values.set_case(at + field.offset, 1, field.type_) }
 }
 
 /// The type of an argument that is named in the function's type parameters.
