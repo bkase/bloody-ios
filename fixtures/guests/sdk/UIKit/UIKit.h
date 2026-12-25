@@ -56,6 +56,14 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> { Class isa; }
 @interface NSIndexPath : NSObject
 @end
 @class NSSet, NSDictionary, NSURL, NSNotification, NSCoder, NSBundle, NSRunLoop, NSAttributedString;
+typedef double CGFloat;
+typedef struct CGPoint { CGFloat x, y; } CGPoint;
+typedef struct CGSize { CGFloat width, height; } CGSize;
+typedef struct CGRect { CGPoint origin; CGSize size; } CGRect;
+typedef struct CGAffineTransform { CGFloat a, b, c, d, tx, ty; } CGAffineTransform;
+static inline CGPoint CGPointMake(CGFloat x, CGFloat y) { return (CGPoint){x, y}; }
+static inline CGSize CGSizeMake(CGFloat width, CGFloat height) { return (CGSize){width, height}; }
+static inline CGRect CGRectMake(CGFloat x, CGFloat y, CGFloat width, CGFloat height) { return (CGRect){{x, y}, {width, height}}; }
 int printf(const char *, ...);
 NSString *NSStringFromClass(Class cls);
 #endif
@@ -66,19 +74,11 @@ NSString *NSStringFromClass(Class cls);
 
 // ---- CoreGraphics ----
 
-typedef double CGFloat;
-typedef struct CGPoint { CGFloat x, y; } CGPoint;
-typedef struct CGSize { CGFloat width, height; } CGSize;
-typedef struct CGRect { CGPoint origin; CGSize size; } CGRect;
-typedef struct CGAffineTransform { CGFloat a, b, c, d, tx, ty; } CGAffineTransform;
 typedef struct CGContext *CGContextRef;
 typedef struct CGColor *CGColorRef;
 typedef const struct CGPath *CGPathRef;
 typedef struct CGPath *CGMutablePathRef;
 typedef struct CGImage *CGImageRef;
-static inline CGPoint CGPointMake(CGFloat x, CGFloat y) { return (CGPoint){x, y}; }
-static inline CGSize CGSizeMake(CGFloat width, CGFloat height) { return (CGSize){width, height}; }
-static inline CGRect CGRectMake(CGFloat x, CGFloat y, CGFloat width, CGFloat height) { return (CGRect){{x, y}, {width, height}}; }
 extern const CGRect CGRectZero;
 extern const CGAffineTransform CGAffineTransformIdentity;
 CGFloat CGRectGetMinX(CGRect), CGRectGetMidX(CGRect), CGRectGetMaxX(CGRect), CGRectGetMinY(CGRect), CGRectGetMidY(CGRect), CGRectGetMaxY(CGRect);
