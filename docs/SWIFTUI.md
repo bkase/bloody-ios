@@ -547,8 +547,8 @@ it knows in the item's `MEMORY`. `swiftui.touch.local(i, x, y)` gives points in 
 
 Keys go to one item: `swiftui.touch.take_keys(i)`, or `take_keys(0)` for nobody. Its `key` hook
 gets a `GOT_KEYS` first and a `LOST_KEYS` in the end, and in between `events.KEY`s: a code point, 8 for
-delete, 10 for return. What it does not use goes to the items around it. This is what a `TextField`
-needs, and what `FocusState` has to follow; no on-screen keyboard is drawn. (Nothing uses it yet.)
+delete, 10 for return. What it does not use goes to the items around it. `FocusState` follows by
+itself. Text fields and the keyboard are in section 17.
 
 `scroll` gets wheel events; `ScrollView` shows how. Content that is scrolled moves by the layer's
 `SCROLL_X` and `SCROLL_Y` alone; `swiftui.layout.moved(i)` tells what is inside and cares.
@@ -606,6 +606,11 @@ compares.
 - `swiftui.life.afterwards(n)`: once more when the page has come to rest; section 9.
 - `swiftui.life.at_the_end(function, context)`: when the update is over.
 
+- When the app starts (`swiftui.launch`): the app is made, its delegate hears `willFinish` and
+  `didFinishLaunching`, the app's `body` runs, the scene connects, the app's `body` runs once more if
+  it reads `scenePhase`, then the views come, with `scenePhase` `.inactive`. After the first picture it
+  is `.active`, for the app first, then for its scene's delegate, then for the views.
+
 `body`s run parents first, in the order of the views; `onChange` closures get the value from before
 the update. `fixtures/swift/CoreOrder.swift` prints all of this on Apple's side.
 
@@ -646,7 +651,7 @@ Mistakes that cost time:
 ## 16. What is not there
 
 - `List`, `Form`, `Navigation…`, `TabView`,
-  `TextField`, `Picker`, `Slider`, `Stepper`, `ProgressView`, gestures, transitions other than fading,
+  gestures, transitions other than fading,
   matched geometry: their parts are empty or nearly so.
 - Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
@@ -660,5 +665,56 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width; a popover of an iPad does not exist. UIKit's sheets have two detents and no
-  page that steps back.
+  as in a compact width; a popover of an iPad does not exist, neither SwiftUI's nor UIKit's.
+- Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
+  there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
+  view takes the keys when the app's state says so, which on Apple's phones it never does.
+- UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
+  cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
+  struct and `defaultContentConfiguration()`.
+- Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
+  `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
+
+## 17. Text, focus, the keyboard, and UIKit
+
+| what | where |
+|---|---|
+| a text that is being typed into: selection, undo, words, rows | `editing`; `editing.hand` for fingers, `editing.keys` for keys. UIKit's fields use the same |
+| `TextField`, `SecureField`, `TextEditor` | `swiftui.editor` (what happens), `swiftui_editor_page` (how it looks), `swiftui_editor_touch` |
+| styles, submit, focus, focused values | `swiftui.fields`, `swiftui.submit`, `swiftui.focus`, `swiftui.offered` |
+| the bar with Cut, Copy, Paste | `editmenu` |
+| `textSelection(.enabled)` | `swiftui.selectable` |
+| the keyboard | `keyboard`, its keys in `keyboard_keys` |
+| views and controllers of UIKit's in SwiftUI | `swiftui.bridge`, `uikit_hosting` |
+| SwiftUI in UIKit: hosting controllers, cells | `swiftui.hosts` |
+| start of an app, delegates, `scenePhase` | `swiftui.launch` |
+| several scenes, modifiers of scenes, commands | `swiftui.windows` |
+
+What other parts use of it:
+
+- `keyboard.height()` is what it takes of the screen; the safe area (`swiftui.over.safe()`) has that
+  taken off already, `swiftui.over.safe_without_keys()` has not. `into.keys` in `place` says the same
+  for `ignoresSafeArea(.keyboard)`. A bar above the keys asks for its height with
+  `keyboard.make_room(h, bare)`.
+- A control that is no field but wants keys calls `swiftui.touch.take_keys(i)` in `touch`; the
+  keyboard comes only for who says `keyboard.want(traits)` when it gets them.
+- `swiftui.scroller.reveal(i, rect_on_screen)` scrolls whatever is around an item. Fields do it with
+  the line that has the caret, when they get the keys and when the keyboard comes.
+- `editmenu.show(around, items, …)` puts Apple's black or white bar over a rectangle on the screen;
+  `editmenu.offer_words(around, words, dark)` offers to copy a text.
+- `layer.set_hint(l, s)`: a field is found in tests by its placeholder too, as with Apple's.
+- `uikit.board_text()` and `uikit.set_board_text(s)` are the pasteboard.
+- `swiftui.life.at_the_end(function, context)` runs when everything of an update has happened.
+  `swiftui.world.DEPARTING` is 1 while `onDisappear` closures run.
+- `events.is_waiting()`: between two keys that arrive together the frameworks bring everything up to
+  date, so each key sees what the one before did.
+
+Rules that were measured, and that are easy to break:
+
+- `focused = .x` is a wish until the update is over; reading it right away gives the old value.
+- `set` of a binding is called twice for each key, and twice when a field gets the focus.
+- While a field has the focus it shows what was typed, even if the setter keeps something else. It
+  takes the app's text when that becomes another one, or when the focus goes.
+- `onSubmit` closures run from the outermost to the innermost, up to a `submitScope`.
+- A field that goes away has lost the focus before its `onDisappear`, but a `FocusState` still says
+  the old value in there.
