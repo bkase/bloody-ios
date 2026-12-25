@@ -21,12 +21,15 @@ otherwise the newest; made and booted on first use). `play/` is the UI test that
 - `app.log`: what the app printed; `app-errors.log`: its stderr, where the system also writes
 
 `./apple.sh run out/release/Tasks.app out` only runs the app, for up to 20 seconds or until it exits:
-`out/apple.txt` is what it printed and `out/apple.png` the screen.
+`out/apple.txt` is what it printed and `out/apple.png` the screen. `BLOODY_SECONDS=60` in front lets
+it run longer, `BLOODY_PAUSE=60` takes one picture instead of several a second, for apps that measure time.
 
 Good to know:
 
 - `run N` counts from the moment the finger went up. XCTest's waiting for the app to be idle is off.
 - `tap` and `expect` try for two seconds, `refuse` looks once.
+- `double NAME` or `double x,y` with `@` taps twice, a `drag` over less than 2 points is a finger that stays
+  for that time, and `\u{8}` in `type` is the delete key.
 - A switch is tapped on its knob and a button on its text, if it has one with the same label.
 - Nothing can be seen in the first second after the launch.
 - iOS leaves the keyboard and the field out of a picture taken from inside while a password is typed,
@@ -35,3 +38,4 @@ Good to know:
 To clean up: `xcrun simctl delete bloody-ref`, and delete `work/`.
 
 The apps target iOS 17.0. A folder with an empty file `TARGET18` is built for iOS 18.0 instead.
+An app that makes its `UIWindow(frame:)` itself, without scenes, gets no scene entry in its Info.plist; with one, its window is never seen.
