@@ -1,0 +1,156 @@
+/// `bloody sql PATH`: runs statements as an app would, for tests. A line is one or more statements, with
+/// `\n` for a new line and `\\` for a backslash; what it answers ends with a line with a dot. See
+/// fixtures/sqlite/judge.py, which asks the real SQLite the same.
+///
+///     names 'a'|'b'             of the columns, and their declared types: types 'INT'|-
+///     row i1 r3ff… tHEX bHEX n  a row
+///     error CODE MESSAGE        at @OFFSET if the statement could not be compiled
+///     end CHANGES ROWID TOTAL AUTOCOMMIT
+///
+/// Lines that begin with a dot are for the shell:
+///
+///     .use N                    another connection, from 0 to 7; the first one is open
+///     .open PATH [FLAGS]        .close
+///     .put HOST PHONE           a file of this machine becomes one of the phone's; .get PHONE HOST
+///     .times N                  runs the next line N times and only says what goes wrong
+///
+/// In names `~` is the app's folder for documents.
+namespace sqlite.shell
+
+priv struct Shell {
+    connections: Vec<u64>
+    now: u64
+    times: u64
+    out: str
+}
+
+/// A text with its escapes undone.
+priv fn plain(line: str) -> str {
+    if !line.contains("\\") { return line.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\\' && i + 1 < line.len() {
+            i += 1
+            out.push_byte(if line.byte(i) == 'n' { '\n' } else { line.byte(i) })
+        } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn quoted(at: u64) -> str needs { std.Unsafe, k.Sys } { if at == 0 { "-" } else { "'${k.cstr(at).replace("\n", "\\n")}'" } }
+
+priv fn value(v: u64) -> str needs { std.Unsafe, k.Sys } {
+    match cell.kind(v) {
+        cell.INTEGER => "i${cell.int(v)}"
+        cell.REAL => {
+            let hex = std.enc.hex_str([(cell.real(v).to_bits() >> (56 - i * 8) & 0xff).to_u8() for i in 0..8u64])
+            "r$hex"
+        }
+        cell.NULL => "n"
+        kind => {
+            let (at, n) = cell.text(v)
+            "${if kind == cell.TEXT { "t" } else { "b" }}${std.enc.hex_str(k.bytes(at, n))}"
+        }
+    }
+}
+
+/// Runs the statements of a text; what they say goes to `out`.
+priv fn run(db: u64, text: u64, quiet: bool, mut out: str) needs { guest.App } {
+    let at = text
+    while k.r8(at) != 0 {
+        let p = sqlite.prepare(db, at, -1, 0)
+        if p.code != 0 {
+            out.push("error ${k.r64(db + sqlite.DB_ERROR)} ${sqlite.error_text(db)} @${k.r64(db + sqlite.DB_OFFSET).to_i64()}\n")
+            return
+        }
+        at = p.tail
+        let st = p.statement
+        if st == 0 { continue }
+        let program = k.r64(st + sqlite.ST_PROGRAM)
+        let n = k.r64(program + sqlite.PR_NCOLUMNS)
+        let columns = k.r64(program + sqlite.PR_COLUMNS)
+        if n > 0 && !quiet {
+            out.push("names ${std.text.join([quoted(k.r64(columns + i * sqlite.META_BYTES)) for i in 0..n], "|")}\n")
+            out.push("types ${std.text.join([quoted(k.r64(columns + i * sqlite.META_BYTES + 8)) for i in 0..n], "|")}\n")
+        }
+        let rows: u64 = 0
+        let code = sqlite.step(st)
+        while code == sqlite.codes.ROW {
+            if !quiet {
+                let first = k.r64(st + sqlite.ST_RESULT)
+                out.push("row ${std.text.join([value(sqlite.register(k.r64(st + sqlite.ST_REGS), first + i)) for i in 0..n], " ")}\n")
+            }
+            rows += 1
+            if rows > 5000 && !quiet { break }
+            code = sqlite.step(st)
+        }
+        let failed = code != sqlite.codes.ROW && code != sqlite.codes.DONE
+        if failed { out.push("error ${k.r64(db + sqlite.DB_ERROR)} ${sqlite.error_text(db)}\n") }
+        let _ = sqlite.finalize(st)
+        if !quiet { out.push("end ${k.r64(db + sqlite.DB_CHANGES).to_u32().to_i32()} ${k.r64(db + sqlite.DB_LAST_ROWID).to_i64()} ${k.r64(db + sqlite.DB_TOTAL_CHANGES).to_u32().to_i32()} ${k.r64(db + sqlite.DB_AUTOCOMMIT)}\n") }
+        if failed { return }
+    }
+}
+
+priv fn open(mut s: Shell, path: str, flags: u64) needs { guest.App } {
+    let name = heap.alloc(path.len() + 1)
+    k.put_cstr(name, path)
+    let (code, db) = sqlite.open_connection(name, flags, 0)
+    heap.free(name)
+    s.connections[s.now] = db
+    if code != 0 { s.out.push("error $code ${sqlite.error_text(db)}\n") }
+}
+
+priv fn command(mut s: Shell, w: [str]) needs { guest.App, std.sys.Fs } {
+    let first = if w.len() > 1 { w[1].clone() } else { "" }
+    match w[0] {
+        ".use" => { s.now = (std.num.parse_u64(first) ?? 0) & 7 }
+        ".open" => open(mut s, first, if w.len() > 2 { std.num.parse_u64(w[2]) ?? 6 } else { 6 })
+        ".close" => {
+            let code = sqlite.close_connection(s.connections[s.now], false)
+            if code != 0 { s.out.push("error $code\n") } else { s.connections[s.now] = 0 }
+        }
+        ".put" => {
+            let bytes = std.sys.Fs.read(first) ?? []
+            let _ = foundation.write_file(w[2], bytes, 0)
+        }
+        ".get" => if foundation.read_file(first) is .Some(bytes) { let _ = try std.sys.Fs.write(w[2], bytes) } else { s.out.push("none\n") }
+        ".times" => { s.times = std.num.parse_u64(first) ?? 1 }
+        _ => s.out.push("what is ${w[0]}?\n")
+    }
+}
+
+/// Runs lines as they come.
+pub fn play(path: str) needs { guest.App, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = sched.enter_main()
+    let documents = "${foundation.home_folder()}/Documents"
+    let s = Shell { connections: Vec.filled<u64>(8, 0), now: 0, times: 0, out: "" }
+    open(mut s, path.replace("~", documents), 6)
+    let left: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Stdio.read_in(mut left)? == 0 { return }
+        if left.len() == 0 || left.view_of()[left.len() - 1] != '\n' { continue }
+        let lines = (left.to_str() ?? "").split("\n")
+        left.clear()
+        for i in 0..lines.len() - 1 {
+            let pool = objc.pool_push()
+            defer objc.pool_pop(pool)
+            if lines[i].starts_with(".") { command(mut s, [x.replace("~", documents) for x in lines[i].split(" ") if x.len() > 0]) } else if s.connections[s.now] == 0 { s.out.push("not open\n") } else {
+                let text = plain(lines[i])
+                let at = heap.alloc(text.len() + 1)
+                k.put_cstr(at, text)
+                defer heap.free(at)
+                if s.times == 0 { run(s.connections[s.now], at, false, mut s.out) } else {
+                    for _ in 0..s.times { run(s.connections[s.now], at, true, mut s.out) }
+                    s.times = 0
+                }
+            }
+            s.out.push(".\n")
+        }
+        std.sys.Stdio.write_out(s.out)?
+        s.out = ""
+    }
+}
