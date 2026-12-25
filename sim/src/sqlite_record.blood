@@ -433,3 +433,161 @@ priv fn put_unit(q: u64, u: u32, encoding: u64) needs { std.Unsafe } {
     let v = u.to_u16()
     k.w16(q, if encoding == sqlite.codes.UTF16BE { v.swap_bytes() } else { v })
 }
+
+// ---- the executor's values ----
+
+// A value outside of a record, as the executor keeps it: 32 bytes of the app's memory. Text is
+// always UTF-8 there. The words from +16 on are the executor's own.
+pub const V_KIND: u64 = 0
+/// How many bytes a text or blob has.
+pub const V_BYTES: u64 = 4
+/// An integer, the bits of a double, or the address of a text or blob.
+pub const V_WORD: u64 = 8
+pub const VALUE_BYTES: u64 = 32
+
+// Kinds, as `sqlite3_column_type` numbers them.
+pub const INTEGER: u64 = 1
+pub const REAL: u64 = 2
+pub const TEXT: u64 = 3
+pub const BLOB: u64 = 4
+pub const NULL: u64 = 5
+
+@inline
+priv fn kind(v: u64) -> u64 needs { std.Unsafe } { k.r8(v + V_KIND).to_u64() }
+@inline
+priv fn word(v: u64) -> u64 needs { std.Unsafe } { k.r64(v + V_WORD) }
+
+/// How many bytes a text of UTF-8 has in another encoding.
+priv fn recoded_bytes(at: u64, n: u64, encoding: u64) -> u64 needs { std.Unsafe } {
+    if encoding == sqlite.codes.UTF8 { return n }
+    let out: u64 = 0
+    let p = at
+    while p < at + n {
+        let (c, m) = char_at(p, at + n)
+        p += m
+        out += if c < 0x1_0000 { 2 } else { 4 }
+    }
+    out
+}
+
+/// The serial type of a value. A NaN is stored as NULL, and a double without a fraction as itself:
+/// turning it into an integer is a matter of the column's affinity, not of the record.
+priv fn serial_of(v: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe } {
+    match kind(v) {
+        INTEGER => serial_of_int(word(v).to_i64(), small)
+        REAL => if std.f64.from_bits(word(v)).is_nan() { NULL_TYPE } else { REAL_TYPE }
+        TEXT => recoded_bytes(word(v), k.r32(v + V_BYTES).to_u64(), encoding) * 2 + 13
+        BLOB => k.r32(v + V_BYTES).to_u64() * 2 + 12
+        _ => NULL_TYPE
+    }
+}
+
+/// How many bytes a header takes whose types take `types` bytes: it counts itself too.
+priv fn head_bytes(types: u64) -> u64 {
+    let m = varint_bytes(types)
+    if varint_bytes(types + m) > m { types + m + 1 } else { types + m }
+}
+
+/// How many bytes the record of `count` values at `values` will take.
+pub fn encoded_size(values: u64, count: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe } {
+    let (types, body) = (0u64, 0u64)
+    for i in 0..count {
+        let t = serial_of(values + i * VALUE_BYTES, encoding, small)
+        types += varint_bytes(t)
+        body += serial_bytes(t)
+    }
+    head_bytes(types) + body
+}
+
+/// Writes the record of `count` values to `to`, which has room for [[encoded_size]]; its length.
+/// `small` is whether the file's schema format is 4, so that 0 and 1 need no bytes.
+pub fn encode(values: u64, count: u64, to: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let types: u64 = 0
+    for i in 0..count { types += varint_bytes(serial_of(values + i * VALUE_BYTES, encoding, small)) }
+    let head = head_bytes(types)
+    let p = to + put_varint(to, head)
+    let q = to + head
+    for i in 0..count {
+        let v = values + i * VALUE_BYTES
+        let t = serial_of(v, encoding, small)
+        p += put_varint(p, t)
+        if t < 12 {
+            q += if t == REAL_TYPE {
+                put_be64(q, word(v))
+                8
+            } else { put_int(q, t, word(v).to_i64()) }
+            continue
+        }
+        let n = k.r32(v + V_BYTES).to_u64()
+        if kind(v) == TEXT && encoding != sqlite.codes.UTF8 {
+            let r = word(v)
+            while r < word(v) + n {
+                let (c, m) = char_at(r, word(v) + n)
+                r += m
+                q += put_char(q, c, encoding)
+            }
+        } else {
+            let _ = k.Sys.memcpy(q, word(v), n)
+            q += n
+        }
+    }
+    q - to
+}
+
+/// Turns one column of a record into a value at `to`: kind, bytes and word are written. A blob, or
+/// text of a UTF-8 file, stays where it is. True if the text had to be recoded: then its bytes are
+/// a block of the heap that is the caller's now.
+pub fn decode(c: Value, to: u64, encoding: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if c.t >= 12 {
+        let text = (c.t & 1) == 1
+        k.w8(to + V_KIND, (if text { TEXT } else { BLOB }).to_u8())
+        if text && encoding != sqlite.codes.UTF8 {
+            let (at, n) = recode(c.at, c.n, encoding, sqlite.codes.UTF8)
+            k.w32(to + V_BYTES, n.to_u32())
+            k.w64(to + V_WORD, at)
+            return true
+        }
+        k.w32(to + V_BYTES, c.n.to_u32())
+        k.w64(to + V_WORD, c.at)
+        return false
+    }
+    k.w32(to + V_BYTES, 0)
+    if is_int(c.t) {
+        k.w8(to + V_KIND, INTEGER.to_u8())
+        k.w64(to + V_WORD, int_at(c.t, c.at).to_u64())
+        return false
+    }
+    let real = c.t == REAL_TYPE && !real_at(c.at).is_nan()
+    k.w8(to + V_KIND, (if real { REAL } else { NULL }).to_u8())
+    k.w64(to + V_WORD, if real { be64(c.at) } else { 0 })
+    false
+}
+
+/// Compares two of the executor's values, as `ORDER BY` and `=` do once affinities are applied.
+pub fn compare_cells(a: u64, b: u64, collation: u64) -> i64 needs { guest.App } {
+    let (x, y) = (kind(a), kind(b))
+    if x == INTEGER && y == INTEGER {
+        let (i, j) = (word(a).to_i64(), word(b).to_i64())
+        return sign(i < j, i > j)
+    }
+    let (p, q) = (cell_rank(a), cell_rank(b))
+    if p != q { return if p < q { -1 } else { 1 } }
+    if p == 0 { return 0 }
+    if p == 1 {
+        if x == INTEGER { return compare_int_real(word(a).to_i64(), std.f64.from_bits(word(b))) }
+        if y == INTEGER { return -compare_int_real(word(b).to_i64(), std.f64.from_bits(word(a))) }
+        let (i, j) = (std.f64.from_bits(word(a)), std.f64.from_bits(word(b)))
+        return sign(i < j, i > j)
+    }
+    let (an, bn) = (k.r32(a + V_BYTES).to_u64(), k.r32(b + V_BYTES).to_u64())
+    if p == 3 { compare_bytes(word(a), an, word(b), bn) } else { compare_text(collation, sqlite.codes.UTF8, word(a), an, word(b), bn) }
+}
+priv fn cell_rank(v: u64) -> u64 needs { std.Unsafe } {
+    match kind(v) {
+        INTEGER => 1
+        REAL => if std.f64.from_bits(word(v)).is_nan() { 0 } else { 1 }
+        TEXT => 2
+        BLOB => 3
+        _ => 0
+    }
+}
