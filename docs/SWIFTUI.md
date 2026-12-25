@@ -1071,11 +1071,27 @@ What other parts use of it:
   (`alignmentRectInsets`): a slider's 0 2 1 2, segments' 0 0 1 0, a switch's 0 0 0 2, and the app's own.
 - Whoever asks the app or SwiftUI for something while the app waits, as a script does between two taps, does
   so between `sched.enter_main()` and `sched.leave_main()`: code of the app may run, and it wants a thread.
+- `swiftui.colors.ground(level, env)` is `.background` on a level, 0 for a page. `swiftui.groupboxes.depth(env)` says
+  in how many boxes a view is: each makes `.background` one level more. `swiftui.styles.chosen_background(env, r)` is
+  what `backgroundStyle` has said instead; under a style of the app's all levels look the same.
+- `swiftui.colors.in_scheme(env, dark)` is the environment of a window or sheet that is dark; `.colorScheme(…)` on a
+  view changes only the colors in it, not what is the window's (materials, plates of `UIKit`).
+- `swiftui.spacing.apart(s)` and `stacked(above, below)`: what a control asks of its neighbours in a stack that has
+  other views at its ends.
+- `layer.PIECE`: a layer that belongs to the layer it is in, and is freed with it. `panes` set it for what they make;
+  whoever makes layers in a layer that nobody else knows sets it too, or forks grow with every page that is turned.
+- `layer.set_identifier(l, name)` for the parts of a control that Apple gives an identifier (`Increment`,
+  `DatePicker.NextMonth`). Scripts find a thing by its label, then by its placeholder, then by its identifier;
+  a picture also by what its symbol is called ("Favorite" and `star`).
+- `swiftui.nodes.borrow(object)` marks a `@State` that a closure of a view further out reads
+  (`ForEach(items.indices) { items[$0] }`): a branch on its way out does not hear of its changes any more, or
+  it would ask for an item that is gone.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
 Rules that were measured, and that are easy to break:
 
+- What `f.ret(…)` writes is register 0: read `f.x(0)` before, not after it.
 - `state.write(object, from)` takes the value at `from`: it must not be released or destroyed after.
 - In `draw` the parts of an item are not placed yet: ask `measure`, not their `X` and `Y`. In `drawn` they
   are, and the first of the item's own `LAYERS` is its layer.
