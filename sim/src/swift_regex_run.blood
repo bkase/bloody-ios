@@ -1,0 +1,662 @@
+/// Looks for what a regular expression matches. The nodes of [[swift.regex]] become steps of a
+/// small machine, which tries one way after the other and remembers where it could have gone on
+/// differently.
+///
+/// Text is UTF-8 and places in it are bytes, but what a step looks at is a whole character, as in
+/// all of Swift: `.` matches a flag of two letters, and `é` one that is written with an accent
+/// behind it.
+///
+/// The app may have parts that match by themselves, and functions that make a value of what a
+/// capture found. The machine cannot call them: it stops with a question, and goes on once it has
+/// an answer.
+namespace swift.regex.run
+
+/// No place, and no value.
+pub const NOWHERE: u64 = ~0u64
+
+// Steps.
+/// The character with number `a` in `texts`.
+const CHARACTER: u64 = 0
+/// The bytes with number `a` in `texts`, all ASCII.
+const LITERAL: u64 = 1
+/// One character as the node says.
+const ONE: u64 = 2
+/// As many as possible of those, from none to `a`, and fewer if the rest wants that.
+const RUN: u64 = 3
+const PLACE: u64 = 4
+/// Goes on at `a`, or if that fails at `b`.
+const SPLIT: u64 = 5
+const GO: u64 = 6
+/// The capture `a` starts and ends.
+const OPEN: u64 = 7
+const CLOSE: u64 = 8
+/// Remembers in slot `a` how many ways are left to try, and in the next slot the place.
+const MARK: u64 = 9
+/// Forgets the ways that came since; with `b` 1 it also goes back to the place, with `b` 2 it fails.
+const CUT: u64 = 10
+/// Remembers the place in slot `a`, and goes to `b` if it has moved since.
+const HERE: u64 = 11
+const MOVED: u64 = 12
+const AGAIN: u64 = 13
+const ASK: u64 = 14
+const DONE: u64 = 15
+
+/// Too many steps to be a sensible pattern.
+const MOST_STEPS: u64 = 100_000
+
+@derive(Copy)
+struct Step {
+    kind: u64
+    a: u64 = 0
+    b: u64 = 0
+    node: u64 = 0
+    options: u64 = 0
+}
+
+/// A way that is left to try: where to go on, and what to undo first. For a run it can give back
+/// characters down to `low`.
+@derive(Copy)
+struct Way {
+    step: u64
+    at: u64
+    low: u64
+    undo: u64
+}
+
+// Slots of a capture.
+const SLOTS: u64 = 4
+const OPENED: u64 = 0
+const FROM: u64 = 1
+const TO: u64 = 2
+const VALUE: u64 = 3
+
+pub struct Machine {
+    nodes: Vec<swift.regex.Node>
+    steps: Vec<Step>
+    texts: Vec<Vec<u8>>
+    /// Which capture a node is, counted from 1.
+    numbers: Vec<u64>
+    names: Vec<str>
+    pub captures: u64
+
+    /// All of the text up to where the search ends, and where it starts.
+    text: Vec<u8>
+    from: u64
+    /// Must it match up to the end?
+    whole: bool
+    /// Where this search began, for `\G`.
+    search: u64
+    /// [[swift.regex.SCALARS]] if the search goes from scalar to scalar.
+    pace: u64
+
+    step: u64
+    pub at: u64
+    slots: Vec<u64>
+    ways: Vec<Way>
+    /// Slots and what was in them before.
+    undo: Vec<(u64, u64)>
+}
+
+/// Why the machine stopped.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Found
+    Failed
+    /// How far does the app's own part with this node match from [[Machine.at]]?
+    Part(u64)
+    /// What does the app make of capture number `.0`, the node `.1`?
+    Value(u64, u64)
+}
+
+/// A machine for an expression.
+pub fn machine(move nodes: Vec<swift.regex.Node>) -> Machine fails { swift.regex.Refused } {
+    let m = Machine { nodes, steps: [], texts: [], numbers: [], names: [""], captures: 0, text: [], from: 0, whole: false, search: 0, pace: 0, step: 0, at: 0, slots: [], ways: [], undo: [] }
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].kind == swift.regex.CAPTURE {
+            m.captures = m.captures + 1
+            m.names.push(m.nodes[i].text.clone())
+            m.numbers.push(m.captures)
+        } else { m.numbers.push(0) }
+    }
+    for _ in 0..((m.captures + 1) * SLOTS) { m.slots.push(NOWHERE) }
+    // Options for all of the expression are options of the search too.
+    let i: u64 = 0
+    while m.nodes[i].kind == swift.regex.OPTIONS {
+        m.pace = (m.pace | m.nodes[i].a) & ~m.nodes[i].b & swift.regex.SCALARS
+        i += 1
+    }
+    let _ = m.emit(0, swift.regex.START)?
+    m.steps.push(Step { kind: DONE })
+    m
+}
+
+/// Room for something a step remembers.
+priv fn Machine.slot(mut m: Machine) -> u64 {
+    m.slots.push(NOWHERE)
+    m.slots.len() - 1
+}
+
+/// Adds the steps for node `i`; the number of the node behind it and its parts.
+priv fn Machine.emit(mut m: Machine, i: u64, options: u64) -> u64 fails { swift.regex.Refused } {
+    if m.steps.len() > MOST_STEPS { fail swift.regex.Refused { why: "too many repetitions" } }
+    let n = m.nodes[i].clone()
+    match n.kind {
+        swift.regex.EMPTY => {}
+        swift.regex.TEXT => m.emit_text(n.text, options)
+        swift.regex.DOT | swift.regex.CLASS | swift.regex.PROPERTY => m.steps.push(Step { kind: ONE, node: i, options })
+        swift.regex.SET => {
+            m.steps.push(Step { kind: ONE, node: i, options })
+            return m.behind(i)
+        }
+        swift.regex.ANCHOR => m.steps.push(Step { kind: PLACE, a: n.a, options })
+        swift.regex.SEQUENCE => {
+            let j = i + 1
+            for _ in 0..n.n { j = m.emit(j, options)? }
+            return j
+        }
+        swift.regex.CHOICE => {
+            let j = i + 1
+            let ends: Vec<u64> = []
+            for k in 0..n.n {
+                let split = m.steps.len()
+                if k + 1 < n.n { m.steps.push(Step { kind: SPLIT, a: split + 1 }) }
+                j = m.emit(j, options)?
+                if k + 1 == n.n { break }
+                ends.push(m.steps.len())
+                m.steps.push(Step { kind: GO })
+                m.steps[split].b = m.steps.len()
+            }
+            for e in ends { m.steps[e].a = m.steps.len() }
+            return j
+        }
+        swift.regex.REPEAT => return m.emit_repeat(i, n, options)?
+        swift.regex.CAPTURE => {
+            m.steps.push(Step { kind: OPEN, a: m.numbers[i] })
+            let j = m.emit(i + 1, options)?
+            m.steps.push(Step { kind: CLOSE, a: m.numbers[i], b: n.a, node: i })
+            return j
+        }
+        swift.regex.GROUP => {
+            if n.a == swift.regex.PLAIN { return m.emit(i + 1, options)? }
+            let slot = m.slot()
+            let _ = m.slot()
+            m.steps.push(Step { kind: MARK, a: slot })
+            let split = m.steps.len()
+            if n.a == swift.regex.NOT_AHEAD { m.steps.push(Step { kind: SPLIT, a: split + 1 }) }
+            let j = m.emit(i + 1, options)?
+            m.steps.push(Step { kind: CUT, a: slot, b: if n.a == swift.regex.AHEAD { 1 } else if n.a == swift.regex.NOT_AHEAD { 2 } else { 0 } })
+            if n.a == swift.regex.NOT_AHEAD { m.steps[split].b = m.steps.len() }
+            return j
+        }
+        swift.regex.OPTIONS => return m.emit(i + 1, (options | n.a) & ~n.b)?
+        swift.regex.HIDDEN => return m.emit(i + 1, options)?
+        swift.regex.AGAIN => {
+            let number = n.a
+            if !n.text.is_empty() { for k in 0..m.names.len() { if m.names[k] == n.text { number = k } } }
+            // One a builder refers to says so itself.
+            if n.b != 0 { for k in 0..m.nodes.len() { if m.nodes[k].kind == swift.regex.CAPTURE && m.nodes[k].b == n.b { number = m.numbers[k] } } }
+            if number == 0 || number > m.captures { fail swift.regex.Refused { why: "no capture to match again" } }
+            m.steps.push(Step { kind: AGAIN, a: number, options })
+        }
+        swift.regex.CUSTOM => m.steps.push(Step { kind: ASK, node: i })
+        _ => fail swift.regex.Refused { why: "a part of a set by itself" }
+    }
+    i + 1
+}
+
+/// The number of the node behind node `i` and all its parts.
+priv fn Machine.behind(m: Machine, i: u64) -> u64 {
+    let left: u64 = 1
+    let j = i
+    while left > 0 {
+        left = left - 1 + m.nodes[j].n
+        j += 1
+    }
+    j
+}
+
+priv fn Machine.emit_text(mut m: Machine, text: str, options: u64) {
+    let b = swift.regex.bytes_of(text)
+    let plain = (options & swift.regex.CASELESS) == 0
+    for c in b { if c >= 0x80 || c == '\r' { plain = false } }
+    if plain {
+        m.steps.push(Step { kind: LITERAL, a: m.texts.len(), options })
+        m.texts.push(b)
+        return
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let j = if (options & swift.regex.SCALARS) != 0 { i + swift.unicode.decode(b, i).1 } else { std.text.next_grapheme_bytes(b, i) }
+        m.steps.push(Step { kind: CHARACTER, a: m.texts.len(), options })
+        m.texts.push(b[i..j].to_vec())
+        i = j
+    }
+}
+
+/// How eagerly to repeat, from what the pattern and the options say.
+priv fn eagerness(how: u64, options: u64) -> u64 {
+    if how >= swift.regex.FIXED { return how - swift.regex.FIXED }
+    let flips = (options & swift.regex.RELUCTANT_FIRST) != 0
+    if how == swift.regex.BY_OPTIONS { return if (options & swift.regex.POSSESSIVE_FIRST) != 0 { swift.regex.POSSESSIVE } else if flips { swift.regex.RELUCTANT } else { swift.regex.EAGER } }
+    if !flips || how == swift.regex.POSSESSIVE { how } else if how == swift.regex.EAGER { swift.regex.RELUCTANT } else { swift.regex.EAGER }
+}
+
+priv fn Machine.emit_repeat(mut m: Machine, i: u64, n: swift.regex.Node, options: u64) -> u64 fails { swift.regex.Refused } {
+    let how = eagerness(n.c, options)
+    let after = m.behind(i)
+    let mark = if how == swift.regex.POSSESSIVE { m.slot() } else { 0 }
+    if how == swift.regex.POSSESSIVE {
+        let _ = m.slot()
+        m.steps.push(Step { kind: MARK, a: mark })
+    }
+    for _ in 0..n.a { let _ = m.emit(i + 1, options)? }
+    let kind = m.nodes[i + 1].kind
+    if how != swift.regex.RELUCTANT && (kind == swift.regex.DOT || kind == swift.regex.CLASS || kind == swift.regex.SET || kind == swift.regex.PROPERTY) {
+        m.steps.push(Step { kind: RUN, a: if n.b == swift.regex.FOREVER { n.b } else { n.b - n.a }, node: i + 1, options })
+    } else if n.b == swift.regex.FOREVER {
+        let slot = m.slot()
+        let top = m.steps.len()
+        m.steps.push(Step { kind: SPLIT })
+        m.steps.push(Step { kind: HERE, a: slot })
+        let _ = m.emit(i + 1, options)?
+        m.steps.push(Step { kind: MOVED, a: slot, b: top })
+        m.steps[top] = one_of(how, top + 1, m.steps.len())
+    } else {
+        let splits: Vec<u64> = []
+        for _ in n.a..n.b {
+            splits.push(m.steps.len())
+            m.steps.push(Step { kind: SPLIT })
+            let _ = m.emit(i + 1, options)?
+        }
+        for s in splits { m.steps[s] = one_of(how, s + 1, m.steps.len()) }
+    }
+    if how == swift.regex.POSSESSIVE { m.steps.push(Step { kind: CUT, a: mark }) }
+    after
+}
+
+/// Once more or on: which of them is tried first.
+priv fn one_of(how: u64, more: u64, on: u64) -> Step {
+    if how == swift.regex.RELUCTANT { Step { kind: SPLIT, a: on, b: more } } else { Step { kind: SPLIT, a: more, b: on } }
+}
+
+// ---- running ----
+
+/// Sets the text to look in: `text` from byte `from`.
+pub fn Machine.take(mut m: Machine, move text: Vec<u8>, from: u64) {
+    m.text = text
+    m.from = from
+    m.search = from
+}
+
+/// Gets ready to match at one place, up to the end if `whole`.
+pub fn Machine.start(mut m: Machine, at: u64, whole: bool) {
+    m.step = 0
+    m.at = at
+    m.whole = whole
+    m.ways = []
+    m.undo = []
+    for i in 0..m.slots.len() { m.slots[i] = NOWHERE }
+}
+
+/// Says from where the search goes on, once a match was found.
+pub fn Machine.go_on(mut m: Machine, at: u64) { m.search = at }
+
+/// The next place to try behind `at`, or [[NOWHERE]] at the end.
+pub fn Machine.next_place(m: Machine, at: u64) -> u64 {
+    if at >= m.text.len() { return NOWHERE }
+    // Whatever starts with a certain letter can be found much faster.
+    if m.steps[0].kind == LITERAL {
+        let c = m.texts[m.steps[0].a][0]
+        let i = at + 1
+        while i < m.text.len() && m.text[i] != c { i += 1 }
+        if i > at + 1 && i < m.text.len() && m.text[i - 1] < 0x80 && m.text[i - 1] != '\r' { return i }
+        if i >= m.text.len() { return m.text.len() }
+    }
+    m.next(at, m.pace)
+}
+
+/// The place one step behind `at`, or [[NOWHERE]] at the end.
+pub fn Machine.step_over(m: Machine, at: u64) -> u64 { if at >= m.text.len() { NOWHERE } else { m.next(at, m.pace) } }
+
+/// Can it match somewhere else than where the text starts?
+pub fn Machine.only_at_start(m: Machine) -> bool {
+    m.steps[0].kind == PLACE && (m.steps[0].a == swift.regex.SUBJECT_START || (m.steps[0].a == swift.regex.CARET && (m.steps[0].options & swift.regex.LINES) == 0))
+}
+
+/// What capture `i` found: from where, to where, and the value the app made of it.
+pub fn Machine.capture(m: Machine, i: u64) -> (u64, u64, u64) { (m.slots[i * SLOTS + FROM], m.slots[i * SLOTS + TO], m.slots[i * SLOTS + VALUE]) }
+/// Where the capture that is being asked about started.
+pub fn Machine.opened(m: Machine, i: u64) -> u64 { m.slots[i * SLOTS + OPENED] }
+/// The value of the app's own part that was the last to match.
+pub fn Machine.last_value(m: Machine) -> u64 { m.slots[VALUE] }
+
+priv fn Machine.set(mut m: Machine, slot: u64, v: u64) {
+    if m.ways.len() > 0 { m.undo.push((slot, m.slots[slot])) }
+    m.slots[slot] = v
+}
+
+/// Tries the last way that is left; false if there is none.
+priv fn Machine.back(mut m: Machine) -> bool {
+    let n = m.ways.len()
+    if n == 0 { return false }
+    let w = m.ways[n - 1]
+    while m.undo.len() > w.undo {
+        let (slot, v) = m.undo[m.undo.len() - 1]
+        m.slots[slot] = v
+        m.undo.truncate(m.undo.len() - 1)
+    }
+    m.step = w.step
+    m.at = w.at
+    if w.at > w.low { m.ways[n - 1].at = m.previous(w.at, m.steps[w.step - 1].options) } else { m.ways.truncate(m.ways.len() - 1) }
+    true
+}
+
+/// The answer to a question: how far the app's own part matched, or [[NOWHERE]]; and the value.
+pub fn Machine.answer(mut m: Machine, to: u64, value: u64) -> bool {
+    if to == NOWHERE { return m.back() }
+    let s = m.steps[m.step]
+    if s.kind == ASK {
+        m.set(VALUE, value)
+        m.at = to
+    } else { m.close(s.a, value) }
+    m.step = m.step + 1
+    true
+}
+
+priv fn Machine.close(mut m: Machine, capture: u64, value: u64) {
+    m.set(capture * SLOTS + FROM, m.slots[capture * SLOTS + OPENED])
+    m.set(capture * SLOTS + TO, m.at)
+    m.set(capture * SLOTS + VALUE, value)
+}
+
+/// Goes on until there is a match, no way left, or something to ask.
+pub fn Machine.run(mut m: Machine) -> Stop {
+    while true {
+        let s = m.steps[m.step]
+        let fits = true
+        match s.kind {
+            CHARACTER => {
+                let to = m.next(m.at, s.options)
+                fits = m.at < m.text.len() && same(m.text[m.at..to], m.texts[s.a], s.options)
+                if fits { m.at = to }
+            }
+            LITERAL => {
+                let to = m.at + m.texts[s.a].len()
+                fits = to <= m.text.len() && m.text[m.at..to] == m.texts[s.a] && (to == m.text.len() || m.text[to] < 0x80 || m.next(to - 1, s.options) == to)
+                if fits { m.at = to }
+            }
+            ONE => {
+                let to = m.one(s.node, m.at, s.options)
+                fits = to != NOWHERE
+                if fits { m.at = to }
+            }
+            RUN => {
+                let low = m.at
+                let n: u64 = 0
+                while n < s.a {
+                    let to = m.one(s.node, m.at, s.options)
+                    if to == NOWHERE { break }
+                    m.at = to
+                    n += 1
+                }
+                if m.at > low { m.ways.push(Way { step: m.step + 1, at: m.previous(m.at, s.options), low, undo: m.undo.len() }) }
+            }
+            PLACE => fits = m.is_at(s.a, s.options)
+            SPLIT => {
+                m.ways.push(Way { step: s.b, at: m.at, low: m.at, undo: m.undo.len() })
+                m.step = s.a
+                continue
+            }
+            GO => {
+                m.step = s.a
+                continue
+            }
+            OPEN => m.set(s.a * SLOTS + OPENED, m.at)
+            CLOSE => {
+                if s.b != 0 { return .Value(s.a, s.node) }
+                let is_part = m.nodes[s.node + 1].kind == swift.regex.CUSTOM
+                m.close(s.a, if is_part { m.slots[VALUE] } else { NOWHERE })
+            }
+            MARK => {
+                m.set(s.a, m.ways.len())
+                m.set(s.a + 1, m.at)
+            }
+            CUT => {
+                m.ways.truncate(m.slots[s.a])
+                if s.b == 1 { m.at = m.slots[s.a + 1] }
+                fits = s.b != 2
+            }
+            HERE => m.set(s.a, m.at)
+            MOVED => {
+                if m.slots[s.a] != m.at {
+                    m.step = s.b
+                    continue
+                }
+            }
+            AGAIN => {
+                let (from, to, _) = m.capture(s.a)
+                fits = from != NOWHERE
+                if fits {
+                    let end = m.match_again(from, to, s.options)
+                    fits = end != NOWHERE
+                    if fits { m.at = end }
+                }
+            }
+            ASK => return .Part(s.node)
+            _ => {
+                fits = !m.whole || m.at == m.text.len()
+                if fits { return .Found }
+            }
+        }
+        if fits { m.step = m.step + 1 } else if !m.back() { return .Failed }
+    }
+    .Failed
+}
+
+priv fn Machine.match_again(m: Machine, from: u64, to: u64, options: u64) -> u64 {
+    let i = from
+    let at = m.at
+    while i < to {
+        if at >= m.text.len() { return NOWHERE }
+        let (i_end, at_end) = (m.next(i, options), m.next(at, options))
+        if !same(m.text[at..at_end], m.text[i..std.num.min(i_end, to)], options) { return NOWHERE }
+        i = i_end
+        at = at_end
+    }
+    at
+}
+
+// ---- characters ----
+
+/// Where the character at `at` ends.
+priv fn Machine.next(m: Machine, at: u64, options: u64) -> u64 {
+    if at + 1 >= m.text.len() { return m.text.len() }
+    let (a, b) = (m.text[at], m.text[at + 1])
+    if a < 0x80 && b < 0x80 && (a != '\r' || b != '\n' || (options & swift.regex.SCALARS) != 0) { return at + 1 }
+    if (options & swift.regex.SCALARS) != 0 { return at + swift.unicode.decode(m.text, at).1 }
+    std.text.next_grapheme_bytes(m.text, at)
+}
+
+/// Where the character that ends at `at` starts.
+priv fn Machine.previous(m: Machine, at: u64, options: u64) -> u64 {
+    if at <= m.from + 1 { return m.from }
+    let (a, b) = (m.text[at - 2], m.text[at - 1])
+    if a < 0x80 && b < 0x80 && (a != '\r' || b != '\n' || (options & swift.regex.SCALARS) != 0) { return at - 1 }
+    let i = at - 1
+    while i > m.from && (m.text[i] & 0xc0) == 0x80 { i -= 1 }
+    if (options & swift.regex.SCALARS) != 0 { i } else { std.text.prev_grapheme_bytes(m.text, at) }
+}
+
+/// Is it the same character?
+priv fn same(a: [u8], b: [u8], options: u64) -> bool {
+    if a == b { return true }
+    if (options & swift.regex.CASELESS) != 0 {
+        let (x, y) = (swift.unicode.properties.in_case(a, swift.unicode.properties.LOWER), swift.unicode.properties.in_case(b, swift.unicode.properties.LOWER))
+        return x == y || swift.unicode.canonical(x) == swift.unicode.canonical(y)
+    }
+    if (options & swift.regex.SCALARS) != 0 || (a.len() == 1 && b.len() == 1) { return false }
+    swift.unicode.canonical(a.to_vec()) == swift.unicode.canonical(b.to_vec())
+}
+
+/// Where the character at `at` ends if it is one that the node `i` means, else [[NOWHERE]].
+priv fn Machine.one(m: Machine, i: u64, at: u64, options: u64) -> u64 {
+    if at >= m.text.len() { return NOWHERE }
+    let to = m.next(at, options)
+    if !m.fits(i, at, to, options) { return NOWHERE }
+    // A line end of two characters is one even where scalars count.
+    if m.nodes[i].kind == swift.regex.CLASS && m.nodes[i].a == swift.regex.NEWLINE && m.text[at] == '\r' && to < m.text.len() && to == at + 1 && m.text[to] == '\n' { to + 1 } else { to }
+}
+
+priv fn Machine.fits(m: Machine, i: u64, at: u64, to: u64, options: u64) -> bool {
+    let n: view swift.regex.Node = m.nodes[i]
+    let c = m.text[at..to]
+    match n.kind {
+        swift.regex.DOT => (options & swift.regex.DOT_ALL) != 0 || !is_newline(first(c))
+        swift.regex.TEXT => same(c, std.bytes.of_str(n.text), options)
+        swift.regex.CLASS => is_class(c, n.a, options) != (n.b != 0)
+        swift.regex.SET => m.is_in(i, at, to, options) != (n.b != 0)
+        swift.regex.RANGE => is_between(c, n.a.to_u32(), n.b.to_u32(), options)
+        swift.regex.PROPERTY => has(c, n.a, n.b, options) != (n.c != 0)
+        swift.regex.COMBINED => {
+            let left = m.fits(i + 1, at, to, options)
+            let right = m.fits(m.behind(i + 1), at, to, options)
+            if n.a == swift.regex.BOTH { left && right } else if n.a == swift.regex.WITHOUT { left && !right } else { left != right }
+        }
+        _ => false
+    }
+}
+
+priv fn Machine.is_in(m: Machine, i: u64, at: u64, to: u64, options: u64) -> bool {
+    let j = i + 1
+    for _ in 0..m.nodes[i].n {
+        if m.fits(j, at, to, options) { return true }
+        j = m.behind(j)
+    }
+    false
+}
+
+priv fn first(c: [u8]) -> u32 { if c[0] < 0x80 { c[0].to_u32() } else { swift.unicode.decode(c, 0).0 } }
+/// Is there nothing behind the first scalar? A line end of two counts as one.
+priv fn is_single(c: [u8]) -> bool { swift.unicode.decode(c, 0).1 == c.len() }
+priv fn is_ascii(c: [u8]) -> bool { c[0] < 0x80 && (c.len() == 1 || (c.len() == 2 && c[0] == '\r' && c[1] == '\n')) }
+
+pub fn is_newline(c: u32) -> bool { (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+/// Does Swift count a character that starts like this as part of a word?
+pub fn is_word(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+    if c == 0x200c || c == 0x200d { return true }
+    // Letters, marks, decimal numbers and connectors.
+    ((0x9ffu64 >> swift.unicode.data.category(c)) & 1) != 0 || swift.unicode.properties.has(swift.unicode.properties.ALPHABETIC, c)
+}
+
+priv fn is_class(c: [u8], which: u64, options: u64) -> bool {
+    let u = first(c)
+    let ascii_only: u64 = match which {
+        swift.regex.DIGIT => swift.regex.ASCII_DIGIT | swift.regex.ASCII_POSIX
+        swift.regex.WORD => swift.regex.ASCII_WORD | swift.regex.ASCII_POSIX
+        swift.regex.SPACE | swift.regex.HORIZONTAL_SPACE | swift.regex.NEWLINE | swift.regex.VERTICAL_SPACE => swift.regex.ASCII_SPACE | swift.regex.ASCII_POSIX
+        _ => 0
+    }
+    if (options & ascii_only) != 0 && !is_ascii(c) { return false }
+    match which {
+        swift.regex.DIGIT => if u < 0x80 { c.len() == 1 && u >= '0' && u <= '9' } else { is_single(c) && swift.unicode.data.category(u) == DECIMAL }
+        swift.regex.WORD => is_word(u)
+        swift.regex.SPACE => if u < 0x80 { u == ' ' || (u >= 9 && u <= 13) } else { swift.unicode.properties.has(swift.unicode.properties.WHITE_SPACE, u) }
+        swift.regex.HORIZONTAL_SPACE => u == 9 || (u >= 32 && swift.unicode.data.category(u) == SPACE_SEPARATOR)
+        swift.regex.NEWLINE | swift.regex.VERTICAL_SPACE => is_newline(u)
+        swift.regex.IN_LINE => !is_newline(u)
+        _ => true
+    }
+}
+
+const DECIMAL: u64 = 8
+const SPACE_SEPARATOR: u64 = 22
+const CONTROL: u64 = 25
+
+priv fn is_between(c: [u8], from: u32, to: u32, options: u64) -> bool {
+    let u = c[0].to_u32()
+    if c.len() > 1 {
+        let all = swift.unicode.scalars(if (options & swift.regex.SCALARS) != 0 { c.to_vec() } else { swift.unicode.canonical(c.to_vec()) })
+        if all.len() != 1 { return false }
+        u = all[0]
+    }
+    if u >= from && u <= to { return true }
+    if (options & swift.regex.CASELESS) == 0 { return false }
+    for how in [swift.unicode.properties.LOWER, swift.unicode.properties.UPPER] {
+        let other = swift.unicode.scalars(swift.unicode.properties.in_case(c, how))
+        if other.len() == 1 && other[0] >= from && other[0] <= to { return true }
+    }
+    false
+}
+
+priv fn has(c: [u8], how: u64, what: u64, options: u64) -> bool {
+    let u = first(c)
+    let category = swift.unicode.data.category(u)
+    match how {
+        swift.regex.CATEGORIES => ((what >> category) & 1) != 0
+        swift.regex.BINARY => swift.unicode.properties.has(what, u)
+        swift.regex.EVERYTHING => true
+        swift.regex.ASCII => u < 0x80 && ((options & swift.regex.SCALARS) != 0 || is_single(c))
+        swift.regex.REGIONAL => u >= 0x1_f1e6 && u <= 0x1_f1ff
+        swift.regex.NUMERIC_TYPE => if swift.unicode.data.number(u) is .Some(n) { n.0 == what } else { false }
+        _ => {
+            let space = swift.unicode.properties.has(swift.unicode.properties.WHITE_SPACE, u)
+            match what {
+                swift.regex.ALNUM => swift.unicode.properties.has(swift.unicode.properties.ALPHABETIC, u) || category == DECIMAL
+                swift.regex.BLANK => category == SPACE_SEPARATOR || u == 9
+                swift.regex.GRAPH => !space && category != CONTROL && category != 27 && category != 29
+                swift.regex.PRINT => category != CONTROL
+                swift.regex.POSIX_WORD => is_word(u)
+                _ => swift.unicode.properties.has(swift.unicode.properties.HEX_DIGIT, u)
+            }
+        }
+    }
+}
+
+// ---- places ----
+
+priv fn Machine.is_at(m: Machine, which: u64, options: u64) -> bool {
+    let end = m.text.len()
+    match which {
+        swift.regex.SUBJECT_START => m.at == m.from
+        swift.regex.SUBJECT_END => m.at == end
+        swift.regex.BEFORE_LAST_NEWLINE => m.at == end || (m.next(m.at, options) == end && is_newline(first(m.text[m.at..])))
+        swift.regex.SEARCH_START => m.at == m.search
+        swift.regex.SEGMENT => m.is_character_edge()
+        swift.regex.NO_SEGMENT => !m.is_character_edge()
+        swift.regex.LINE_START => m.is_line_start(options)
+        swift.regex.LINE_END => m.is_line_end()
+        swift.regex.CARET => m.at == m.from || ((options & swift.regex.LINES) != 0 && m.is_line_start(options))
+        swift.regex.DOLLAR => m.at == end || ((options & swift.regex.LINES) != 0 && m.is_line_end())
+        swift.regex.WORD_EDGE => m.is_word_edge(options)
+        _ => !m.is_word_edge(options)
+    }
+}
+
+priv fn Machine.is_character_edge(m: Machine) -> bool {
+    if m.at == m.from || m.at == m.text.len() { return true }
+    let before = std.text.prev_grapheme_bytes(m.text, m.at)
+    std.text.next_grapheme_bytes(m.text, before) == m.at
+}
+
+priv fn Machine.is_line_start(m: Machine, options: u64) -> bool {
+    m.at == m.from || is_newline(first(m.text[m.previous(m.at, options)..]))
+}
+priv fn Machine.is_line_end(m: Machine) -> bool { m.at == m.text.len() || is_newline(first(m.text[m.at..])) }
+
+priv fn Machine.is_word_edge(m: Machine, options: u64) -> bool {
+    let end = m.text.len()
+    if (options & swift.regex.UNICODE_WORDS) != 0 {
+        return m.at == m.from || m.at == end || swift.regex.words.is_edge(m.text, m.from, m.at)
+    }
+    if m.from == end { return false }
+    let narrow = (options & (swift.regex.ASCII_WORD | swift.regex.ASCII_POSIX)) != 0
+    let here = m.at < end && m.starts_word(m.at, options, narrow)
+    let before = m.at > m.from && m.starts_word(m.previous(m.at, options), options, narrow)
+    here != before
+}
+
+priv fn Machine.starts_word(m: Machine, at: u64, options: u64, narrow: bool) -> bool {
+    is_word(first(m.text[at..])) && (!narrow || is_ascii(m.text[at..m.next(at, options)]))
+}
