@@ -25,7 +25,7 @@ const CLASSES: u64 = WORDS + 72
 const CLOCK: u64 = WORDS + 80
 /// The descriptor of blocks made by `dispatch_block_create`.
 const DESCRIPTOR: u64 = WORDS + 88
-/// The first source that waits for a signal.
+/// The first source that waits for a signal, or for a change of a file.
 const LISTENING: u64 = WORDS + 96
 
 const MOST_WORKERS: u64 = 64
@@ -105,13 +105,18 @@ const SENT: u64 = 144
 const HANDLED: u64 = 152
 /// What to do once, when the source starts.
 const ON_START: u64 = 160
-/// The next source that waits for a signal.
+/// The next source that waits for a signal or a file.
 const NEXT_LISTENING: u64 = 176
 
 const TIMER_TYPE: u64 = 0
 const ADD_TYPE: u64 = 1
 const OR_TYPE: u64 = 2
+const READ_TYPE: u64 = 4
+const WRITE_TYPE: u64 = 5
 const SIGNAL_TYPE: u64 = 6
+const FILE_TYPE: u64 = 7
+const MEMORY_TYPE: u64 = 8
+const MEMORY_WARNING: u64 = 2
 
 // Classes.
 const QUEUE_CLASS: u64 = 0
@@ -150,7 +155,7 @@ const SOURCE_TYPES: [(str, u64); 13] = [
 
 @derive(Copy, Eq, Show)
 pub enum Fn {
-    None, Worker, WorkerDone, RunWork, Send, Clock, Tick, Dealloc,
+    None, Worker, WorkerDone, RunWork, Send, Clock, Tick, FileReady, Dealloc,
     Async, AsyncF, BarrierAsync, BarrierAsyncF, Sync, SyncF, BarrierSync, BarrierSyncF, After, AfterF, Apply, ApplyF, MainLoop,
     Create, CreateTarget, GetGlobal, GetMain, GetCurrent, GetLabel, GetQos, SetTarget, AttrQos, AttrRelease, AttrInactive, Assert, AssertNot, AssertBarrier,
     SetSpecific, QueueSpecific, Specific, Suspend, Resume, Activate, SetContext, GetContext, SetFinalizer,
@@ -161,7 +166,7 @@ pub enum Fn {
 }
 
 /// Names as the linker spells them; an empty one is only reached by number.
-const TABLE: [(str, Fn); 91] = [
+const TABLE: [(str, Fn); 92] = [
     ("", .None)
     ("", .Worker)
     ("", .WorkerDone)
@@ -169,6 +174,7 @@ const TABLE: [(str, Fn); 91] = [
     ("", .Send)
     ("", .Clock)
     ("", .Tick)
+    ("", .FileReady)
     ("-[OS_dispatch_object dealloc]", .Dealloc)
     ("_dispatch_async", .Async)
     ("_dispatch_async_f", .AsyncF)
@@ -666,6 +672,38 @@ priv fn disarm(s: u64) needs { std.Unsafe, k.Sys } {
     k.w64(s + TIMER, 0)
 }
 
+/// How long a source is left alone whose handler did not read what it was called for.
+const NAG: u64 = 100_000_000
+/// More than anybody writes at once: a pipe of ours is never full.
+const PIPE_ROOM: u64 = 0x1_0000
+
+/// Has a source for reading or writing fire as soon as its file is ready for that. While it waits,
+/// `START` is set.
+priv fn watch_file(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let kind = k.r64(s + TYPE)
+    if (kind != READ_TYPE && kind != WRITE_TYPE) || k.r64(s + START) != 0 || k.r64(s + PAUSED) != 0 || k.r64(s + CANCELLED) != 0 { return }
+    k.w64(s + START, 1)
+    let ready = stubs.import(number(.FileReady))
+    if kind == WRITE_TYPE { return after_function(k.r64(s + QUEUE), if k.r64(s + HANDLED) != 0 { NAG } else { 0 }, ready, objc.retain(s)) }
+    let left = foundation.waiting_at(k.r64(s + HANDLE))
+    if k.r64(s + HANDLED) != 0 && left == k.r64(s + HANDLED) { return after_function(k.r64(s + QUEUE), NAG, ready, objc.retain(s)) }
+    // Of a file that has been read to its end there is nothing more to say.
+    if left == 0 && foundation.is_plain_file(k.r64(s + HANDLE)) { return }
+    if !foundation.when_number_readable(k.r64(s + HANDLE), ready, objc.retain(s)) { objc.release(s) }
+}
+
+/// Something about a file changed, `what` as the events of such a source are numbered. `path` is
+/// its name, or empty; `contents` is what is in it, or 0.
+pub fn tell_file(path: str, contents: u64, what: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let s = k.r64(LISTENING)
+    while s != 0 {
+        if k.r64(s + TYPE) == FILE_TYPE && (k.r64(s + MASK) & what) != 0 && k.r64(s + PAUSED) == 0 && !is_cancelled(s) && foundation.is_file(k.r64(s + HANDLE), path, contents) { merge(s, k.r64(s + MASK) & what) }
+        s = k.r64(s + NEXT_LISTENING)
+    }
+}
+/// Does anybody want to know?
+pub fn watches_files() -> bool needs { std.Unsafe } { k.r64(LISTENING) != 0 }
+
 /// An event happened: its handler runs on the source's queue, once for all events until then.
 priv fn fire(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if k.r64(s + SENT) != 0 || k.r64(s + PAUSED) != 0 || k.r64(s + CANCELLED) != 0 { return }
@@ -720,6 +758,7 @@ pub fn resume(o: u64, strict: bool) needs { std.Unsafe, k.Sys, k.Call } {
         return
     }
     arm(o)
+    watch_file(o)
     if k.r64(o + ON_START + 8) != 0 || (k.r64(o + TYPE) != TIMER_TYPE && k.r64(o + DATA) != 0) { fire(o) }
 }
 
@@ -731,7 +770,7 @@ pub fn new_source(type_: u64, on: u64, mask: u64, q: u64) -> u64 needs { std.Uns
     k.w64(s + MASK, mask)
     k.w64(s + QUEUE, objc.retain(if q == 0 { global(0) } else { q }))
     k.w64(s + PAUSED, 1)
-    if type_ == SIGNAL_TYPE {
+    if type_ == SIGNAL_TYPE || type_ == FILE_TYPE {
         k.w64(s + NEXT_LISTENING, k.r64(LISTENING))
         k.w64(LISTENING, s)
     }
@@ -757,7 +796,7 @@ pub fn is_cancelled(s: u64) -> bool needs { std.Unsafe } { k.r64(s + CANCELLED) 
 /// An event for a source whose events come from the app.
 pub fn merge(s: u64, data: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let have = k.r64(s + DATA)
-    k.w64(s + DATA, if k.r64(s + TYPE) == ADD_TYPE || k.r64(s + TYPE) == SIGNAL_TYPE { have.wrapping_add(data) } else if k.r64(s + TYPE) == OR_TYPE { have | data } else { data })
+    k.w64(s + DATA, if k.r64(s + TYPE) == ADD_TYPE || k.r64(s + TYPE) == SIGNAL_TYPE { have.wrapping_add(data) } else if k.r64(s + TYPE) == OR_TYPE || k.r64(s + TYPE) == FILE_TYPE { have | data } else { data })
     fire(s)
 }
 
@@ -765,14 +804,16 @@ pub fn merge(s: u64, data: u64) needs { std.Unsafe, k.Sys, k.Call } {
 pub fn tell_signal(n: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let s = k.r64(LISTENING)
     while s != 0 {
-        if k.r64(s + HANDLE) == n && k.r64(s + PAUSED) == 0 && !is_cancelled(s) { merge(s, 1) }
+        if k.r64(s + TYPE) == SIGNAL_TYPE && k.r64(s + HANDLE) == n && k.r64(s + PAUSED) == 0 && !is_cancelled(s) { merge(s, 1) }
         s = k.r64(s + NEXT_LISTENING)
     }
 }
 
 pub fn data(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + HANDLED) }
 pub fn handle_of(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + HANDLE) }
-pub fn mask(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + MASK) }
+/// What a source waits for. One for memory pressure waits for warnings on a simulated phone,
+/// whatever was asked for: nothing else is ever said there.
+pub fn mask(s: u64) -> u64 needs { std.Unsafe } { if k.r64(s + TYPE) == MEMORY_TYPE { MEMORY_WARNING } else { k.r64(s + MASK) } }
 
 // ---- dispatch blocks ----
 
@@ -803,6 +844,17 @@ pub fn is_cancelled_block(b: u64) -> bool needs { std.Unsafe } { k.r64(b + STOPP
 pub fn end_of(b: u64) -> u64 needs { std.Unsafe } { k.r64(b + DONE) }
 
 // ---- queues ----
+
+pub const USER_INTERACTIVE: u64 = 0x21
+const DEFAULT_LEVEL: u64 = 0x15
+
+/// How urgent what this thread does is. The main thread's work is what the user waits for, once
+/// there is something to see.
+pub fn thread_level() -> u64 needs { std.Unsafe } {
+    if sched.current() == world.THREADS { return if ui.is_up() { USER_INTERACTIVE } else { DEFAULT_LEVEL } }
+    let own = if current_queue() == 0 { 0 } else { level(current_queue()) }
+    if own == 0 { DEFAULT_LEVEL } else { own }
+}
 
 /// How urgent the work of a queue is, as a class of service; 0 if it does not say.
 pub fn level(q: u64) -> u64 needs { std.Unsafe } { k.r64(q + QOS) }
@@ -907,7 +959,7 @@ priv fn destroy(o: u64) needs { std.Unsafe, k.Sys, k.Call } {
         if k.r64(o + ON_START) == BLOCK { objc_api.block_release(k.r64(o + ON_START + 8)) }
         if k.r64(o + ON_CANCEL) == BLOCK { objc_api.block_release(k.r64(o + ON_CANCEL + 8)) }
         objc.release(k.r64(o + QUEUE))
-        if k.r64(o + TYPE) == SIGNAL_TYPE {
+        if k.r64(o + TYPE) == SIGNAL_TYPE || k.r64(o + TYPE) == FILE_TYPE {
             let at = LISTENING
             while k.r64(at) != o { at = k.r64(at) + NEXT_LISTENING }
             k.w64(at, k.r64(o + NEXT_LISTENING))
@@ -934,7 +986,9 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
                 }
                 k.w64(q + HANDLED, k.r64(q + DATA))
                 k.w64(q + DATA, 0)
-                if k.r64(q + CANCELLED) == 0 { if !starts || k.r64(q + HANDLED) != 0 { handle(q, ON_EVENT) } } else if k.r64(q + CANCELLED) == 1 {
+                if k.r64(q + CANCELLED) == 0 { if !starts || k.r64(q + HANDLED) != 0 { handle(q, ON_EVENT) }
+                    watch_file(q)
+                } else if k.r64(q + CANCELLED) == 1 {
                     k.w64(q + CANCELLED, 2)
                     handle(q, ON_CANCEL)
                 }
@@ -951,6 +1005,12 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
             k.w64(q + DATA, k.r64(q + DATA) + 1)
             fire(q)
             if k.r64(q + EVERY) == 0 { k.w64(q + TIMER, 0) }
+        }
+        .FileReady => {
+            k.w64(q + START, 0)
+            k.w64(q + DATA, if k.r64(q + TYPE) == WRITE_TYPE { PIPE_ROOM } else { foundation.waiting_at(k.r64(q + HANDLE)) })
+            fire(q)
+            objc.release(q)
         }
         .Dealloc => destroy(q)
 
@@ -1077,10 +1137,7 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
             f.ret(foundation.new_data(k.bytes(foundation.data_at(q) + from, std.num.min(f.x(2), n - from))))
         }
         .DataApply => f.ret(guest.call8(k.r64(f.x(1) + 16), [f.x(1), q, 0, foundation.data_at(q), foundation.data_length(q), 0, 0, 0]) & 0xff)
-        .QosSelf => {
-            let own = if current_queue() == 0 { 0 } else { k.r64(current_queue() + QOS) }
-            f.ret(if own != 0 { own } else { 0x15 })
-        }
+        .QosSelf => f.ret(thread_level())
         .QosMain => f.ret(0x21)
     }
 }

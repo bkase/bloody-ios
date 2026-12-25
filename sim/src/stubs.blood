@@ -7,8 +7,6 @@
 namespace stubs
 
 pub const GATE: u64 = world.STUBS
-/// The same for numbers that do not fit in 16 bits.
-const GATE_HIGH: u64 = world.STUBS + 0x1f0
 pub const SWITCH: u64 = world.STUBS + 0x200
 pub const THREAD_START: u64 = world.STUBS + 0x300
 pub const MSG_SEND: u64 = world.STUBS + 0x380
@@ -28,15 +26,22 @@ pub const PREEMPT: u64 = world.STUBS + 0xc00
 pub const RELEASE_KEEP: u64 = world.STUBS + 0xd80
 /// One stub per function number.
 pub const IMPORTS: u64 = world.STUBS + 0x1000
-pub const NUMBERS: u64 = 0x2_0000
+pub const NUMBERS: u64 = 0x4_0000
 /// `invoke(record)`: calls the app with every argument register, and keeps every result.
-pub const INVOKE: u64 = world.STUBS + 0x10_2000
+pub const INVOKE: u64 = IMPORTS + NUMBERS * 8 + 0x1000
 
 /// What `RETAIN`, `RELEASE` and `RELEASE_KEEP` do with an object the compiler put on the stack.
 const RETAIN_LOCAL: u64 = INVOKE + 0x100
 const RELEASE_LOCAL: u64 = INVOKE + 0x180
 const RELEASE_KEEP_LOCAL: u64 = INVOKE + 0x200
 const LOCAL_END: u64 = INVOKE + 0x480
+/// `setjmp` and `longjmp`: remember where the app is, and go back there. Only its own functions
+/// may lie in between.
+pub const SET_JUMP: u64 = LOCAL_END
+pub const LONG_JUMP: u64 = SET_JUMP + 0x80
+/// Ways into the gate for numbers that do not fit in 16 bits, one for each value of what is above.
+const GATES_HIGH: u64 = LONG_JUMP + 0x80
+const GATE_HIGH_BYTES: u64 = 32
 
 /// Size of the gate's frame; the caller's stack arguments start right after it.
 pub const FRAME: u32 = 256
@@ -268,6 +273,33 @@ priv fn tlv_get() -> a64.Code {
     c
 }
 
+/// What a function must leave as it was: x19 to x30, the stack, and d8 to d15.
+priv fn jump(back: bool) -> a64.Code {
+    let c = a64.Code.at(if back { LONG_JUMP } else { SET_JUMP })
+    for i in 0..6u32 {
+        let (a, off) = (19 + i * 2, i.to_i64() * 16)
+        c.put(if back { a64.ldp(a, a + 1, 0, off) } else { a64.stp(a, a + 1, 0, off) })
+    }
+    if back {
+        c.put(a64.ldr(2, 0, 96))
+        c.put(a64.add_imm(a64.SP, 2, 0))
+    } else {
+        c.put(a64.add_imm(2, a64.SP, 0))
+        c.put(a64.str_(2, 0, 96))
+    }
+    for i in 0..4u32 {
+        let (a, off) = (8 + i * 2, 104 + i.to_i64() * 16)
+        c.put(if back { a64.ldp_d(a, a + 1, 0, off) } else { a64.stp_d(a, a + 1, 0, off) })
+    }
+    // It answers 0 the first time, and what it is told to when it comes back: never 0.
+    if back {
+        c.put(a64.cmp_imm32(1, 0))
+        c.put(a64.or_one32(0, 1, a64.NE))
+    } else { c.put(a64.movz(0, 0, 0)) }
+    c.put(a64.ret())
+    c
+}
+
 // Offsets into the signal frame Linux hands a handler.
 const UC_PC: u32 = 440
 
@@ -384,13 +416,10 @@ pub struct Numbers {
     pub yield_now: u64
 }
 
-pub fn create(host: u64, n: Numbers) needs { std.Unsafe, k.Sys } {
+/// `used` lists the first and the end of each row of libraries that have functions.
+pub fn create(host: u64, n: Numbers, used: [(u64, u64)]) needs { std.Unsafe, k.Sys } {
     k.reserve(world.STUBS, world.STUBS_BYTES)
-    write(gate(host), GATE_HIGH)
-    let high = a64.Code.at(GATE_HIGH)
-    high.put(a64.movk(17, 1, 16))
-    high.jump(GATE)
-    write(high, SWITCH)
+    write(gate(host), SWITCH)
     write(switcher(), THREAD_START)
     write(thread_start(), MSG_SEND)
     write(msg_send(n.send_miss), MSG_SEND_SUPER)
@@ -405,6 +434,8 @@ pub fn create(host: u64, n: Numbers) needs { std.Unsafe, k.Sys } {
     write(local_counter(RETAIN_LOCAL, 0, true, false), RELEASE_LOCAL)
     write(local_counter(RELEASE_LOCAL, n.release_last, false, false), RELEASE_KEEP_LOCAL)
     write(local_counter(RELEASE_KEEP_LOCAL, n.release_last, false, true), LOCAL_END)
+    write(jump(false), LONG_JUMP)
+    write(jump(true), GATES_HIGH)
     for r in 0..31u64 {
         for release in [false, true] {
             let c = a64.Code.at(if release { release_reg(r) } else { retain_reg(r) })
@@ -420,11 +451,22 @@ pub fn create(host: u64, n: Numbers) needs { std.Unsafe, k.Sys } {
     }
     // All the imports: `movz x17, #number` and `b gate`. From one to the next the number is one
     // more and the gate two instructions further back, which is quicker to add than to encode.
-    for half in 0..NUMBERS / 0x1_0000 {
-        let at = import(half * 0x1_0000)
-        let gate = if half == 0 { GATE } else { GATE_HIGH }
+    for above in 0..NUMBERS / 0x1_0000 {
+        let at = import(above * 0x1_0000)
+        let gate = if above == 0 { GATE } else { GATES_HIGH + above * GATE_HIGH_BYTES }
+        if above != 0 {
+            let c = a64.Code.at(gate)
+            c.put(a64.movk(17, above.to_u32(), 16))
+            c.jump(GATE)
+            write(c, gate + GATE_HIGH_BYTES)
+        }
         let both = a64.movz(17, 0, 0).to_u64() | a64.b(gate.to_i64() - (at + 4).to_i64()).to_u64() << 32
-        for i in 0..0x1_0000u64 { k.w64(at + i * 8, both.wrapping_add(i << 5).wrapping_sub(i << 33)) }
+        for part in used {
+            if above == 0 { k.fill(import(part.0 * 1024), (part.1 - part.0) * 1024 * 8) }
+            let from = std.num.clamp(part.0 * 1024, above * 0x1_0000, (above + 1) * 0x1_0000) - above * 0x1_0000
+            let to = std.num.clamp(part.1 * 1024, above * 0x1_0000, (above + 1) * 0x1_0000) - above * 0x1_0000
+            for i in from..to { k.w64(at + i * 8, both.wrapping_add(i << 5).wrapping_sub(i << 33)) }
+        }
     }
     let _ = k.Sys.mprotect(world.STUBS, world.STUBS_BYTES, k.PROT_RX)
 }

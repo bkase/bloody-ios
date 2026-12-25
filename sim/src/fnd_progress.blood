@@ -1,0 +1,447 @@
+/// `NSProgress`: how far work has come, and that of the pieces it is made of.
+///
+/// A piece of work is a child of the whole and stands for some of its units. While it goes on, the
+/// part of them that is done counts for the whole's fraction; once it is finished they are units
+/// of the whole like any other, and the child is let go. Whoever makes a progress while another
+/// one is current makes a child of that one, which is how a function reports to its caller without
+/// either knowing of the other.
+///
+/// Handlers are called on a queue of their own, as on iOS.
+namespace foundation
+
+// The words of a progress; it keeps those up to `G_ADDITIONAL`.
+const G_CHILDREN: u64 = 1
+const G_CANCEL: u64 = 2
+const G_PAUSE: u64 = 3
+const G_RESUME: u64 = 4
+const G_INFO: u64 = 5
+const G_KIND: u64 = 6
+/// What the app wants said instead of what we would.
+const G_DESCRIPTION: u64 = 7
+const G_ADDITIONAL: u64 = 8
+const G_TOTAL: u64 = 9
+const G_DONE: u64 = 10
+/// The whole this is a piece of, which keeps this one and not the other way round.
+const G_PARENT: u64 = 11
+/// How many units of it.
+const G_UNITS: u64 = 12
+const G_STATE: u64 = 13
+/// What unfinished pieces add, a [[Share]]: how much, of how much, and whether it is a float.
+const G_PIECES: u64 = 14
+const G_PIECES_OF: u64 = 15
+const G_PIECES_WIDE: u64 = 16
+/// The task of a URL session it is about. They keep each other until that is done.
+const G_TASK: u64 = 17
+const PROGRESS_BYTES: u64 = 144
+
+// The bits of `G_STATE`.
+const IS_CANCELLED: u64 = 1
+const IS_PAUSED: u64 = 2
+const MAY_CANCEL: u64 = 4
+const MAY_PAUSE: u64 = 8
+
+// One turn of being current: whose, on which thread, for how many units, whether a child took
+// them, and the turn before it.
+const T_WHOSE: u64 = 0
+const T_THREAD: u64 = 8
+const T_UNITS: u64 = 16
+const T_TAKEN: u64 = 24
+const T_NEXT: u64 = 32
+const T_BYTES: u64 = 40
+
+// ---- how far ----
+
+priv fn units_of(p: u64, i: u64) -> i64 needs { std.Unsafe } { slot(p, i).to_i64() }
+
+priv fn far(p: u64) -> Far needs { std.Unsafe } {
+    let of = units_of(p, G_PIECES_OF)
+    Far { done: units_of(p, G_DONE), total: units_of(p, G_TOTAL), pieces: if of == 0 { share(0, 1) } else { Share { n: units_of(p, G_PIECES), of, wide: slot(p, G_PIECES_WIDE) != 0 } } }
+}
+
+priv fn set_far(p: u64, f: Far) needs { std.Unsafe } {
+    put(p, G_DONE, f.done.to_u64())
+    put(p, G_TOTAL, f.total.to_u64())
+    put(p, G_PIECES, f.pieces.n.to_u64())
+    put(p, G_PIECES_OF, f.pieces.of.to_u64())
+    put(p, G_PIECES_WIDE, if f.pieces.wide { 1 } else { 0 })
+}
+
+/// What becomes of one progress when units are done, and which of its properties change.
+priv struct Step {
+    p: u64
+    next: Far
+    keys: Vec<str>
+}
+
+/// What such a change does to a progress and to all it is a piece of: a piece that is finished
+/// gives its units to the whole, which may finish that one.
+priv fn steps_of(p: u64, then: Far) -> Vec<Step> needs { std.Unsafe } {
+    let out: Vec<Step> = []
+    let (at, next) = (p, then)
+    while at != 0 {
+        let now = far(at)
+        // Announced in this order, and in the other one afterwards.
+        let keys: Vec<str> = []
+        if next.is_open() != now.is_open() { keys.push("indeterminate") }
+        keys.push("fractionCompleted")
+        if next.done != now.done { keys.push("completedUnitCount") }
+        if next.total != now.total { keys.push("totalUnitCount") }
+        if next.is_finished() != now.is_finished() { keys.push("finished") }
+        out.push(Step { p: at, next, keys })
+        at = slot(at, G_PARENT)
+        if at != 0 { next = far(at).moved(units_of(out[out.len() - 1].p, G_UNITS), now.whole(), next.whole()) }
+    }
+    out
+}
+
+/// Moves a progress and says so to who observes it or something it is a piece of.
+priv fn move_to(p: u64, next: Far) needs { std.Unsafe, k.Sys, k.Call } {
+    if next == far(p) { return }
+    let steps = steps_of(p, next)
+    for s in steps {
+        let _ = objc.retain(s.p)
+        for key in s.keys { will_change(s.p, key) }
+    }
+    for s in steps {
+        set_far(s.p, s.next)
+        if s.next.whole().is_whole() && slot(s.p, G_PARENT) != 0 { leave(s.p) }
+    }
+    for s in steps {
+        for i in 0..s.keys.len() { did_change(s.p, s.keys[s.keys.len() - 1 - i]) }
+        objc.release(s.p)
+    }
+}
+
+priv fn set_units(p: u64, done: i64, total: i64) needs { std.Unsafe, k.Sys, k.Call } { move_to(p, far(p).with(done, total)) }
+
+/// Ends that a progress is a piece of another.
+priv fn leave(p: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let whole = slot(p, G_PARENT)
+    put(p, G_PARENT, 0)
+    let list = slot(whole, G_CHILDREN)
+    if index_of(list, p, true, 0, count_of(list)) is .Some(i) { splice_array(list, i, 1, []) }
+}
+
+priv fn add_child(p: u64, child: u64, units: i64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(child, G_PARENT) != 0 { raise("NSInvalidArgumentException", "NSProgress was already the child of another progress") }
+    if slot(p, G_CHILDREN) == 0 { put(p, G_CHILDREN, new_mutable_array(1)) }
+    push(slot(p, G_CHILDREN), child)
+    put(child, G_PARENT, p)
+    put(child, G_UNITS, units.to_u64())
+    if (slot(p, G_STATE) & IS_CANCELLED) != 0 { stop(child, IS_CANCELLED) }
+    if (slot(p, G_STATE) & IS_PAUSED) != 0 { stop(child, IS_PAUSED) }
+    let has = far(child).whole()
+    if has.is_whole() { leave(child) }
+    if has.n != 0 { move_to(p, far(p).moved(units, share(0, 1), has)) }
+}
+
+/// A new progress, which the caller owns.
+priv fn new_progress(total: i64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = new(PROGRESS)
+    put(p, G_STATE, MAY_CANCEL)
+    put(p, G_TOTAL, total.to_u64())
+    p
+}
+
+// ---- stopping ----
+
+priv fn handler_of(what: u64) -> u64 { if what == IS_CANCELLED { G_CANCEL } else { G_PAUSE } }
+priv fn call_later(block: u64) needs { std.Unsafe, k.Sys, k.Call } { if block != 0 { dispatch.async_block(dispatch.global(0), block) } }
+
+/// Cancels or pauses a progress and all its pieces. Those that already are hear of it once more.
+priv fn stop(p: u64, what: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(p, G_STATE) & what) == 0 {
+        let key = if what == IS_CANCELLED { "cancelled" } else { "paused" }
+        will_change(p, key)
+        put(p, G_STATE, slot(p, G_STATE) | what)
+        did_change(p, key)
+    }
+    call_later(slot(p, handler_of(what)))
+    if slot(p, G_TASK) != 0 && what == IS_CANCELLED { cancel_task(slot(p, G_TASK)) }
+    for c in items(slot(p, G_CHILDREN)) { stop(c, what) }
+}
+
+priv fn go_on(p: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(p, G_STATE) & IS_PAUSED) != 0 {
+        will_change(p, "paused")
+        put(p, G_STATE, slot(p, G_STATE) & ~IS_PAUSED)
+        did_change(p, "paused")
+    }
+    call_later(slot(p, G_RESUME))
+    if slot(p, G_TASK) != 0 { resume(slot(p, G_TASK)) }
+    for c in items(slot(p, G_CHILDREN)) { go_on(c) }
+}
+
+// ---- the current one ----
+
+/// The turn this thread is in, or 0.
+priv fn turn_now() -> u64 needs { std.Unsafe } {
+    let t = single(PROGRESS_TURNS)
+    while t != 0 && k.r64(t + T_THREAD) != sched.current() { t = k.r64(t + T_NEXT) }
+    t
+}
+
+/// The progress new ones belong to on this thread, or 0.
+priv fn current_progress() -> u64 needs { std.Unsafe } {
+    let t = turn_now()
+    if t == 0 { 0 } else { k.r64(t + T_WHOSE) }
+}
+
+pub fn become_current(p: u64, units: i64) needs { std.Unsafe, k.Sys } {
+    let t = heap.alloc(T_BYTES)
+    k.w64(t + T_WHOSE, objc.retain(p))
+    k.w64(t + T_THREAD, sched.current())
+    k.w64(t + T_UNITS, units.to_u64())
+    k.w64(t + T_TAKEN, 0)
+    k.w64(t + T_NEXT, single(PROGRESS_TURNS))
+    let _ = set_single(PROGRESS_TURNS, t)
+}
+
+/// Units nobody made a child for are done now.
+pub fn resign_current(p: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let t = turn_now()
+    if t == 0 || k.r64(t + T_WHOSE) != p { raise("NSInvalidArgumentException", "NSProgress was not the current progress on this thread") }
+    let before = 0u64
+    let at = single(PROGRESS_TURNS)
+    while at != t {
+        before = at
+        at = k.r64(at + T_NEXT)
+    }
+    if before == 0 { let _ = set_single(PROGRESS_TURNS, k.r64(t + T_NEXT)) } else { k.w64(before + T_NEXT, k.r64(t + T_NEXT)) }
+    if k.r64(t + T_TAKEN) == 0 { set_units(p, units_of(p, G_DONE) + k.r64(t + T_UNITS).to_i64(), units_of(p, G_TOTAL)) }
+    heap.free(t)
+    objc.release(p)
+}
+
+/// Makes a new progress a child of the current one, if that still waits for one.
+priv fn join_current(p: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let t = turn_now()
+    if t == 0 || k.r64(t + T_TAKEN) != 0 { return }
+    k.w64(t + T_TAKEN, 1)
+    add_child(k.r64(t + T_WHOSE), p, k.r64(t + T_UNITS).to_i64())
+}
+
+// ---- what it says ----
+
+const G_FILE: str = "NSProgressKindFile"
+const G_OPERATION: str = "NSProgressFileOperationKindKey"
+const G_URL: str = "NSProgressFileURLKey"
+const G_FILES: str = "NSProgressFileTotalCountKey"
+const G_FILES_DONE: str = "NSProgressFileCompletedCountKey"
+const G_BYTES: str = "NSProgressByteTotalCountKey"
+const G_BYTES_DONE: str = "NSProgressByteCompletedCountKey"
+const G_LEFT: str = "NSProgressEstimatedTimeRemainingKey"
+const G_SPEED: str = "NSProgressThroughputKey"
+
+/// What is done with files, and the word for it.
+const OPERATIONS: [(str, str); 6] = [
+    ("NSProgressFileOperationKindDownloading", "Downloading"), ("NSProgressFileOperationKindDecompressingAfterDownloading", "Decompressing")
+    ("NSProgressFileOperationKindReceiving", "Receiving"), ("NSProgressFileOperationKindCopying", "Copying")
+    ("NSProgressFileOperationKindUploading", "Uploading"), ("NSProgressFileOperationKindDuplicating", "Duplicating")
+]
+
+/// A value of the progress's information, or 0.
+pub fn progress_info(p: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if slot(p, G_INFO) == 0 { 0 } else { get_text(slot(p, G_INFO), key) } }
+
+/// Changes one; 0 takes it away.
+pub fn set_progress_info(p: u64, key: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(p, G_INFO) == 0 { put(p, G_INFO, new(DICTIONARY_M)) }
+    before_saying(p, "userInfo")
+    if value == 0 { let _ = guest.send(slot(p, G_INFO), objc.sel("removeObjectForKey:"), key, 0) } else { put_text(slot(p, G_INFO), text(key), value) }
+    after_saying(p, "userInfo")
+}
+
+/// Around a change after which other words may describe the progress.
+priv fn before_saying(p: u64, key: str) needs { std.Unsafe, k.Sys, k.Call } { for x in [key.clone(), "localizedDescription", "localizedAdditionalDescription"] { will_change(p, x) } }
+priv fn after_saying(p: u64, key: str) needs { std.Unsafe, k.Sys, k.Call } { for x in [key.clone(), "localizedDescription", "localizedAdditionalDescription"] { did_change(p, x) } }
+
+priv fn is_of_files(p: u64) -> bool needs { std.Unsafe, k.Sys } { slot(p, G_KIND) != 0 && text(slot(p, G_KIND)) == G_FILE }
+
+priv fn count_said(n: i64) -> str needs { std.Unsafe, k.Sys } { if n < 0 { "-${plain_int(-n.to_f64())}" } else { plain_int(n.to_f64()) } }
+
+/// `Downloading 3 files…`, or `25% completed`.
+priv fn progress_title(p: u64) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(p, G_DESCRIPTION) != 0 { return text(slot(p, G_DESCRIPTION)) }
+    if is_of_files(p) {
+        let kind = progress_info(p, G_OPERATION)
+        let doing = "Processing"
+        for (name, word) in OPERATIONS { if kind != 0 && text(kind) == name { doing = word.clone() } }
+        let n = progress_info(p, G_FILES)
+        let url = progress_info(p, G_URL)
+        if n != 0 && as_int(n) != 1 { return "$doing ${count_said(as_int(n))} files…" }
+        if url == 0 { return if n != 0 { "$doing 1 file…" } else { "$doing files…" } }
+        // A file that is not there has no name to show.
+        return if is_file_url(url) && !exists(url_path(url)) { "$doing 1 file…" } else { "$doing “${last_component(url_path(url))}”…" }
+    }
+    if far(p).is_open() || units_of(p, G_TOTAL) == 0 { return "" }
+    // Never whole before it is.
+    let part = far(p).fraction() * 100.0
+    "${count_said(part.floor().to_i64())}% completed"
+}
+
+/// `500 KB of 2.0 MB (1 KB/s) — About 2 minutes remaining`, or `1 of 4`.
+priv fn progress_details(p: u64) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(p, G_ADDITIONAL) != 0 { return text(slot(p, G_ADDITIONAL)) }
+    let files = is_of_files(p)
+    if far(p).is_open() || units_of(p, G_TOTAL) == 0 { return "" }
+    // The units of a file are its bytes, unless somebody says how many of those there are.
+    let bytes = if files { progress_info(p, G_BYTES) } else { 0 }
+    let (done, total) = if bytes == 0 { (units_of(p, G_DONE), units_of(p, G_TOTAL)) } else { (as_int(progress_info(p, G_BYTES_DONE)), as_int(bytes)) }
+    let said = "${amount_said(done, files)} of ${amount_said(total, files)}"
+    let left = progress_info(p, G_LEFT)
+    if left == 0 { return said }
+    let speed = progress_info(p, G_SPEED)
+    if files && speed != 0 { said = "$said (${amount_said(as_int(speed), true)}/s)" }
+    "$said — ${time_left(as_double(left))}"
+}
+
+priv fn amount_said(n: i64, bytes: bool) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    if !bytes { return count_said(n) }
+    let how = new(BYTE_FORMATTER)
+    put(how, B_PADS, 1)
+    let said = bytes_text(n.to_f64(), 0, how)
+    objc.release(how)
+    said
+}
+
+priv fn time_left(seconds: f64) -> str needs { std.Unsafe, k.Sys, k.Call } {
+    let how = new(AMOUNTS_FORMATTER)
+    put(how, 3, SPANS_WHOLE)
+    put(how, 5, ZEROS_DEFAULT)
+    put(how, 9, 1)
+    put(how, 10, 1)
+    let said = amounts_string(how, 0.0, seconds)
+    objc.release(how)
+    said
+}
+
+// ---- messages ----
+
+@derive(Copy, Eq)
+priv enum ProgressFn { Nope, Init, Start, StartUnder, StartAlone, InitUnder, Dealloc, Current, Become, Resign, AddChild, Total, SetTotal, Done, SetDone, Fraction, Flag, SetFlag, Open, Finished, Stop, GoOn, Handler, SetHandler, Info, SetInfo, InfoAt, SetInfoAt, Kind, SetKind, Title, Details, SetSaid, SaidFrom }
+
+const PROGRESS_TABLE: [(str, ProgressFn, u64); 49] = [
+    ("+[NSProgress automaticallyNotifiesObserversForKey:]", .Nope, 0)
+    ("+[NSProgress keyPathsForValuesAffectingLocalizedDescription]", .SaidFrom, 0)
+    ("+[NSProgress keyPathsForValuesAffectingLocalizedAdditionalDescription]", .SaidFrom, 0)
+    ("+[NSProgress currentProgress]", .Current, 0)
+    ("+[NSProgress progressWithTotalUnitCount:]", .Start, 0)
+    ("+[NSProgress discreteProgressWithTotalUnitCount:]", .StartAlone, 0)
+    ("+[NSProgress progressWithTotalUnitCount:parent:pendingUnitCount:]", .StartUnder, 0)
+    ("-[NSProgress init]", .Init, 0)
+    ("-[NSProgress initWithParent:userInfo:]", .InitUnder, 0)
+    ("-[NSProgress dealloc]", .Dealloc, 0)
+    ("-[NSProgress becomeCurrentWithPendingUnitCount:]", .Become, 0)
+    ("-[NSProgress resignCurrent]", .Resign, 0)
+    ("-[NSProgress addChild:withPendingUnitCount:]", .AddChild, 0)
+    ("-[NSProgress totalUnitCount]", .Total, 0)
+    ("-[NSProgress setTotalUnitCount:]", .SetTotal, 0)
+    ("-[NSProgress completedUnitCount]", .Done, 0)
+    ("-[NSProgress setCompletedUnitCount:]", .SetDone, 0)
+    ("-[NSProgress fractionCompleted]", .Fraction, 0)
+    ("-[NSProgress isIndeterminate]", .Open, 0)
+    ("-[NSProgress isFinished]", .Finished, 0)
+    ("-[NSProgress isCancelled]", .Flag, IS_CANCELLED)
+    ("-[NSProgress isPaused]", .Flag, IS_PAUSED)
+    ("-[NSProgress isCancellable]", .Flag, MAY_CANCEL)
+    ("-[NSProgress setCancellable:]", .SetFlag, MAY_CANCEL)
+    ("-[NSProgress isPausable]", .Flag, MAY_PAUSE)
+    ("-[NSProgress setPausable:]", .SetFlag, MAY_PAUSE)
+    ("-[NSProgress cancel]", .Stop, IS_CANCELLED)
+    ("-[NSProgress pause]", .Stop, IS_PAUSED)
+    ("-[NSProgress resume]", .GoOn, 0)
+    ("-[NSProgress cancellationHandler]", .Handler, G_CANCEL)
+    ("-[NSProgress setCancellationHandler:]", .SetHandler, G_CANCEL)
+    ("-[NSProgress pausingHandler]", .Handler, G_PAUSE)
+    ("-[NSProgress setPausingHandler:]", .SetHandler, G_PAUSE)
+    ("-[NSProgress resumingHandler]", .Handler, G_RESUME)
+    ("-[NSProgress setResumingHandler:]", .SetHandler, G_RESUME)
+    ("-[NSProgress userInfo]", .Info, 0)
+    ("-[NSProgress setUserInfoObject:forKey:]", .SetInfo, 0)
+    ("-[NSProgress kind]", .Kind, 0)
+    ("-[NSProgress setKind:]", .SetKind, 0)
+    ("-[NSProgress localizedDescription]", .Title, 0)
+    ("-[NSProgress setLocalizedDescription:]", .SetSaid, G_DESCRIPTION)
+    ("-[NSProgress localizedAdditionalDescription]", .Details, 0)
+    ("-[NSProgress setLocalizedAdditionalDescription:]", .SetSaid, G_ADDITIONAL)
+    ("-[NSProgress fileOperationKind]", .InfoAt, 0)
+    ("-[NSProgress setFileOperationKind:]", .SetInfoAt, 0)
+    ("-[NSProgress fileURL]", .InfoAt, 1)
+    ("-[NSProgress setFileURL:]", .SetInfoAt, 1)
+    ("-[NSProgress publish]", .Nope, 0)
+    ("-[NSProgress unpublish]", .Nope, 0)
+]
+priv fn progress_name(i: u64) -> str { PROGRESS_TABLE[i].0.clone() }
+priv fn info_key(i: u64) -> str { if i == 0 { G_OPERATION } else { G_URL } }
+
+priv fn call_progress(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let (_, run, n) = PROGRESS_TABLE[index]
+    match run {
+        .Nope => f.ret(0)
+        .SaidFrom => f.ret(objc.autorelease(new_set([string("fractionCompleted"), string("completedUnitCount"), string("totalUnitCount")])))
+        .Current => f.ret(current_progress())
+        .Start | .StartUnder | .StartAlone => {
+            let p = new_progress(f.x(2).to_i64())
+            if run == ProgressFn.StartUnder { if f.x(3) != 0 { add_child(f.x(3), p, f.x(4).to_i64()) } } else if run == ProgressFn.Start { join_current(p) }
+            f.ret(objc.autorelease(p))
+        }
+        .Init => put(me, G_STATE, MAY_CANCEL)
+        .InitUnder => {
+            put(me, G_STATE, MAY_CANCEL)
+            if f.x(3) != 0 { put(me, G_INFO, guest.send(f.x(3), objc.sel("mutableCopy"), 0, 0)) }
+            if f.x(2) != 0 {
+                if f.x(2) != current_progress() { raise("NSInvalidArgumentException", "The parent of an NSProgress object must be the currentProgress") }
+                join_current(me)
+            }
+        }
+        .Dealloc => {
+            for c in items(slot(me, G_CHILDREN)) { put(c, G_PARENT, 0) }
+            for i in G_CHILDREN..(G_ADDITIONAL + 1) { objc.release(slot(me, i)) }
+            objc.dispose(me)
+        }
+        .Become => become_current(me, f.x(2).to_i64())
+        .Resign => resign_current(me)
+        .AddChild => add_child(me, f.x(2), f.x(3).to_i64())
+        .Total => f.ret(slot(me, G_TOTAL))
+        .SetTotal => set_units(me, units_of(me, G_DONE), f.x(2).to_i64())
+        .Done => f.ret(slot(me, G_DONE))
+        .SetDone => set_units(me, f.x(2).to_i64(), units_of(me, G_TOTAL))
+        .Fraction => f.set_d(0, far(me).fraction())
+        .Open => f.ret_bool(far(me).is_open())
+        .Finished => f.ret_bool(far(me).is_finished())
+        .Flag => f.ret_bool((slot(me, G_STATE) & n) != 0)
+        .SetFlag => {
+            let key = if n == MAY_CANCEL { "cancellable" } else { "pausable" }
+            will_change(me, key)
+            put(me, G_STATE, if yes(f.x(2)) { slot(me, G_STATE) | n } else { slot(me, G_STATE) & ~n })
+            did_change(me, key)
+        }
+        .Stop => stop(me, n)
+        .GoOn => go_on(me)
+        .Handler => f.ret(slot(me, n))
+        .SetHandler => {
+            keep_copy(me, n, f.x(2))
+            // One that comes too late is called at once.
+            if n != G_RESUME && (slot(me, G_STATE) & (if n == G_CANCEL { IS_CANCELLED } else { IS_PAUSED })) != 0 { call_later(slot(me, n)) }
+        }
+        .Info => f.ret(if slot(me, G_INFO) == 0 { single(EMPTY_DICTIONARY) } else { objc.autorelease(guest.send(slot(me, G_INFO), hot(S_COPY), 0, 0)) })
+        .SetInfo => set_progress_info(me, f.x(3), f.x(2))
+        .InfoAt => f.ret(progress_info(me, info_key(n)))
+        .SetInfoAt => set_progress_info(me, string(info_key(n)), f.x(2))
+        .Kind => f.ret(slot(me, G_KIND))
+        .SetKind => {
+            before_saying(me, "kind")
+            keep_copy(me, G_KIND, f.x(2))
+            after_saying(me, "kind")
+        }
+        .Title => f.ret(string(progress_title(me)))
+        .Details => f.ret(string(progress_details(me)))
+        .SetSaid => {
+            let key = if n == G_DESCRIPTION { "localizedDescription" } else { "localizedAdditionalDescription" }
+            will_change(me, key)
+            keep_copy(me, n, f.x(2))
+            did_change(me, key)
+        }
+    }
+}
