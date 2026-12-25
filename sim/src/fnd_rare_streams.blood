@@ -1,0 +1,335 @@
+/// CFNetwork's and CFStream's functions, CFHTTPMessage, and the types of files as `UTType…` functions
+/// know them. How they are found: [[rare]].
+///
+/// The simulated phone has no network ([[foundation]]'s loading of URLs), so streams to other machines
+/// open with an error and sockets cannot be made. A CFHTTPMessage is text and headers and needs none.
+namespace foundation
+
+// ---- the client of a stream: a delegate that calls a C function ----
+
+/// `CFReadStreamSetClient(stream, events, function, context)`. The object that hears for the function
+/// stays as long as the stream.
+priv fn set_client(s: u64, events: u64, function: u64, context: u64) needs { guest.App } {
+    if function == 0 {
+        put(s, S_DELEGATE, 0)
+        return
+    }
+    let c = kits.objects.new("__CFStreamClient")
+    set_field(c, "events", events)
+    set_field(c, "function", function)
+    set_field(c, "info", if context == 0 { 0 } else { k.r64(context + 8) })
+    put(s, S_DELEGATE, c)
+    objc.set_associated(s, objc.sel("client"), c, 1)
+    objc.release(c)
+}
+
+/// A stream to or from another machine: opening it says that there is no way there.
+priv fn network_stream(input: bool, host: u64, port: u64) -> u64 needs { guest.App } {
+    let s = guest.tell(guest.tell(part.class(if input { "NSInputStream" } else { "NSOutputStream" }), "alloc", []), if input { "initWithData:" } else { "initToMemory" }, [objc.autorelease(new_data([]))])
+    keep_copy(s, S_PATH, string(NOWHERE))
+    let _ = guest.tell(s, "setProperty:forKey:", [host, string("kCFStreamPropertySocketRemoteHostName")])
+    let _ = guest.tell(s, "setProperty:forKey:", [objc.autorelease(new_unsigned(port)), string("kCFStreamPropertySocketRemotePortNumber")])
+    s
+}
+/// Where a stream leads that can lead nowhere; see [[open_stream]].
+const NOWHERE: str = "//network"
+
+// ---- CFHTTPMessage ----
+
+/// A message made of nothing yet.
+priv fn new_message(request: bool) -> u64 needs { guest.App } {
+    let m = kits.objects.new("__CFHTTPMessage")
+    set_field(m, "isRequest", if request { 1 } else { 0 })
+    set_field(m, "names", objc.autorelease(new_mutable_array(0)))
+    set_field(m, "values", objc.autorelease(new_mutable_dictionary()))
+    set_field(m, "bytes", objc.autorelease(new_mutable_data(0)))
+    m
+}
+/// The name under which a header lies that differs at most in its capitals, or the name itself.
+priv fn header_name(m: u64, name: u64) -> u64 needs { guest.App } {
+    let want = "${std.text.ascii_lower_str(text(name))}"
+    for n in items(field(m, "names")) { if "${std.text.ascii_lower_str(text(n))}" == want { return n } }
+    name
+}
+priv fn set_header(m: u64, name: u64, value: u64) needs { guest.App } {
+    let key = header_name(m, name)
+    let there = dictionary_get(field(m, "values"), key) != 0
+    if value == 0 {
+        if there {
+            let _ = guest.tell(field(m, "names"), "removeObject:", [key])
+            table_remove(field(m, "values"), key)
+        }
+        return
+    }
+    if !there { push(field(m, "names"), objc.autorelease(copy_string(key))) }
+    table_put(field(m, "values"), key, value)
+}
+/// Reads the lines before the empty one: the first says what the message is.
+priv fn read_head(m: u64, head: str) needs { guest.App } {
+    let lines = head.split("\n")
+    let first = "${std.text.trim(lines[0])}".split(" ")
+    let answers = first[0].starts_with("HTTP/")
+    set_field(m, "isRequest", if answers { 0 } else { 1 })
+    if answers {
+        set_field(m, "version", string(first[0]))
+        set_field(m, "status", if first.len() > 1 { (std.num.parse_i64(first[1]) ?? 0).to_u64() } else { 0 })
+        set_field(m, "line", string(std.text.trim(lines[0])))
+    } else {
+        set_field(m, "method", string(first[0]))
+        if first.len() > 1 { set_field(m, "url", objc.autorelease(new_url(first[1], 0))) }
+        set_field(m, "version", string(if first.len() > 2 { first[2].clone() } else { "HTTP/1.0" }))
+    }
+    let last: u64 = 0
+    for i in 1..lines.len() {
+        let l = lines[i].replace("\r", "")
+        if l.is_empty() { continue }
+        // A line that starts with a space goes on with the one before.
+        if (l.starts_with(" ") || l.starts_with("\t")) && last != 0 {
+            set_header(m, last, string("${text(dictionary_get(field(m, "values"), last))} ${std.text.trim(l)}"))
+            continue
+        }
+        let colon = find_in(l, ":") ?? continue
+        last = string(std.text.trim(l[..colon]))
+        set_header(m, last, string(std.text.trim(l[(colon + 1)..])))
+    }
+}
+/// Takes more of a message as it comes in. False if this can be no message.
+priv fn append_message(m: u64, at: u64, n: u64) -> bool needs { guest.App } {
+    let all = field(m, "bytes")
+    splice_data(all, data_length(all), 0, at, n)
+    if field(m, "complete") != 0 { return true }
+    let b = data_bytes(all)
+    let end: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        if i + 1 < b.len() && b[i + 1] == '\n' { end = i + 2 } else if i + 2 < b.len() && b[i + 1] == '\r' && b[i + 2] == '\n' { end = i + 3 }
+        if end != 0 { break }
+    }
+    if end == 0 { return true }
+    let head = std.text.from_utf8_lossy(b[..end])
+    read_head(m, head)
+    splice_data(all, 0, end, 0, 0)
+    set_field(m, "complete", 1)
+    find_in(head, "HTTP/") is .Some(_)
+}
+/// The message as it goes over the wire.
+priv fn written_message(m: u64) -> Vec<u8> needs { guest.App } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if field(m, "isRequest") != 0 {
+        let u = parse_url(if field(m, "url") == 0 { "/" } else { url_text(field(m, "url")) })
+        let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+        let query = if u.query is .Some(q) { "?$q" } else { "" }
+        b.push_str("${text(field(m, "method"))} $path$query ${text(field(m, "version"))}\r\n")
+    } else { b.push_str("${text(field(m, "line"))}\r\n") }
+    for n in items(field(m, "names")) { b.push_str("${text(n)}: ${text(dictionary_get(field(m, "values"), n))}\r\n") }
+    b.push_str("\r\n")
+    b.push_bytes(data_bytes(field(m, "bytes")))
+    b.into_vec()
+}
+
+priv fn rare_streams(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c, d): (u64, u64, u64, u64) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    match name {
+        "CFReadStreamCreateWithBytesNoCopy" => f.ret(guest.tell(guest.tell(part.class("NSInputStream"), "alloc", []), "initWithData:", [objc.autorelease(new_data(raw_bytes(b, c)))]))
+        // Nothing can be read without copying it.
+        "CFReadStreamGetBuffer" => {
+            if c != 0 { k.w64(c, 0) }
+            f.ret(0)
+        }
+        "CFReadStreamSetClient" | "CFWriteStreamSetClient" => {
+            set_client(a, b, c, d)
+            f.ret(1)
+        }
+        "CFReadStreamSetDispatchQueue" | "CFWriteStreamSetDispatchQueue" => put(a, S_SCHEDULED, if b == 0 { 0 } else { 1 })
+        // A CFStreamError: a domain, 1 for POSIX, and the error's number in the lower half of the second word.
+        "CFReadStreamGetError" | "CFWriteStreamGetError" => {
+            let e = slot(a, S_ERROR)
+            f.ret(if e == 0 { 0 } else { 1 })
+            f.set(1, if e == 0 { 0 } else { unsigned(guest.tell(e, "code", []), 32) })
+        }
+        "CFStreamCreatePairWithSocketToHost" => {
+            if d != 0 { k.w64(d, network_stream(true, b, c)) }
+            if f.x(4) != 0 { k.w64(f.x(4), network_stream(false, b, c)) }
+        }
+        "CFStreamCreatePairWithSocket" => {
+            if c != 0 { k.w64(c, network_stream(true, string("localhost"), 0)) }
+            if d != 0 { k.w64(d, network_stream(false, string("localhost"), 0)) }
+        }
+        "CFStreamCreateBoundPair" => {
+            let _ = guest.tell(part.class("NSStream"), "getBoundStreamsWithBufferSize:inputStream:outputStream:", [d, b, c])
+            for at in [b, c] { if at != 0 && k.r64(at) != 0 { let _ = objc.retain(k.r64(at)) } }
+        }
+        "CFHostCreateWithName" | "CFHostCreateWithAddress" => {
+            let h = kits.objects.new("__CFHost")
+            set_field(h, if name == "CFHostCreateWithName" { "name" } else { "address" }, b)
+            f.ret(h)
+        }
+        // kCFStreamErrorDomainNetDB with HOST_NOT_FOUND: nobody can say where a machine is.
+        "CFHostStartInfoResolution" => {
+            if c != 0 {
+                k.w64(c, 12)
+                k.w32(c + 8, 8)
+            }
+            f.ret(0)
+        }
+        "CFHostGetAddressing" | "CFHostGetNames" => {
+            if b != 0 { k.w8(b, 0) }
+            let known = field(a, if name == "CFHostGetNames" { "name" } else { "address" })
+            f.ret(if known == 0 { 0 } else { array([known]) })
+        }
+
+        "CFHTTPMessageCreateRequest" => {
+            let m = new_message(true)
+            set_field(m, "method", b)
+            set_field(m, "url", c)
+            set_field(m, "version", d)
+            set_field(m, "complete", 1)
+            f.ret(m)
+        }
+        "CFHTTPMessageCreateEmpty" => f.ret(new_message((b & 0xff) != 0))
+        "CFHTTPMessageCreateResponse" => {
+            let m = new_message(false)
+            let code = signed(b, 32).to_i64()
+            set_field(m, "status", code.to_u64())
+            set_field(m, "version", d)
+            set_field(m, "line", string("${text(d)} $code ${if c != 0 { text(c) } else { status_text(code.to_u64()) }}"))
+            set_field(m, "complete", 1)
+            f.ret(m)
+        }
+        "CFHTTPMessageCreateCopy" => {
+            let m = new_message(field(b, "isRequest") != 0)
+            for key in ["method", "url", "version", "line", "status", "complete"] { set_field(m, key, field(b, key)) }
+            for n in items(field(b, "names")) { set_header(m, n, dictionary_get(field(b, "values"), n)) }
+            splice_data(field(m, "bytes"), 0, 0, data_at(field(b, "bytes")), data_length(field(b, "bytes")))
+            f.ret(m)
+        }
+        "CFHTTPMessageAppendBytes" => f.ret_bool(append_message(a, b, c))
+        "CFHTTPMessageIsRequest" => f.ret(field(a, "isRequest"))
+        "CFHTTPMessageIsHeaderComplete" => f.ret(field(a, "complete"))
+        "CFHTTPMessageCopyVersion" => f.ret(objc.retain(field(a, "version")))
+        "CFHTTPMessageCopyRequestMethod" => f.ret(objc.retain(field(a, "method")))
+        "CFHTTPMessageCopyRequestURL" => f.ret(objc.retain(field(a, "url")))
+        "CFHTTPMessageCopyAllHeaderFields" => f.ret(objc.retain(objc.autorelease(guest.tell(field(a, "values"), "copy", []))))
+        "CFHTTPMessageCopyHeaderFieldValue" => f.ret(objc.retain(dictionary_get(field(a, "values"), header_name(a, b))))
+        "CFHTTPMessageSetHeaderFieldValue" => set_header(a, b, c)
+        "CFHTTPMessageSetBody" => splice_data(field(a, "bytes"), 0, data_length(field(a, "bytes")), data_at(b), data_length(b))
+        "CFHTTPMessageCopyBody" => f.ret(if data_length(field(a, "bytes")) == 0 && field(a, "complete") == 0 { 0 } else { new_data(data_bytes(field(a, "bytes"))) })
+        "CFHTTPMessageCopySerializedMessage" => f.ret(new_data(written_message(a)))
+        "CFHTTPMessageGetResponseStatusCode" => f.ret(field(a, "status"))
+        "CFHTTPMessageCopyResponseStatusLine" => f.ret(objc.retain(field(a, "line")))
+        // Only the basic scheme needs nothing from the other side.
+        "CFHTTPMessageAddAuthentication" => {
+            let words = base64(std.bytes.of_str("${text(c)}:${text(d)}"), 0)
+            set_header(a, string(if (f.x(5) & 0xff) != 0 { "Proxy-Authorization" } else { "Authorization" }), string("Basic $words"))
+            f.ret(1)
+        }
+        "CFReadStreamCreateForHTTPRequest" | "CFReadStreamCreateForStreamedHTTPRequest" => {
+            let u = field(b, "url")
+            f.ret(network_stream(true, string(parse_url(url_text(u)).host ?? ""), 80))
+        }
+        "CFNetworkCopySystemProxySettings" => {
+            let d = new_mutable_dictionary()
+            put_text(d, "HTTPEnable", objc.autorelease(new_int(0)))
+            put_text(d, "HTTPSEnable", objc.autorelease(new_int(0)))
+            put_text(d, "ProxyAutoConfigEnable", objc.autorelease(new_int(0)))
+            f.ret(d)
+        }
+        "CFNetworkCopyProxiesForURL" => f.ret(new_array([objc.autorelease(new_dictionary([(string("kCFProxyTypeKey"), string("kCFProxyTypeNone"))]))]))
+
+        "CFSocketCreate" | "CFSocketCreateWithNative" | "CFFileDescriptorCreate" => {
+            let native = if name == "CFSocketCreate" { return f.ret(0) } else { b }
+            let s = kits.objects.new("__CFFileDescriptor")
+            let files = name == "CFFileDescriptorCreate"
+            set_field(s, "native", native)
+            set_field(s, "valid", 1)
+            set_field(s, "function", d)
+            set_field(s, "info", if f.x(4) == 0 { 0 } else { k.r64(f.x(4) + 8) })
+            set_field(s, "enabled", if files { 0 } else { c & 0xff })
+            set_field(s, "isSocket", if files { 0 } else { 1 })
+            f.ret(s)
+        }
+        "CFFileDescriptorGetNativeDescriptor" | "CFSocketGetNative" => f.ret(field(a, "native"))
+        "CFFileDescriptorIsValid" | "CFSocketIsValid" => f.ret(field(a, "valid"))
+        "CFFileDescriptorGetContext" | "CFSocketGetContext" => {
+            let _ = k.Sys.memset(b, 0, 40)
+            k.w64(b + 8, field(a, "info"))
+        }
+        "CFFileDescriptorEnableCallBacks" | "CFSocketEnableCallBacks" => {
+            set_field(a, "enabled", field(a, "enabled") | b & 0xffff_ffff)
+            listen_for(a)
+        }
+        "CFFileDescriptorDisableCallBacks" | "CFSocketDisableCallBacks" => set_field(a, "enabled", field(a, "enabled") & ~b & 0xffff_ffff)
+        "CFFileDescriptorInvalidate" | "CFSocketInvalidate" => set_field(a, "valid", 0)
+        // Its source does nothing itself: it keeps the run loop going and lets the first event through.
+        "CFFileDescriptorCreateRunLoopSource" | "CFSocketCreateRunLoopSource" => {
+            let s = new(CF_TYPE)
+            put(s, 1, IS_SOURCE)
+            objc.set_associated(s, objc.sel("descriptor"), b, 1)
+            set_field(b, "scheduled", 1)
+            listen_for(b)
+            f.ret(s)
+        }
+        "CFSocketGetSocketFlags" => f.ret(field(a, "flags"))
+        "CFSocketSetSocketFlags" => set_field(a, "flags", b & 0xffff_ffff)
+        "CFSocketSetAddress" | "CFSocketConnectToAddress" | "CFSocketSendData" => f.ret_i(-1)
+        "CFSocketCopyAddress" | "CFSocketCopyPeerAddress" => f.ret(0)
+        _ => k.die("the app called $name, which has no code")
+    }
+}
+
+/// Lets the function of a CFFileDescriptor know, once, when something can be read.
+priv fn listen_for(d: u64) needs { guest.App } {
+    if field(d, "scheduled") == 0 || (field(d, "enabled") & 1) == 0 || field(d, "waiting") != 0 || field(d, "valid") == 0 { return }
+    set_field(d, "waiting", 1)
+    if !when_number_readable(field(d, "native"), kits.objects.coded(rare.OF_FOUNDATION, objc.sel("-[__CFFileDescriptor isReadable]")), objc.retain(d)) {
+        set_field(d, "waiting", 0)
+        objc.release(d)
+    }
+}
+
+// ---- types of files ----
+
+/// `UTTypeCreatePreferredIdentifierForTag(class of tag, tag, kind of type)`.
+priv fn type_for_tag(class: u64, tag: u64, above: u64) -> str needs { guest.App } {
+    let t = text(tag)
+    let up = if above == 0 { "public.data" } else { text(above) }
+    swift.filetypes.of_tag(t, text(class), up) ?? swift.filetypes.invented(t)
+}
+
+priv fn rare_types(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c): (u64, u64, u64) = (f.x(0), f.x(1), f.x(2))
+    match name {
+        "UTTypeCreatePreferredIdentifierForTag" => f.ret(if b == 0 { 0 } else { new_string(type_for_tag(a, b, c)) })
+        "UTTypeCreateAllIdentifiersForTag" => f.ret(if b == 0 { 0 } else { new_array([string(type_for_tag(a, b, c))]) })
+        "UTTypeCopyPreferredTagWithClass" => {
+            let all = swift.filetypes.tags(text(a), text(b))
+            f.ret(if all.is_empty() { 0 } else { new_string(all[0]) })
+        }
+        "UTTypeCopyAllTagsWithClass" => {
+            let all = swift.filetypes.tags(text(a), text(b))
+            f.ret(if all.is_empty() { 0 } else { objc.retain(strings_array(all)) })
+        }
+        "UTTypeConformsTo" => f.ret_bool(a != 0 && b != 0 && swift.filetypes.conforms(text(a), text(b)))
+        "UTTypeEqual" => f.ret_bool(a != 0 && b != 0 && std.text.ascii_lower_str(text(a)) == std.text.ascii_lower_str(text(b)))
+        "UTTypeCopyDescription" => ret_new(f, swift.filetypes.title(text(a)))
+        "UTTypeCopyDeclaration" => {
+            let s = text(a)
+            if !swift.filetypes.is_known(s) { return f.ret(0) }
+            let d = new_mutable_dictionary()
+            put_text(d, "UTTypeIdentifier", a)
+            put_text(d, "UTTypeConformsTo", strings_array(swift.filetypes.all_above(s)))
+            if swift.filetypes.title(s) is .Some(t) { put_text(d, "UTTypeDescription", string(t)) }
+            f.ret(d)
+        }
+        "UTTypeIsDeclared" => f.ret_bool(swift.filetypes.is_known(text(a)))
+        "UTTypeIsDynamic" => f.ret_bool(text(a).starts_with("dyn."))
+        "UTCreateStringForOSType" => f.ret(new_string(std.text.from_utf8_lossy([(a >> 24 & 0xff).to_u8(), (a >> 16 & 0xff).to_u8(), (a >> 8 & 0xff).to_u8(), (a & 0xff).to_u8()])))
+        "UTGetOSTypeFromString" => {
+            let v: u64 = 0
+            let bytes = std.bytes.of_str(text(a))
+            for i in 0..4u64 { v = v << 8 | (if i < bytes.len() { bytes[i].to_u64() } else { ' '.to_u64() }) }
+            f.ret(v)
+        }
+        _ => k.die("the app called $name, which has no code")
+    }
+}

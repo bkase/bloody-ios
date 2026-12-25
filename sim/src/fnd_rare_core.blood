@@ -1,0 +1,566 @@
+/// Functions of Core Foundation that few apps call: bags, heaps, bit vectors and trees, dates as the old
+/// Mac had them, properties of formatters and of URLs. How they are found: [[rare]].
+///
+/// Types that Foundation has no class for are objects of classes in [[rare]]'s list: their fields are
+/// read by name.
+namespace foundation
+
+priv fn field(o: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } { kits.objects.get(o, name) }
+priv fn set_field(o: u64, name: str, v: u64) needs { guest.App } { kits.objects.put(o, name, v) }
+
+// ---- heaps: a list of plain words, the smallest found by looking ----
+
+/// Compares two values of a heap: by the app's function, or as texts.
+priv fn heap_order(h: u64, a: u64, b: u64) -> i64 needs { guest.App } {
+    let by = field(h, "compares")
+    let answer = if by == 0 { guest.tell(a, "compare:", [b]) } else { guest.call(by, a, b, field(h, "info"), 0) }
+    signed(answer, 32).to_i64()
+}
+/// The place of the smallest value; there must be one.
+priv fn smallest(h: u64) -> u64 needs { guest.App } {
+    let all = field(h, "values")
+    let best: u64 = 0
+    for i in 1..count_of(all) { if heap_order(h, item(all, i), item(all, best)) < 0 { best = i } }
+    best
+}
+/// All values of a heap, the smallest first.
+priv fn in_order(h: u64) -> Vec<u64> needs { guest.App } {
+    let left = items(field(h, "values"))
+    let out: Vec<u64> = []
+    while left.len() > 0 {
+        let best: u64 = 0
+        for i in 1..left.len() { if heap_order(h, left[i], left[best]) < 0 { best = i } }
+        out.push(left[best])
+        left = [left[i] for i in 0..left.len() if i != best]
+    }
+    out
+}
+
+// ---- bits, in bytes from the highest down ----
+
+priv fn bit_at(v: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } { (k.r8(data_at(field(v, "bits")) + i / 8) >> (7 - i % 8).to_u8()).to_u64() & 1 }
+priv fn set_bit(v: u64, i: u64, on: u64) needs { std.Unsafe, k.Sys } {
+    let at = data_at(field(v, "bits")) + i / 8
+    let mask = 1u8 << (7 - i % 8).to_u8()
+    k.w8(at, if on != 0 { k.r8(at) | mask } else { k.r8(at) & ~mask })
+}
+priv fn new_bits(n: u64) -> u64 needs { guest.App } {
+    let v = kits.objects.new("__CFBitVector")
+    set_field(v, "count", n)
+    set_field(v, "bits", objc.autorelease(new_mutable_data((n + 7) / 8)))
+    v
+}
+/// The first or last bit in a stretch that is `on`.
+priv fn find_bit(v: u64, from: u64, n: u64, on: u64, last: bool) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    for i in 0..n {
+        let at = if last { from + n - 1 - i } else { from + i }
+        if bit_at(v, at) == on { return .Some(at) }
+    }
+    .None
+}
+
+// ---- dates of the old Mac: a CFGregorianDate is year, then a byte each for month, day, hour, minute, then seconds ----
+
+priv fn gregorian(f: frame.Frame, first: u64) -> (Moment, f64) needs { std.Unsafe } {
+    let (w, seconds) = (f.x(first), std.f64.from_bits(f.x(first + 1)))
+    (Moment { year: signed(w, 32).to_i64(), month: (w >> 32 & 0xff).to_i64(), day: (w >> 40 & 0xff).to_i64(), hour: (w >> 48 & 0xff).to_i64(), minute: (w >> 56 & 0xff).to_i64() }, seconds)
+}
+priv fn zone_ahead(zone: u64, seconds: f64) -> i64 needs { std.Unsafe } { if zone == 0 { 0 } else { zone_offset(zone, seconds) } }
+/// The moment a wall clock in a zone shows this.
+priv fn moment_seconds(m: Moment, seconds: f64, zone: u64) -> f64 needs { std.Unsafe } {
+    let near = seconds_at(m, 0) + seconds
+    near - zone_ahead(zone, near - zone_ahead(zone, near).to_f64()).to_f64()
+}
+/// Adds what a CFGregorianUnits says: years, months, days, hours, minutes as 32 bits each, then seconds.
+priv fn with_units(at: f64, zone: u64, units_at: u64) -> f64 needs { std.Unsafe } {
+    let part = fn(i: u64) -> i64 needs { std.Unsafe } { signed(k.r32(units_at + i * 4).to_u64(), 32).to_i64() }
+    let m = moment_at(at, zone_ahead(zone, at))
+    let months = m.month - 1 + part(0) * 12 + part(1)
+    let year = m.year + floor_div(months, 12)
+    let month = months - floor_div(months, 12) * 12 + 1
+    let day = std.num.min(m.day, month_length(year, month)) + part(2)
+    let moved = Moment { year, month, day, hour: m.hour + part(3), minute: m.minute + part(4), second: m.second }
+    moment_seconds(moved, k.rf64(units_at + 24) + (at + EPOCH - floor_i64(at + EPOCH).to_f64()), zone)
+}
+
+// ---- calendars: units as letters, each with a number of 32 bits ----
+
+/// What the letters of `CFCalendarComposeAbsoluteTime` stand for, as setters of NSDateComponents.
+priv fn unit_letter(c: u8) -> str {
+    match c { 'G' => "era", 'y' => "year", 'M' => "month", 'd' => "day", 'H' | 'h' => "hour", 'm' => "minute", 's' => "second", 'w' => "weekOfYear", 'W' => "weekOfMonth", 'E' => "weekday", 'F' => "weekdayOrdinal", 'Y' => "yearForWeekOfYear", _ => "" }
+}
+priv fn unit_bit(c: u8) -> u64 {
+    match c { 'G' => 2, 'y' => 4, 'M' => 8, 'd' => 16, 'H' | 'h' => 32, 'm' => 64, 's' => 128, 'E' => 512, 'F' => 1024, 'W' => 4096, 'w' => 8192, 'Y' => 16384, _ => 0 }
+}
+/// NSDateComponents from the numbers behind the letters.
+priv fn components_said(letters: str, args: u64) -> u64 needs { guest.App } {
+    let c = objc.autorelease(guest.tell(guest.tell(part.class("NSDateComponents"), "alloc", []), "init", []))
+    let b = std.bytes.of_str(letters)
+    for i in 0..b.len() { if !unit_letter(b[i]).is_empty() { let _ = guest.tell(c, props.setter(unit_letter(b[i])), [signed(k.r32(args + i * 8).to_u64(), 32)]) } }
+    c
+}
+/// Puts the components where the pointers behind the letters say.
+priv fn put_components(letters: str, args: u64, c: u64) needs { guest.App } {
+    let b = std.bytes.of_str(letters)
+    for i in 0..b.len() { if !unit_letter(b[i]).is_empty() { k.w32(k.r64(args + i * 8), (guest.tell(c, unit_letter(b[i]), []) & 0xffff_ffff).to_u32()) } }
+}
+priv fn units_said(letters: str) -> u64 {
+    let all: u64 = 0
+    for c in std.bytes.of_str(letters) { all = all | unit_bit(c) }
+    all
+}
+
+// ---- properties of formatters ----
+
+/// What a property of a CFDateFormatter or CFNumberFormatter is called with Foundation's. Their names
+/// are `kCFDateFormatterMonthSymbols`, here without the front.
+priv fn formatter_property(key: str) -> str {
+    match key {
+        "IsLenient" => "lenient"
+        "CalendarName" => "calendar"
+        "MinIntegerDigits" => "minimumIntegerDigits"
+        "MaxIntegerDigits" => "maximumIntegerDigits"
+        "MinFractionDigits" => "minimumFractionDigits"
+        "MaxFractionDigits" => "maximumFractionDigits"
+        "MinSignificantDigits" => "minimumSignificantDigits"
+        "MaxSignificantDigits" => "maximumSignificantDigits"
+        "UseSignificantDigits" => "usesSignificantDigits"
+        "UseGroupingSeparator" => "usesGroupingSeparator"
+        "InternationalCurrencySymbol" => "internationalCurrencySymbol"
+        "NaNSymbol" => "notANumberSymbol"
+        "InfinitySymbol" => "positiveInfinitySymbol"
+        "DefaultFormat" => "positiveFormat"
+        "PaddingCharacter" => "paddingCharacter"
+        "AMSymbol" => "AMSymbol"
+        "PMSymbol" => "PMSymbol"
+        _ => if key.is_empty() { "" } else { "${std.text.ascii_lower_str(key[0..1].clone())}${key[1..]}" }
+    }
+}
+/// The part of a property's name behind `kCFDateFormatter` or `kCFNumberFormatter`, or the name itself:
+/// the constants' texts leave the front away or keep it.
+priv fn property_said(key: u64) -> str needs { std.Unsafe, k.Sys } {
+    let t = text(key)
+    for front in ["kCFDateFormatter", "kCFNumberFormatter"] { if t.starts_with(front) { return formatter_property(t[front.len()..].clone()) } }
+    formatter_property(t)
+}
+
+/// Runs a function of Core Foundation's by its name.
+priv fn rare_core(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c, d): (u64, u64, u64, u64) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    match name {
+        "CFAllocatorCreate" => f.ret(objc.retain(null()))
+        "CFAllocatorGetContext" => { let _ = k.Sys.memset(b, 0, 72) }
+        "CFAllocatorGetPreferredSizeForSize" => f.ret(k.round_up(b, 16))
+        "__CFRangeMake" => {}
+        "CFCopyHomeDirectoryURL" => f.ret(new_file_url(home_folder(), true))
+
+        "CFArrayGetLastIndexOfValue" => {
+            let at: i64 = -1
+            for i in b..(b + c) { if equal(item(a, i), d) { at = i.to_i64() } }
+            f.ret_i(at)
+        }
+        "CFDictionaryGetCountOfKey" => f.ret(if dictionary_get(a, b) != 0 { 1 } else { 0 })
+        "CFDictionaryGetCountOfValue" => f.ret([p for p in pairs_of(a) if equal(p.1, b)].len())
+        "CFSetGetValueIfPresent" => {
+            let there = guest.tell(a, "member:", [b])
+            if there != 0 && c != 0 { k.w64(c, there) }
+            f.ret_bool(there != 0)
+        }
+        "CFSetGetCountOfValue" => f.ret(if guest.tell(a, "member:", [b]) != 0 { 1 } else { 0 })
+        "CFSetReplaceValue" => {
+            if guest.tell(a, "member:", [b]) != 0 {
+                let _ = guest.tell(a, "removeObject:", [b])
+                let _ = guest.tell(a, "addObject:", [b])
+            }
+        }
+        "CFBagCreate" => {
+            let made = guest.tell(guest.tell(part.class("NSCountedSet"), "alloc", []), "init", [])
+            for i in 0..c { let _ = guest.tell(made, "addObject:", [k.r64(b + i * 8)]) }
+            f.ret(made)
+        }
+        "CFBagGetCount" => {
+            let n: u64 = 0
+            for o in members(a) { n += guest.tell(a, "countForObject:", [o]) }
+            f.ret(n)
+        }
+
+        "CFBinaryHeapCreate" => {
+            // The functions: version, retain, release, description, compare. The context has the info second.
+            let h = kits.objects.new("__CFBinaryHeap")
+            set_field(h, "values", objc.autorelease(cf_array(c, 0)))
+            set_field(h, "compares", if c == 0 { 0 } else { k.r64(c + 32) })
+            set_field(h, "info", if d == 0 { 0 } else { k.r64(d + 8) })
+            f.ret(h)
+        }
+        "CFBinaryHeapCreateCopy" => {
+            let h = kits.objects.new("__CFBinaryHeap")
+            set_field(h, "values", objc.autorelease(guest.tell(field(c, "values"), "mutableCopy", [])))
+            set_field(h, "compares", field(c, "compares"))
+            set_field(h, "info", field(c, "info"))
+            f.ret(h)
+        }
+        "CFBinaryHeapAddValue" => push(field(a, "values"), b)
+        "CFBinaryHeapGetCount" => f.ret(count_of(field(a, "values")))
+        "CFBinaryHeapGetCountOfValue" => f.ret([v for v in items(field(a, "values")) if heap_order(a, v, b) == 0].len())
+        "CFBinaryHeapContainsValue" => f.ret_bool([v for v in items(field(a, "values")) if heap_order(a, v, b) == 0].len() > 0)
+        "CFBinaryHeapGetMinimum" => f.ret(if count_of(field(a, "values")) == 0 { 0 } else { item(field(a, "values"), smallest(a)) })
+        "CFBinaryHeapGetMinimumIfPresent" => {
+            let any = count_of(field(a, "values")) > 0
+            if any && b != 0 { k.w64(b, item(field(a, "values"), smallest(a))) }
+            f.ret_bool(any)
+        }
+        "CFBinaryHeapRemoveMinimumValue" => { if count_of(field(a, "values")) > 0 { splice_array(field(a, "values"), smallest(a), 1, []) } }
+        "CFBinaryHeapRemoveAllValues" => splice_array(field(a, "values"), 0, count_of(field(a, "values")), [])
+        "CFBinaryHeapGetValues" => {
+            let all = in_order(a)
+            for i in 0..all.len() { k.w64(b + i * 8, all[i]) }
+        }
+        "CFBinaryHeapApplyFunction" => { for v in in_order(a) { let _ = guest.call(b, v, c, 0, 0) } }
+
+        "CFBitVectorCreate" => {
+            let v = new_bits(c)
+            if c > 0 { let _ = k.Sys.memcpy(data_at(field(v, "bits")), b, (c + 7) / 8) }
+            f.ret(v)
+        }
+        "CFBitVectorCreateMutable" => f.ret(new_bits(0))
+        "CFBitVectorCreateCopy" | "CFBitVectorCreateMutableCopy" => {
+            let from = if name == "CFBitVectorCreateCopy" { b } else { c }
+            let v = new_bits(field(from, "count"))
+            for i in 0..field(from, "count") { set_bit(v, i, bit_at(from, i)) }
+            f.ret(v)
+        }
+        "CFBitVectorGetCount" => f.ret(field(a, "count"))
+        "CFBitVectorGetCountOfBit" => f.ret([i for i in b..(b + c) if bit_at(a, i) == d & 1].len())
+        "CFBitVectorContainsBit" => f.ret_bool(find_bit(a, b, c, d & 1, false) is .Some(_))
+        "CFBitVectorGetFirstIndexOfBit" | "CFBitVectorGetLastIndexOfBit" => f.ret_i(if find_bit(a, b, c, d & 1, name == "CFBitVectorGetLastIndexOfBit") is .Some(at) { at.to_i64() } else { -1 })
+        "CFBitVectorGetBitAtIndex" => f.ret(bit_at(a, b))
+        "CFBitVectorSetBitAtIndex" => set_bit(a, b, c & 1)
+        "CFBitVectorFlipBitAtIndex" => set_bit(a, b, 1 - bit_at(a, b))
+        "CFBitVectorSetBits" => { for i in b..(b + c) { set_bit(a, i, d & 1) } }
+        "CFBitVectorSetAllBits" => { for i in 0..field(a, "count") { set_bit(a, i, b & 1) } }
+        "CFBitVectorSetCount" => {
+            let had = field(a, "count")
+            let _ = guest.tell(field(a, "bits"), "setLength:", [(b + 7) / 8])
+            set_field(a, "count", b)
+            for i in had..b { set_bit(a, i, 0) }
+        }
+
+        _ => rare_trees(name, f)
+    }
+}
+
+/// The word of a tree's context: version, info, retain, release, description.
+priv fn context_word(t: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } { k.r64(data_at(field(t, "context")) + i * 8) }
+priv fn set_context(t: u64, from: u64) needs { guest.App } {
+    if field(t, "context") != 0 && context_word(t, 3) != 0 { let _ = guest.call(context_word(t, 3), context_word(t, 1), 0, 0, 0) }
+    set_field(t, "context", objc.autorelease(data_for(part.class("NSData"), from, 40)))
+    if context_word(t, 2) != 0 { let _ = guest.call(context_word(t, 2), context_word(t, 1), 0, 0, 0) }
+}
+/// Puts a tree among the children of another at a place.
+priv fn adopt_tree(parent: u64, child: u64, at: u64) needs { guest.App } {
+    if field(parent, "children") == 0 { set_field(parent, "children", objc.autorelease(new_mutable_array(0))) }
+    splice_array(field(parent, "children"), at, 0, [child])
+    set_field(child, "parent", parent)
+}
+priv fn place_of_tree(t: u64) -> u64 needs { guest.App } { index_of(field(field(t, "parent"), "children"), t, true, 0, count_of(field(field(t, "parent"), "children"))) ?? 0 }
+
+priv fn rare_trees(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c): (u64, u64, u64) = (f.x(0), f.x(1), f.x(2))
+    let children = if name.starts_with("CFTree") && name != "CFTreeCreate" { field(a, "children") } else { 0 }
+    match name {
+        "CFTreeCreate" => {
+            let t = kits.objects.new("__CFTree")
+            set_context(t, b)
+            f.ret(t)
+        }
+        "CFTreeGetParent" => f.ret(field(a, "parent"))
+        "CFTreeAppendChild" => adopt_tree(a, b, count_of(children))
+        "CFTreePrependChild" => adopt_tree(a, b, 0)
+        "CFTreeInsertSibling" => adopt_tree(field(a, "parent"), b, place_of_tree(a) + 1)
+        "CFTreeRemove" => {
+            let up = field(a, "parent")
+            if up != 0 {
+                let at = place_of_tree(a)
+                set_field(a, "parent", 0)
+                splice_array(field(up, "children"), at, 1, [])
+            }
+        }
+        "CFTreeRemoveAllChildren" => {
+            for t in items(children) { set_field(t, "parent", 0) }
+            if children != 0 { splice_array(children, 0, count_of(children), []) }
+        }
+        "CFTreeGetChildAtIndex" => f.ret(item(children, b))
+        "CFTreeGetChildCount" => f.ret(count_of(children))
+        "CFTreeGetContext" => { let _ = k.Sys.memcpy(b, data_at(field(a, "context")), 40) }
+        "CFTreeSetContext" => set_context(a, b)
+        "CFTreeGetFirstChild" => f.ret(if count_of(children) == 0 { 0 } else { item(children, 0) })
+        "CFTreeGetNextSibling" => {
+            let all = if field(a, "parent") == 0 { [] } else { items(field(field(a, "parent"), "children")) }
+            let next: u64 = 0
+            for i in 1..all.len() { if all[i - 1] == a { next = all[i] } }
+            f.ret(next)
+        }
+        "CFTreeFindRoot" => {
+            let t = a
+            while field(t, "parent") != 0 { t = field(t, "parent") }
+            f.ret(t)
+        }
+        "CFTreeApplyFunctionToChildren" => { for t in items(children) { let _ = guest.call(b, t, c, 0, 0) } }
+        _ => rare_dates(name, f)
+    }
+}
+
+priv fn rare_dates(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c, d): (u64, u64, u64, u64) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    let at = f.d(0)
+    match name {
+        "CFGregorianDateIsValid" => {
+            let (m, seconds) = gregorian(f, 0)
+            let units = c
+            f.ret_bool(((units & 1) == 0 || m.year > 0) && ((units & 2) == 0 || m.month >= 1 && m.month <= 12) && ((units & 4) == 0 || m.day >= 1 && m.day <= (if (units & 3) == 3 { month_length(m.year, m.month) } else { 31 })) && ((units & 8) == 0 || m.hour < 24) && ((units & 16) == 0 || m.minute < 60) && ((units & 32) == 0 || seconds >= 0.0 && seconds < 60.0))
+        }
+        "CFGregorianDateGetAbsoluteTime" => {
+            let (m, seconds) = gregorian(f, 0)
+            f.ret_d(moment_seconds(m, seconds, c))
+        }
+        "CFAbsoluteTimeGetGregorianDate" => {
+            let m = moment_at(at, zone_ahead(a, at))
+            f.ret(unsigned(m.year.to_u64(), 32) | m.month.to_u64() << 32 | m.day.to_u64() << 40 | m.hour.to_u64() << 48 | m.minute.to_u64() << 56)
+            f.set(1, (m.second.to_f64() + (at + EPOCH - floor_i64(at + EPOCH).to_f64())).to_bits())
+        }
+        "CFAbsoluteTimeAddGregorianUnits" => f.ret_d(with_units(at, a, b))
+        "CFAbsoluteTimeGetDifferenceAsGregorianUnits" => {
+            // From the largest unit down, as many of each as fit.
+            let into = f.x(8)
+            let _ = k.Sys.memset(into, 0, 32)
+            let step = heap.zalloc(32)
+            let from = f.d(1)
+            let sign: i64 = if at < from { -1 } else { 1 }
+            for i in 0..5u64 {
+                if (b >> i & 1) == 0 { continue }
+                let _ = k.Sys.memset(step, 0, 32)
+                let n: i64 = 0
+                while true {
+                    k.w32(step + i * 4, ((n + sign).to_u64() & 0xffff_ffff).to_u32())
+                    let there = with_units(from, a, step)
+                    if sign > 0 && there > at || sign < 0 && there < at { break }
+                    n += sign
+                }
+                k.w32(step + i * 4, (n.to_u64() & 0xffff_ffff).to_u32())
+                from = with_units(from, a, step)
+                k.w32(into + i * 4, (n.to_u64() & 0xffff_ffff).to_u32())
+            }
+            if (b & 32) != 0 { k.wf64(into + 24, at - from) }
+            heap.free(step)
+        }
+        "CFAbsoluteTimeGetDayOfWeek" => {
+            let m = moment_at(at, zone_ahead(a, at))
+            // Monday is 1 and Sunday 7 here, not Sunday 1 as in a calendar.
+            let day = weekday(day_number(m.year, m.month, m.day))
+            f.ret_i(if day == 1 { 7 } else { day - 1 })
+        }
+        "CFAbsoluteTimeGetDayOfYear" => {
+            let m = moment_at(at, zone_ahead(a, at))
+            f.ret_i(day_number(m.year, m.month, m.day) - day_number(m.year, 1, 1) + 1)
+        }
+        "CFAbsoluteTimeGetWeekOfYear" => {
+            let m = moment_at(at, zone_ahead(a, at))
+            f.ret_i(week_of(day_number(m.year, m.month, m.day), Weeks { first: 2, least: 4 }).1)
+        }
+        "CFTimeZoneGetNextDaylightSavingTimeTransition" => f.ret_d(next_change(a, at) ?? 0.0)
+
+        "CFCalendarComposeAbsoluteTime" => {
+            let date = guest.tell(a, "dateFromComponents:", [components_said(k.cstr(c), f.stack())])
+            if date != 0 { k.wf64(b, seconds_of(date)) }
+            f.ret_bool(date != 0)
+        }
+        "CFCalendarDecomposeAbsoluteTime" => {
+            let date = objc.autorelease(new_date(at))
+            put_components(k.cstr(b), f.stack(), guest.tell(a, "components:fromDate:", [units_said(k.cstr(b)), date]))
+            f.ret_bool(true)
+        }
+        "CFCalendarAddComponents" => {
+            let date = objc.autorelease(new_date(k.rf64(b)))
+            let moved = guest.tell(a, "dateByAddingComponents:toDate:options:", [components_said(k.cstr(d), f.stack()), date, c])
+            if moved != 0 { k.wf64(b, seconds_of(moved)) }
+            f.ret_bool(moved != 0)
+        }
+        "CFCalendarGetComponentDifference" => {
+            let (from, to) = (objc.autorelease(new_date(at)), objc.autorelease(new_date(f.d(1))))
+            put_components(k.cstr(c), f.stack(), guest.tell(a, "components:fromDate:toDate:options:", [units_said(k.cstr(c)), from, to, b]))
+            f.ret_bool(true)
+        }
+        "CFCalendarGetTimeRangeOfUnit" => {
+            let start = heap.zalloc(16)
+            let ok = guest.tell(a, "rangeOfUnit:startDate:interval:forDate:", [b, start, start + 8, objc.autorelease(new_date(at))])
+            if (ok & 0xff) != 0 {
+                if c != 0 { k.wf64(c, seconds_of(k.r64(start))) }
+                if d != 0 { k.w64(d, k.r64(start + 8)) }
+            }
+            heap.free(start)
+            f.ret(ok & 0xff)
+        }
+
+        "CFDateFormatterCreate" | "CFNumberFormatterCreate" => {
+            let dates = name == "CFDateFormatterCreate"
+            let made = guest.tell(guest.tell(part.class(if dates { "NSDateFormatter" } else { "NSNumberFormatter" }), "alloc", []), "init", [])
+            if b != 0 { let _ = guest.tell(made, "setLocale:", [b]) }
+            let _ = guest.tell(made, if dates { "setDateStyle:" } else { "setNumberStyle:" }, [c])
+            if dates { let _ = guest.tell(made, "setTimeStyle:", [d]) }
+            f.ret(made)
+        }
+        "CFDateFormatterCreateISO8601Formatter" => {
+            let made = guest.tell(guest.tell(part.class("NSISO8601DateFormatter"), "alloc", []), "init", [])
+            let _ = guest.tell(made, "setFormatOptions:", [b])
+            f.ret(made)
+        }
+        "CFDateFormatterGetAbsoluteTimeFromString" => {
+            let date = guest.tell(a, "dateFromString:", [b])
+            if date != 0 && d != 0 { k.wf64(d, seconds_of(date)) }
+            f.ret_bool(date != 0)
+        }
+        "CFDateFormatterSetProperty" | "CFNumberFormatterSetProperty" => {
+            let property = property_said(b)
+            if property == "calendar" && is_string(c) { let _ = guest.tell(a, "setCalendar:", [guest.tell(part.class("NSCalendar"), "calendarWithIdentifier:", [c])]) } else { set_value(a, property, c) }
+        }
+        "CFDateFormatterCopyProperty" | "CFNumberFormatterCopyProperty" => {
+            let property = property_said(b)
+            let v = value_for(a, property)
+            f.ret(objc.retain(if property == "calendar" { guest.tell(v, "calendarIdentifier", []) } else { v }))
+        }
+        "CFNumberFormatterCreateStringWithValue" => f.ret(objc.retain(guest.tell(b, "stringFromNumber:", [objc.autorelease(cf_number(c, d))])))
+        "CFNumberFormatterGetValueFromString" => {
+            let v = guest.tell(a, "numberFromString:", [b])
+            f.ret_bool(v != 0 && cf_number_get(v, d, f.x(4)))
+        }
+        "CFNumberFormatterGetDecimalInfoForCurrencyCode" => {
+            // Most money has a hundred smaller pieces, some has none, some a thousand.
+            let digits: u32 = match text(a) { "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "XAF" | "XOF" | "XPF" | "PYG" | "UGX" | "RWF" | "GNF" | "KMF" | "DJF" | "BIF" | "VUV" => 0, "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3, _ => 2 }
+            if b != 0 { k.w32(b, digits) }
+            if c != 0 { k.wf64(c, 0.0) }
+            f.ret_bool(true)
+        }
+        _ => rare_places(name, f)
+    }
+}
+
+/// The defaults of an app by Core Foundation's name for it.
+priv fn preferences(app: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { defaults_for(app) }
+
+priv fn rare_places(name: str, f: frame.Frame) needs { guest.App } {
+    let (a, b, c, d): (u64, u64, u64, u64) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    match name {
+        "CFURLCreateData" => f.ret(new_data(std.bytes.of_str(url_text(b)).to_vec()))
+        "CFURLCreateAbsoluteURLWithBytes" => f.ret(new_url(text(objc.autorelease(decode(b, c, encoding_ns(d)))), f.x(4)))
+        "CFURLCreateWithFileSystemPathRelativeToBase" | "CFURLCreateFromFileSystemRepresentationRelativeToBase" => {
+            let whole = name == "CFURLCreateWithFileSystemPathRelativeToBase"
+            let path = if whole { text(b) } else { std.text.from_utf8_lossy(bytes_at(b, c)) }
+            let folder = (d & 0xff) != 0
+            let base = f.x(4)
+            f.ret(if path.starts_with("/") || base == 0 { new_file_url(path, folder) } else { new_url(if folder && !path.ends_with("/") { "$path/" } else { path }, base) })
+        }
+        "CFURLCanBeDecomposed" => {
+            let u = parse_url(url_text(a))
+            f.ret_bool(u.host is .Some(_) || u.path.starts_with("/"))
+        }
+        "CFURLCopyNetLocation" => ret_new(f, authority_of(url_text(a)))
+        "CFURLCopyStrictPath" => {
+            let path = url_path(a)
+            if b != 0 { k.w8(b, if path.starts_with("/") { 1 } else { 0 }) }
+            ret_new(f, .Some(if path.starts_with("/") { path[1..].clone() } else { path }))
+        }
+        "CFURLGetBytes" => {
+            let s = std.bytes.of_str(relative_text(a)).to_vec()
+            if b == 0 { f.ret(s.len()) } else if s.len() > c { f.ret_i(-1) } else {
+                for i in 0..s.len() { k.w8(b + i, s[i]) }
+                f.ret(s.len())
+            }
+        }
+        "CFURLGetByteRangeForComponent" => {
+            // CFURLComponentType counts scheme, net location, path, resource specifier, user, password,
+            // user info, host, port, parameters, query, fragment from 1.
+            let all = url_ranges(url_text(a))
+            let place: Option<(u64, u64)> = match b { 1 => all[0], 5 => all[1], 6 => all[2], 8 => all[3], 9 => all[4], 3 => all[5], 11 => all[6], 12 => all[7], _ => .None }
+            let (from, n) = place ?? (0xffff_ffff_ffff_ffff, 0)
+            if c != 0 {
+                k.w64(c, from)
+                k.w64(c + 8, n)
+            }
+            f.ret(from)
+            f.set(1, n)
+        }
+        "CFURLCopyResourcePropertyForKey" => {
+            let v = heap.zalloc(8)
+            let ok = guest.tell(a, "getResourceValue:forKey:error:", [v, b, d])
+            if (ok & 0xff) != 0 && c != 0 { k.w64(c, objc.retain(k.r64(v))) }
+            heap.free(v)
+            f.ret(ok & 0xff)
+        }
+        "CFURLCreateBookmarkData" => f.ret(objc.retain(guest.tell(b, "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:", [c, d, f.x(4), f.x(5)])))
+        "CFURLCreateByResolvingBookmarkData" => f.ret(objc.retain(guest.tell(part.class("NSURL"), "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:", [b, c, d, f.x(5), f.x(6)])))
+        // The bytes are arguments of one byte each: eight in registers after the allocator at the most,
+        // the rest behind each other on the stack.
+        "CFUUIDCreateWithBytes" | "CFUUIDGetConstantUUIDWithBytes" => {
+            let b: Vec<u8> = [if i < 7 { (f.x(i + 1) & 0xff).to_u8() } else { k.r8(f.stack() + i - 7) } for i in 0..16u64]
+            f.ret(uuid_of(b))
+        }
+        "CFUUIDCreateFromUUIDBytes" => {
+            let at = heap.alloc(16)
+            k.w64(at, b)
+            k.w64(at + 8, c)
+            f.ret(uuid_of(bytes_at(at, 16)))
+            heap.free(at)
+        }
+        "CFBundleGetDataPointerForName" => f.ret(guest.call(stubs.symbol("_dlsym"), 0xffff_ffff_ffff_fffe, objc.sel(text(b)), 0, 0))
+        "CFBundleGetFunctionPointersForNames" => { for i in 0..count_of(b) { k.w64(c + i * 8, guest.call(stubs.symbol("_dlsym"), 0xffff_ffff_ffff_fffe, objc.sel(text(item(b, i))), 0, 0)) } }
+        "CFBundleGetPackageInfo" => {
+            if b != 0 { k.w32(b, 0x4150_504c) }
+            if c != 0 { k.w32(c, 0x3f3f_3f3f) }
+        }
+        "CFPreferencesCopyValue" => f.ret(objc.retain(default_for(preferences(b), a)))
+        "CFPreferencesSetValue" => set_default(preferences(c), a, b)
+        "CFPreferencesSetMultiple" => {
+            for p in pairs_of(a) { set_default(preferences(c), p.0, p.1) }
+            for key in items(b) { set_default(preferences(c), key, 0) }
+        }
+        "CFPreferencesCopyKeyList" => f.ret(objc.retain(guest.tell(guest.tell(preferences(a), "dictionaryRepresentation", []), "allKeys", [])))
+        "CFPreferencesCopyMultiple" => {
+            let all = new_mutable_dictionary()
+            let keys = if a == 0 { items(guest.tell(guest.tell(preferences(b), "dictionaryRepresentation", []), "allKeys", [])) } else { items(a) }
+            for key in keys {
+                let v = default_for(preferences(b), key)
+                if v != 0 { table_put(all, key, v) }
+            }
+            f.ret(all)
+        }
+        "CFPropertyListCreateFromXMLData" => {
+            let made = plist_object(data_bytes(b))
+            f.ret(if (c & MUTABLE_CONTAINERS) == 0 || made == 0 { objc.retain(made) } else { mutable_copy(made) })
+        }
+        "CFPropertyListCreateXMLData" => f.ret(objc.retain(guest.tell(part.class("NSPropertyListSerialization"), "dataWithPropertyList:format:options:error:", [b, 100, 0, 0])))
+        "CFPropertyListCreateWithStream" | "CFPropertyListCreateFromStream" => {
+            let made = plist_object(all_of_stream(b))
+            f.ret(if (d & MUTABLE_CONTAINERS) == 0 || made == 0 { objc.retain(made) } else { mutable_copy(made) })
+        }
+        "CFPropertyListWrite" | "CFPropertyListWriteToStream" => {
+            let data = guest.tell(part.class("NSPropertyListSerialization"), "dataWithPropertyList:format:options:error:", [a, c, 0, 0])
+            f.ret(if data != 0 && write_all(b, data_bytes(data)) { data_length(data) } else { 0 })
+        }
+        "CFErrorCreateWithUserInfoKeysAndValues" => f.ret(guest.tell(guest.tell(part.class("NSError"), "alloc", []), "initWithDomain:code:userInfo:", [b, c, objc.autorelease(new_dictionary([(k.r64(d + i * 8), k.r64(f.x(4) + i * 8)) for i in 0..f.x(5)]))]))
+
+        "CFRunLoopCopyAllModes" => f.ret(new_array([string("kCFRunLoopDefaultMode")]))
+        "CFRunLoopGetNextTimerFireDate" => {
+            let due = runloop.next_due(thread_of(a))
+            f.ret_d(if due == world.FOREVER { 0.0 } else { right_now() + (due.to_f64() - sched.now().to_f64()) / 1e9 })
+        }
+        "CFRunLoopContainsSource" | "CFRunLoopContainsObserver" => f.ret_bool(b != 0 && slot(b, 7) == thread_of(a))
+        "CFRunLoopObserverDoesRepeat" => f.ret_bool(slot(a, 6) != 0)
+        "CFRunLoopSourceGetContext" | "CFRunLoopObserverGetContext" => {
+            let _ = k.Sys.memset(b, 0, if name == "CFRunLoopSourceGetContext" { 80 } else { 40 })
+            k.w64(b + 8, slot(a, 5))
+            if name == "CFRunLoopSourceGetContext" { k.w64(b + 72, slot(a, 3)) }
+        }
+        "CFRunLoopTimerGetContext" => { let _ = k.Sys.memset(b, 0, 40) }
+        _ => k.die("the app called $name, which has no code")
+    }
+}
