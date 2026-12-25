@@ -7,7 +7,7 @@
 ///     NSURLSession          +8 configuration   +16 delegate   +24 delegate queue
 ///                           +32 tasks that are not done   +40 description
 ///                           +48 how many tasks it has had   +56 is it invalid?
-///     its configuration     +8 headers   +40 timeout
+///     its configuration     see `KEPT_ROWS`
 ///     a task                +8 session   +16 request   +24 completion block   +32 error
 ///                           +40 response   +48 delegate   +56 description   +64 progress, then
 ///                           the words below
@@ -22,6 +22,11 @@ const T_PRIORITY: u64 = 12
 const T_RECEIVED: u64 = 13
 /// Whether it is on its way, and may have come while the app held it.
 const T_WAY: u64 = 14
+/// The app's own `NSURLProtocol` that loads it, the parts it has brought, and the request as it is
+/// after redirections.
+const T_LOADER: u64 = 15
+const T_BODY: u64 = 16
+const T_CURRENT: u64 = 19
 
 // NSURLSessionTaskState.
 const T_RUNNING: u64 = 0
@@ -36,6 +41,7 @@ const HELD_AT_THE_END: u64 = 2
 const DATA_TASK: u64 = 0
 const DOWNLOAD_TASK: u64 = 1
 const UPLOAD_TASK: u64 = 2
+const SOCKET_TASK: u64 = 3
 
 const OFFLINE: i64 = -1009
 const CANCELLED_ERROR: i64 = -999
@@ -92,6 +98,7 @@ priv fn new_task(session: u64, request: u64, kind: u64, done: u64) -> u64 needs 
     let t = new(match kind {
         DOWNLOAD_TASK => URL_DOWNLOAD_TASK
         UPLOAD_TASK => URL_UPLOAD_TASK
+        SOCKET_TASK => URL_SOCKET_TASK
         _ => URL_DATA_TASK
     })
     put(t, 1, objc.retain(session))
@@ -202,16 +209,49 @@ priv fn is_this_machine(url: u64) -> bool needs { std.Unsafe, k.Sys } {
     host == "localhost" || host.starts_with("127.") || host == "::1" || host == "[::1]"
 }
 
+/// The answer in the session's cache that may be used for a request, or 0: a fresh one, or any if
+/// the request says so.
+priv fn answer_kept(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let configuration = slot(slot(t, 1), 1)
+    if configuration == 0 { return 0 }
+    let request = current_request(t)
+    let policy = if slot(request, 6) != 0 { slot(request, 6) } else { slot(configuration, 11) }
+    if policy == RELOAD || policy == RELOAD_ALL { return 0 }
+    let entry = cached(slot(configuration, 5), request)
+    if entry == 0 || policy != 0 { return entry }
+    let control = if is_a(slot(entry, 1), HTTP_RESPONSE) { header(slot(slot(entry, 1), 3), string("Cache-Control")) } else { 0 }
+    if control != 0 && text(control).contains("max-age=") && !text(control).contains("max-age=0") { entry } else { 0 }
+}
+const RELOAD: u64 = 1
+const RELOAD_ALL: u64 = 4
+
 /// Ends a task: tells its block, or the session's delegate, on the delegate queue.
 priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) == T_COMPLETED { return }
     let cancelled = slot(t, T_STATE) == T_CANCELING
     put(t, T_STATE, T_COMPLETED)
     let _ = guest.send(slot(slot(t, 1), 4), objc.sel("removeObjectIdenticalTo:"), t, 0)
-    let url = slot(slot(t, 2), 1)
-    let loaded: Option<(Vec<u8>, str)> = if cancelled { .None } else { load(url) }
+    let url = slot(current_request(t), 1)
+    let own = slot(t, T_LOADER) != 0
+    let kept = if own || cancelled { 0 } else { answer_kept(t) }
+    let loaded: Option<(Vec<u8>, str)> = if cancelled || own || kept != 0 { .None } else { load(url) }
     let (data, response) = (0u64, 0u64)
-    if loaded is .Some(l) {
+    let parts: Vec<u64> = []
+    if own { stop_loader(t) }
+    if cancelled {
+        objc.release(slot(t, 4))
+        put(t, 4, load_error(url, CANCELLED_ERROR, "cancelled"))
+    } else if own || kept != 0 {
+        if kept != 0 { keep(t, 5, slot(kept, 1)) }
+        parts = if own { items(slot(t, T_BODY)) } else { [slot(kept, 2)] }
+        let all: Vec<u8> = []
+        for p in parts { all.push_bytes(data_bytes(p)) }
+        put(t, T_RECEIVED, all.len())
+        if slot(t, 4) == 0 {
+            data = objc.autorelease(new_data(all))
+            response = slot(t, 5)
+        }
+    } else if loaded is .Some(l) {
         data = objc.autorelease(new_data(l.0))
         response = objc.autorelease(new(URL_RESPONSE))
         put(response, 1, objc.retain(url))
@@ -219,10 +259,10 @@ priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
         put(response, 4, l.0.len())
         put(t, T_RECEIVED, l.0.len())
         put(t, 5, objc.retain(response))
-    } else {
-        put(t, 4, if cancelled { load_error(url, CANCELLED_ERROR, "cancelled") } else { loading_error(url) })
-    }
+        parts = [data]
+    } else { put(t, 4, loading_error(url)) }
     show_loaded(t)
+    if slot(t, T_KIND) == SOCKET_TASK { end_socket(t) }
     let block = slot(t, 3)
     let delegate = if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) }
     if block != 0 {
@@ -238,7 +278,7 @@ priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
         data = 0
     }
     let received = objc.sel("URLSession:dataTask:didReceiveData:")
-    if data != 0 && objc.responds(delegate, received) { let _ = guest.call8(stubs.MSG_SEND, [delegate, received, session, t, data, 0, 0, 0]) }
+    if data != 0 && slot(t, T_KIND) != DOWNLOAD_TASK && objc.responds(delegate, received) { for p in parts { let _ = guest.call8(stubs.MSG_SEND, [delegate, received, session, t, p, 0, 0, 0]) } }
     let landed = objc.sel("URLSession:downloadTask:didFinishDownloadingToURL:")
     if data != 0 && slot(t, T_KIND) == DOWNLOAD_TASK && objc.responds(delegate, landed) { let _ = guest.call8(stubs.MSG_SEND, [delegate, landed, session, t, downloaded(data), 0, 0, 0]) }
     let completed = objc.sel("URLSession:task:didCompleteWithError:")
@@ -310,7 +350,7 @@ priv fn resume(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     dispatch.after_function(dispatch.global(0), DELAY, stubs.import(loading_number(.Arrived)), objc.retain(t))
 }
 
-/// The time has come: hand the task over to the delegate queue.
+/// The time has come: a class of the app may load it, or else it is over.
 priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) == T_SUSPENDED {
         // The next `-resume` sends it again.
@@ -318,6 +358,12 @@ priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
         objc.release(t)
         return
     }
+    let class = if slot(t, T_STATE) == T_RUNNING && slot(t, T_LOADER) == 0 && slot(t, T_KIND) != SOCKET_TASK { loader_class(t) } else { 0 }
+    if class != 0 { load_with(t, class) } else { hand_over(t) }
+}
+
+/// Everything is there: tells whoever waits for the task, on the delegate queue.
+priv fn hand_over(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let queue = slot(slot(t, 1), 3)
     let on = if queue == 0 { 0 } else if queue == single(MAIN_OPERATIONS) { dispatch.main_queue() } else { slot(queue, 3) }
     if on != 0 { dispatch.async_function(on, stubs.import(loading_number(.Finish)), t) } else {
@@ -329,15 +375,43 @@ priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
 
 priv fn cancel_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) == T_COMPLETED || slot(t, T_STATE) == T_CANCELING { return }
-    let waiting = slot(t, T_WAY) != ON_THE_WAY
+    // One that a class of the app is loading is not waited for either.
+    let waiting = slot(t, T_WAY) != ON_THE_WAY || slot(t, T_LOADER) != 0
     put(t, T_STATE, T_CANCELING)
     // One that never started has nobody on the way who would finish it.
     if waiting { dispatch.async_function(dispatch.global(0), stubs.import(loading_number(.Arrived)), objc.retain(t)) }
 }
 
+/// What a session may do, as Apple has it before the app changes anything. A session that shall
+/// leave no traces has a cache, cookies and credentials of its own.
+priv fn new_configuration(no_traces: bool) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let c = new(URL_CONFIGURATION)
+    put(c, 5, if no_traces { new_cache(SHARED_MEMORY, 0) } else { objc.retain(shared_cache()) })
+    put(c, 6, if no_traces { new_cookie_store() } else { objc.retain(shared_cookies()) })
+    put(c, 7, if no_traces { new_credentials() } else { objc.retain(shared_credentials()) })
+    k.wf64(c + 9 * 8, 60.0)
+    k.wf64(c + 10 * 8, 604_800.0)
+    for i in [13u64, 14, 15, 22] { put(c, i, 1) }
+    put(c, 19, TLS_1_0)
+    put(c, 20, TLS_1_3)
+    put(c, 23, 2)
+    put(c, 24, 6)
+    c
+}
+const TLS_1_0: u64 = 0x301
+const TLS_1_3: u64 = 0x304
+
+priv fn copy_configuration(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let to = new(URL_CONFIGURATION)
+    for i in 1..9u64 { put(to, i, objc.retain(slot(c, i))) }
+    for i in 9..(objc.instance_size(cls(URL_CONFIGURATION)) / 8) { put(to, i, slot(c, i)) }
+    to
+}
+
+/// A session has a configuration of its own: what the app changes afterwards does not matter.
 priv fn new_session(configuration: u64, delegate: u64, queue: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let s = new(URL_SESSION)
-    put(s, 1, objc.retain(configuration))
+    put(s, 1, if configuration == 0 { 0 } else { copy_configuration(configuration) })
     put(s, 2, objc.retain(delegate))
     put(s, 3, objc.retain(queue))
     put(s, 4, new_mutable_array(4))
@@ -348,11 +422,11 @@ priv fn new_session(configuration: u64, delegate: u64, queue: u64) -> u64 needs 
 priv enum LoadFn {
     None, Arrived, Finish, Nothing, Itself, Word(u64), SetCopy(u64), Number(u64), SetNumber(u64), Real, SetReal,
     RNew, RInit, RInitPolicy, RCopy, RMutable, RHeader, RSetHeader, RAddHeader, RSetHeaders, RPage, RSetPage, RStream, RSetStream,
-    CDefault, SShared, SNew, SNewDelegate, SData, SDownload, SUpload, SUploadPlain, SDataPlain, SDownloadPlain, SInvalidate, STasks, STasksByKind, SFlush, SResume,
-    TResume, TCancel, TSuspend, TProgress, TSetDelegate, TPriority, TSetPriority, TCancelForLater, Decided, OName, OInit, OHeader, StatusText
+    CDefault, CCopy, SShared, SNew, SNewDelegate, SData, SDownload, SUpload, SUploadPlain, SDataPlain, SDownloadPlain, SInvalidate, STasks, STasksByKind, SFlush, SResume,
+    TResume, TCancel, TSuspend, TProgress, TSetDelegate, TPriority, TSetPriority, TCurrent, TCancelForLater, Decided, OName, OInit, OHeader, StatusText
 }
 
-const LOAD_TABLE: [(str, LoadFn); 127] = [
+const LOAD_TABLE: [(str, LoadFn); 112] = [
     ("", .None)
     ("", .Arrived)
     ("", .Finish)
@@ -400,22 +474,7 @@ const LOAD_TABLE: [(str, LoadFn); 127] = [
     ("+[NSURLSessionConfiguration defaultSessionConfiguration]", .CDefault)
     ("+[NSURLSessionConfiguration ephemeralSessionConfiguration]", .CDefault)
     ("+[NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:]", .CDefault)
-    ("-[NSURLSessionConfiguration HTTPAdditionalHeaders]", .Word(1))
-    ("-[NSURLSessionConfiguration setHTTPAdditionalHeaders:]", .SetCopy(1))
-    ("-[NSURLSessionConfiguration timeoutIntervalForRequest]", .Real)
-    ("-[NSURLSessionConfiguration setTimeoutIntervalForRequest:]", .SetReal)
-    ("-[NSURLSessionConfiguration setTimeoutIntervalForResource:]", .Nothing)
-    ("-[NSURLSessionConfiguration setRequestCachePolicy:]", .SetNumber(6))
-    ("-[NSURLSessionConfiguration requestCachePolicy]", .Number(6))
-    ("-[NSURLSessionConfiguration setURLCache:]", .Nothing)
-    ("-[NSURLSessionConfiguration setHTTPCookieStorage:]", .Nothing)
-    ("-[NSURLSessionConfiguration setURLCredentialStorage:]", .Nothing)
-    ("-[NSURLSessionConfiguration setHTTPMaximumConnectionsPerHost:]", .Nothing)
-    ("-[NSURLSessionConfiguration setWaitsForConnectivity:]", .Nothing)
-    ("-[NSURLSessionConfiguration setAllowsCellularAccess:]", .Nothing)
-    ("-[NSURLSessionConfiguration setProtocolClasses:]", .Nothing)
-    ("-[NSURLSessionConfiguration protocolClasses]", .None)
-    ("-[NSURLSessionConfiguration copyWithZone:]", .Itself)
+    ("-[NSURLSessionConfiguration copyWithZone:]", .CCopy)
 
     ("+[NSURLSession sharedSession]", .SShared)
     ("+[NSURLSession sessionWithConfiguration:]", .SNew)
@@ -457,7 +516,7 @@ const LOAD_TABLE: [(str, LoadFn); 127] = [
     ("-[NSURLSessionTask delegate]", .Word(6))
     ("-[NSURLSessionTask setDelegate:]", .TSetDelegate)
     ("-[NSURLSessionTask originalRequest]", .Word(2))
-    ("-[NSURLSessionTask currentRequest]", .Word(2))
+    ("-[NSURLSessionTask currentRequest]", .TCurrent)
     ("-[NSURLSessionTask taskIdentifier]", .Number(T_NUMBER))
     ("-[NSURLSessionTask priority]", .TPriority)
     ("-[NSURLSessionTask setPriority:]", .TSetPriority)
@@ -566,14 +625,18 @@ pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call }
         }
 
         .CDefault => {
-            let c = new(URL_CONFIGURATION)
-            k.wf64(c + 40, 60.0)
+            let name = LOAD_TABLE[index].0.clone()
+            let c = new_configuration(name.contains("ephemeral"))
+            if name.contains("Identifier") {
+                put(c, 2, copy_of(f.x(2)))
+                put(c, 18, 1)
+            }
             answer_new(f, c)
         }
+        .CCopy => f.ret(copy_configuration(me))
         .SShared => {
             if single(SHARED_SESSION) == 0 {
-                let c = new(URL_CONFIGURATION)
-                k.wf64(c + 40, 60.0)
+                let c = new_configuration(false)
                 let _ = set_single(SHARED_SESSION, new_session(c, 0, 0))
                 objc.release(c)
             }
@@ -607,6 +670,7 @@ pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call }
         .TSuspend => if slot(me, T_STATE) == T_RUNNING { put(me, T_STATE, T_SUSPENDED) }
         .TProgress => f.ret(progress_of(me))
         .TSetDelegate => keep(me, 6, f.x(2))
+        .TCurrent => f.ret(current_request(me))
         .TPriority => f.set_s(0, k.rf32(me + T_PRIORITY * 8))
         .TSetPriority => k.wf32(me + T_PRIORITY * 8, f.s(0))
         .TCancelForLater => {

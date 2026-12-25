@@ -1,0 +1,274 @@
+/// NSStream: bytes one after the other, from memory or a file or to one.
+///
+///     NSStream    +8 delegate   +16 where it is, `NSStreamStatus`   +24 error   +32 properties
+///                 +40 data, or what was written   +48 handle of the file   +56 place in the data
+///                 +64 the caller's memory   +72 how much of it there is   +80 path   +88 goes on?
+///                 +96 on a run loop?
+namespace foundation
+
+// NSStreamStatus.
+const NOT_OPEN: u64 = 0
+const IS_OPEN: u64 = 2
+const IS_AT_END: u64 = 5
+const IS_CLOSED: u64 = 6
+const IS_BROKEN: u64 = 7
+
+// NSStreamEvent.
+const OPENED_EVENT: u64 = 1
+const BYTES_EVENT: u64 = 2
+const ROOM_EVENT: u64 = 4
+const ERROR_EVENT: u64 = 8
+const END_EVENT: u64 = 16
+
+const S_DELEGATE: u64 = 1
+const S_STATUS: u64 = 2
+const S_ERROR: u64 = 3
+const S_PROPERTIES: u64 = 4
+const S_DATA: u64 = 5
+const S_HANDLE: u64 = 6
+const S_PLACE: u64 = 7
+const S_ROOM_AT: u64 = 8
+const S_ROOM: u64 = 9
+const S_PATH: u64 = 10
+const S_APPEND: u64 = 11
+const S_SCHEDULED: u64 = 12
+
+const PLACE_IN_FILE: str = "NSStreamFileCurrentOffsetKey"
+
+priv fn is_input(s: u64) -> bool needs { std.Unsafe } { is_a(s, INPUT_STREAM) }
+
+priv fn stream_failed(s: u64, code: i64) needs { std.Unsafe, k.Sys, k.Call } {
+    put(s, S_STATUS, IS_BROKEN)
+    keep(s, S_ERROR, objc.autorelease(new_error("NSPOSIXErrorDomain", code, 0, "")))
+    tell_stream(s, ERROR_EVENT)
+}
+
+/// Tells the delegate of an event in the next turn of the run loop, if the stream is on one.
+priv fn tell_stream(s: u64, event: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(s, S_SCHEDULED) == 0 { return }
+    let job = heap.alloc(16)
+    k.w64(job, objc.retain(s))
+    k.w64(job + 8, event)
+    let _ = runloop.after(0, runloop.FUNCTION, stubs.import(stream_number(.Event)), job, 0)
+}
+
+priv fn open_stream(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(s, S_STATUS) != NOT_OPEN { return }
+    let path = slot(s, S_PATH)
+    if path != 0 {
+        let p = text(path)
+        if !is_input(s) && (slot(s, S_APPEND) == 0 || !exists(p)) {
+            let error = heap.alloc(8)
+            k.w64(error, 0)
+            let ok = write_file(p, [], error)
+            heap.free(error)
+            if !ok { return stream_failed(s, if exists(p) { EACCES } else { ENOENT }) }
+        }
+        let h = if exists(p) && !is_folder(p) { open_file(p, if is_input(s) { MAY_READ } else { MAY_WRITE }, 0) } else { 0 }
+        if h == 0 { return stream_failed(s, ENOENT) }
+        put(s, S_HANDLE, h)
+        if !is_input(s) { let _ = seek_to_end(h) }
+    }
+    put(s, S_STATUS, IS_OPEN)
+    tell_stream(s, OPENED_EVENT)
+    tell_stream(s, if is_input(s) { BYTES_EVENT } else { ROOM_EVENT })
+}
+
+priv fn close_stream(s: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(s, S_HANDLE) != 0 { close_handle(slot(s, S_HANDLE)) }
+    put(s, S_STATUS, IS_CLOSED)
+}
+
+/// Copies up to `most` bytes to memory; answers how many, 0 at the end, -1 when it cannot be read.
+priv fn read_from(s: u64, to: u64, most: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(s, S_STATUS) == IS_AT_END { return 0 }
+    if slot(s, S_STATUS) != IS_OPEN { return -1 }
+    let n: u64 = 0
+    if slot(s, S_HANDLE) != 0 {
+        let d = take_bytes(slot(s, S_HANDLE), most)
+        n = data_length(d)
+        if n > 0 { let _ = k.Sys.memcpy(to, data_at(d), n) }
+        objc.release(d)
+    } else {
+        let (d, from) = (slot(s, S_DATA), slot(s, S_PLACE))
+        n = std.num.min(most, data_length(d) - from)
+        if n > 0 { let _ = k.Sys.memcpy(to, data_at(d) + from, n) }
+        put(s, S_PLACE, from + n)
+    }
+    if n == 0 && most > 0 {
+        put(s, S_STATUS, IS_AT_END)
+        tell_stream(s, END_EVENT)
+    } else { tell_stream(s, if has_bytes(s) { BYTES_EVENT } else { END_EVENT }) }
+    n.to_i64()
+}
+
+/// A stream at its end only finds out by reading; one from memory knows.
+priv fn has_bytes(s: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { slot(s, S_STATUS) == IS_OPEN && (slot(s, S_HANDLE) != 0 || slot(s, S_PLACE) < data_length(slot(s, S_DATA))) }
+
+/// Everything a stream has to say, for whoever wants it whole.
+pub fn all_of_stream(s: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    if s == 0 { return [] }
+    let was_open = guest.send(s, objc.sel("streamStatus"), 0, 0) != NOT_OPEN
+    if !was_open { let _ = guest.send(s, objc.sel("open"), 0, 0) }
+    let out: Vec<u8> = []
+    let at = heap.alloc(STREAM_STEP)
+    while true {
+        let n = guest.send(s, objc.sel("read:maxLength:"), at, STREAM_STEP).to_i64()
+        if n <= 0 { break }
+        out.push_bytes(k.bytes(at, n.to_u64()))
+    }
+    heap.free(at)
+    if !was_open { let _ = guest.send(s, objc.sel("close"), 0, 0) }
+    out
+}
+const STREAM_STEP: u64 = 4096
+
+/// Writes all of `b` to a stream of anybody's making; false if it takes no more.
+priv fn write_all(s: u64, b: [u8]) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let at = heap.alloc(b.len() + 1)
+    k.put_bytes(at, b)
+    let done: u64 = 0
+    while done < b.len() {
+        let n = guest.send(s, objc.sel("write:maxLength:"), at + done, b.len() - done).to_i64()
+        if n <= 0 { break }
+        done += n.to_u64()
+    }
+    heap.free(at)
+    done == b.len()
+}
+
+priv fn write_to_stream(s: u64, at: u64, n: u64) -> i64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(s, S_STATUS) != IS_OPEN { return -1 }
+    let done = n
+    if slot(s, S_HANDLE) != 0 { write_bytes(slot(s, S_HANDLE), at, n) } else if slot(s, S_ROOM_AT) != 0 {
+        done = std.num.min(n, slot(s, S_ROOM) - slot(s, S_PLACE))
+        if done > 0 { let _ = k.Sys.memcpy(slot(s, S_ROOM_AT) + slot(s, S_PLACE), at, done) }
+        put(s, S_PLACE, slot(s, S_PLACE) + done)
+        if slot(s, S_PLACE) == slot(s, S_ROOM) { put(s, S_STATUS, IS_AT_END) }
+    } else { splice_data(slot(s, S_DATA), data_length(slot(s, S_DATA)), 0, at, n) }
+    if slot(s, S_STATUS) == IS_OPEN { tell_stream(s, ROOM_EVENT) }
+    done.to_i64()
+}
+
+priv fn stream_property(s: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match text(key) {
+        "NSStreamDataWrittenToMemoryStreamKey" => if is_input(s) || slot(s, S_DATA) == 0 { 0 } else { objc.autorelease(new_data(data_bytes(slot(s, S_DATA)))) }
+        "NSStreamFileCurrentOffsetKey" => if slot(s, S_HANDLE) != 0 { if offset_of(slot(s, S_HANDLE)) is .Some(n) { objc.autorelease(new_unsigned(n)) } else { 0 } } else { 0 }
+        _ => if slot(s, S_PROPERTIES) == 0 { 0 } else { table_get(slot(s, S_PROPERTIES), key) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StreamFn {
+    None, Event, FromData, FromUrl, FromPath, ToMemory, ToUrl, ToPath, ToBuffer, Open, Close, Read, GetBuffer, Write, HasBytes, HasRoom, Status, Error, Property, SetProperty
+    Schedule, Unschedule, Delegate, SetDelegate, Pair
+}
+
+const STREAM_TABLE: [(str, StreamFn); 32] = [
+    ("", .Event)
+    ("-[NSInputStream initWithData:]", .FromData)
+    ("+[NSInputStream inputStreamWithData:]", .FromData)
+    ("-[NSInputStream initWithURL:]", .FromUrl)
+    ("+[NSInputStream inputStreamWithURL:]", .FromUrl)
+    ("-[NSInputStream initWithFileAtPath:]", .FromPath)
+    ("+[NSInputStream inputStreamWithFileAtPath:]", .FromPath)
+    ("-[NSInputStream read:maxLength:]", .Read)
+    ("-[NSInputStream getBuffer:length:]", .GetBuffer)
+    ("-[NSInputStream hasBytesAvailable]", .HasBytes)
+    ("-[NSOutputStream initToMemory]", .ToMemory)
+    ("+[NSOutputStream outputStreamToMemory]", .ToMemory)
+    ("-[NSOutputStream initWithURL:append:]", .ToUrl)
+    ("+[NSOutputStream outputStreamWithURL:append:]", .ToUrl)
+    ("-[NSOutputStream initToFileAtPath:append:]", .ToPath)
+    ("+[NSOutputStream outputStreamToFileAtPath:append:]", .ToPath)
+    ("-[NSOutputStream initToBuffer:capacity:]", .ToBuffer)
+    ("+[NSOutputStream outputStreamToBuffer:capacity:]", .ToBuffer)
+    ("-[NSOutputStream write:maxLength:]", .Write)
+    ("-[NSOutputStream hasSpaceAvailable]", .HasRoom)
+    ("-[NSStream open]", .Open)
+    ("-[NSStream close]", .Close)
+    ("-[NSStream streamStatus]", .Status)
+    ("-[NSStream streamError]", .Error)
+    ("-[NSStream propertyForKey:]", .Property)
+    ("-[NSStream setProperty:forKey:]", .SetProperty)
+    ("-[NSStream scheduleInRunLoop:forMode:]", .Schedule)
+    ("-[NSStream removeFromRunLoop:forMode:]", .Unschedule)
+    ("-[NSStream delegate]", .Delegate)
+    ("-[NSStream setDelegate:]", .SetDelegate)
+    ("-[NSStream dealloc]", .None)
+    ("+[NSStream getBoundStreamsWithBufferSize:inputStream:outputStream:]", .Pair)
+]
+
+priv fn stream_name(i: u64) -> str { if STREAM_TABLE[i].0.is_empty() { "NSStream event" } else { STREAM_TABLE[i].0.clone() } }
+priv fn stream_number(run: StreamFn) -> u64 {
+    for i in 0..STREAM_TABLE.len() { if STREAM_TABLE[i].1 == run { return api.number(STREAMS, i) } }
+    0
+}
+
+priv fn call_stream(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let run = STREAM_TABLE[index].1
+    match run {
+        .None => {
+            for i in [S_ERROR, S_PROPERTIES, S_DATA, S_HANDLE, S_PATH] { objc.release(slot(me, i)) }
+            objc.dispose(me)
+        }
+        .Event => {
+            let (s, event) = (k.r64(me), k.r64(me + 8))
+            heap.free(me)
+            let handle = objc.sel("stream:handleEvent:")
+            if slot(s, S_SCHEDULED) != 0 && slot(s, S_STATUS) != IS_CLOSED && objc.responds(slot(s, S_DELEGATE), handle) { let _ = guest.send(slot(s, S_DELEGATE), handle, s, event) }
+            objc.release(s)
+        }
+        .FromData | .FromUrl | .FromPath | .ToMemory | .ToUrl | .ToPath | .ToBuffer => {
+            // Factories and initializers do the same.
+            let s = if objc.is_meta(objc.isa(me)) { objc.autorelease(objc.create(me, 0)) } else { me }
+            match run {
+                .FromData => put(s, S_DATA, copy_of(f.x(2)))
+                .ToMemory => put(s, S_DATA, new_mutable_data(0))
+                .ToBuffer => {
+                    put(s, S_ROOM_AT, f.x(2))
+                    put(s, S_ROOM, f.x(3))
+                }
+                _ => {
+                    put(s, S_PATH, new_string(path_of(f.x(2))))
+                    put(s, S_APPEND, f.x(3) & 1)
+                }
+            }
+            f.ret(s)
+        }
+        .Open => open_stream(me)
+        .Close => close_stream(me)
+        .Read => f.ret_i(read_from(me, f.x(2), f.x(3)))
+        .GetBuffer => {
+            // Only bytes that lie in memory anyway can be handed out as they are.
+            let there = slot(me, S_DATA) != 0 && has_bytes(me)
+            if there {
+                k.w64(f.x(2), data_at(slot(me, S_DATA)) + slot(me, S_PLACE))
+                k.w64(f.x(3), data_length(slot(me, S_DATA)) - slot(me, S_PLACE))
+            }
+            f.ret_bool(there)
+        }
+        .Write => f.ret_i(write_to_stream(me, f.x(2), f.x(3)))
+        .HasBytes => f.ret_bool(has_bytes(me))
+        .HasRoom => f.ret_bool(slot(me, S_STATUS) == IS_OPEN)
+        .Status => f.ret(slot(me, S_STATUS))
+        .Error => f.ret(slot(me, S_ERROR))
+        .Property => f.ret(stream_property(me, f.x(2)))
+        .SetProperty => {
+            if text(f.x(3)) == PLACE_IN_FILE && slot(me, S_HANDLE) != 0 { return f.ret_bool(seek(slot(me, S_HANDLE), as_int(f.x(2)).to_u64())) }
+            if slot(me, S_PROPERTIES) == 0 { put(me, S_PROPERTIES, new(DICTIONARY_M)) }
+            put_copied(slot(me, S_PROPERTIES), f.x(3), f.x(2))
+            f.ret_bool(true)
+        }
+        .Schedule => {
+            put(me, S_SCHEDULED, 1)
+            if slot(me, S_STATUS) == IS_OPEN { tell_stream(me, if is_input(me) { BYTES_EVENT } else { ROOM_EVENT }) }
+        }
+        .Unschedule => put(me, S_SCHEDULED, 0)
+        // A stream without a delegate is its own.
+        .Delegate => f.ret(if slot(me, S_DELEGATE) == 0 { me } else { slot(me, S_DELEGATE) })
+        .SetDelegate => put(me, S_DELEGATE, f.x(2))
+        .Pair => api.report("+[NSStream getBoundStreamsWithBufferSize:inputStream:outputStream:]")
+    }
+}
