@@ -1,0 +1,170 @@
+/// The rollback journal (https://sqlite.org/fileformat2.html#the_rollback_journal), and changing
+/// from one journal mode to another.
+///
+/// We need none ourselves (see sqlite_pager.blood), but a database that the real SQLite was writing
+/// when its app was killed comes with one, and has to be put right before anybody reads it. And the
+/// modes that leave a file behind do so here too.
+namespace sqlite.store
+
+const JOURNAL_MAGIC: [u8; 8] = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+const JOURNAL_HEAD: u64 = 28
+
+/// The first connection to a database looks for a journal that was left behind.
+priv fn look_for_journal(s: u64) needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    k.w64(f + F_LOOKED, 1)
+    if k.r64(f + F_KIND) != ON_DISK { return }
+    let path = beside(f, "-journal")
+    if !foundation.exists(path) { return }
+    let j = foundation.shared_contents(path)
+    if j == 0 { return }
+    let hot = length_of(j) >= JOURNAL_HEAD && k.r8(bytes_of(j)) != 0
+    if hot {
+        if (k.r64(s + S_FLAGS) & IS_READ_ONLY) != 0 {
+            k.w64(f + F_LOOKED, 0)
+            objc.release(j)
+            fail Fault { code: sqlite.codes.READONLY_ROLLBACK }
+        }
+        if !is_done_elsewhere(j) { play_back(f, bytes_of(j), length_of(j)) }
+    }
+    objc.release(j)
+    if hot { foundation.take_file(path) }
+}
+
+/// A transaction over several files names a file that lists them all, and which is deleted when it
+/// is committed. If that is gone, this database is as it should be.
+priv fn is_done_elsewhere(j: u64) -> bool needs { guest.App } {
+    let n = length_of(j)
+    let at = bytes_of(j)
+    if n < 16 { return false }
+    for i in 0u64..8 { if k.r8(at + n - 8 + i) != JOURNAL_MAGIC[i] { return false } }
+    let bytes = sqlite.record.be32(at + n - 16)
+    if bytes == 0 || bytes > n - 16 { return false }
+    let sum: u64 = 0
+    for i in 0..bytes { sum += k.r8(at + n - 16 - bytes + i).to_u64() }
+    if (sum & 0xffff_ffff) != sqlite.record.be32(at + n - 12) { return false }
+    !foundation.exists(k.text(at + n - 16 - bytes, bytes))
+}
+
+/// Puts the pages in a journal back to where they were.
+priv fn play_back(f: u64, at: u64, n: u64) needs { guest.App } {
+    let contents = k.r64(f + F_DATA)
+    let p: u64 = 0
+    while p + JOURNAL_HEAD <= n {
+        for i in 0u64..8 { if k.r8(at + p + i) != JOURNAL_MAGIC[i] { return } }
+        let records = sqlite.record.be32(at + p + 8)
+        let nonce = sqlite.record.be32(at + p + 12)
+        let pages = sqlite.record.be32(at + p + 16)
+        let sector = sqlite.record.be32(at + p + 20)
+        let size = sqlite.record.be32(at + p + 24)
+        if size < 512 || size > 0x1_0000 || (size & (size - 1)) != 0 || sector < 32 || sector > 0x1_0000 || (sector & (sector - 1)) != 0 { return }
+        if p == 0 && pages * size < length_of(contents) { set_length(contents, pages * size) }
+        p += sector
+        if records == 0xffff_ffff { records = n.saturating_sub(p) / (size + 8) }
+        for _ in 0..records {
+            if p + size + 8 > n { return }
+            let page = sqlite.record.be32(at + p)
+            let sum = nonce
+            let i = size - 200
+            while i > 0 {
+                sum += k.r8(at + p + 4 + i).to_u64()
+                i = i.saturating_sub(200)
+            }
+            if page == 0 || (sum & 0xffff_ffff) != sqlite.record.be32(at + p + 4 + size) { return }
+            if page <= pages {
+                let have = length_of(contents)
+                if page * size > have {
+                    set_length(contents, page * size)
+                    let _ = k.Sys.memset(bytes_of(contents) + have, 0, page * size - have)
+                }
+                let _ = k.Sys.memcpy(bytes_of(contents) + (page - 1) * size, at + p + 4, size)
+            }
+            p += size + 8
+        }
+        p = k.round_up(p, sector)
+    }
+}
+
+/// What a journal mode leaves on the disk after a transaction that has written.
+priv fn end_journal(s: u64) needs { guest.App } {
+    let f = k.r64(s + S_FILE)
+    let mode = k.r64(s + S_MODE)
+    if k.r64(f + F_KIND) != ON_DISK || k.r64(s + S_LOGGED) != 0 || (mode != TRUNCATE_MODE && mode != PERSIST_MODE) { return }
+    let path = beside(f, "-journal")
+    if foundation.exists(path) { return }
+    // A header of zeros says that there is nothing to play back.
+    let left: Vec<u8> = if mode == PERSIST_MODE { Vec.filled<u8>(512, 0) } else { [] }
+    let _ = foundation.write_file(path, left, 0)
+}
+
+priv fn change_mode(s: u64, mode: u64) -> u64 needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    let kind = k.r64(f + F_KIND)
+    let now = current_mode(s)?
+    if mode == WAL_MODE && now != WAL_MODE && k.r64(s + S_STATE) == NONE && kind == ON_DISK {
+        // Somebody else may have turned the log on meanwhile.
+        begin_transaction(s, READ)?
+        end(s, false)
+        now = current_mode(s)?
+    }
+    if mode == now { return now }
+    if kind == IN_MEMORY || kind == IN_SHARED_MEMORY {
+        // Nothing is there that a journal could be written to.
+        if mode == MEMORY_MODE || mode == OFF_MODE { k.w64(s + S_MODE, mode) }
+        return k.r64(s + S_MODE)
+    }
+    if now == WAL_MODE || mode == WAL_MODE {
+        if k.r64(s + S_STATE) != NONE { return now }
+        if now == WAL_MODE { leave_log(s, f)? }
+        set_version(s, if mode == WAL_MODE { 2 } else { 1 })?
+    }
+    if mode != WAL_MODE { k.w64(s + S_MODE, mode) }
+    if kind == ON_DISK && (now == TRUNCATE_MODE || now == PERSIST_MODE) && mode != TRUNCATE_MODE && mode != PERSIST_MODE { foundation.take_file(beside(f, "-journal")) }
+    mode
+}
+
+/// The journal mode as far as this store knows, which looks only once.
+priv fn current_mode(s: u64) -> u64 needs { guest.App } fails { Fault } {
+    if (k.r64(s + S_FLAGS) & HAS_LOOKED) == 0 {
+        begin_transaction(s, READ)?
+        end(s, false)
+    }
+    if k.r64(s + S_LOGGED) != 0 { WAL_MODE } else { k.r64(s + S_MODE) }
+}
+
+/// Copies the log into the database and does without it from now on; nobody else may use it.
+priv fn leave_log(s: u64, f: u64) needs { guest.App } fails { Fault } {
+    let o = k.r64(f + F_STORES)
+    while o != 0 {
+        if o != s && k.r64(o + S_LOGGED) != 0 { fail Fault { code: sqlite.codes.BUSY } }
+        o = k.r64(o + S_PEER)
+    }
+    if k.r64(f + F_LOG) != 0 { close_log(s, f, true) }
+}
+
+/// Bytes 18 and 19 of the file: 2 for a database with a log.
+priv fn set_version(s: u64, version: u64) needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    if version == 1 {
+        // Without its log a database that says it has one could not be read to change that.
+        let at = bytes_of(k.r64(f + F_DATA))
+        if length_of(k.r64(f + F_DATA)) >= HEAD_BYTES { k.w16(at + 18, 0x0101) }
+        k.w64(s + S_LOGGED, 0)
+        k.w64(f + F_COMMITS, k.r64(f + F_COMMITS) + 1)
+        return
+    }
+    begin_transaction(s, WRITE)?
+    let head = own(s, 1)?
+    k.w8(head + 18, version.to_u8())
+    k.w8(head + 19, version.to_u8())
+    try {
+        prepare_commit(s)?
+        finish_commit(s)?
+    } catch { Fault { code } => {
+        roll_back(s, false)
+        fail Fault { code }
+    } }
+    end(s, false)
+    // The log's file is made when it is used first.
+    k.w64(s + S_LOGGED, 1)
+}

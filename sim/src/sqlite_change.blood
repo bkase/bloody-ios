@@ -1,0 +1,505 @@
+/// Putting entries into trees and taking them out, and keeping the trees in shape.
+///
+/// A page that would have too much on it is *loosened*: its cells become a list of places in memory
+/// ([[Loose]]), among them the new one. [[balance]] then shares the cells of such a page and of its
+/// neighbours out to as many pages as they need, and tells their parent, which may have too much on
+/// it now and be loosened in turn. A page that is two thirds empty after a deletion goes the same
+/// way, and so trees become lower again too.
+namespace sqlite.store
+
+@derive(Copy)
+priv struct Item {
+    at: u64
+    size: u64
+}
+
+/// The cells of a page that is not written yet, and its last child. They lie in `blocks`, which
+/// [[Loose.drop]] frees.
+priv struct Loose {
+    items: Vec<Item>
+    last: u64
+    blocks: Vec<u64>
+}
+priv fn Loose.new() -> Loose { Loose { items: [], last: 0, blocks: [] } }
+priv fn Loose.drop(l: Loose) needs { std.Unsafe, k.Sys } { for b in l.blocks { heap.free(b) } }
+
+/// Adds the cells of a page, which may be written over afterwards.
+priv fn Loose.take(mut l: Loose, s: u64, p: Page) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let usable = k.r64(s + S_USABLE)
+    let copy = heap.alloc(usable)
+    l.blocks.push(copy)
+    let _ = k.Sys.memcpy(copy, p.at, usable)
+    let q = Page { at: copy, head: copy + (p.head - p.at), ..p }
+    for i in 0..p.cells {
+        let x = cell(s, q, i)?
+        l.items.push(Item { at: x.at, size: x.size })
+    }
+    if !p.is_leaf() { l.last = sqlite.record.be32(q.head + H_LAST) }
+}
+
+// ---- making cells ----
+
+/// Builds the cell of an entry in a new block, writing what does not fit to overflow pages. For a
+/// table's row `key` is its rowid. `zeros` bytes of 0 follow the payload.
+priv fn new_cell(s: u64, table: bool, key: i64, at: u64, bytes: u64, zeros: u64) -> Item needs { std.Unsafe, k.Sys } fails { Fault } {
+    let total = bytes + zeros
+    let here = bytes_here(s, table, total)
+    let to = heap.alloc(22 + here)
+    let q = to + sqlite.record.put_varint(to, total)
+    if table { q += sqlite.record.put_varint(q, key.to_u64()) }
+    let first = std.num.min(here, bytes)
+    let _ = k.Sys.memcpy(q, at, first)
+    let _ = k.Sys.memset(q + first, 0, here - first)
+    q += here
+    if here == total {
+        while q < to + 4 {
+            k.w8(q, 0)
+            q += 1
+        }
+        return Item { at: to, size: q - to }
+    }
+    let room = k.r64(s + S_USABLE) - 4
+    let done = here
+    // Where the number of the next page belongs: in the cell first, then at the start of each page.
+    let link = q
+    let before: u64 = 0
+    while done < total {
+        let n = new_page(s)?
+        let page = own_blank(s, n)?
+        sqlite.record.put_be32(link, n)
+        if before != 0 { note_page(s, n, IS_LATER, before)? }
+        if done < bytes { let _ = k.Sys.memcpy(page + 4, at + done, std.num.min(room, bytes - done)) }
+        done += room
+        link = page
+        before = n
+    }
+    Item { at: to, size: q + 4 - to }
+}
+
+// ---- inserting ----
+
+/// Puts a row or a key into the tree at the place where `near` says the cursor is: 0 on the entry
+/// to replace, -1 on the one before it, 1 on the one behind. True if the cursor is on the entry
+/// afterwards; else it is nowhere, because the tree has changed its shape.
+priv fn insert(c: u64, near: i64, new: Item) -> bool needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let empty = k.r64(c + C_STATE) != ON
+    let p = own_page(s, here(c)?.n)?
+    let i = if empty { 0 } else { index(c) }
+    let what = new
+    let front: u64 = 0
+    defer heap.free(front)
+    if near == 0 && !empty {
+        let old = cell(s, p, i)?
+        if !p.is_leaf() {
+            // An index's cell between two pages keeps its left one.
+            front = heap.alloc(new.size + 4)
+            k.w32(front, k.r32(old.at))
+            let _ = k.Sys.memcpy(front + 4, new.at, new.size)
+            what = Item { at: front, size: read_cell(s, p.kind, front, front + new.size + 4)?.size }
+        }
+        let had = old.here < old.bytes
+        if what.size == old.size && !had {
+            let _ = k.Sys.memcpy(old.at, what.at, what.size)
+            note_chain(s, p, what)?
+            came_to(c, p, i, p.cells)
+            return true
+        }
+        free_chain(s, old)?
+        drop_cell(s, p, i, old.size)?
+        p.cells -= 1
+    } else if near < 0 && !empty { i += 1 }
+    note_chain(s, p, what)?
+    if put_cell(s, p, i, what.at, what.size)? {
+        came_to(c, p, i, p.cells + 1)
+        return true
+    }
+    if p.kind == TABLE_LEAF && i == p.cells && k.r64(c + C_AT_END) != 0 && k.r64(c + C_LEVEL) > 0 { return add_leaf(c, p, what)? }
+    let l = Loose.new()
+    // The cells are in the page's own place, which nobody writes before they are copied.
+    l.take(s, p)?
+    try { l.items.insert(i, what)? } catch { std.NotFound { .. } => fail corrupt() }
+    balance(c, .Some(move l), i == p.cells && k.r64(c + C_AT_END) != 0)?
+    k.w64(c + C_STATE, NOWHERE)
+    false
+}
+
+/// The entry is on the page now, and the cursor on it.
+priv fn came_to(c: u64, p: Page, i: u64, cells: u64) needs { std.Unsafe } {
+    k.w64(c + C_STAMP, k.r64(k.r64(c + C_FILE) + F_STAMP))
+    k.w64(c + C_AT, p.at)
+    k.w64(c + C_KIND, p.kind)
+    k.w64(c + C_CELLS, cells)
+    k.w64(c + C_STATE, ON)
+    k.w64(c + C_SKIP, 0)
+    k.w64(c + C_WHOLE_IS, 0)
+    k.w64(c + C_CHAIN_PAGE, 0)
+    set_index(c, i)
+}
+
+/// A cell's overflow chain belongs to page `p` now.
+priv fn note_chain(s: u64, p: Page, new: Item) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if k.r64(s + S_AUTO_VACUUM) == 0 { return }
+    let x = read_cell(s, p.kind, new.at, new.at + new.size)?
+    if x.here < x.bytes { note_page(s, x.overflow(), IS_CHAIN, p.n)? }
+}
+
+/// The last leaf of a table is full, and the new row comes behind all others: it gets a leaf of its
+/// own. So rows that come in their order leave full pages behind them.
+priv fn add_leaf(c: u64, p: Page, new: Item) -> bool needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let n = new_page(s)?
+    let at = own_blank(s, n)?
+    empty_page(s, at, n, TABLE_LEAF)
+    let _ = put_cell(s, page_at(s, n, at)?, 0, new.at, new.size)?
+    note_children(s, n)?
+    let l = Loose.new()
+    l.items.push(row_divider(mut l.blocks, p.n, cell_rowid(s, p, p.cells - 1)?))
+    k.w64(c + C_LEVEL, k.r64(c + C_LEVEL) - 1)
+    let parent = own_page(s, k.r32(way(c)).to_u64())?
+    let cells = parent.cells
+    if replace_dividers(c, s, parent, cells, cells, move l, n)? is .Some(more) {
+        balance(c, .Some(more), true)?
+        k.w64(c + C_STATE, NOWHERE)
+        return false
+    }
+    set_index(c, cells + 1)
+    k.w64(c + C_LEVEL, k.r64(c + C_LEVEL) + 1)
+    k.w64(way(c), n)
+    came_to(c, page(s, n)?, 0, 1)
+    true
+}
+
+/// A new cell for the interior page of a table: the page on its left and that one's last row.
+priv fn row_divider(mut blocks: Vec<u64>, left: u64, rowid: i64) -> Item needs { std.Unsafe, k.Sys } {
+    let at = heap.alloc(16)
+    blocks.push(at)
+    sqlite.record.put_be32(at, left)
+    Item { at, size: 4 + sqlite.record.put_varint(at + 4, rowid.to_u64()) }
+}
+
+/// On the interior page `p`, which is owned, puts the cells of `new` in the place of those from
+/// `from` to before `to`, and makes `last` the child behind them. If they do not fit the page stays
+/// as it is and the answer is what should be on it.
+priv fn replace_dividers(c: u64, s: u64, p: Page, from: u64, to: u64, move new: Loose, last: u64) -> Option<Loose> needs { guest.App } fails { Fault } {
+    let _ = c
+    let need: u64 = 0
+    for x in new.items { need += x.size + 2 }
+    let have = free_bytes(s, p)?
+    for i in from..to { have += cell(s, p, i)?.size + 2 }
+    if need <= have {
+        let q = p
+        for _ in from..to {
+            drop_cell(s, q, from, cell(s, q, from)?.size)?
+            q.cells -= 1
+        }
+        for i in 0..new.items.len() {
+            if !put_cell(s, q, from + i, new.items[i].at, new.items[i].size)? { fail corrupt() }
+            q.cells += 1
+        }
+        let behind = from + new.items.len()
+        sqlite.record.put_be32(if behind < q.cells { cell_place(s, q, behind)? } else { q.head + H_LAST }, last)
+        new.drop()
+        note_children(s, p.n)?
+        return .None
+    }
+    let l = Loose.new()
+    l.take(s, p)?
+    if to < p.cells { sqlite.record.put_be32(l.items[to].at, last) } else { l.last = last }
+    let items: Vec<Item> = []
+    for i in 0..from { items.push(l.items[i]) }
+    for x in new.items { items.push(x) }
+    for i in to..p.cells { items.push(l.items[i]) }
+    l.items = items
+    for b in new.blocks { l.blocks.push(b) }
+    .Some(l)
+}
+
+// ---- balancing ----
+
+/// Puts the page the cursor's way ends on, and the pages above it, in order again. `loose` is what
+/// should be on that page if it is too much for it; without it the page may be too empty. `at_end`
+/// says that something has come behind all others, so that more will.
+priv fn balance(c: u64, move loose: Option<Loose>, at_end: bool) needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let more = move loose
+    while true {
+        let level = k.r64(c + C_LEVEL)
+        let n = k.r32(way(c)).to_u64()
+        let full = more.is_some()
+        if level == 0 {
+            if !full { return lower_root(s, n)? }
+            // The root cannot be shared out, so everything goes to a new page below it.
+            let root = own_page(s, n)?
+            let below = new_page(s)?
+            empty_page(s, own_blank(s, below)?, below, root.kind)
+            empty_page(s, root.at, n, if root.is_table() { TABLE_INTERIOR } else { INDEX_INTERIOR })
+            sqlite.record.put_be32(root.head + H_LAST, below)
+            note_page(s, below, IS_TREE, n)?
+            k.w32(c + C_WAY + 4, 0)
+            k.w64(c + C_LEVEL, 1)
+            k.w64(c + C_WAY + 8, below)
+            continue
+        }
+        if !full && free_bytes(s, page(s, n)?)? * 3 <= k.r64(s + S_USABLE) * 2 { return }
+        k.w64(c + C_LEVEL, level - 1)
+        more = share_out(c, s, own_page(s, k.r32(way(c)).to_u64())?, index(c), n, move more, at_end)?
+    }
+}
+
+/// A root without a cell has one child, whose contents it can take over.
+priv fn lower_root(s: u64, n: u64) needs { guest.App } fails { Fault } {
+    let root = page(s, n)?
+    if root.is_leaf() || root.cells != 0 { return }
+    let below = child(s, root, 0)?
+    let p = page(s, below)?
+    // The header of the file leaves less room on page 1.
+    if n == 1 && free_bytes(s, p)? < HEAD_BYTES { return }
+    let l = Loose.new()
+    l.take(s, p)?
+    fill_page(s, own(s, n)?, n, p.kind, l.items, l.last)?
+    l.drop()
+    free_page(s, below)?
+    note_children(s, n)?
+    lower_root(s, n)?
+}
+
+/// Shares out the cells of child `at` of `parent`, which is page `n`, and of its neighbours to new
+/// pages. The answer is what should be on the parent if that is too much for it.
+priv fn share_out(c: u64, s: u64, parent: Page, at: u64, n: u64, move loose: Option<Loose>, at_end: bool) -> Option<Loose> needs { guest.App } fails { Fault } {
+    // Up to three children side by side, with the one in question in their middle.
+    let from = if parent.cells < 2 || at == 0 { 0 } else if at == parent.cells { at - 2 } else { at - 1 }
+    let to = std.num.min(from + 2, parent.cells)
+    let all = Loose.new()
+    let old: Vec<u64> = []
+    let kind = page(s, n)?.kind
+    let leaf = kind >= INDEX_LEAF
+    let rows = kind == TABLE_LEAF
+    let above = Loose.new()
+    above.take(s, parent)?
+    for i in from..to + 1 {
+        let m = child(s, parent, i)?
+        old.push(m)
+        if m == n && loose.is_some() {
+            let .Some(l) = move loose else { fail corrupt() }
+            for x in l.items { all.items.push(x) }
+            for b in l.blocks { all.blocks.push(b) }
+            all.last = l.last
+            loose = .None
+        } else {
+            let p = page(s, m)?
+            if p.kind != kind { fail corrupt() }
+            all.take(s, p)?
+        }
+        if i == to || rows { continue }
+        // The parent's cell between two children comes down, as rows do not have to.
+        let x = above.items[i]
+        if leaf { all.items.push(Item { at: x.at + 4, size: read_cell(s, kind, x.at + 4, x.at + x.size + 4)?.size }) } else {
+            sqlite.record.put_be32(x.at, all.last)
+            all.items.push(x)
+        }
+    }
+    let room = k.r64(s + S_USABLE) - (if leaf { 8 } else { 12 })
+    let ends = cut(all.items, room, rows, at_end)
+    // The old pages are used again, in the order of their numbers, so that a tree that is read from
+    // the first entry to the last is read forwards.
+    let new: Vec<u64> = []
+    for i in 0..ends.len() { new.push(if i < old.len() { old[i] } else { new_page(s)? }) }
+    for i in ends.len()..old.len() { free_page(s, old[i])? }
+    new.sort()
+    let dividers = Loose.new()
+    let start: u64 = 0
+    let last_child = all.last
+    for i in 0..ends.len() {
+        let end = ends[i]
+        let last = last_child
+        if i + 1 < ends.len() {
+            if rows {
+                let y = all.items[end - 1]
+                dividers.items.push(row_divider(mut dividers.blocks, new[i], read_cell(s, kind, y.at, y.at + y.size)?.rowid))
+            } else {
+                // The cell between two pages goes up.
+                let x = all.items[end]
+                let up = if leaf {
+                    let block = heap.alloc(x.size + 4)
+                    dividers.blocks.push(block)
+                    let _ = k.Sys.memcpy(block + 4, x.at, x.size)
+                    block
+                } else {
+                    last = sqlite.record.be32(x.at)
+                    x.at
+                }
+                sqlite.record.put_be32(up, new[i])
+                dividers.items.push(Item { at: up, size: read_cell(s, parent.kind, up, up + x.size + 4)?.size })
+            }
+        }
+        fill_page(s, own_blank(s, new[i])?, new[i], kind, all.items.view_of()[start..end], if leaf { 0 } else { last })?
+        note_children(s, new[i])?
+        start = if rows || i + 1 == ends.len() { end } else { end + 1 }
+    }
+    // Cells that go up may lie in blocks of the children, or have just come down.
+    for b in all.blocks { dividers.blocks.push(b) }
+    for b in above.blocks { dividers.blocks.push(b) }
+    replace_dividers(c, s, parent, from, to, move dividers, new[new.len() - 1])?
+}
+
+/// Where to cut a row of cells so that each piece fits on a page with `room` bytes: the places where
+/// the pieces end. `rows` is whether all cells stay; else each cut takes one out, which goes up.
+/// The pieces are made about equally full at their ends, or, if more is to come behind them, all
+/// but the last as full as possible. Where cells are taken out, four of them have to fit on a page,
+/// as they do in every index and on every interior page: else one might be left without any.
+priv fn cut(items: [Item], room: u64, rows: bool, at_end: bool) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        let size = items[i].size + 2
+        if sum + size > room {
+            ends.push(i)
+            sizes.push(sum)
+            sum = 0
+            if !rows { i += 1 }
+            continue
+        }
+        sum += size
+        i += 1
+    }
+    ends.push(items.len())
+    sizes.push(sum)
+    let page = ends.len() - 1
+    while page > 0 {
+        // From the end of the left page to the start of the right one, as long as the right one is
+        // not fuller than the left one afterwards.
+        while true {
+            let left = ends[page - 1]
+            if sizes[page - 1] == 0 { break }
+            let goes = items[left - 1].size + 2
+            let comes = if rows { goes } else { items[left].size + 2 }
+            if sizes[page] != 0 && (at_end || sizes[page] + comes > sizes[page - 1] - goes) { break }
+            sizes[page] += comes
+            sizes[page - 1] -= goes
+            ends[page - 1] = left - 1
+        }
+        page -= 1
+    }
+    ends
+}
+
+/// Writes a page of a tree anew with these cells.
+priv fn fill_page(s: u64, at: u64, n: u64, kind: u64, items: [Item], last: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    empty_page(s, at, n, kind)
+    let head = head_of(at, n)
+    if kind < INDEX_LEAF { sqlite.record.put_be32(head + H_LAST, last) }
+    let list = head + (if kind < INDEX_LEAF { 12 } else { 8 })
+    let top = at + k.r64(s + S_USABLE)
+    if items.len() * 2 + (list - at) > k.r64(s + S_USABLE) { fail corrupt() }
+    for i in 0..items.len() {
+        let size = items[i].size
+        if top - size < list + items.len() * 2 { fail corrupt() }
+        top -= size
+        let _ = k.Sys.memcpy(top, items[i].at, size)
+        sqlite.record.put_be16(list + i * 2, top - at)
+    }
+    sqlite.record.put_be16(head + H_CONTENT, top - at)
+    sqlite.record.put_be16(head + H_CELLS, items.len())
+}
+
+// ---- deleting ----
+
+/// Deletes the entry the cursor is on.
+priv fn remove(c: u64) needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let x = this_cell(c)?
+    save_cursors(s, k.r64(c + C_ROOT), c)
+    let p = here(c)?
+    if !p.is_leaf() { return remove_between(c, s)? }
+    let i = index(c)
+    let level = k.r64(c + C_LEVEL)
+    let empties = level > 0 && (free_bytes(s, p)? + x.size + 2) * 3 > k.r64(s + S_USABLE) * 2
+    let at_end = k.r64(c + C_AT_END)
+    if empties { save(c) }
+    if k.r64(c + C_STATE) == TRIPPED { fail Fault { code: k.r64(c + C_SKIP) } }
+    let w = own_page(s, p.n)?
+    free_chain(s, x)?
+    drop_cell(s, w, i, x.size)?
+    if empties { return balance(c, .None, false)? }
+    let left = p.cells - 1
+    forget_place(c)
+    k.w64(c + C_AT_END, at_end)
+    if left == 0 {
+        came_to(c, w, 0, 0)
+        k.w64(c + C_STATE, NOWHERE)
+        return
+    }
+    came_to(c, w, std.num.min(i, left - 1), left)
+    k.w64(c + C_SKIP, if i < left { 1 } else { world.FOREVER })
+}
+
+/// Deletes an entry of an index that is on an interior page, between two others: the entry before it,
+/// which is the last one on a leaf, takes its place.
+priv fn remove_between(c: u64, s: u64) needs { guest.App } fails { Fault } {
+    let key = whole_record(c)?
+    let copy = heap.alloc(key.n)
+    defer heap.free(copy)
+    let _ = k.Sys.memcpy(copy, key.at, key.n)
+    let p = here(c)?
+    go_to_leaf(c, go_down(c, child(s, p, index(c))?)?, true)?
+    let leaf = here(c)?
+    let y = cell(s, leaf, leaf.cells - 1)?
+    let moved = heap.alloc(y.size)
+    defer heap.free(moved)
+    let _ = k.Sys.memcpy(moved, y.at, y.size)
+    // It leaves its leaf, but its overflow pages stay: they are the ones of its new place.
+    drop_cell(s, own_page(s, leaf.n)?, leaf.cells - 1, y.size)?
+    balance(c, .None, false)?
+    k.w64(c + C_STATE, NOWHERE)
+    if search_key(c, copy, key.n, 0)? != 0 { fail corrupt() }
+    let _ = insert(c, 0, Item { at: moved, size: y.size })?
+    // The cursor goes on from where the entry was.
+    save_key(c, copy, key.n)
+}
+
+/// The cursor is on the entry with this key, or where that would be, and finds it when it is used.
+priv fn save_key(c: u64, key: u64, bytes: u64) needs { std.Unsafe, k.Sys } {
+    let copy = heap.alloc(bytes)
+    let _ = k.Sys.memcpy(copy, key, bytes)
+    forget_place(c)
+    k.w64(c + C_KEY, copy)
+    k.w64(c + C_KEY_BYTES, bytes)
+    k.w64(c + C_STATE, SAVED)
+}
+priv fn save_rowid(c: u64, rowid: i64) needs { std.Unsafe, k.Sys } {
+    forget_place(c)
+    k.w64(c + C_KEY, rowid.to_u64())
+    k.w64(c + C_STATE, SAVED)
+}
+
+priv fn put_row(c: u64, rowid: i64, at: u64, bytes: u64, zeros: u64) needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    save_cursors(s, k.r64(c + C_ROOT), c)
+    let near = search_row(c, rowid)?
+    let x = new_cell(s, true, rowid, at, bytes, zeros)?
+    defer heap.free(x.at)
+    if !insert(c, near, x)? { save_rowid(c, rowid) }
+}
+priv fn put_key(c: u64, at: u64, bytes: u64) needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    save_cursors(s, k.r64(c + C_ROOT), c)
+    let near = search_to_put(c, s, at, bytes)?
+    let x = new_cell(s, false, 0, at, bytes, 0)?
+    defer heap.free(x.at)
+    if !insert(c, near, x)? { save_key(c, at, bytes) }
+}
+/// Where a new key belongs. Keys that come in their order, as when an index is made, are not searched
+/// for: the last one is before them.
+priv fn search_to_put(c: u64, s: u64, key: u64, bytes: u64) -> i64 needs { guest.App } fails { Fault } {
+    if k.r64(c + C_STATE) == ON && k.r64(c + C_AT_END) != 0 {
+        let p = here(c)?
+        if p.is_leaf() && compare_cell(c, s, cell(s, p, p.cells - 1)?, key, bytes, 0)? < 0 {
+            set_index(c, p.cells - 1)
+            return -1
+        }
+    }
+    search_key(c, key, bytes, 0)?
+}

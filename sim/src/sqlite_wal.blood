@@ -1,0 +1,418 @@
+/// The write-ahead log (https://sqlite.org/fileformat2.html#the_write_ahead_log): a commit adds the
+/// pages it has changed to the end of the file `NAME-wal`, and the database stays as it is until a
+/// *checkpoint* copies them there. So who reads goes on seeing the database as it was when he began.
+///
+/// The real SQLite finds the newest version of a page through an index in the file `NAME-shm`, which
+/// processes share. All our connections are in one process, so the index is a table of ours. The file
+/// is there, because an app may look, but has nothing in it: whoever gets it makes the index anew.
+///
+///     a log     see the `L_` words
+///     index     an open-addressed table: page (4 bytes), its newest frame (4 bytes); and for each
+///               frame the one before it with the same page (4 bytes)
+///
+/// Frames are numbered from 1.
+namespace sqlite.store
+
+const L_DATA: u64 = 0
+/// Frames that are committed, and how many of them are in the database too.
+const L_FRAMES: u64 = 8
+const L_DONE: u64 = 16
+/// Pages of the database after the last commit.
+const L_PAGES: u64 = 24
+const L_SIZE: u64 = 32
+/// Two numbers that every frame repeats, so that one left over from before the log began anew is
+/// known.
+const L_SALT: u64 = 40
+const L_OTHER_SALT: u64 = 48
+/// The checksum so far.
+const L_SUM: u64 = 56
+const L_OTHER_SUM: u64 = 64
+/// How often the log has begun anew.
+const L_ROUND: u64 = 72
+const L_WRITER: u64 = 80
+const L_INDEX: u64 = 88
+const L_INDEX_ROOM: u64 = 96
+const L_INDEX_COUNT: u64 = 104
+const L_BEFORE: u64 = 112
+const L_BEFORE_ROOM: u64 = 120
+/// 1 if the words of the checksums are big-endian, as a log from another machine may have them.
+const L_SWAPPED: u64 = 128
+const L_BYTES: u64 = 136
+
+const LOG_HEAD: u64 = 32
+const FRAME_HEAD: u64 = 24
+const LOG_MAGIC: u64 = 0x377f_0682
+const LOG_VERSION: u64 = 3_007_000
+const SHM_BYTES: u64 = 32768
+
+priv fn log_of(s: u64) -> u64 needs { std.Unsafe } { k.r64(k.r64(s + S_FILE) + F_LOG) }
+/// Where the header of a frame is.
+@inline
+priv fn frame_at(l: u64, i: u64) -> u64 needs { std.Unsafe } { bytes_of(k.r64(l + L_DATA)) + LOG_HEAD + (i - 1) * (k.r64(l + L_SIZE) + FRAME_HEAD) }
+
+// ---- checksums ----
+
+/// Goes on with a checksum over `n` bytes, a multiple of 8.
+@overflow(wrap)
+priv fn sum_up(a: u32, b: u32, at: u64, n: u64, swapped: bool) -> (u32, u32) needs { std.Unsafe } {
+    let (x, y) = (a, b)
+    let p = at
+    let end = at + n
+    if swapped {
+        while p < end {
+            x += k.r32(p).swap_bytes() + y
+            y += k.r32(p + 4).swap_bytes() + x
+            p += 8
+        }
+    } else {
+        while p < end {
+            x += k.r32(p) + y
+            y += k.r32(p + 4) + x
+            p += 8
+        }
+    }
+    (x, y)
+}
+
+// ---- the index ----
+
+priv fn newest_frame(l: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let room = k.r64(l + L_INDEX_ROOM)
+    if room == 0 { return 0 }
+    let i = n & (room - 1)
+    while true {
+        let e = k.r64(l + L_INDEX) + i * 8
+        if k.r32(e).to_u64() == n { return k.r32(e + 4).to_u64() }
+        if k.r32(e) == 0 { return 0 }
+        i = (i + 1) & (room - 1)
+    }
+    0
+}
+/// The newest frame up to `last` with page `n`, or 0.
+priv fn frame_with(l: u64, n: u64, last: u64) -> u64 needs { std.Unsafe } {
+    let i = newest_frame(l, n)
+    while i > last { i = k.r32(k.r64(l + L_BEFORE) + i * 4).to_u64() }
+    i
+}
+/// Notes that frame `i` has page `n`.
+priv fn index_frame(l: u64, n: u64, i: u64) needs { std.Unsafe, k.Sys } {
+    let room = k.r64(l + L_BEFORE_ROOM)
+    if i >= room {
+        k.w64(l + L_BEFORE_ROOM, i * 2 + 62)
+        k.w64(l + L_BEFORE, heap.realloc(k.r64(l + L_BEFORE), (i * 2 + 62) * 4))
+    }
+    k.w32(k.r64(l + L_BEFORE) + i * 4, newest_frame(l, n).to_u32())
+    if (k.r64(l + L_INDEX_COUNT) + 1) * 4 > k.r64(l + L_INDEX_ROOM) * 3 { widen_index(l) }
+    let at = put_in_index(k.r64(l + L_INDEX), k.r64(l + L_INDEX_ROOM), n)
+    if k.r32(at) == 0 {
+        k.w32(at, n.to_u32())
+        k.w64(l + L_INDEX_COUNT, k.r64(l + L_INDEX_COUNT) + 1)
+    }
+    k.w32(at + 4, i.to_u32())
+}
+/// The place of page `n` in a table: its entry, or an empty one.
+priv fn put_in_index(table: u64, room: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let i = n & (room - 1)
+    while k.r32(table + i * 8) != 0 && k.r32(table + i * 8).to_u64() != n { i = (i + 1) & (room - 1) }
+    table + i * 8
+}
+priv fn widen_index(l: u64) needs { std.Unsafe, k.Sys } {
+    let old = k.r64(l + L_INDEX)
+    let was = k.r64(l + L_INDEX_ROOM)
+    let room = if was == 0 { 64 } else { was * 4 }
+    let table = heap.zalloc(room * 8)
+    for i in 0..was { if k.r32(old + i * 8) != 0 { k.w64(put_in_index(table, room, k.r32(old + i * 8).to_u64()), k.r64(old + i * 8)) } }
+    heap.free(old)
+    k.w64(l + L_INDEX, table)
+    k.w64(l + L_INDEX_ROOM, room)
+}
+
+/// The log is as good as empty: the next frame is the first again.
+priv fn empty_log(l: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(l + L_FRAMES, 0)
+    k.w64(l + L_DONE, 0)
+    k.w64(l + L_INDEX_COUNT, 0)
+    let _ = k.Sys.memset(k.r64(l + L_INDEX), 0, k.r64(l + L_INDEX_ROOM) * 8)
+}
+
+// ---- opening ----
+
+priv fn beside(f: u64, ending: str) -> str needs { std.Unsafe, k.Sys } { "${file_path(f)}$ending" }
+
+/// The log of a database whose header says that it has one. Finds what a connection before has left
+/// in it, perhaps of an app that was ended in the middle.
+priv fn open_log(s: u64, f: u64) needs { guest.App } fails { Fault } {
+    if k.r64(f + F_KIND) != ON_DISK { fail Fault { code: sqlite.codes.CANTOPEN } }
+    let path = beside(f, "-wal")
+    if !foundation.exists(path) && !foundation.write_file(path, [], 0) { fail Fault { code: sqlite.codes.CANTOPEN } }
+    let contents = foundation.shared_contents(path)
+    if contents == 0 { fail Fault { code: sqlite.codes.CANTOPEN } }
+    let l = heap.zalloc(L_BYTES)
+    k.w64(l + L_DATA, contents)
+    k.w64(l + L_SALT, world.random() & 0xffff_ffff)
+    k.w64(l + L_OTHER_SALT, world.random() & 0xffff_ffff)
+    k.w64(f + F_LOG, l)
+    let _ = s
+    read_log(l)
+    // Nothing but zeros, which costs no memory.
+    let shm = beside(f, "-shm")
+    if foundation.exists(shm) || !foundation.write_file(shm, [], 0) { return }
+    let c = foundation.shared_contents(shm)
+    heap.free(bytes_of(c))
+    k.w64(c + 8, SHM_BYTES)
+    k.w64(c + 16, heap.zalloc(SHM_BYTES))
+    objc.release(c)
+}
+
+/// Reads the log as far as its checksums are right and up to the last commit.
+priv fn read_log(l: u64) needs { std.Unsafe, k.Sys } {
+    let at = bytes_of(k.r64(l + L_DATA))
+    let have = length_of(k.r64(l + L_DATA))
+    if have < LOG_HEAD { return }
+    let magic = sqlite.record.be32(at)
+    let size = sqlite.record.be32(at + 8)
+    if (magic & ~1) != LOG_MAGIC || sqlite.record.be32(at + 4) != LOG_VERSION || size < 512 || size > 0x1_0000 || (size & (size - 1)) != 0 { return }
+    let swapped = magic != LOG_MAGIC
+    let (a, b) = sum_up(0, 0, at, 24, swapped)
+    if a.to_u64() != sqlite.record.be32(at + 24) || b.to_u64() != sqlite.record.be32(at + 28) { return }
+    k.w64(l + L_SIZE, size)
+    k.w64(l + L_SWAPPED, if swapped { 1 } else { 0 })
+    k.w64(l + L_ROUND, sqlite.record.be32(at + 12))
+    k.w64(l + L_SALT, sqlite.record.be32(at + 16))
+    k.w64(l + L_OTHER_SALT, sqlite.record.be32(at + 20))
+    k.w64(l + L_SUM, a.to_u64())
+    k.w64(l + L_OTHER_SUM, b.to_u64())
+    let count = (have - LOG_HEAD) / (size + FRAME_HEAD)
+    let committed: u64 = 0
+    for i in 1..count + 1 {
+        let h = frame_at(l, i)
+        if k.r64(h + 8) != k.r64(at + 16) || k.r32(h) == 0 { break }
+        let (c, d) = sum_up(a, b, h, 8, swapped)
+        let (e, g) = sum_up(c, d, h + FRAME_HEAD, size, swapped)
+        if e.to_u64() != sqlite.record.be32(h + 16) || g.to_u64() != sqlite.record.be32(h + 20) { break }
+        a = e
+        b = g
+        if k.r32(h + 4) == 0 { continue }
+        for j in committed + 1..i + 1 { index_frame(l, sqlite.record.be32(frame_at(l, j)), j) }
+        committed = i
+        k.w64(l + L_FRAMES, i)
+        k.w64(l + L_PAGES, sqlite.record.be32(h + 4))
+        k.w64(l + L_SUM, a.to_u64())
+        k.w64(l + L_OTHER_SUM, b.to_u64())
+    }
+}
+
+/// Forgets the log. Its file stays as it is.
+priv fn drop_log(f: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let l = k.r64(f + F_LOG)
+    if l == 0 { return }
+    objc.release(k.r64(l + L_DATA))
+    heap.free(k.r64(l + L_INDEX))
+    heap.free(k.r64(l + L_BEFORE))
+    heap.free(l)
+    k.w64(f + F_LOG, 0)
+}
+
+// ---- reading and writing ----
+
+/// The store reads the database through its log from now on, as it is at this moment.
+priv fn read_through_log(s: u64) needs { guest.App } fails { Fault } {
+    let f = k.r64(s + S_FILE)
+    if k.r64(f + F_LOG) == 0 { open_log(s, f)? }
+    let l = k.r64(f + F_LOG)
+    k.w64(s + S_LOGGED, 1)
+    // When all of the log is in the database it is not needed, and may begin anew meanwhile.
+    k.w64(s + S_FRAMES, if k.r64(l + L_DONE) == k.r64(l + L_FRAMES) { 0 } else { k.r64(l + L_FRAMES) })
+}
+priv fn logged_pages(s: u64) -> u64 needs { std.Unsafe } { k.r64(log_of(s) + L_PAGES) }
+
+/// Where page `n` is in the log as this store sees it, or 0.
+priv fn logged_page(s: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let l = log_of(s)
+    let i = frame_with(l, n, k.r64(s + S_FRAMES))
+    if i == 0 { 0 } else { frame_at(l, i) + FRAME_HEAD }
+}
+
+/// The right to add to the log, which one connection has at a time. Who has seen the database as it
+/// is no more cannot write.
+priv fn begin_logging(s: u64) needs { guest.App } fails { Fault } {
+    let l = log_of(s)
+    let writer = k.r64(l + L_WRITER)
+    if writer != 0 && writer != s { fail Fault { code: sqlite.codes.BUSY } }
+    if k.r64(s + S_SEEN) != k.r64(k.r64(s + S_FILE) + F_COMMITS) { fail Fault { code: sqlite.codes.BUSY_SNAPSHOT } }
+    k.w64(l + L_WRITER, s)
+}
+/// The log is in the database and nobody reads it: it is written from its start again.
+priv fn begin_anew(l: u64) needs { std.Unsafe, k.Sys } {
+    empty_log(l)
+    k.w64(l + L_ROUND, (k.r64(l + L_ROUND) + 1) & 0xffff_ffff)
+    k.w64(l + L_SALT, (k.r64(l + L_SALT) + 1) & 0xffff_ffff)
+    k.w64(l + L_OTHER_SALT, world.random() & 0xffff_ffff)
+}
+priv fn end_logging(s: u64) needs { std.Unsafe } {
+    let l = log_of(s)
+    if l != 0 && k.r64(l + L_WRITER) == s { k.w64(l + L_WRITER, 0) }
+}
+
+/// Does another store read frames of the log, and none beyond `last`?
+priv fn is_log_read(s: u64, last: u64) -> bool needs { std.Unsafe } {
+    let o = k.r64(k.r64(s + S_FILE) + F_STORES)
+    while o != 0 {
+        if o != s && k.r64(o + S_STATE) != NONE && k.r64(o + S_FRAMES) != 0 && k.r64(o + S_FRAMES) < last { return true }
+        o = k.r64(o + S_PEER)
+    }
+    false
+}
+
+/// Adds the pages a transaction has changed to the log.
+priv fn write_log(s: u64) needs { guest.App } {
+    let f = k.r64(s + S_FILE)
+    let l = k.r64(f + F_LOG)
+    let size = k.r64(s + S_SIZE)
+    let contents = k.r64(l + L_DATA)
+    let numbers: Vec<u64> = []
+    let table = k.r64(s + S_CHANGED)
+    for i in 0..k.r64(s + S_CHANGED_ROOM) {
+        let n = k.r32(table + i * 16).to_u64()
+        if n != 0 && n <= k.r64(s + S_PAGES) && k.r64(table + i * 16 + 8) != 0 { numbers.push(n) }
+    }
+    if numbers.is_empty() { return }
+    numbers.sort()
+    if k.r64(s + S_FRAMES) == 0 && k.r64(l + L_FRAMES) != 0 && !is_log_read(s, world.FOREVER) { begin_anew(l) }
+    let first = k.r64(l + L_FRAMES) + 1
+    let last = first + numbers.len() - 1
+    k.w64(l + L_SIZE, size)
+    set_length(contents, std.num.max(length_of(contents), LOG_HEAD + last * (size + FRAME_HEAD)))
+    if first == 1 { write_log_head(l, size) }
+    let swapped = k.r64(l + L_SWAPPED) != 0
+    let (a, b) = (k.r64(l + L_SUM).to_u32(), k.r64(l + L_OTHER_SUM).to_u32())
+    for i in 0..numbers.len() {
+        let n = numbers[i]
+        let h = frame_at(l, first + i)
+        sqlite.record.put_be32(h, n)
+        sqlite.record.put_be32(h + 4, if i + 1 == numbers.len() { k.r64(s + S_PAGES) } else { 0 })
+        sqlite.record.put_be32(h + 8, k.r64(l + L_SALT))
+        sqlite.record.put_be32(h + 12, k.r64(l + L_OTHER_SALT))
+        let _ = k.Sys.memcpy(h + FRAME_HEAD, k.r64(changed(s, n) + 8), size)
+        let (c, d) = sum_up(a, b, h, 8, swapped)
+        let (e, g) = sum_up(c, d, h + FRAME_HEAD, size, swapped)
+        a = e
+        b = g
+        sqlite.record.put_be32(h + 16, a.to_u64())
+        sqlite.record.put_be32(h + 20, b.to_u64())
+        index_frame(l, n, first + i)
+    }
+    k.w64(l + L_SUM, a.to_u64())
+    k.w64(l + L_OTHER_SUM, b.to_u64())
+    k.w64(l + L_FRAMES, last)
+    k.w64(l + L_PAGES, k.r64(s + S_PAGES))
+    k.w64(s + S_FRAMES, last)
+}
+priv fn write_log_head(l: u64, size: u64) needs { std.Unsafe } {
+    let at = bytes_of(k.r64(l + L_DATA))
+    let words = [LOG_MAGIC, LOG_VERSION, size, k.r64(l + L_ROUND), k.r64(l + L_SALT), k.r64(l + L_OTHER_SALT)]
+    for i in 0..words.len() { sqlite.record.put_be32(at + i * 4, words[i]) }
+    k.w64(l + L_SWAPPED, 0)
+    let (a, b) = sum_up(0, 0, at, 24, false)
+    sqlite.record.put_be32(at + 24, a.to_u64())
+    sqlite.record.put_be32(at + 28, b.to_u64())
+    k.w64(l + L_SUM, a.to_u64())
+    k.w64(l + L_OTHER_SUM, b.to_u64())
+}
+
+// ---- checkpoints ----
+
+/// Copies the log to the database as far as nobody still reads what would be written over, and, if
+/// `how` wants it, waits for those who do.
+priv fn run_checkpoint(s: u64, how: u64) -> Checkpoint needs { guest.App } fails { Fault } {
+    let l = log_of(s)
+    let mode = how
+    let tries: u64 = 0
+    if mode != PASSIVE {
+        while k.r64(l + L_WRITER) != 0 && k.r64(l + L_WRITER) != s {
+            if !wait(s, tries) {
+                mode = PASSIVE
+                break
+            }
+            tries += 1
+        }
+        tries = 0
+        while is_log_read(s, k.r64(l + L_FRAMES)) && wait(s, tries) { tries += 1 }
+        while is_file_read(s) && wait(s, tries) { tries += 1 }
+    }
+    let safe = k.r64(l + L_FRAMES)
+    let o = k.r64(k.r64(s + S_FILE) + F_STORES)
+    while o != 0 {
+        if k.r64(o + S_STATE) != NONE && k.r64(o + S_FRAMES) != 0 { safe = std.num.min(safe, k.r64(o + S_FRAMES)) }
+        o = k.r64(o + S_PEER)
+    }
+    if safe > k.r64(l + L_DONE) && !is_file_read(s) { copy_frames(s, l, safe) }
+    let frames = k.r64(l + L_FRAMES)
+    let whole = k.r64(l + L_DONE) == frames
+    let out = Checkpoint { busy: if mode != how || (mode != PASSIVE && !whole) { 1 } else { 0 }, frames: frames.to_i64(), done: k.r64(l + L_DONE).to_i64() }
+    if mode >= RESTART && whole {
+        while is_log_read(s, world.FOREVER) {
+            if !wait(s, tries) {
+                out.busy = 1
+                return out
+            }
+            tries += 1
+        }
+        // After a RESTART it is the next one who writes that begins at the start of the log.
+        if mode == TRUNCATE {
+            begin_anew(l)
+            set_length(k.r64(l + L_DATA), 0)
+            // Whoever is in the middle of a transaction has seen another log, and may not write.
+            let f = k.r64(s + S_FILE)
+            k.w64(f + F_COMMITS, k.r64(f + F_COMMITS) + 1)
+            k.w64(s + S_SEEN, k.r64(f + F_COMMITS))
+            out.frames = 0
+            out.done = 0
+        }
+    }
+    out
+}
+
+/// Does another store read the database file without its log? Then nobody may write there.
+priv fn is_file_read(s: u64) -> bool needs { std.Unsafe } {
+    let o = k.r64(k.r64(s + S_FILE) + F_STORES)
+    while o != 0 {
+        if o != s && k.r64(o + S_STATE) != NONE && k.r64(o + S_FRAMES) == 0 { return true }
+        o = k.r64(o + S_PEER)
+    }
+    false
+}
+
+/// Brings the database file up to frame `last`.
+priv fn copy_frames(s: u64, l: u64, last: u64) needs { guest.App } {
+    let f = k.r64(s + S_FILE)
+    let contents = k.r64(f + F_DATA)
+    let size = k.r64(l + L_SIZE)
+    let pages = k.r64(l + L_PAGES)
+    let whole = last == k.r64(l + L_FRAMES)
+    for i in k.r64(l + L_DONE) + 1..last + 1 {
+        let h = frame_at(l, i)
+        let n = sqlite.record.be32(h)
+        if n > pages || frame_with(l, n, last) != i { continue }
+        let have = length_of(contents)
+        if n * size > have {
+            set_length(contents, n * size)
+            let _ = k.Sys.memset(bytes_of(contents) + have, 0, n * size - have)
+        }
+        let _ = k.Sys.memcpy(bytes_of(contents) + (n - 1) * size, h + FRAME_HEAD, size)
+    }
+    if whole { set_length(contents, pages * size) }
+    k.w64(l + L_DONE, last)
+    stamp(s)
+    date_file(f)
+}
+
+/// Nobody uses the log any more: it is copied. Its files stay when the last connection closes, the log
+/// empty, as Apple's SQLite has it; a database that gives up its log keeps only the other one.
+priv fn close_log(s: u64, f: u64, for_good: bool) needs { guest.App } {
+    let l = k.r64(f + F_LOG)
+    if k.r64(l + L_DONE) < k.r64(l + L_FRAMES) { copy_frames(s, l, k.r64(l + L_FRAMES)) }
+    set_length(k.r64(l + L_DATA), 0)
+    drop_log(f)
+    if for_good { foundation.take_file(beside(f, "-wal")) }
+}

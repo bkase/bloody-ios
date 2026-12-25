@@ -1,0 +1,239 @@
+/// The files that databases are in, and who may read and write them when.
+///
+/// A file of the app is in its memory already (see [[foundation]], fnd_files.blood), so nothing is
+/// read or cached here: a page of the database is a place in the file's contents, and only pages that
+/// a transaction has changed exist twice until it commits.
+///
+/// All connections of the app to one file share a *file record*, which has what they must agree on.
+/// The locks are those of https://sqlite.org/lockingv3.html: any number of SHARED ones, one
+/// RESERVED for who is going to write, PENDING to keep new readers out, EXCLUSIVE to write the file.
+///
+///     a file record   see the `F_` words
+///     contents        +8 length   +16 address of the bytes: an NSMutableData of the disk's, or a block
+///                     like it for what is no file of the disk (memory databases, files of the bundle)
+namespace sqlite.store
+
+/// The chain of all file records.
+const FILES: u64 = world.PART_ROOTS + (182 - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+
+const F_NEXT: u64 = 0
+const F_DATA: u64 = 8
+/// Its path as C text, "" for one without a name.
+const F_PATH: u64 = 16
+/// The stores that have it open, chained by `S_PEER`.
+const F_STORES: u64 = 24
+const F_KIND: u64 = 32
+/// How many stores hold a SHARED lock, and which ones hold more.
+const F_SHARED: u64 = 40
+const F_RESERVED: u64 = 48
+const F_PENDING: u64 = 56
+/// Changes whenever a page may have come to lie elsewhere, so that cursors look again.
+const F_STAMP: u64 = 64
+/// Counts commits, so that a connection knows when others have changed something.
+const F_COMMITS: u64 = 72
+/// The write-ahead log, once there is one: see sqlite_wal.blood.
+const F_LOG: u64 = 80
+/// Has somebody looked for a journal that a killed app left?
+const F_LOOKED: u64 = 88
+/// The app's time when the file last got a new date.
+const F_DATED: u64 = 96
+/// The bytes are a block of the app's that it goes on having: they are not to be freed.
+const F_BORROWED: u64 = 104
+const F_BYTES: u64 = 112
+
+// Kinds of files.
+const ON_DISK: u64 = 0
+const IN_MEMORY: u64 = 1
+/// Mapped from the host's disk; cannot be written.
+const IN_BUNDLE: u64 = 2
+/// In memory, with a name others can open it by.
+const IN_SHARED_MEMORY: u64 = 3
+
+const CONTENTS_BYTES: u64 = 32
+
+@inline
+priv fn length_of(contents: u64) -> u64 needs { std.Unsafe } { k.r64(contents + 8) }
+@inline
+priv fn bytes_of(contents: u64) -> u64 needs { std.Unsafe } { k.r64(contents + 16) }
+
+priv fn corrupt() -> Fault { Fault { code: sqlite.codes.CORRUPT } }
+
+/// Makes contents `n` bytes long. New bytes are not zeros: whoever asks writes them all.
+///
+/// There is much more room than needed, because room costs nothing until something is written there,
+/// while moving a large file would give each copy of the app one of its own.
+priv fn set_length(contents: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let at = bytes_of(contents)
+    if n > heap.size_of(at) {
+        let to = heap.alloc(if n <= 0x4000 { n } else { n * 2 + 0x8_0000 })
+        let _ = k.Sys.memcpy(to, at, length_of(contents))
+        heap.free(at)
+        k.w64(contents + 16, to)
+    }
+    k.w64(contents + 8, n)
+}
+
+priv fn new_contents(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = heap.zalloc(CONTENTS_BYTES)
+    k.w64(c + 8, n)
+    k.w64(c + 16, heap.alloc(std.num.max(n, 16)))
+    c
+}
+
+/// Finds or makes the record of the file a store is to use.
+priv fn open_file_record(name: sqlite.names.Name) -> u64 needs { guest.App } fails { Fault } {
+    if name.path.is_empty() || name.path == ":memory:" || (name.flags & sqlite.codes.OPEN_MEMORY) != 0 {
+        let shared = (name.flags & sqlite.codes.OPEN_SHAREDCACHE) != 0 && !name.path.is_empty()
+        if shared {
+            let f = k.r64(FILES)
+            while f != 0 {
+                if k.r64(f + F_KIND) == IN_SHARED_MEMORY && k.cstr(k.r64(f + F_PATH)) == name.path { return f }
+                f = k.r64(f + F_NEXT)
+            }
+        }
+        return new_file_record(if shared { IN_SHARED_MEMORY } else { IN_MEMORY }, new_contents(0), name.path)
+    }
+    let path = foundation.one_path(name.path)
+    if foundation.is_folder(path) { fail Fault { code: sqlite.codes.CANTOPEN } }
+    if foundation.is_in_bundle(path) { return bundle_file(path)? }
+    if !foundation.exists(path) && ((name.flags & sqlite.codes.OPEN_CREATE) == 0 || !foundation.write_file(path, [], 0)) { fail Fault { code: sqlite.codes.CANTOPEN } }
+    let contents = foundation.shared_contents(path)
+    let f = k.r64(FILES)
+    while f != 0 {
+        if k.r64(f + F_DATA) == contents {
+            objc.release(contents)
+            return f
+        }
+        f = k.r64(f + F_NEXT)
+    }
+    new_file_record(ON_DISK, contents, path)
+}
+
+/// A file of the app itself. Large ones are mapped from the host's disk, so that no copy of the app
+/// has them in its own memory.
+priv fn bundle_file(path: str) -> u64 needs { guest.App } fails { Fault } {
+    let f = k.r64(FILES)
+    while f != 0 {
+        if k.r64(f + F_KIND) == IN_BUNDLE && k.cstr(k.r64(f + F_PATH)) == path { return f }
+        f = k.r64(f + F_NEXT)
+    }
+    let fd = k.Sys.open_text("$path\0", 0, 0)
+    if fd < 0 { fail Fault { code: sqlite.codes.CANTOPEN } }
+    let size = std.num.max(k.Sys.lseek(fd, 0, 2), 0).to_u64()
+    // The last varint of a damaged page may be read a few bytes beyond it.
+    let c = new_contents(k.round_up(size, k.PAGE) + k.PAGE)
+    k.w64(c + 8, size)
+    let at = bytes_of(c)
+    if at % k.PAGE == 0 && size > 0x1_0000 {
+        if k.Sys.mmap(at, size, k.PROT_RW, k.MAP_FILE_AT, fd, 0) != at { k.die("cannot map $path") }
+    } else {
+        let _ = k.Sys.lseek(fd, 0, 0)
+        if k.Sys.read(fd, at, size) != size.to_i64() { fail Fault { code: sqlite.codes.IOERR_READ } }
+    }
+    let _ = k.Sys.close(fd)
+    new_file_record(IN_BUNDLE, c, path)
+}
+
+priv fn new_file_record(kind: u64, contents: u64, path: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let f = heap.zalloc(F_BYTES)
+    let name = heap.alloc(path.len() + 1)
+    k.put_cstr(name, path)
+    k.w64(f + F_PATH, name)
+    k.w64(f + F_KIND, kind)
+    k.w64(f + F_DATA, contents)
+    k.w64(f + F_STAMP, 1)
+    k.w64(f + F_NEXT, k.r64(FILES))
+    k.w64(FILES, f)
+    f
+}
+
+/// The last store has let go of it.
+priv fn drop_file_record(f: u64) needs { guest.App } {
+    drop_log(f)
+    let c = k.r64(f + F_DATA)
+    if k.r64(f + F_KIND) == ON_DISK { objc.release(c) } else {
+        let at = bytes_of(c)
+        // What is mapped there would come back when the heap gives the pages away.
+        if k.r64(f + F_KIND) == IN_BUNDLE && at % k.PAGE == 0 { k.reserve(at, heap.size_of(at)) }
+        if k.r64(f + F_BORROWED) == 0 { heap.free(at) }
+        heap.free(c)
+    }
+    heap.free(k.r64(f + F_PATH))
+    let at = FILES
+    while k.r64(at) != f { at = k.r64(at) + F_NEXT }
+    k.w64(at, k.r64(f + F_NEXT))
+    heap.free(f)
+}
+
+priv fn file_path(f: u64) -> str needs { k.Sys, std.Unsafe } { k.cstr(k.r64(f + F_PATH)) }
+
+/// The file has changed: it gets a date, once for each moment of the app's time.
+priv fn date_file(f: u64) needs { guest.App } {
+    if k.r64(f + F_KIND) != ON_DISK || k.r64(f + F_DATED) == sched.now() { return }
+    k.w64(f + F_DATED, sched.now())
+    foundation.was_written(file_path(f))
+}
+
+// ---- locks ----
+
+const UNLOCKED: u64 = 0
+const SHARED_LOCK: u64 = 1
+const RESERVED_LOCK: u64 = 2
+const PENDING_LOCK: u64 = 3
+const EXCLUSIVE_LOCK: u64 = 4
+
+/// Gets a lock of at least this level. False if somebody is in the way; then the store may have
+/// got a part of the way: SHARED on the way to RESERVED, PENDING on the way to EXCLUSIVE.
+priv fn lock(s: u64, level: u64) -> bool needs { std.Unsafe } {
+    let f = k.r64(s + S_FILE)
+    let have = k.r64(s + S_LOCK)
+    if have >= level { return true }
+    if have == UNLOCKED {
+        if k.r64(f + F_PENDING) != 0 { return false }
+        k.w64(f + F_SHARED, k.r64(f + F_SHARED) + 1)
+        k.w64(s + S_LOCK, SHARED_LOCK)
+        have = SHARED_LOCK
+    }
+    if level == SHARED_LOCK { return true }
+    if have < RESERVED_LOCK {
+        if k.r64(f + F_RESERVED) != 0 { return false }
+        k.w64(f + F_RESERVED, s)
+        k.w64(s + S_LOCK, RESERVED_LOCK)
+    }
+    if level == RESERVED_LOCK { return true }
+    k.w64(f + F_PENDING, s)
+    k.w64(s + S_LOCK, PENDING_LOCK)
+    if k.r64(f + F_SHARED) > 1 { return false }
+    k.w64(s + S_LOCK, EXCLUSIVE_LOCK)
+    true
+}
+
+/// Lets go of everything above `level`, which is SHARED or nothing.
+priv fn unlock(s: u64, level: u64) needs { std.Unsafe } {
+    let f = k.r64(s + S_FILE)
+    let have = k.r64(s + S_LOCK)
+    if have <= level || k.r64(s + S_KEEPS_LOCKS) != 0 { return }
+    if have >= PENDING_LOCK { k.w64(f + F_PENDING, 0) }
+    if have >= RESERVED_LOCK { k.w64(f + F_RESERVED, 0) }
+    if level == UNLOCKED { k.w64(f + F_SHARED, k.r64(f + F_SHARED) - 1) }
+    k.w64(s + S_LOCK, level)
+}
+
+/// What a lock that somebody else has makes of a call: connections that share their cache are not
+/// busy but locked.
+priv fn busy_fault(s: u64) -> Fault needs { std.Unsafe } { Fault { code: if k.r64(k.r64(s + S_FILE) + F_KIND) == IN_SHARED_MEMORY { sqlite.codes.LOCKED_SHAREDCACHE } else { sqlite.codes.BUSY } } }
+
+/// How many milliseconds [[wait]] sleeps the first times, and how many it has slept before each.
+const NAPS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100]
+const SLEPT: [u64; 12] = [0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228]
+
+/// Somebody has a lock that is needed: waits a moment, or asks the app's busy handler to. False when
+/// it is time to give up. `tries` is how often it was called for this lock.
+priv fn wait(s: u64, tries: u64) -> bool needs { guest.App } {
+    if k.r64(s + S_BUSY_RUN) != 0 { return guest.call(k.r64(s + S_BUSY_RUN), k.r64(s + S_BUSY_ME), tries, 0, 0).to_u32() != 0 }
+    let most = k.r64(s + S_BUSY_MS)
+    let slept = if tries < 12 { SLEPT[tries] } else { 228 + (tries - 11) * 100 }
+    if slept >= most || k.r64(world.NTHREADS) == 0 { return false }
+    sched.sleep(std.num.min(if tries < 12 { NAPS[tries] } else { 100 }, most - slept) * 1_000_000)
+    true
+}

@@ -1,0 +1,460 @@
+/// Moving rows and items by hand: with the handle at the end of a table's row or a list's cell in
+/// edit mode, with a long press in a `UICollectionViewController`, or as the app says with
+/// `beginInteractiveMovementForItemAtIndexPath:` and what follows it.
+///
+/// The carried cell follows the finger and the others make room at once, so everything in sight has
+/// the number it would have after the move. The app hears of it once, at the end; until then its
+/// data is as it was, and whatever it is asked about an item it is asked with the number the item
+/// has for the app ([[source_path]]). When the data source has moved the item nothing is left to do
+/// but to let the cell go to its place.
+///
+/// One cell is carried at a time, so its words are this part's own.
+namespace uikit
+
+const CARRY_ROOT: u64 = world.PART_ROOTS + (api.GRIDS - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The table or collection and the cell that is carried; both retained, 0 if there is none.
+const CY_LIST: u64 = CARRY_ROOT
+const CY_CELL: u64 = CARRY_ROOT + 8
+/// Section and number the item has for the app, and those it is shown at now.
+const CY_FROM: u64 = CARRY_ROOT + 16
+const CY_AT: u64 = CARRY_ROOT + 32
+/// The place last asked about, so that the app is asked once for each.
+const CY_ASKED: u64 = CARRY_ROOT + 48
+/// From the finger to the middle of the cell.
+const CY_GRIP: u64 = CARRY_ROOT + 64
+/// The finger, from the corner of what one sees: the content moves below it near the edges.
+const CY_FINGER: u64 = CARRY_ROOT + 80
+/// The timer that scrolls, and how far per second.
+const CY_TIMER: u64 = CARRY_ROOT + 96
+const CY_SPEED: u64 = CARRY_ROOT + 104
+/// Is it held by a touch on a handle? If not, a gesture or the app says where it is.
+const CY_BY_HANDLE: u64 = CARRY_ROOT + 120
+/// The table in which a finger rests on a handle, until [[HELD_BACK]] is over; not retained.
+const CY_WAITS: u64 = CARRY_ROOT + 128
+
+/// So near to an edge the content begins to scroll, and so fast it does at the edge itself.
+const EDGE_ZONE: f64 = 50.0
+const EDGE_SPEED: f64 = 600.0
+const DRIFT_STEP: u64 = 16_666_667
+/// So long a scroll view keeps a touch to itself, to see whether the finger scrolls. Apple's says
+/// 150 ms, by which time a finger that does 70 points a second has gone 10.5 of them and would scroll;
+/// it takes the handle there though.
+const HELD_BACK: u64 = 135_000_000
+
+priv fn carries(v: u64) -> bool needs { std.Unsafe } { v != 0 && k.r64(CY_LIST) == v }
+priv fn is_carried(cell: u64) -> bool needs { std.Unsafe } { cell != 0 && k.r64(CY_CELL) == cell }
+priv fn pair_at(at: u64) -> (u64, u64) needs { std.Unsafe } { (k.r64(at), k.r64(at + 8)) }
+priv fn put_pair(at: u64, p: (u64, u64)) needs { std.Unsafe } {
+    k.w64(at, p.0)
+    k.w64(at + 8, p.1)
+}
+
+/// The index path that what is shown at a place has for the app.
+priv fn source_path(v: u64, s: u64, i: u64) -> u64 needs { guest.App } {
+    if !carries(v) { return index_path(s, i) }
+    let p = collecting.before_move(pair_at(CY_FROM), pair_at(CY_AT), (s, i))
+    index_path(p.0, p.1)
+}
+
+// ---- taking a cell up ----
+
+/// The handle of a cell under a point of its list, or 0.
+priv fn handle_at(v: u64, cell: u64, p: geo.Point) -> u64 needs { std.Unsafe, k.Sys } {
+    if cell == 0 { return 0 }
+    for i in 0..(seq.len(cell + CL_ENDS) / 2) {
+        if end_kind(seq.get(cell + CL_ENDS, i * 2)) != .Reorder { continue }
+        let o = seq.get(cell + CL_ENDS, i * 2 + 1)
+        let q = between_views(v, cell).apply(p)
+        if q.x >= frame_in(o).x - 8.0 && q.x <= bounds_of(cell).w { return o }
+    }
+    0
+}
+
+/// A finger comes down: on a handle it takes the cell up. A table waits a moment before that: a finger
+/// that is off at once scrolls, wherever it started. A collection does not.
+priv fn grab_handle(v: u64, waited: bool) -> bool needs { guest.App } {
+    let t = touch_in(v)
+    if t == 0 || k.r64(CY_LIST) != 0 { return false }
+    let p = touch_point(t, v)
+    if kind_of(v) == TABLE {
+        let n = if k.r64(v + TB_EDITING) == 0 { NOTHING } else { row_at(v, p) }
+        if n == NOTHING { return false }
+        let (s, row) = row_place(v, n)
+        let cell = cell_at(v, s, row)
+        if handle_at(v, cell, p) == 0 { return false }
+        if !waited && k.r64(v + SC_DELAYS) != 0 && k.r64(v + SC_ENABLED) != 0 {
+            k.w64(CY_WAITS, v)
+            k.w64(CY_TIMER, runloop.after(HELD_BACK, runloop.FUNCTION, part.address(api.GRIDS, GRID_TABLE, .Drifts), 0, 0))
+            return true
+        }
+        begin_carry(v, cell, (s, row), p)
+    } else {
+        let n = cell_under(v, p)
+        if n == NOTHING { return false }
+        let (cell, s, i) = (shown_word(v, n, 4), shown_word(v, n, 2), shown_word(v, n, 3))
+        if handle_at(v, cell, p) == 0 || !may_carry(v, s, i) { return false }
+        begin_carry(v, cell, (s, i), p)
+    }
+    k.w64(CY_BY_HANDLE, 1)
+    true
+}
+
+/// The finger on a handle moves or is gone. False if none is.
+priv fn handle_moves(v: u64, t: u64) -> bool needs { guest.App } {
+    if !carries(v) || k.r64(CY_BY_HANDLE) == 0 { return false }
+    if t != 0 { move_carry(touch_point(t, v)) }
+    true
+}
+priv fn handle_ends(v: u64, stays: bool) -> bool needs { guest.App } {
+    if k.r64(CY_WAITS) == v {
+        runloop.cancel(k.r64(CY_TIMER))
+        for w in [CY_WAITS, CY_TIMER] { k.w64(w, 0) }
+        return true
+    }
+    if !carries(v) || k.r64(CY_BY_HANDLE) == 0 { return false }
+    end_carry(stays)
+    true
+}
+
+/// Does the data source let an item of a collection be moved?
+priv fn may_carry(v: u64, s: u64, i: u64) -> bool needs { guest.App } {
+    let source = k.r64(v + GV_SOURCE)
+    if !objc.responds(source, objc.sel(ITEM_MOVES)) { return false }
+    let ask = "collectionView:canMoveItemAtIndexPath:"
+    !objc.responds(source, objc.sel(ask)) || flagged(guest.tell(source, ask, [v, index_path(s, i)]))
+}
+const ITEM_MOVES: str = "collectionView:moveItemAtIndexPath:toIndexPath:"
+const ROW_MOVES: str = "tableView:moveRowAtIndexPath:toIndexPath:"
+
+/// The app takes an item up itself; its middle will be where the app says. False if that is not
+/// possible.
+priv fn carry_item(v: u64, path: u64) -> bool needs { guest.App } {
+    if path == 0 { return false }
+    if k.r64(CY_LIST) != 0 { end_carry(false) }
+    ready_grid(v)
+    let (s, i) = (path_section(path), path_row(path))
+    if item_cell(v, s, i) == 0 || !may_carry(v, s, i) { return false }
+    take_up(v, s, i)
+    true
+}
+priv fn take_up(v: u64, s: u64, i: u64) needs { guest.App } {
+    let cell = item_cell(v, s, i)
+    begin_carry(v, cell, (s, i), middle_in(v, cell))
+}
+
+/// `p` is the finger, in the list's coordinates.
+priv fn begin_carry(v: u64, cell: u64, at: (u64, u64), p: geo.Point) needs { guest.App } {
+    close_swipes(false)
+    if kind_of(v) == TABLE { release_row(v, false) } else { release_item(v, false) }
+    k.w64(CY_LIST, objc.retain(v))
+    k.w64(CY_CELL, objc.retain(cell))
+    for w in [CY_FROM, CY_AT, CY_ASKED] { put_pair(w, at) }
+    let middle = middle_in(v, cell)
+    geo.write_point(CY_GRIP, geo.point(middle.x - p.x, middle.y - p.y))
+    k.w64(CY_BY_HANDLE, 0)
+    geo.write_point(CY_SPEED, geo.point(0.0, 0.0))
+    restack(parent_of(cell), cell, std.u64.MAX)
+    if lies_in_list(cell) {
+        // A row of a list is lifted from the others; other cells look as the layout says.
+        layer.set(record_of(cell), layer.SHADOW_BLUR, 8.0)
+        let _ = animate_with(LIFT_TIME, 0, 0, .EaseInOut) { => graphics.put_color(record_of(cell), layer.SHADOW_COLOR, 0x0000_0033) }
+    }
+    cell_updates(cell)
+}
+const LIFT_TIME: u64 = 200_000_000
+/// The middle of a cell in its list's coordinates; a section that scrolls sideways may be between.
+priv fn middle_in(v: u64, cell: u64) -> geo.Point needs { std.Unsafe } {
+    let r = frame_in(cell)
+    between_views(parent_of(cell), v).apply(geo.point(r.mid_x(), r.mid_y()))
+}
+priv fn lies_in_list(cell: u64) -> bool needs { std.Unsafe, k.Sys } { part.is(cell, "UITableViewCell") || part.is(cell, "UICollectionViewListCell") }
+
+// ---- following the finger ----
+
+/// The finger is at `p` now, in the list's coordinates.
+priv fn move_carry(p: geo.Point) needs { guest.App } {
+    let v = k.r64(CY_LIST)
+    if v == 0 { return }
+    let b = bounds_of(v)
+    geo.write_point(CY_FINGER, geo.point(p.x - b.x, p.y - b.y))
+    follow_finger(v, p)
+    steer(v)
+}
+priv fn follow_finger(v: u64, p: geo.Point) needs { guest.App } {
+    let cell = k.r64(CY_CELL)
+    let grip = geo.read_point(CY_GRIP)
+    let before = pair_at(CY_AT)
+    if kind_of(v) == TABLE {
+        let r = frame_in(cell)
+        set_frame(cell, geo.rect(r.x, p.y + grip.y - r.h / 2.0, r.w, r.h))
+        propose(v, row_place_near(v, p.y), p)
+        return
+    }
+    let ly = k.r64(v + GV_LAYOUT)
+    let path = index_path(before.0, before.1)
+    // Cells in a list only go up and down.
+    let x = if lies_in_list(cell) { middle_in(v, cell).x } else { p.x + grip.x }
+    let a = guest.ask(ly, objc.sel("layoutAttributesForInteractivelyMovingItemAtIndexPath:withTargetPosition:"), [path], [x, p.y + grip.y]).x
+    let into = parent_of(cell)
+    if a != 0 {
+        if into != v { geo.write_point(a + EA_CENTER, between_views(v, into).apply(geo.read_point(a + EA_CENTER))) }
+        place_element(into, cell, a)
+    }
+    let to = if into != v { path_beside(v, p, path) } else { guest.ask(ly, objc.sel("targetIndexPathForInteractivelyMovingItem:withPosition:"), [path], [p.x, p.y]).x }
+    propose(v, if to == 0 { before } else { (path_section(to), path_row(to)) }, p)
+}
+
+/// In a section that scrolls sideways the layout does not know where its cells are now: the index
+/// path of the cell under the finger, but for the carried one, or `was`.
+priv fn path_beside(v: u64, p: geo.Point, was: u64) -> u64 needs { guest.App } {
+    for n in 0..shown_count(v) {
+        let o = shown_word(v, n, 4)
+        if shown_word(v, n, 0) != IS_CELL || is_carried(o) { continue }
+        let b = bounds_of(o)
+        if geo.rect(0.0, 0.0, b.w, b.h).contains(between_views(v, o).apply(p)) { return shown_path(v, n) }
+    }
+    was
+}
+
+/// Among the rows in sight, the place for the carried one with the finger at `y`.
+priv fn row_place_near(v: u64, y: f64) -> (u64, u64) needs { std.Unsafe } {
+    let b = bounds_of(v)
+    let runs: Vec<collecting.Run> = []
+    for s in 0..section_count(v) { runs.push(collecting.Run { first: section_word(v, s, 0), count: section_word(v, s, 1), top: section_f(v, s, 2) + section_f(v, s, 3) }) }
+    collecting.nearest_place(runs, pair_at(CY_AT), bounds_of(k.r64(CY_CELL)).h, y, row_below(v, b.y), std.num.min(row_below(v, b.bottom()) + 1, seq.len(v + TB_HEIGHTS))) { n => row_start(v, n) + row_height(v, n).abs() }
+}
+
+/// The finger is over the place `to`: unless the app wants another, the item is shown there.
+priv fn propose(v: u64, to: (u64, u64), p: geo.Point) needs { guest.App } {
+    if to == pair_at(CY_ASKED) { return }
+    put_pair(CY_ASKED, to)
+    let (from, at) = (pair_at(CY_FROM), pair_at(CY_AT))
+    let d = k.r64(v + SC_DELEGATE)
+    let grid = kind_of(v) == GRID
+    let (asks, older) = if grid { ("collectionView:targetIndexPathForMoveOfItemFromOriginalIndexPath:atCurrentIndexPath:toProposedIndexPath:", "collectionView:targetIndexPathForMoveFromItemAtIndexPath:toProposedIndexPath:") } else { ("", "tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:") }
+    let path = index_path(to.0, to.1)
+    let wanted = if grid && objc.responds(d, objc.sel(asks)) { guest.tell(d, asks, [v, index_path(from.0, from.1), index_path(at.0, at.1), path]) } else if objc.responds(d, objc.sel(older)) { guest.tell(d, older, [v, index_path(from.0, from.1), path]) } else { path }
+    // The app's method may have ended it.
+    if !carries(v) || wanted == 0 { return }
+    let final = (path_section(wanted), path_row(wanted))
+    if final != at { show_moved(v, final, p) }
+}
+
+/// Shows the carried item at another place: the others get their new numbers and move there.
+priv fn show_moved(v: u64, to: (u64, u64), p: geo.Point) needs { guest.App } {
+    let at = pair_at(CY_AT)
+    renumber_carry(v, to)
+    if kind_of(v) == TABLE {
+        place_rows(v)
+        let _ = animate_with(carry_time(), 0, 0, .EaseInOut) { => layout_table(v) }
+        needs_layout(v)
+        return
+    }
+    let ly = k.r64(v + GV_LAYOUT)
+    let c = guest.ask(ly, objc.sel("invalidationContextForInteractivelyMovingItems:withTargetPosition:previousIndexPaths:previousPosition:"), [foundation.array([index_path(to.0, to.1)]), foundation.array([index_path(at.0, at.1)])], [p.x, p.y, p.x, p.y]).x
+    make_way(v, ly, c)
+}
+priv fn make_way(v: u64, ly: u64, context: u64) needs { guest.App } {
+    let _ = guest.tell(ly, "invalidateLayoutWithContext:", [context])
+    let _ = animate_with(carry_time(), 0, 0, .EaseInOut) { => layout_grid(v) }
+}
+priv fn carry_time() -> u64 needs { std.Unsafe } { if k.r64(NO_ANIMATIONS) == 0 { EDIT_TIME } else { 0 } }
+
+/// Everything known about the rows or items goes with them when the carried one is shown at `to`.
+priv fn renumber_carry(v: u64, to: (u64, u64)) needs { guest.App } {
+    let at = pair_at(CY_AT)
+    if at == to { return }
+    put_pair(CY_AT, to)
+    let c = collecting.Changes { moved: [(at, to)], ..collecting.Changes {} }
+    let table = kind_of(v) == TABLE
+    // Where section and number are in the lists of what is in sight and what is chosen.
+    let words: [(u64, u64, u64); 2] = if table { [(v + TB_SHOWN, 3, 0), (v + TB_CHOSEN, 2, 0)] } else { [(v + GV_SHOWN, SHOWN_WORDS, 2), (v + GV_CHOSEN, 2, 0)] }
+    for w in words {
+        for n in 0..(seq.len(w.0) / w.1) {
+            if !table && w.1 == SHOWN_WORDS && shown_word(v, n, 0) != IS_CELL { continue }
+            let i = n * w.1 + w.2
+            if c.item(seq.get(w.0, i), seq.get(w.0, i + 1)) is .Some(p) {
+                k.w64(seq.slot(w.0, i), p.0)
+                k.w64(seq.slot(w.0, i + 1), p.1)
+            }
+        }
+    }
+    if table {
+        // The headers and footers are as high as they were.
+        let heads: Vec<(u64, u64)> = []
+        for s in 0..section_count(v) { heads.push((section_word(v, s, 3), section_word(v, s, 4))) }
+        let _ = renumber_heights(v, c, [])
+        for s in 0..heads.len() {
+            k.w64(seq.slot(v + TB_SECTIONS, s * SECTION_WORDS + 3), heads[s].0)
+            k.w64(seq.slot(v + TB_SECTIONS, s * SECTION_WORDS + 4), heads[s].1)
+        }
+        return
+    }
+    renumber_known(k.r64(v + GV_LAYOUT), c, [], [])
+    if at.0 != to.0 {
+        k.w64(seq.slot(v + GV_COUNTS, at.0), seq.get(v + GV_COUNTS, at.0) - 1)
+        k.w64(seq.slot(v + GV_COUNTS, to.0), seq.get(v + GV_COUNTS, to.0) + 1)
+    }
+}
+
+// ---- at the edges ----
+
+/// How fast the content moves for a finger at `at` between the edges `low` and `high`.
+priv fn drift(at: f64, low: f64, high: f64) -> f64 { if at < low + EDGE_ZONE { -std.num.min((low + EDGE_ZONE - at) / EDGE_ZONE, 1.0) * EDGE_SPEED } else if at > high - EDGE_ZONE { std.num.min((at - high + EDGE_ZONE) / EDGE_ZONE, 1.0) * EDGE_SPEED } else { 0.0 } }
+priv fn steer(v: u64) needs { guest.App } {
+    let p = geo.read_point(CY_FINGER)
+    let b = bounds_of(v)
+    let i = adjusted(v)
+    let speed = geo.point(if can_scroll(v, 0) { drift(p.x, i.left, b.w - i.right) } else { 0.0 }, if can_scroll(v, 1) { drift(p.y, i.top, b.h - i.bottom) } else { 0.0 })
+    geo.write_point(CY_SPEED, speed)
+    let on = speed.x != 0.0 || speed.y != 0.0
+    if on && k.r64(CY_TIMER) == 0 { k.w64(CY_TIMER, runloop.after(DRIFT_STEP, runloop.FUNCTION, part.address(api.GRIDS, GRID_TABLE, .Drifts), 0, 0)) }
+}
+/// The content moves a little, and the finger is over something else.
+priv fn drifts() needs { guest.App } {
+    k.w64(CY_TIMER, 0)
+    let waits = k.r64(CY_WAITS)
+    if waits != 0 {
+        k.w64(CY_WAITS, 0)
+        let _ = grab_handle(waits, true)
+        return
+    }
+    let v = k.r64(CY_LIST)
+    if v == 0 { return }
+    let speed = geo.read_point(CY_SPEED)
+    let b = bounds_of(v)
+    let (left, right) = limits(v, 0)
+    let (top, bottom) = limits(v, 1)
+    let step = DRIFT_STEP.to_f64() / 1.0e9
+    let to = geo.point(if speed.x == 0.0 { b.x } else { std.num.clamp(b.x + speed.x * step, left, right) }, if speed.y == 0.0 { b.y } else { std.num.clamp(b.y + speed.y * step, top, bottom) })
+    if to.x == b.x && to.y == b.y { return }
+    set_offset(v, to)
+    if !carries(v) { return }
+    let p = geo.read_point(CY_FINGER)
+    follow_finger(v, geo.point(p.x + to.x, p.y + to.y))
+    if carries(v) { steer(v) }
+}
+
+// ---- letting go ----
+
+/// The cell is let go: at its new place if `stays`, else everything goes back to where it was.
+priv fn end_carry(stays: bool) needs { guest.App } {
+    let v = k.r64(CY_LIST)
+    if v == 0 { return }
+    let cell = k.r64(CY_CELL)
+    let (from, shown) = (pair_at(CY_FROM), pair_at(CY_AT))
+    let by_handle = k.r64(CY_BY_HANDLE) != 0
+    if !stays { renumber_carry(v, from) }
+    let at = if stays { shown } else { from }
+    forget_carry()
+    let grid = kind_of(v) == GRID
+    // A table says so even of a row that is where it was.
+    if at != from || stays && by_handle && !grid {
+        // The app's data becomes what is shown already.
+        let source = k.r64(v + if grid { GV_SOURCE } else { TB_SOURCE })
+        let _ = guest.tell(source, if grid { ITEM_MOVES } else { ROW_MOVES }, [v, index_path(from.0, from.1), index_path(at.0, at.1)])
+    }
+    if grid {
+        let ly = k.r64(v + GV_LAYOUT)
+        let c = guest.tell(ly, "invalidationContextForEndingInteractiveMovementOfItemsToFinalIndexPaths:previousIndexPaths:movementCancelled:", [foundation.array([index_path(at.0, at.1)]), foundation.array([index_path(shown.0, shown.1)]), if stays { 0 } else { 1 }])
+        make_way(v, ly, c)
+    } else {
+        if !stays && k.r64(v + TB_STALE) == 0 { place_rows(v) }
+        let _ = animate_with(carry_time(), 0, 0, .EaseInOut) { => layout_table(v) }
+        needs_layout(v)
+    }
+    if lies_in_list(cell) { let _ = animate_with(carry_time(), 0, 0, .EaseInOut) { => graphics.put_color(record_of(cell), layer.SHADOW_COLOR, 0) } }
+    cell_updates(cell)
+    objc.release(cell)
+    objc.release(v)
+}
+priv fn forget_carry() needs { std.Unsafe, k.Sys } {
+    if k.r64(CY_TIMER) != 0 { runloop.cancel(k.r64(CY_TIMER)) }
+    for w in [CY_LIST, CY_CELL, CY_TIMER, CY_BY_HANDLE] { k.w64(w, 0) }
+}
+/// The app changes the list while a cell is carried: everything has the numbers again that it has
+/// for the app, and the cell is one like the others.
+priv fn drop_carry(v: u64) needs { guest.App } {
+    if !carries(v) { return }
+    let cell = k.r64(CY_CELL)
+    renumber_carry(v, pair_at(CY_FROM))
+    forget_carry()
+    layer.color(record_of(cell), layer.SHADOW_COLOR, 0)
+    cell_updates(cell)
+    objc.release(cell)
+    objc.release(v)
+}
+
+// ---- the long press ----
+
+/// Collections of a `UICollectionViewController` come with a gesture for this.
+priv fn install_carrying(v: u64) needs { guest.App } {
+    let g = new_gesture("UILongPressGestureRecognizer", v, "_carries:")
+    attach_gesture(v, g)
+    objc.release(g)
+}
+/// Is such a gesture about anything here? If the data source does not move this item, a menu may
+/// open instead.
+priv fn may_hold(v: u64, g: u64) -> bool needs { guest.App } {
+    let c = if parent_of(v) == 0 { 0 } else { k.r64(parent_of(v) + V_CONTROLLER) }
+    let on = c == 0 || !part.is(c, "UICollectionViewController") || k.r64(c + GC_STANDARD) != 0
+    let n = if on { cell_under(v, point_in(geo.read_point(g + G_AT), v)) } else { NOTHING }
+    n != NOTHING && may_carry(v, shown_word(v, n, 2), shown_word(v, n, 3))
+}
+priv fn hold_moves(v: u64, g: u64) needs { guest.App } {
+    let p = point_in(geo.read_point(g + G_AT), v)
+    match k.r64(g + G_STATE) {
+        G_BEGAN => {
+            let n = cell_under(v, p)
+            if n != NOTHING && k.r64(CY_LIST) == 0 {
+                take_up(v, shown_word(v, n, 2), shown_word(v, n, 3))
+                let _ = animate_with(carry_time(), 0, 0, .EaseInOut) { => take_to(p) }
+            }
+        }
+        G_CHANGED => take_to(p)
+        G_ENDED => end_carry(true)
+        _ => end_carry(false)
+    }
+}
+/// The middle of the carried item goes to `p`.
+priv fn take_to(p: geo.Point) needs { guest.App } {
+    geo.write_point(CY_GRIP, geo.point(0.0, 0.0))
+    move_carry(p)
+}
+
+// ---- what a layout says about it ----
+
+/// The attributes of the item that is being moved: its own, with its middle at `p`, over all others.
+priv fn moving_place(ly: u64, path: u64, p: geo.Point) -> u64 needs { guest.App } {
+    let own = guest.tell(ly, "layoutAttributesForItemAtIndexPath:", [path])
+    if own == 0 { return 0 }
+    let a = objc.autorelease(guest.tell(own, "copyWithZone:", [0]))
+    geo.write_point(a + EA_CENTER, p)
+    k.w64(a + EA_Z, std.i64.MAX.to_u64())
+    a
+}
+/// The index path of the item whose place `p` is in: `was`, if there is none.
+///
+/// Below each other, a low item has room for only a part of a high one; a finger that rests must
+/// not have the two change places again and again.
+priv fn moving_target(ly: u64, was: u64, p: geo.Point) -> u64 needs { guest.App } {
+    let found: u64 = 0
+    for a in foundation.items(guest.ask(ly, objc.sel("layoutAttributesForElementsInRect:"), [], [p.x, p.y, 1.0, 1.0]).x) {
+        if k.r64(a + EA_CATEGORY) != IS_CELL || k.r64(a + EA_HIDDEN) != 0 || !place_frame(a).contains(p) { continue }
+        if found == 0 || k.r64(a + EA_Z).to_i64() > k.r64(found + EA_Z).to_i64() { found = a }
+    }
+    if found == 0 { return was }
+    let own = guest.tell(ly, "layoutAttributesForItemAtIndexPath:", [was])
+    if own == 0 { return k.r64(found + EA_PATH) }
+    let (r, to) = (place_frame(own), place_frame(found))
+    let stacked = (r.x - to.x).abs() < 0.5 && (r.w - to.w).abs() < 0.5
+    if stacked && (to.y > r.y && p.y < to.bottom() - r.h || to.y < r.y && p.y > to.y + r.h) { was } else { k.r64(found + EA_PATH) }
+}
+/// A context that says which items were moved to where.
+priv fn moving_context(ly: u64, to: u64, before: u64, p: geo.Point) -> u64 needs { guest.App } {
+    let c = objc.autorelease(guest.tell(guest.tell(guest.tell(objc.isa(ly), "invalidationContextClass", []), "alloc", []), "init", []))
+    let _ = graphics.keep(c + IC_AFTER, to)
+    let _ = graphics.keep(c + IC_BEFORE, before)
+    geo.write_point(c + IC_TARGET, p)
+    c
+}

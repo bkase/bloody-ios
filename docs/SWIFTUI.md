@@ -503,7 +503,7 @@ For other parts:
   `cover(n, true)` darkens tints behind, as a sheet does.
 - `swiftui.modifiers.content_shape(node, kinds)` is what the app says with `contentShape`.
 - `swiftui.sheets.is_in_bubble(item)`: a bar in a popover is lower.
-- `symbols.said(name)` is what UIKit calls a symbol; menus have those names.
+- `symbols.said(name)` is what UIKit calls a symbol; menus have those names (chapter 22).
 - Glass (`swiftui.panels.glaze`) and its lines (`line_ops`) are the same for alerts, menus and bubbles.
 - `swiftui.presentation.shade_screen(true)` takes the hue out of the tint of the screen itself; in UIKit
   `uikit.shown_tint(view)` is the tint as it is just now.
@@ -734,11 +734,11 @@ Mistakes that cost time:
   it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
   "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
   `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
-- UIKit, alone or inside SwiftUI: nothing is loaded from nib files and storyboards (`UINib` says so);
-  rows and cells are not picked up and moved by a finger, except with the handles of a list that is
-  being edited; what a cell offers in a context menu is not asked for; the diffable data sources are
-  those of Swift, not the classes of Objective-C. A sideways section of a compositional layout comes to
-  rest up to 24 points short of where a fling takes it on Apple's.
+- UIKit, alone or inside SwiftUI: rows and cells are moved by hand within their table or collection
+  (`uikit_carry.blood`), but not dragged out of it or between two of them; an empty place of a
+  collection does not offer a context menu; the diffable data sources are those of Swift, not the
+  classes of Objective-C. A sideways section of a compositional layout comes to rest up to 24 points
+  short of where a fling takes it on Apple's.
 - Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
   `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
 
@@ -831,6 +831,25 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
 - Cells are measured when they come into sight. If something above what one looks at turns out to be
   longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
 - Colors with a name are equal only to themselves, as on Apple's, however alike they are.
+- What a subclass written in Swift overrides with a bridged struct (`updateConfiguration(using:)`,
+  `configurationState`) has another name in Objective-C, `_bridged…`: ask with `cell_override`.
+
+### UIKit's bars and searching
+
+| what | where |
+|---|---|
+| navigation, tab and tool bars | `uikit_bars` |
+| `UISearchBar`, `UISearchController`: the bar, what lies over the screen meanwhile | `uikit_search` |
+| `UISearchTextField`, its glass and its tokens | `uikit_search_field` |
+| suggestions | `uikit_offers` |
+
+- `bar_parts(bar, item)` says where everything of a navigation bar is, `bar_rests` how high it is
+  before anything scrolls and how much of that can go. Whoever adds a part adds it there: layout,
+  scrolling and the way from one screen to the next all ask these two.
+- What a search lays over a screen is one view, `SE_COVER`: the veil, the controller with results, the
+  list of suggestions, in this order. It has the screen's safe area and goes where the screen goes.
+- What is asked of a text field's subclass (`textRect(forBounds:)`, `leftViewRect(forBounds:)`, …) is
+  asked each time it is laid out, because an app may override any of them: `asked_rect`.
 
 ## 18. What moves, and what fingers do
 
@@ -868,7 +887,10 @@ as fast (`swiftui.animation.merge`). SwiftUI's usual spring is not a formula but
 and address, or some numbers). For every picture on the way the part's `on_the_way` is asked for the
 drawing with the data in between; colors, widths and points of the same kind of drawing move
 without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot be compared follow each
-other.
+other. A fade that is overtaken by the next one is not drawn inside of it: `draw.overtaken` keeps the
+drawings side by side, each with its share, and forgets those that nobody sees any more. Whatever you
+keep for a movement that can be interrupted for ever has to end like that; an app left alone for ten
+minutes shows it (script: `run 60000`, `list A`, `memory`, `run 540000`, `list B`, `memory`).
 
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
@@ -1069,6 +1091,9 @@ What other parts use of it:
   behind a bordered button; `press(i, on)` makes a button look pressed. `OFF_KEY` in an environment is the
   color of buttons in there that cannot be used (`AS_OTHERS`: they look like the others); `VALUE_KEY` says that a view is
   the title of a menu's button or the value in a link, where a `Label` looks another way.
+- `swiftui.controls.dress(n, c, made, strong)` gives a button's label its environment; `is_default(env)`: is it
+  the button that Return presses (`keyboardShortcut(.defaultAction)`)? Its letters are semibold then, unless the label
+  or a style of the app's says something about them; a button that is a row or stands in a bar does not change.
 - `swiftui.beside.size/arrange/place` for a control with a label in front of it; `beside.called(i, slot)` is
   the name under which it is found, also when its label is hidden or it stands in a `LabeledContent`.
   `beside.more_for_rows(env, ph)` is the odd third of a point that a menu picker asks a row for.
@@ -1078,7 +1103,9 @@ What other parts use of it:
   controls follow it, as Apple's do because they are UIKit's.
 - `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
   month; the first piece gets the layer the first piece had last time, and so on.
-- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows. How high the rows are
+  and how high the wheel is decides how far around it each is (`seen`, `turn_to_reach`, `window` take both).
+  A `UIPickerView` lower than 216 points has rows of 24, unless its delegate says it; SwiftUI's stay as they are.
 - `swiftui.colors.accent_in(env)` is `Color.accentColor`: what `accentColor(_:)` said, else the tint *around*
   the innermost list, page or `TabView`, which mark their insides with `swiftui.styles.hosted(env)`. A tint
   that is set in there colors controls and not that color.
@@ -1095,6 +1122,9 @@ What other parts use of it:
   what `backgroundStyle` has said instead; under a style of the app's all levels look the same.
 - `swiftui.colors.in_scheme(env, dark)` is the environment of a window or sheet that is dark; `.colorScheme(…)` on a
   view changes only the colors in it, not what is the window's (materials, plates of `UIKit`).
+- `swiftui.styles.Place.used_for`: in front of a material `.primary` and the levels below it look different in
+  `SHAPES`, in `LETTERS` (also lines: anything stroked) and in `SYMBOLS`; a `Canvas` paints as if there were none
+  (`DRAWINGS`).
 - `swiftui.spacing.apart(s)` and `stacked(above, below)`: what a control asks of its neighbours in a stack that has
   other views at its ends.
 - `layer.PIECE`: a layer that belongs to the layer it is in, and is freed with it. `panes` set it for what they make;
@@ -1105,6 +1135,12 @@ What other parts use of it:
 - `swiftui.nodes.borrow(object)` marks a `@State` that a closure of a view further out reads
   (`ForEach(items.indices) { items[$0] }`): a branch on its way out does not hear of its changes any more, or
   it would ask for an item that is gone.
+- `swiftui.spoken.widen(l, content, r)`: for accessibility the element `l` is as large as `r`, counted from the corner
+  of the layer that holds the layers of `content`. Frames there: a plain button, or one of a style of the app's, is as
+  large as what there is to see of its label, any other at least as its layout; a shape as large as its path; the
+  picture in the icon of a `Label` that has a background is as large as that.
+- `swiftui.spacing.Edge.symbol`: a picture in a stack is as far from what is below it as it reaches below its line
+  (`symbols.less_air` takes away what grows with the letters); `spacing.NONE` where there is none.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
@@ -1130,8 +1166,6 @@ Rules that were measured, and that are easy to break:
   have digits of one width, and a week begins as in the country of the locale. `BLOODY_NOW` (seconds since
   1970) sets the day, to compare with a picture of a calendar that was taken on another one.
 - The page of a `.navigationLink` picker has a small title, and choosing what is chosen already stays there.
-- Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
-  `symbols.measure` works out other sizes and weights from those, within a pixel.
 
 ## 21. Lists, forms and scrolling
 
@@ -1225,3 +1259,68 @@ Rules that were measured, and that are easy to break:
 - Rows of plain and inset lists have the background of the screen behind them, and what `.background`
   puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
+
+## 22. Symbols
+
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all that we
+found iOS 18.6 to have. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
+made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
+from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
+level, how much of it is covered, colors, steps and labels.
+
+| what | where |
+|---|---|
+| sizes, drawing, colors, weights | `symbols` |
+| the rules that make a name of others | `symbol_making` (the same namespace) |
+| drawings, and names for the same one | `ART`, `SAME` in `symbol_art`; how one is written stands above them |
+| frames and edges | `SIZES` in `symbol_sizes` |
+| what VoiceOver says | `SAID` in `symbol_names` |
+| symbols that move | `swiftui.symbol_effects` |
+| UIKit's images of symbols, configurations | `uikit_symbols` |
+
+What to call:
+
+- `symbols.measure(name, size, weight, scale)` is the frame with the baseline, exact to the pixel in text
+  of 17 points and within one elsewhere. `symbols.Drawn { name, size, … }.ops(…)` are the drawing
+  operations, `.parts(…)` the same one part at a time, for what moves by itself or shows a value.
+- `symbols.exists(name)`: is there such a symbol? An unknown name is as on iOS: `UIImage(systemName:)`
+  is `nil`, an `Image` is empty and takes no room but the space beside it in a `Label`, and the program
+  says `No symbol named 'x' found in system symbol set` once.
+- `symbols.variant(name, fill, …)` is what `symbolVariant` makes of a name, `symbols.said(name)` what
+  UIKit and all menus call it, `symbols.spoken(name)` what SwiftUI does. 997 have a name of their own;
+  the others are called what they are (`leaf`, `iphone.gen3`).
+
+**A new drawing** is a row in `ART`, such as `("trash", "s M 4 6 L 20 6 …")`: words for how something is
+drawn, then outlines, in a box of 24 by 24 that is then fitted into the measured edges. Other symbols can
+be parts of it. Filled, circled, slashed and badged ones and those with a half filled come by
+themselves; look at how they come out before you draw one by itself. A symbol that iOS got later needs
+a row in `SIZES` first, from a probe on the Mac that draws `UIImage(systemName:)` at 100 points.
+
+**Looking at them** needs no app:
+
+    blood build symbols.tool.main -o build/symbols
+    build/symbols sheet OUT.png 'trash*' folder.badge.plus     # a picture with their names
+    build/symbols sheet OUT.png 900 fading @names.txt          # heavy, by levels, names from a file
+    build/symbols twins 'arrow*'                               # which look the same
+    build/symbols steps 'wifi*'                                # which show a value, in how many steps
+    build/symbols count
+
+`flat` is one color, `fading` hierarchical, `layers` a palette and `own` multicolor. Look at 100 and 900 as
+well as 400. The tests check that each of the 1,848 names apps use most is drawn and measured, and that no
+two symbols look the same unless they are the same thing.
+
+What was measured, and is easy to break:
+
+- Lines grow with the weight, but not into each other: `heavier` measures how far each is from its
+  neighbours and from itself, and gives it as much as there is room. So a heavy bar code still has bars,
+  the "!" in a badge its point and a hand its finger. Lines that meet get at least 40 % of the growth.
+- What stands in a circle is as large as it is by what it is (`INNER_SIZES`): letters, signs and
+  arrows differ. Its lines are thinner than those of the same symbol alone.
+- Which level a part has is measured for each symbol; a filled one can have others than its outline
+  (`@1` at the end of its size).
+- A value from 0 to 1 lights the steps up to it: of three, the first at anything above 0, the second above
+  a third. 258 names show one. What is crossed out shows none, nor does a badge but `wifi` and
+  `waveform`.
+- Colors of their own: `heart` and all that is made of it are red (`OWN`), but some are not, and those are
+  there with `tint`. A badge has its color on whatever it is.
+- UIKit's image of a symbol with something that hangs over is wider than SwiftUI's frame of it.
