@@ -26,8 +26,10 @@ priv fn archive_class(o: u64) -> Vec<str> needs { std.Unsafe, k.Sys } {
         DICTIONARY => if objc.inherits(c, cls(M_DICTIONARY)) { ["NSMutableDictionary", "NSDictionary"] } else { ["NSDictionary"] }
         SET => if objc.inherits(c, cls(M_SET)) { ["NSMutableSet", "NSSet"] } else { ["NSSet"] }
         DATA => if objc.inherits(c, cls(M_DATA)) { ["NSMutableData", "NSData"] } else { ["NSData"] }
+        NUMBER => ["NSDecimalNumberPlaceholder", "NSDecimalNumber", "NSNumber", "NSValue"]
         _ => []
     }
+    if is_a(o, PREDICATE) || is_a(o, EXPRESSION) { return predicate_classes(o) }
     if own.is_empty() {
         let at = plain_class(o)
         while at != 0 && at != k.r64(world.NSOBJECT) {
@@ -68,7 +70,7 @@ priv fn class_place(a: u64, names: [str]) -> u64 needs { std.Unsafe, k.Sys, k.Ca
 priv fn archive(a: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     if o == 0 { return place(0) }
     // Objects are told apart by address; equal strings and numbers are written once anyway.
-    let plain = family(o) == STRING && (k.r32(o + 12) & MUTABLE) == 0 || family(o) == NUMBER
+    let plain = family(o) == STRING && (k.r32(o + 12) & MUTABLE) == 0 || family(o) == NUMBER && !is_a(o, DECIMAL)
     let key = if plain { o } else { objc.autorelease(new_value("^v", [f64.from_bits(o)])) }
     let have = table_get(slot(a, A_SEEN), key)
     if have != 0 { return place(as_int(have).to_u64()) }
@@ -91,10 +93,13 @@ priv fn archive(a: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
             put_text(d, "NS.base", archive(a, slot(o, 2)))
             put_text(d, "NS.relative", archive(a, slot(o, 1)))
         }
+        NUMBER => archive_decimal(d, o)
         UUID => put_text(d, "NS.uuidbytes", objc.autorelease(new_data(k.bytes(o + 8, 16))))
         NULL => {}
         VALUE => put_text(d, "NS.bytes", objc.autorelease(new_data(k.bytes(value_bytes(o), type_size(slot(o, 1))))))
-        _ => {
+        _ => if is_a(o, PREDICATE) || is_a(o, EXPRESSION) {
+            for (key, v) in archive_predicate(a, o) { put_text(d, key, v) }
+        } else {
             if !objc.responds(o, objc.sel("encodeWithCoder:")) {
                 raise("NSInvalidArgumentException", "-[${objc.name(plain_class(o))} encodeWithCoder:]: unrecognized selector sent to instance 0x${hex(o)}")
             }
@@ -107,6 +112,29 @@ priv fn archive(a: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     if family(o) == VALUE { put_text(d, "NS.type", string(k.cstr(slot(o, 1)))) }
     put_text(d, "$$class", class_place(a, archive_class(o)))
     place(i)
+}
+
+/// The digits of a decimal number, as they are in memory: a word of facts and eight pieces.
+priv fn archive_decimal(d: u64, o: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let head = k.r32(o + EXACT).to_u64()
+    put_text(d, "NS.mantissa", objc.autorelease(new_data(k.bytes(o + EXACT + 4, 16))))
+    for (key, v) in [("NS.mantissa.bo", 1i64), ("NS.exponent", signed(head & 0xff, 8).to_i64()), ("NS.length", (head >> 8 & 15).to_i64())] { put_text(d, key, objc.autorelease(new_int(v))) }
+    for (key, bit) in [("NS.negative", 12u64), ("NS.compact", 13u64)] { put_text(d, key, boolean((head >> bit & 1) != 0)) }
+}
+priv fn unarchive_decimal(d: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let facts = as_int(get_text(d, "NS.length")).to_u64() & 15
+    let at = heap.alloc(20)
+    k.w32(at, ((as_int(get_text(d, "NS.exponent")) & 0xff).to_u64() | facts << 8 | (as_int(get_text(d, "NS.negative")).to_u64() & 1) << 12).to_u32())
+    let raw = get_text(d, "NS.mantissa")
+    for i in 0..8u64 {
+        let low = if data_length(raw) == 16 { k.r8(data_at(raw) + i * 2).to_u16() } else { 0 }
+        let high = if data_length(raw) == 16 { k.r8(data_at(raw) + i * 2 + 1).to_u16() } else { 0 }
+        // Big ends come first in archives of old machines.
+        k.w16(at + 4 + i * 2, if as_int(get_text(d, "NS.mantissa.bo")) == 2 { low << 8 | high } else { high << 8 | low })
+    }
+    let made = new_decimal(swift.decimal.read(at))
+    heap.free(at)
+    made
 }
 
 priv fn places(a: u64, list: [u64]) -> u64 needs { std.Unsafe, k.Sys, k.Call } { array([archive(a, x) for x in list]) }
@@ -207,6 +235,8 @@ priv fn make_archived(u: u64, at: u64, d: u64, names: u64) -> u64 needs { std.Un
             return o
         }
         NULL => return single(THE_NULL)
+        DECIMAL => return unarchive_decimal(d)
+        PREDICATE | COMPARISON | COMPOUND | EXPRESSION => return unarchive_predicate(u, d, names)
         VALUE | VALUE_C => {
             let raw = get_text(d, "NS.bytes")
             let v = blank_value(objc.sel(text(get_text(d, "NS.type"))), data_length(raw))
@@ -254,11 +284,11 @@ priv fn archive_root(o: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
 
 @derive(Copy, Eq, Show)
 priv enum ArchiveFn {
-    None, Nothing, Yes, Drop, Archived, ToFile, Init, Finish, Data, PutObject, PutWord, PutInt, PutBool, PutDouble, PutFloat, PutBytes, PutPair, PutRect,
-    Unarchived, UnarchivedFile, UnarchivedError, UnarchivedOf, Open, OpenOld, Has, GetObject, GetWord, GetInt, GetBool, GetDouble, GetFloat, GetBytes, GetPair, GetRect
+    None, Nothing, Yes, Drop, Archived, ToFile, Init, Finish, Data, PutObject, PutWord, PutInt, PutBool, PutDouble, PutFloat, PutBytes, PutPair, PutRect, PutTransform,
+    Unarchived, UnarchivedFile, UnarchivedError, UnarchivedOf, Open, OpenOld, Has, GetObject, GetWord, GetInt, GetBool, GetDouble, GetFloat, GetBytes, GetPair, GetRect, GetTransform, GetTable
 }
 
-const ARCHIVE_TABLE: [(str, ArchiveFn); 72] = [
+const ARCHIVE_TABLE: [(str, ArchiveFn); 78] = [
     ("", .None)
     ("-[NSKeyedArchiver dealloc]", .Drop)
     ("-[NSKeyedUnarchiver dealloc]", .Drop)
@@ -293,6 +323,8 @@ const ARCHIVE_TABLE: [(str, ArchiveFn); 72] = [
     ("-[NSCoder encodeUIOffset:forKey:]", .PutPair)
     ("-[NSCoder encodeCGRect:forKey:]", .PutRect)
     ("-[NSCoder encodeUIEdgeInsets:forKey:]", .PutRect)
+    ("-[NSCoder encodeDirectionalEdgeInsets:forKey:]", .PutRect)
+    ("-[NSCoder encodeCGAffineTransform:forKey:]", .PutTransform)
     ("+[NSKeyedUnarchiver unarchiveObjectWithData:]", .Unarchived)
     ("+[NSKeyedUnarchiver unarchiveObjectWithFile:]", .UnarchivedFile)
     ("+[NSKeyedUnarchiver unarchiveTopLevelObjectWithData:error:]", .UnarchivedError)
@@ -329,6 +361,10 @@ const ARCHIVE_TABLE: [(str, ArchiveFn); 72] = [
     ("-[NSCoder decodeUIOffsetForKey:]", .GetPair)
     ("-[NSCoder decodeCGRectForKey:]", .GetRect)
     ("-[NSCoder decodeUIEdgeInsetsForKey:]", .GetRect)
+    ("-[NSCoder decodeDirectionalEdgeInsetsForKey:]", .GetRect)
+    ("-[NSCoder decodeCGAffineTransformForKey:]", .GetTransform)
+    ("-[NSCoder decodeDictionaryWithKeysOfClass:objectsOfClass:forKey:]", .GetTable)
+    ("-[NSCoder decodeDictionaryWithKeysOfClasses:objectsOfClasses:forKey:]", .GetTable)
     ("-[NSObject awakeAfterUsingCoder:]", .Nothing)
     ("-[NSObject replacementObjectForCoder:]", .Nothing)
 ]
@@ -366,6 +402,11 @@ pub fn call_archive(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Cal
         .PutPair => file(me, f.x(2), objc.retain(archive(me, string(braces([f.d(0), f.d(1)], false)))))
         .PutRect => file(me, f.x(2), objc.retain(archive(me, string(braces([f.d(0), f.d(1), f.d(2), f.d(3)], true)))))
 
+        .PutTransform => {
+            let v = [k.rf64(f.x(2) + i * 8) for i in 0..6u64]
+            file(me, f.x(3), objc.retain(archive(me, string(braces(v, false).replace("{", "[").replace("}", "]")))))
+        }
+
         .Unarchived => f.ret(unarchive_root(f.x(2), 0))
         .UnarchivedFile => f.ret(if read_file(text(f.x(2))) is .Some(b) { unarchive_root(objc.autorelease(new_data(b)), 0) } else { 0 })
         .UnarchivedError => f.ret(unarchive_root(f.x(2), f.x(3)))
@@ -402,6 +443,12 @@ pub fn call_archive(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Cal
             let d = decoded(me, f.x(2))
             if f.x(3) != 0 { k.w64(f.x(3), data_length(d)) }
             f.ret(data_at(d))
+        }
+        .GetTable => f.ret(decoded(me, f.x(4)))
+        // Returned through the caller's own memory, being too big for registers.
+        .GetTransform => {
+            let v = numbers_in(text(decoded(me, f.x(2))))
+            geo.ret_affine(f, if decoded(me, f.x(2)) == 0 { geo.IDENTITY } else { geo.Affine { a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5] } })
         }
         .GetPair | .GetRect => {
             let v = numbers_in(text(decoded(me, f.x(2))))
