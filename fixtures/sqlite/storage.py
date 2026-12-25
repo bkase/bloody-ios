@@ -9,6 +9,7 @@ KIND is one of
     turns   ours and the real one change the same file in turns, also with a write-ahead log
     damage  bytes of good files are changed; ours must answer, whatever it is
     peers   several connections to one file, at once
+    cursors several cursors in a tree that changes
     copies  VACUUM, backups, databases in memory
 """
 import argparse, copy, functools, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
@@ -835,7 +836,100 @@ def copies(o, seed, folder, steps):
     o.do("close 0")
 
 
-KINDS = dict(write=write, turns=turns, damage=damage, peers=peers, copies=copies)
+def cursors(o, seed, folder, steps):
+    """Cursors that stay in a tree while others change it: each goes on from the entry it was on, or
+    from where that was."""
+    r = random.Random(seed)
+    encoding_of_file[0] = 1
+    o.do("wipe ~/w.db", "open 0 ~/w.db", f"shape 0 {r.choice([512, 1024, 4096])} 0 {r.choice([0, 1])} 1")
+    table = r.random() < 0.5
+    root = int(o.one("table 0" if table else "index 0"))
+    letters = "-" if table else r.choice(["b", "B"])
+    keys = set()
+    n = r.choice([20, 200, 2000])
+    pad = lambda k: "x" * random.Random(k).choice([0, 5, 40, 40, 100, 600])
+    # An entry of an index is its key: a number and then something that makes it long.
+    entry = lambda k: f"i{k} {token(pad(k))}"
+    put = lambda k: f"row 0 {root} {k} {entry(k)}" if table else f"key 0 {root} {letters}b {entry(k)}"
+    take = lambda k: f"rm 0 {root} {k}" if table else f"rmkey 0 {root} {letters}b {entry(k)}"
+    for _ in range(r.randrange(n)):
+        k = r.randrange(n)
+        keys.add(k)
+        o.do(put(k))
+    down = letters == "B"
+    behind = lambda k: min((x for x in keys if x > k), default=None) if not down else max((x for x in keys if x < k), default=None)
+    before = lambda k: max((x for x in keys if x < k), default=None) if not down else min((x for x in keys if x > k), default=None)
+    at = {}
+    for i in range(3):
+        o.do(f"cursor 0 {i} {root} {letters}{'' if table else 'b'}")
+        at[i] = None
+    points = []
+    for _ in range(steps * 10):
+        k = r.random()
+        i = r.randrange(3)
+        if k < 0.3:
+            x = r.randrange(n)
+            if x in keys and r.random() < 0.7:
+                keys.remove(x)
+                o.do(take(x))
+            else:
+                # A cursor whose entry is gone is between two others. What comes there meanwhile it
+                # may see or not, with the real one too.
+                at = {i: y if y in keys else None for i, y in at.items()}
+                keys.add(x)
+                o.do(put(x))
+        elif k < 0.35:
+            j = r.randrange(3)
+            if j < len(points):
+                o.do(f"release 0 {j}")
+                points = points[:j]
+            points.append(set(keys))
+            o.do(f"points 0 {len(points)}")
+        elif k < 0.37 and points:
+            j = r.randrange(len(points))
+            points = points[: j + 1]
+            # A cursor whose entry is gone does not come back with it.
+            at = {i: x if x in keys else None for i, x in at.items()}
+            keys = set(points[j])
+            o.do(f"back 0 {j}")
+        elif k < 0.45:
+            x = r.randrange(n)
+            how = r.randrange(5)
+            order = sorted(keys, reverse=down)
+            want = pick([((k > x) - (k < x)) * (-1 if down else 1) for k in order], how)
+            at[i] = order[want[0]] if want else None
+            tell(o, i, f"{'row' if table else 'key'} {how} {'' if table else 'i'}{x}", at[i], entry)
+        elif k < 0.5:
+            at[i] = min(keys, default=None) if (r.random() < 0.5) != down else max(keys, default=None)
+            tell(o, i, "first" if (at[i] == (max if down else min)(keys, default=None)) else "last", at[i], entry)
+        elif at[i] is not None:
+            if k < 0.8:
+                at[i] = behind(at[i])
+                tell(o, i, "next", at[i], entry)
+            elif k < 0.85:
+                at[i] = before(at[i])
+                tell(o, i, "previous", at[i], entry)
+            elif k < 0.9:
+                tell(o, i, "stay", at[i] if at[i] in keys else None, entry)
+            elif at[i] in keys:
+                keys.remove(at[i])
+                o.do(f"go 0 {i} delete")
+    got = o.ask(f"check 0 1 {root}")[0]
+    if got != ["ok"]:
+        raise Wrong(f"our check: {got[:5]}")
+    for i in range(3):
+        o.do(f"leave 0 {i}")
+    o.do("commit 0", "close 0")
+
+
+def tell(o, i, how, want, entry):
+    got = o.one(f"go 0 {i} {how}")
+    want = "none" if want is None else entry(want)
+    if got.rstrip() != want:
+        raise Wrong(f"cursor {i} {how}: ours {got[:60]}, not {want[:60]}")
+
+
+KINDS = dict(cursors=cursors, write=write, turns=turns, damage=damage, peers=peers, copies=copies)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
