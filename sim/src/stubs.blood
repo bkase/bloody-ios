@@ -32,6 +32,12 @@ pub const NUMBERS: u64 = 0x2_0000
 /// `invoke(record)`: calls the app with every argument register, and keeps every result.
 pub const INVOKE: u64 = world.STUBS + 0x10_2000
 
+/// What `RETAIN`, `RELEASE` and `RELEASE_KEEP` do with an object the compiler put on the stack.
+const RETAIN_LOCAL: u64 = INVOKE + 0x100
+const RELEASE_LOCAL: u64 = INVOKE + 0x180
+const RELEASE_KEEP_LOCAL: u64 = INVOKE + 0x200
+const LOCAL_END: u64 = INVOKE + 0x480
+
 /// Size of the gate's frame; the caller's stack arguments start right after it.
 pub const FRAME: u32 = 256
 
@@ -165,13 +171,16 @@ priv fn msg_send_super(miss: u64) -> a64.Code {
 }
 
 /// Adds or drops one reference to x0. Changes only x16 and x17, which is what the variants that
-/// take another register promise their callers.
-priv fn counter(at: u64, slow: u64, add: bool, keep: bool) -> a64.Code {
+/// take another register promise their callers. `local` does it for objects on the stack.
+priv fn counter(at: u64, slow: u64, add: bool, keep: bool, local: u64) -> a64.Code {
     let c = a64.Code.at(at)
-    // Only heap blocks are counted; everything else lives forever.
+    // Only heap blocks and some locals are counted; everything else lives forever.
     c.put(a64.lsr(16, 0, 34))
     c.put(a64.cmp_imm(16, (world.HEAP >> 34).to_u32()))
-    c.put(a64.b_cond(a64.EQ, 8))
+    c.put(a64.b_cond(a64.EQ, 20))
+    c.put(a64.cmp_imm(16, (world.STACKS >> 34).to_u32()))
+    c.put(a64.b_cond(a64.NE, 8))
+    c.jump(local)
     c.put(a64.ret())
     c.put(a64.stp(9, 10, a64.SP, -16))
     c.put(a64.ubfx(16, 0, 16, 18))
@@ -199,20 +208,51 @@ priv fn counter(at: u64, slow: u64, add: bool, keep: bool) -> a64.Code {
         let gap = c.gap(last)
         c.fill(last, a64.cbz32(10, gap))
         c.put(a64.ldp(9, 10, a64.SP, -16))
-        if keep {
-            c.put(a64.sub_imm(a64.SP, a64.SP, SAVED))
-            save_all(mut c, false)
-            c.load(17, slow)
-            c.put(a64.bl(GATE.to_i64() - c.here().to_i64()))
-            save_all(mut c, true)
-            c.put(a64.add_imm(a64.SP, a64.SP, SAVED))
-            c.put(a64.ret())
-        } else {
-            c.load(17, slow)
-            c.jump(GATE)
-        }
+        last_release(mut c, slow, keep)
     }
     c
+}
+
+/// The same for an object on the stack, which counts in its own header; see [[heap.local]].
+priv fn local_counter(at: u64, slow: u64, add: bool, keep: bool) -> a64.Code {
+    let c = a64.Code.at(at)
+    c.put(a64.ldr(16, 0, 8))
+    c.put(a64.lsr(17, 16, 32))
+    c.put(a64.cmp_imm(17, heap.LOCAL))
+    c.put(a64.b_cond(a64.EQ, 8))
+    c.put(a64.ret())
+    let last: u64 = 0
+    if add {
+        c.put(a64.add_imm(16, 16, 1))
+    } else {
+        c.put(a64.ubfx(17, 16, 0, 28))
+        last = c.hole()
+        c.put(a64.sub_imm(16, 16, 1))
+    }
+    c.put(a64.str32(16, 0, 8))
+    c.put(a64.ret())
+    if !add {
+        let gap = c.gap(last)
+        c.fill(last, a64.cbz32(17, gap))
+        last_release(mut c, slow, keep)
+    }
+    c
+}
+
+/// Sends x0 to its end. With `keep`, no register changes but x16 and x17.
+priv fn last_release(mut c: a64.Code, slow: u64, keep: bool) {
+    if !keep {
+        c.load(17, slow)
+        c.jump(GATE)
+        return
+    }
+    c.put(a64.sub_imm(a64.SP, a64.SP, SAVED))
+    save_all(mut c, false)
+    c.load(17, slow)
+    c.put(a64.bl(GATE.to_i64() - c.here().to_i64()))
+    save_all(mut c, true)
+    c.put(a64.add_imm(a64.SP, a64.SP, SAVED))
+    c.put(a64.ret())
 }
 
 /// Swift and Objective-C call these with a pointer to {thunk, key, offset} in x0 and expect only
@@ -355,13 +395,16 @@ pub fn create(host: u64, n: Numbers) needs { std.Unsafe, k.Sys } {
     write(thread_start(), MSG_SEND)
     write(msg_send(n.send_miss), MSG_SEND_SUPER)
     write(msg_send_super(n.send_miss), RETAIN)
-    write(counter(RETAIN, 0, true, false), RELEASE)
-    write(counter(RELEASE, n.release_last, false, false), TLV_GET)
+    write(counter(RETAIN, 0, true, false, RETAIN_LOCAL), RELEASE)
+    write(counter(RELEASE, n.release_last, false, false, RELEASE_LOCAL), TLV_GET)
     write(tlv_get(), ALARM)
     write(alarm(), RETAIN_REG)
     write(preempt(n.yield_now), RELEASE_KEEP)
-    write(counter(RELEASE_KEEP, n.release_last, false, true), IMPORTS)
-    write(invoke(), INVOKE + 0x100)
+    write(counter(RELEASE_KEEP, n.release_last, false, true, RELEASE_KEEP_LOCAL), IMPORTS)
+    write(invoke(), RETAIN_LOCAL)
+    write(local_counter(RETAIN_LOCAL, 0, true, false), RELEASE_LOCAL)
+    write(local_counter(RELEASE_LOCAL, n.release_last, false, false), RELEASE_KEEP_LOCAL)
+    write(local_counter(RELEASE_KEEP_LOCAL, n.release_last, false, true), LOCAL_END)
     for r in 0..31u64 {
         for release in [false, true] {
             let c = a64.Code.at(if release { release_reg(r) } else { retain_reg(r) })
