@@ -176,7 +176,7 @@ What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to std
 
 ### Debug builds
 
-Xcode's debug build of `NAME.app` is a small executable that opens `NAME.debug.dylib`, which has
+Xcode's debug build of `NAME.app` is a small executable that links `NAME.debug.dylib`, which has
 the app, and looks up its entry point there. The loader takes both as they are (`loader.blood`);
 the previews such a build carries are declared in `swiftui_previews.blood`, and nobody shows them.
 
