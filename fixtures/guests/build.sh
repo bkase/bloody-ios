@@ -18,5 +18,12 @@ for g in "$@"; do
     # A first line `// flags: …` adds compiler flags, such as -fobjc-arc.
     head -1 "$g.m" | grep -q '^// flags: ' && extra=$(head -1 "$g.m" | sed 's|^// flags: ||')
     clang $flags $extra -c "$g.m" -o "$out/$g.o"
-    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains -lSystem "$out/$g.o" -o "$out/$g"
+    # A line `// links: CoreData` names frameworks that ours only come to when an app links them; what
+    # they have is in the one library above, so these are empty.
+    needed=""
+    for f in $(sed -n 's|^// links: ||p' "$g.m"); do
+        printf -- "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios-simulator ]\ninstall-name: '/System/Library/Frameworks/%s.framework/%s'\n...\n" "$f" "$f" >"$out/sdk/$f.tbd"
+        needed="$needed -needed_library $out/sdk/$f.tbd"
+    done
+    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains -lSystem $needed "$out/$g.o" -o "$out/$g"
 done

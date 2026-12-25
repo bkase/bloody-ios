@@ -47,10 +47,20 @@ pub fn entry(path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.App } {
     match out {
         .Ok(found) => found
         .Err(e) => {
-            api.report("a store that cannot be read: SQLite's code ${e.code}")
+            if e.code & 0xff != sqlite.codes.CANTOPEN { api.report("a store that cannot be read: SQLite's code ${e.code}") }
             .None
         }
     }
+}
+/// Can such a file not even be opened? One with a journal beside it needs a third file, which nobody can
+/// make in a folder that is not the app's own, such as its bundle.
+pub fn is_shut(path: str) -> bool needs { guest.App } {
+    let name = sqlite.names.read(path, sqlite.codes.OPEN_READONLY) catch { _ => return false }
+    let s = sqlite.store.open(name) catch { e => return e.code & 0xff == sqlite.codes.CANTOPEN }
+    let out = try sqlite.store.begin(s, sqlite.store.READ)
+    sqlite.store.rollback(s, false)
+    sqlite.store.close(s)
+    out is .Err(e) && e.code & 0xff == sqlite.codes.CANTOPEN
 }
 
 fn translated(s: u64, path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.App } fails { sqlite.store.Fault } {
@@ -66,13 +76,14 @@ fn translated(s: u64, path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte('U')
     put_name(mut out, file.uuid)
-    put_facts(mut out, file.facts)
+    let facts = foundation.plist_object(file.facts)
+    if facts != 0 { store.file.facts_entry(mut out, facts) }
     if kinds.is_empty() {
         for i in 0..file.entities.len() {
             out.push_byte('K')
             store.codec.put_count(mut out, i)
             put_name(mut out, file.entities[i].name)
-            put_name(mut out, UNKNOWN)
+            put_name(mut out, version(file, file.entities[i]))
             store.codec.put_count(mut out, 0)
         }
         return .Some(out.into_vec())
@@ -80,8 +91,61 @@ fn translated(s: u64, path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.
     put_rows(mut out, file, path, kinds)?
     .Some(out.into_vec())
 }
-/// The version of an entity in such a file, where it cannot be compared with ours.
-pub const UNKNOWN: str = "?"
+
+// ---- versions ----
+
+/// Which version of an entity such a file has can only be told from what it says of it: `?`, the hash
+/// that Core Data has given it, and the names of the columns; those start with `*` if other entities have
+/// theirs in the same table.
+///
+///     ?q83vEjRWeJA=;ZCODE,ZNAME,ZSTART
+const MARK: str = "?"
+
+fn version(file: File, e: Entity) -> str needs { guest.App } {
+    let hashes = foundation.get_text(foundation.plist_object(file.facts), "NSStoreModelVersionHashes")
+    let hash = if hashes == 0 { 0 } else { foundation.get_text(hashes, e.name) }
+    let top = e.name.clone()
+    let shares = e.parent != 0
+    let parent = e.parent
+    for other in file.entities { if other.parent == e.number { shares = true } }
+    for _ in 0..file.entities.len() { for other in file.entities { if parent != 0 && other.number == parent {
+        top = other.name.clone()
+        parent = other.parent
+    } } }
+    let columns = if (try file.tables.get(column("", top))).ok() is .Some(t) { [c.clone() for c in t.columns if !c.starts_with("Z_") && !is_number(c)] } else { [] }
+    "$MARK${if hash == 0 { "" } else { foundation.base64(foundation.data_bytes(hash), 0) }};${if shares { "*" } else { "" }}${std.text.join(columns, ",")}"
+}
+/// `Z9_OWNER`: which entity an owner is of, where several may be.
+fn is_number(c: str) -> bool { c.len() > 1 && c.byte(1) >= '0' && c.byte(1) <= '9' }
+
+/// Is this the version of an entity in a file made elsewhere?
+pub fn is_one_of(version: str) -> bool { version.starts_with(MARK) }
+/// The hash in a version, or nothing if it is one of our own or the file had none.
+pub fn hash(version: str) -> Option<Vec<u8>> {
+    if !version.starts_with(MARK) { return .None }
+    let bytes = foundation.from_base64(version[1..((try version.find(";")).ok() ?? version.len())], 0) ?? return .None
+    if bytes.is_empty() { .None } else { .Some(bytes) }
+}
+/// Is a kind the same as one in a file with this version? `known` is Core Data's hash of it, where the
+/// app comes with it.
+pub fn is_same(kind: u64, version: str, known: [u8]) -> bool needs { std.Unsafe, k.Sys } {
+    if !version.starts_with(MARK) { return store.version(kind) == version }
+    if !known.is_empty() && hash(version) is .Some(had) { return foundation.base64(had, 0) == foundation.base64(known, 0) }
+    let own: Vec<str> = []
+    for i in 0..store.count(kind) {
+        let c = store.nth(kind, i)
+        if store.sort(c) != store.TO_MANY && !store.has(c, store.EPHEMERAL) { own.push(column("", store.column_name(c))) }
+    }
+    has_columns(version, own)
+}
+/// Are these the columns in the version, or some of them if the table is that of several entities?
+fn has_columns(version: str, own: [str]) -> bool {
+    let list: str = version[((try version.find(";")).ok() ?? return false) + 1..].clone()
+    let shares = list.starts_with("*")
+    let names: str = if shares { list[1..].clone() } else { list.clone() }
+    let had = [w.clone() for w in names.split(",") if !w.is_empty()]
+    own.all({ c => had.contains(c) }) && (shares || had.len() == own.len())
+}
 
 /// Goes over the rows of a table: the number of each and its columns.
 fn walk(s: u64, root: u64, see: (i64, [sqlite.record.Value]) -> ()) needs { guest.App } fails { sqlite.store.Fault } {
@@ -133,14 +197,6 @@ fn root_of(file: File, name: str) -> u64 { match (try file.tables.get(name)).ok(
     .None => 0
 } }
 
-/// The metadata as [[store.file]] keeps it: an archive rather than a property list.
-fn put_facts(mut out: std.bytes.Bytes, plist: [u8]) needs { guest.App } {
-    let facts = foundation.plist_object(plist)
-    if facts == 0 { return }
-    let archive = guest.tell(part.class("NSKeyedArchiver"), "archivedDataWithRootObject:", [facts])
-    out.push_byte('M')
-    store.codec.put_bytes(mut out, foundation.data_bytes(archive))
-}
 fn put_name(mut out: std.bytes.Bytes, s: str) { store.codec.put_bytes(mut out, std.bytes.of_str(s)) }
 
 // ---- rows ----
@@ -174,7 +230,7 @@ fn put_rows(mut out: std.bytes.Bytes, file: File, path: str, kinds: [u64]) needs
         out.push_byte('K')
         store.codec.put_count(mut out, i)
         put_name(mut out, store.kind_name(kinds[i]))
-        put_name(mut out, UNKNOWN)
+        put_name(mut out, MARK)
         store.codec.put_count(mut out, store.count(kinds[i]))
         for j in 0..store.count(kinds[i]) {
             put_name(mut out, store.column_name(store.nth(kinds[i], j)))
@@ -183,7 +239,9 @@ fn put_rows(mut out: std.bytes.Bytes, file: File, path: str, kinds: [u64]) needs
         out.push_byte('N')
         store.codec.put_count(mut out, i)
         let last: u64 = 0
-        for e in file.entities { if !lists.sources[i].entities.is_empty() && e.number == lists.sources[i].entities[0] { last = e.last } }
+        // The numbers of a table are given out by the entity it is called after.
+        let above = lists.sources[i].entities
+        for e in file.entities { if !above.is_empty() && e.number == above[above.len() - 1] { last = e.last } }
         store.codec.put_count(mut out, last)
     }
     let folder = support(path)
@@ -334,10 +392,9 @@ fn put_row(mut out: std.bytes.Bytes, l: Lists, folder: str, i: u64, n: u64, row:
         let c = store.nth(kind, j)
         let p = l.sources[i].places[j]
         if store.sort(c) == store.VALUE {
-            if p == 0 || at(row, p).t == 0 { out.push_byte(0) } else {
-                out.push_byte(1)
-                put_value(mut out, at(row, p), c, folder)
-            }
+            // A value that is not there is nil; one without a column gets what new objects have.
+            out.push_byte(if p == 0 { 0 } else { 1 })
+            if p != 0 { put_value(mut out, at(row, p), c, folder) }
             continue
         }
         out.push_byte(1)
@@ -370,6 +427,7 @@ fn support(path: str) -> str {
 }
 
 fn put_value(mut out: std.bytes.Bytes, v: sqlite.record.Value, c: u64, folder: str) needs { guest.App } {
+    if v.t == 0 { return out.push_byte(store.codec.NONE) }
     if sqlite.record.is_int(v.t) { return store.codec.put_whole(mut out, sqlite.record.int_at(v.t, v.at).to_u64()) }
     if v.t == sqlite.record.REAL_TYPE {
         out.push_byte(store.codec.NUMBER)
@@ -380,7 +438,13 @@ fn put_value(mut out: std.bytes.Bytes, v: sqlite.record.Value, c: u64, folder: s
         out.push_byte(store.codec.TEXT)
         return store.codec.put_bytes(mut out, bytes)
     }
-    out.push_byte(store.codec.DATA)
+    let type_ = if store.flavor(k.r64(c + store.C_KIND)) == store.MANAGED { kits.objects.get(k.r64(c + store.C_ABOUT), "attributeType") } else { 0 }
+    if type_ == coredata.model.UUID && v.n == 16 {
+        out.push_byte(store.codec.TEXT)
+        return put_name(mut out, foundation.uuid_text(v.at))
+    }
+    // Any object is an archive, unless a transformer of the app's has made something else of it.
+    out.push_byte(if type_ == coredata.model.TRANSFORMABLE && coredata.transformer(c) == 0 { store.codec.ARCHIVE } else { store.codec.DATA })
     if !is_beside(c) || bytes.is_empty() { return store.codec.put_bytes(mut out, bytes) }
     // The first byte says whether the rest is the data or the name of the file with it.
     if bytes[0] != BESIDE { return store.codec.put_bytes(mut out, bytes[1..]) }
