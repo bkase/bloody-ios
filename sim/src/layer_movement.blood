@@ -34,7 +34,14 @@ const M_TIMES: u64 = 128
 /// runs have the number from where it goes, seen from outside if so.
 const M_APART: u64 = 136
 const M_OFF: u64 = 144
-const M_BYTES: u64 = 152
+/// The clock it follows ([[layer_clocks.blood]]), or 0 for the time, and from where to where of it. One
+/// with keyframes has them instead, three numbers each, and how they are joined.
+const M_CLOCK: u64 = 152
+const M_PART: u64 = 160
+const M_UNTIL: u64 = 168
+const M_STOPS: u64 = 176
+const M_KIND: u64 = 184
+const M_BYTES: u64 = 192
 
 // What M_CURVE says: straight, with two control points, a spring that has no fixed end, or that
 // this is a list of runs. Or straight, but there after a part of the time.
@@ -45,8 +52,10 @@ const ADDED_UP: u64 = 3
 const EARLY: u64 = 4
 
 /// Straight, ease-in-out, ease-in and ease-out, a curve with control points, and a spring that has
-/// no fixed end.
-pub enum Curve { Linear, EaseInOut, EaseIn, EaseOut, Cubic { x1: f64, y1: f64, x2: f64, y2: f64 }, Spring { response: f64, damping: f64 } }
+/// no fixed end, also one that is thrown: `speed` is how many times the whole way it would go in a
+/// second.
+@derive(Copy)
+pub enum Curve { Linear, EaseInOut, EaseIn, EaseOut, Cubic { x1: f64, y1: f64, x2: f64, y2: f64 }, Spring { response: f64, damping: f64 }, Thrown { response: f64, damping: f64, speed: f64 } }
 
 priv fn is_color(field: u64) -> bool { field >= BACKGROUND && field < FLAGS }
 
@@ -83,6 +92,7 @@ priv fn end(m: u64) needs { std.Unsafe, k.Sys } {
     if before == 0 { k.w64(world.ANIMATIONS, after) } else { k.w64(before + M_AFTER, after) }
     if after != 0 { k.w64(after + M_BEFORE, before) }
     swiftui.runs.drop(m + M_RUNS)
+    seq.clear(m + M_STOPS)
     heap.free(m)
 }
 
@@ -94,8 +104,14 @@ priv fn end_animation(l: u64, field: u64) needs { std.Unsafe, k.Sys } {
 /// Ends every animation of a layer where it is.
 pub fn stop(l: u64) needs { std.Unsafe, k.Sys } { while k.r64(l + MOVES) != 0 { end(k.r64(l + MOVES)) } }
 
-/// Is anything under way, or anything that is over still to be told?
-pub fn animating() -> bool needs { std.Unsafe } { k.r64(world.ANIMATIONS) != 0 || k.r64(swiftui.motion.DROPPED) != 0 }
+/// Is anything under way, or anything that is over still to be told? What follows a clock that is held
+/// stands still.
+pub fn animating() -> bool needs { std.Unsafe } {
+    let m = k.r64(world.ANIMATIONS)
+    while m != 0 && stands(m) { m = k.r64(m + M_AFTER) }
+    m != 0 || k.r64(swiftui.motion.DROPPED) != 0
+}
+priv fn stands(m: u64) -> bool needs { std.Unsafe } { k.r64(m + M_CLOCK) != 0 && is_held(k.r64(m + M_CLOCK)) }
 
 /// Is an animation of this number under way?
 pub fn is_moving(l: u64, field: u64) -> bool needs { std.Unsafe } { movement(l, field) != 0 }
@@ -134,6 +150,11 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
     k.wf64(m + M_FROM, from)
     k.w64(m + M_START, sched.now() + delay)
     k.w64(m + M_LENGTH, std.num.max(length, 1))
+    write_curve(m + M_CURVE, curve)
+}
+
+/// Writes down a curve in [[CURVE_WORDS]] words: which kind it is, and its numbers.
+pub fn write_curve(at: u64, curve: Curve) needs { std.Unsafe } {
     let (kind, numbers) = match curve {
         .Linear => (STRAIGHT, [0.0f64, 0.0, 1.0, 1.0])
         .EaseInOut => (CONTROLLED, [0.42f64, 0.0, 0.58, 1.0])
@@ -141,9 +162,34 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
         .EaseOut => (CONTROLLED, [0.0f64, 0.0, 0.58, 1.0])
         .Cubic { x1, y1, x2, y2 } => (CONTROLLED, [x1, y1, x2, y2])
         .Spring { response, damping } => (SPRUNG, [response, damping, 0.0, 0.0])
+        .Thrown { response, damping, speed } => (SPRUNG, [response, damping, speed, 0.0])
     }
-    k.w64(m + M_CURVE, kind)
-    for i in 0..4u64 { k.wf64(m + M_P + i * 8, numbers[i]) }
+    k.w64(at, kind)
+    for i in 0..4u64 { k.wf64(at + 8 + i * 8, numbers[i]) }
+}
+
+pub const CURVE_WORDS: u64 = 5
+
+/// The curve that is written down there.
+pub fn read_curve(at: u64) -> Curve needs { std.Unsafe } {
+    let (a, b, c, d) = (k.rf64(at + 8), k.rf64(at + 16), k.rf64(at + 24), k.rf64(at + 32))
+    match k.r64(at) {
+        CONTROLLED => .Cubic { x1: a, y1: b, x2: c, y2: d }
+        SPRUNG => .Thrown { response: a, damping: b, speed: c }
+        _ => .Linear
+    }
+}
+
+/// Where one is on a curve after `part` of its `seconds`, and whether it has come to rest there.
+priv fn bent(at: u64, part: f64, seconds: f64) -> (f64, bool) needs { std.Unsafe } {
+    let kind = k.r64(at)
+    if kind == SPRUNG { return sprung(part * seconds, k.rf64(at + 8), k.rf64(at + 16), k.rf64(at + 24)) }
+    if part >= 1.0 { return (1.0, true) }
+    (match kind {
+        STRAIGHT => part
+        EARLY => std.num.min(part / k.rf64(at + 8), 1.0)
+        _ => curves.bezier(part, k.rf64(at + 8), k.rf64(at + 16), k.rf64(at + 24), k.rf64(at + 32))
+    }, false)
 }
 
 /// Makes the animation just added for a field start over at its end, or run back and forth.
@@ -190,18 +236,9 @@ priv fn follow_curve(m: u64, now: u64) -> bool needs { std.Unsafe, k.Sys } {
     if now < start { return false }
     let from = k.rf64(m + M_FROM)
     let to = k.rf64(m + M_TO)
-    let seconds = (now - start).to_f64() / 1.0e9
-    let part = seconds / (k.r64(m + M_LENGTH).to_f64() / 1.0e9)
-    let value: f64 = 1.0
-    let done = part >= 1.0
-    if k.r64(m + M_CURVE) == SPRUNG {
-        let (v, rested) = spring(seconds, k.rf64(m + M_P), k.rf64(m + M_Q))
-        value = v
-        done = rested
-    } else if !done { value = if k.r64(m + M_CURVE) == STRAIGHT { part } else if k.r64(m + M_CURVE) == EARLY { std.num.min(part / k.rf64(m + M_P), 1.0) } else { curves.bezier(part, k.rf64(m + M_P), k.rf64(m + M_Q), k.rf64(m + M_R), k.rf64(m + M_S)) } }
-    let at = k.r64(m + M_LAYER) + k.r64(m + M_FIELD)
-    // Core Animation takes the mean of what the screen gets.
-    if is_color(k.r64(m + M_FIELD)) { k.w32(at, if done { to.to_u32() } else { color.mix(from.to_u32(), to.to_u32(), std.num.clamp(value, 0.0, 1.0)) }) } else { k.wf64(at, if done { to } else { from + (to - from) * value }) }
+    let part = (now - start).to_f64() / k.r64(m + M_LENGTH).to_f64()
+    let (value, done) = bent(m + M_CURVE, part, k.r64(m + M_LENGTH).to_f64() / 1.0e9)
+    show_between(m, from, to, if done { 1.0 } else { value })
     if !done || k.r64(m + M_AGAIN) == 0 || k.r64(m + M_TIMES) == 1 { return done }
     // Not from now on: the runs follow each other without a gap, however seldom we look.
     k.w64(m + M_START, now - (now - start) % k.r64(m + M_LENGTH))
@@ -215,11 +252,15 @@ priv fn follow_curve(m: u64, now: u64) -> bool needs { std.Unsafe, k.Sys } {
 
 /// Progress of a spring released at 0 toward 1, and whether it has come to rest. `response` is
 /// the time one swing would take without damping; damping 1 does not overshoot.
-pub fn spring(t: f64, response: f64, damping: f64) -> (f64, bool) {
+pub fn spring(t: f64, response: f64, damping: f64) -> (f64, bool) { sprung(t, response, damping, 0.0) }
+
+/// The same if it has a speed to begin with.
+fn sprung(t: f64, response: f64, damping: f64, speed: f64) -> (f64, bool) {
     let w = 6.283185307179586 / std.num.max(response, 0.01)
     let z = std.num.clamp(damping, 0.05, 1.0)
     if (-z * w * t).exp() < 0.0005 { return (1.0, true) }
-    (curves.swing(w, z * w, t).way, false)
+    let s = curves.swing(w, z * w, t)
+    (s.way + speed * s.push, false)
 }
 
 // ---- SwiftUI's way ----
@@ -393,7 +434,15 @@ pub fn tick() -> bool needs { guest.App } {
     let apart = false
     while m != 0 {
         let next = k.r64(m + M_AFTER)
-        let there = if k.r64(m + M_CURVE) == ADDED_UP { add_up(m) } else { follow_curve(m, now) }
+        if stands(m) {
+            m = next
+            continue
+        }
+        let there = if k.r64(m + M_CURVE) == ADDED_UP { add_up(m) } else if k.r64(m + M_CLOCK) != 0 {
+            // It is over when whoever has the clock says so.
+            follow_clock(m)
+            false
+        } else { follow_curve(m, now) }
         changed()
         apart = apart || k.r64(m + M_APART) != 0
         if there { end(m) }
