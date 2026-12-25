@@ -666,6 +666,13 @@ Mistakes that cost time:
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
+- Navigation, bars and tabs: the phone is a compact one, so a split view is always a stack, its
+  `columnVisibility` is kept and changes nothing, and tabs have no sidebar (`TabSection` and
+  `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button
+  or a swipe from the edge, not by pulling it down or pinching. `navigationSubtitle` and
+  `ToolbarSpacer` are accepted, `navigationDocument` draws nothing. When a stack, a split view or a
+  tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
+  once more; ours stay silent.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
@@ -791,3 +798,59 @@ needed.
 
 **Lines.** Text and `UILabel` do not leave a short word alone in the second of exactly two lines
 (`swiftui.lines.keep_company`).
+## 19. Navigation, bars and tabs
+
+| what | where |
+|---|---|
+| `NavigationStack`, `NavigationView`, links and destinations: names and types | `swiftui.navigation` |
+| the screens of a stack: which there are, how one follows the other, the swipe back | `swiftui.pages` |
+| `NavigationPath` and its form that can be written down | `swiftui.routes` |
+| `NavigationSplitView` on a phone: a stack whose columns always exist | `swiftui.split` |
+| the bar of a screen, at the top and the bottom | `swiftui.bars`; where things go in the row is arithmetic, in `swiftui.barlines` |
+| `toolbar` and everything else that is said about bars | `swiftui.toolbars` |
+| `searchable`: the field in the bar, scopes, tokens, suggestions | `swiftui.search`, `swiftui.searchbar` |
+| `TabView`, its bar, its pages with dots | `swiftui.tabs`, `swiftui.tabbar`, `swiftui.paging`, `swiftui.tabcontent` |
+| screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
+| `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+
+A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
+is that of a page, and `word(e, …)` a number in it. A page is evaluated when its screen first shows
+and stays until the screen is popped; `seen` are the two that are drawn while one slides. The bar is
+an item of its own beside the page, so that the bars of two screens can become one another while the
+screens slide.
+
+What other parts use of it:
+
+- `swiftui.pages.page_around(n)` and `around(n)`: the page and the stack around a node, or 0.
+  `closest(n, kind)` looks for any kind and stops where something presented begins.
+- `swiftui.pages.push_held(stack, n, view)`, `renew_view(n, view)`, `take_back(n)`: a view of yours as
+  a screen, as a picker with `.navigationLink` does. `leads(stack, item)`: is there a destination.
+- `swiftui.bars.scrolled(i, past, left)` is what whoever scrolls calls: large titles, the field of a
+  search and the backgrounds of both bars follow without a layout pass. `settle_at(i, past)` is where
+  a glide has to end so that a large title is there or not.
+- `swiftui.bars.around(i, label)` is the room around a button in a bar, `item_env` the environment of
+  what is in one, `leave(env)` that of what such a thing presents.
+- `swiftui.bars.keys_height()` is what the keyboard covers beyond the edge that is always covered.
+- `swiftui.searchbar.is_suggested(env)`: is a view a suggestion; `searched_by(n)` for which search.
+- `swiftui.presentation.dismissing(env, location)`: an environment whose `dismiss` and
+  `presentationMode` set a `Bool` to false.
+- `uikit.bar_look(class, covers, dark)`, `tab_look(chosen, covers, dark)`, `looked(class, at)`: what
+  the app says about all bars or views of a class.
+- `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
+  of `onAppear`, `onDisappear` and `onChange` is not the usual one.
+
+Rules that were measured, and that are easy to break:
+
+- A destination is evaluated one round after its value has come to the path, when `onChange` of the
+  path has run. After the button back it is the other way round: the screen below appears first.
+- The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
+  state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
+- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
+  once, but only the one that shows appears.
+- A bar shows its background only while something is behind it. The first screen has no bar if there
+  is nothing to say in it, further ones always have.
+- A tab bar that a screen hides stays hidden on the screens pushed over that one.
+- A keyboard goes for good when its screen is covered. It lies in front of a tab bar, and moves a bar
+  at the bottom up, or takes its place if there is a `.keyboard` item.
+- `swiftui.items.HEAD` and `TAIL` are only right after an item's `drawn` has run: use the first of its
+  `LAYERS` in there.
