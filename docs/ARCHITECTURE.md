@@ -69,6 +69,27 @@ pixels rasterizes the list. A running app never draws pixels.
 `runloop.run()` is the main thread's loop: due work, then touches (`ui.handle`), then animation
 (`layer.tick`), then `ui.update()`, then sleep.
 
+## UIKit and QuartzCore
+
+UIKit is split into *parts* (`part.blood`): each `uikit_*.blood` file has its own classes, one table
+from `-[Class method:]` to a function, and one `call`. To add a method, add a row and an arm. A part
+is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`.
+
+- Properties that only hold a value are one row in `props.blood`: class, name, offset, kind, and what
+  a change asks for (redraw, layout, …). `dealloc` and copies let go of or retain them by the same rows.
+- An object's fields are offsets (`V_…` for views, `CT_…` controls, `SC_…` scroll views, `TB_…` tables,
+  `W_…` controllers). A subclass starts at its parent's `…_BYTES`.
+- `uikit_kinds.blood` says what differs between views: natural size, layout, what to free.
+- Every change of a layer goes through `graphics.put`, which turns it into a movement while an
+  animation block runs. Records under a view's record without an object (a switch's knob) are *pieces*.
+- `autolayout.blood` (constraints), `scrolling.blood` (physics) and `path.blood` are plain arithmetic with
+  tests. `uikit_layout.blood` turns constraints into rules and the answer into frames.
+- An idle app does nothing: no blinking caret, and `world.WANTS_FRAME` is set only while a scroll view
+  glides.
+
+`fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
+drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
+
 ## Trying things
 
 ```sh
