@@ -1,0 +1,1218 @@
+/// Reads one statement of SQL and makes the nodes of [[sql.node]] of it. Nothing is looked up here:
+/// a name is a name, whether there is such a table or not.
+namespace sql.parse
+
+pub struct Parser {
+    arena: u64
+    end: u64
+    /// Where the piece before `now` ended.
+    before: u64
+    now: sql.words.Piece
+    /// How many parameters there are, and what those are called that have a name.
+    parameters: u64
+    names: Vec<(u64, str)>
+    depth: u64
+}
+
+pub fn Parser.new(arena: u64, from: u64, end: u64) -> Parser needs { std.Unsafe } {
+    Parser { arena, end, before: from, now: sql.words.next(from, end), parameters: 0, names: [], depth: 0 }
+}
+
+// ---- pieces ----
+
+fn Parser.step(mut p: Parser) needs { std.Unsafe } {
+    p.before = p.now.to
+    p.now = sql.words.next(p.now.to, p.end)
+}
+fn Parser.after(p: Parser) -> sql.words.Piece needs { std.Unsafe } { sql.words.next(p.now.to, p.end) }
+
+fn Parser.fault(p: Parser) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.now.kind == sql.words.END { sql.wrong("incomplete input")? }
+    let s = k.text(p.now.from, p.now.to - p.now.from)
+    sql.wrong(if p.now.kind == sql.words.WRONG { "unrecognized token: \"$s\"" } else { "near \"$s\": syntax error" })?
+}
+fn Parser.is(p: Parser, word: u64) -> bool { p.now.word == word }
+fn Parser.take(mut p: Parser, word: u64) -> bool needs { std.Unsafe } {
+    if p.now.word != word { return false }
+    p.step()
+    true
+}
+fn Parser.want(mut p: Parser, word: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } { if !p.take(word) { p.fault()? } }
+fn Parser.is_sign(p: Parser, s: str) -> bool { p.now.kind == sql.words.sign(s) }
+fn Parser.take_sign(mut p: Parser, s: str) -> bool needs { std.Unsafe } {
+    if !p.is_sign(s) { return false }
+    p.step()
+    true
+}
+fn Parser.want_sign(mut p: Parser, s: str) needs { std.Unsafe, k.Sys } fails { sql.Failed } { if !p.take_sign(s) { p.fault()? } }
+
+/// Can what is here be a name? Strings can, which is an old habit of SQLite's.
+fn is_name(it: sql.words.Piece) -> bool { it.kind == sql.words.QUOTED || it.kind == sql.words.STRING || (it.kind == sql.words.NAME && (it.word == 0 || !sql.word.is_reserved(it.word))) }
+fn is_join(word: u64) -> bool { word == sql.word.LEFT || word == sql.word.RIGHT || word == sql.word.FULL || word == sql.word.INNER || word == sql.word.CROSS || word == sql.word.NATURAL || word == sql.word.OUTER }
+
+fn Parser.name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if !is_name(p.now) { p.fault()? }
+    let n = sql.name(p.arena, sql.words.plain(p.now))
+    p.step()
+    n
+}
+/// `AS name`, or a name alone where that is allowed.
+fn Parser.alias(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.take(sql.word.AS) { return p.name()? }
+    if !is_name(p.now) || is_join(p.now.word) || p.is(sql.word.INDEXED) { return 0 }
+    // `WINDOW w AS (` starts something else.
+    if p.is(sql.word.WINDOW) && is_name(p.after()) { return 0 }
+    p.name()?
+}
+/// What was written from there to before the piece that is next.
+fn Parser.text_from(p: Parser, from: u64) -> u64 needs { std.Unsafe, k.Sys } { sql.name(p.arena, k.text(from, p.before - from)) }
+
+/// `a.b` or `b`.
+fn Parser.full_name(mut p: Parser) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let first = p.name()?
+    if !p.take_sign(".") { return (0, first) }
+    (first, p.name()?)
+}
+fn Parser.list_of(p: Parser, items: [u64]) -> u64 needs { std.Unsafe, k.Sys } { sql.node.list(p.arena, items) }
+
+/// `(a, b, c)`, names only.
+fn Parser.names_in(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.want_sign("(")?
+    let out: Vec<u64> = []
+    while true {
+        out.push(p.name()?)
+        if !p.take_sign(",") { break }
+    }
+    p.want_sign(")")?
+    p.list_of(out)
+}
+
+// ---- expressions ----
+
+/// The operation a piece stands for between two sides, and how tightly it binds; from 1, OR, on.
+fn Parser.operation(p: Parser) -> (u64, u64) {
+    match p.now.word {
+        0 => {}
+        sql.word.OR => return (sql.node.OR, 1)
+        sql.word.AND => return (sql.node.AND, 2)
+        sql.word.IS | sql.word.IN | sql.word.LIKE | sql.word.GLOB | sql.word.MATCH | sql.word.REGEXP | sql.word.BETWEEN | sql.word.ISNULL | sql.word.NOTNULL | sql.word.NOT => return (0, 4)
+        _ => return (0, 0)
+    }
+    for (s, op, level) in SIGNS { if p.now.kind == sql.words.sign(s) { return (op, level) } }
+    (0, 0)
+}
+const SIGNS: [(str, u64, u64); 21] = [
+    ("=", sql.node.EQUAL, 4), ("==", sql.node.EQUAL, 4), ("<>", sql.node.UNEQUAL, 4), ("!=", sql.node.UNEQUAL, 4)
+    ("<", sql.node.LESS, 5), ("<=", sql.node.AT_MOST, 5), (">", sql.node.GREATER, 5), (">=", sql.node.AT_LEAST, 5)
+    ("&", sql.node.BIT_AND, 6), ("|", sql.node.BIT_OR, 6), ("<<", sql.node.LEFT_BY, 6), (">>", sql.node.RIGHT_BY, 6)
+    ("+", sql.node.PLUS, 7), ("-", sql.node.MINUS, 7), ("*", sql.node.TIMES, 8), ("/", sql.node.OVER, 8), ("%", sql.node.REST, 8)
+    ("||", sql.node.JOINED, 9), ("->", sql.node.ARROW, 9), ("->>", sql.node.LONG_ARROW, 9)
+    ("", 0, 0)
+]
+
+pub fn Parser.expression(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } { p.binding(1)? }
+
+fn Parser.node(p: Parser, words: [u64]) -> u64 needs { std.Unsafe, k.Sys } { sql.node.make(p.arena, words) }
+
+/// An expression of operations that bind at least that tightly.
+fn Parser.binding(mut p: Parser, least: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.depth += 1
+    if p.depth > 1000 { sql.wrong("Expression tree is too large (maximum depth 1000)")? }
+    let left = if p.is(sql.word.NOT) && least <= 3 {
+        p.step()
+        if p.is(sql.word.EXISTS) && least <= 3 {
+            let found = p.binding(4)?
+            p.node([sql.node.UNARY, sql.node.NOT, found])
+        } else { p.node([sql.node.UNARY, sql.node.NOT, p.binding(3)?]) }
+    } else { p.operand()? }
+    while true {
+        if p.is(sql.word.COLLATE) {
+            p.step()
+            left = p.node([sql.node.COLLATE, left, p.name()?, 0])
+            continue
+        }
+        let (op, level) = p.operation()
+        if level == 0 || level < least { break }
+        if op != 0 {
+            p.step()
+            // `IS` and the like bind as `=` does, and all of them from left to right.
+            left = p.node([sql.node.BINARY, op, left, p.binding(level + 1)?, 0, 0, 0])
+            continue
+        }
+        left = p.wordy(left)?
+        if left == 0 { p.fault()? }
+    }
+    p.depth -= 1
+    left
+}
+
+/// The operations that are words: `x IS NOT NULL`, `x NOT IN (…)`.
+fn Parser.wordy(mut p: Parser, left: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.take(sql.word.ISNULL) { return p.node([sql.node.IS_NULL, left, 0]) }
+    if p.take(sql.word.NOTNULL) { return p.node([sql.node.IS_NULL, left, 1]) }
+    if p.take(sql.word.IS) {
+        let not = p.take(sql.word.NOT)
+        if p.is(sql.word.DISTINCT) && p.after().word == sql.word.FROM {
+            p.step()
+            p.step()
+            return p.node([sql.node.BINARY, if not { sql.node.IS } else { sql.node.IS_NOT }, left, p.binding(5)?, 0, 0, 0])
+        }
+        let right = p.binding(5)?
+        if sql.node.at(right, 0) == sql.node.CONST && sql.node.at(right, 1) == sql.NULL { return p.node([sql.node.IS_NULL, left, if not { 1 } else { 0 }]) }
+        return p.node([sql.node.BINARY, if not { sql.node.IS_NOT } else { sql.node.IS }, left, right, 0, 0, 0])
+    }
+    let not = p.take(sql.word.NOT)
+    if not && p.take(sql.word.NULL) { return p.node([sql.node.IS_NULL, left, 1]) }
+    let is_not: u64 = if not { 1 } else { 0 }
+    if p.take(sql.word.BETWEEN) {
+        let from = p.binding(5)?
+        p.want(sql.word.AND)?
+        return p.node([sql.node.BETWEEN, left, from, p.binding(5)?, is_not, 0, 0, 0, 0, 0, 0])
+    }
+    if p.take(sql.word.IN) { return p.membership(left, is_not)? }
+    for (word, called) in [(sql.word.LIKE, "like"), (sql.word.GLOB, "glob"), (sql.word.REGEXP, "regexp"), (sql.word.MATCH, "match")] {
+        if !p.take(word) { continue }
+        // `x LIKE y` calls like(y, x).
+        let args: Vec<u64> = [p.binding(5)?, left]
+        if p.take(sql.word.ESCAPE) { args.push(p.binding(5)?) }
+        let call = p.call_node(sql.name(p.arena, called), p.list_of(args), 0)
+        return if not { p.node([sql.node.UNARY, sql.node.NOT, call]) } else { call }
+    }
+    0
+}
+fn Parser.call_node(p: Parser, called: u64, args: u64, flags: u64) -> u64 needs { std.Unsafe, k.Sys } { p.node([sql.node.CALL, called, args, flags, 0, 0, 0, 0, 0]) }
+
+fn Parser.membership(mut p: Parser, left: u64, is_not: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let list: u64 = 0
+    let from: u64 = 0
+    if p.take_sign("(") {
+        if p.is(sql.word.SELECT) || p.is(sql.word.WITH) || p.is(sql.word.VALUES) { from = p.select()? } else if !p.is_sign(")") {
+            list = p.expressions()?
+        }
+        p.want_sign(")")?
+    } else {
+        // `x IN table`.
+        let (schema, called) = p.full_name()?
+        let source = sql.node.make_long(p.arena, [schema, called], sql.node.F_WORDS)
+        if p.take_sign("(") {
+            sql.node.set(source, sql.node.F_ARGUMENTS, if p.is_sign(")") { p.no_arguments() } else { p.expressions()? })
+            p.want_sign(")")?
+        }
+        from = sql.node.make_long(p.arena, [sql.node.SELECT], sql.node.S_WORDS)
+        sql.node.set(from, sql.node.S_COLUMNS, p.list_of([p.node([0, 0, 1, 0, 0])]))
+        sql.node.set(from, sql.node.S_FROM, p.list_of([source]))
+    }
+    p.node([sql.node.IN, left, list, from, is_not, 0, 0, 0, 0])
+}
+/// A list that is there but has nothing in it.
+fn Parser.no_arguments(p: Parser) -> u64 needs { std.Unsafe, k.Sys } { p.node([0]) }
+
+/// Expressions between commas.
+fn Parser.expressions(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let out: Vec<u64> = []
+    while true {
+        out.push(p.expression()?)
+        if !p.take_sign(",") { break }
+    }
+    p.list_of(out)
+}
+
+fn Parser.constant(mut p: Parser, v: sql.Value) -> u64 needs { std.Unsafe, k.Sys } {
+    p.step()
+    sql.node.constant(p.arena, v)
+}
+
+/// What stands alone: a value, a name, a call, something in parentheses, with the signs before it.
+fn Parser.operand(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    for (s, op) in [("-", sql.node.NEGATIVE), ("+", sql.node.POSITIVE), ("~", sql.node.INVERTED)] {
+        if !p.take_sign(s) { continue }
+        // The smallest whole number has no positive one that a minus could be put before.
+        if op == sql.node.NEGATIVE && p.now.kind == sql.words.WHOLE {
+            let minus = sql.name(p.arena, "-${k.text(p.now.from, p.now.to - p.now.from)}")
+            let (v, _) = sql.number_in(minus + 8, k.r64(minus))
+            if !is_hex_number(p.now) { return p.constant(v) }
+        }
+        let what = p.operand()?
+        // A minus binds tighter than anything but COLLATE, which `operand` leaves to others.
+        return p.node([sql.node.UNARY, op, what])
+    }
+    let it = p.now
+    let said = k.text(it.from, std.num.min(it.to - it.from, 40))
+    match it.kind {
+        sql.words.WHOLE => {
+            if is_hex_number(it) {
+                if it.to - it.from > 18 { sql.wrong("hex literal too big: $said")? }
+                let v: u64 = 0
+                for at in it.from + 2..it.to { v = (v << 4) | hex(k.r8(at)) }
+                return p.constant(sql.int(v.to_i64()))
+            }
+            return p.constant(sql.number_in(it.from, it.to - it.from).0)
+        }
+        sql.words.REAL => return p.constant(sql.number_in(it.from, it.to - it.from).0)
+        sql.words.STRING => return p.constant(sql.text(p.arena, sql.words.plain(it)))
+        sql.words.BYTES => {
+            let out: Vec<u8> = []
+            let at = it.from + 2
+            while at + 1 < it.to {
+                out.push((hex(k.r8(at)) << 4 | hex(k.r8(at + 1))).to_u8())
+                at += 2
+            }
+            return p.constant(sql.blob(p.arena, out))
+        }
+        sql.words.PARAMETER => return p.parameter()?
+        _ => {}
+    }
+    if p.take_sign("(") {
+        if p.is(sql.word.SELECT) || p.is(sql.word.WITH) || p.is(sql.word.VALUES) {
+            let from = p.select()?
+            p.want_sign(")")?
+            return p.node([sql.node.SELECTED, from])
+        }
+        let first = p.expression()?
+        if !p.is_sign(",") {
+            p.want_sign(")")?
+            return first
+        }
+        let all: Vec<u64> = [first]
+        while p.take_sign(",") { all.push(p.expression()?) }
+        p.want_sign(")")?
+        return p.node([sql.node.ROW, p.list_of(all)])
+    }
+    match it.word {
+        sql.word.NULL => return p.constant(sql.null())
+        sql.word.CASE => return p.case()?
+        sql.word.EXISTS => {
+            p.step()
+            p.want_sign("(")?
+            let from = p.select()?
+            p.want_sign(")")?
+            return p.node([sql.node.EXISTS, from, 0])
+        }
+        sql.word.CAST => if p.after().kind == sql.words.sign("(") {
+            p.step()
+            p.step()
+            let what = p.expression()?
+            p.want(sql.word.AS)?
+            let kind = p.type_name()?
+            p.want_sign(")")?
+            return p.node([sql.node.CAST, what, sql.affinity_of(sql.spell(kind)), kind])
+        }
+        sql.word.RAISE => if p.after().kind == sql.words.sign("(") {
+            p.step()
+            p.step()
+            let kinds = [(sql.word.IGNORE, sql.node.ON_IGNORE), (sql.word.ROLLBACK, sql.node.ON_ROLLBACK), (sql.word.ABORT, sql.node.ON_ABORT), (sql.word.FAIL, sql.node.ON_FAIL)]
+            for (word, what) in kinds {
+                if !p.take(word) { continue }
+                let message: u64 = 0
+                if what != sql.node.ON_IGNORE {
+                    p.want_sign(",")?
+                    if p.now.kind != sql.words.STRING && !is_name(p.now) { p.fault()? }
+                    message = p.name()?
+                }
+                p.want_sign(")")?
+                return p.node([sql.node.RAISE, what, message])
+            }
+            p.fault()?
+        }
+        sql.word.CURRENT_DATE => return p.now_as("date")
+        sql.word.CURRENT_TIME => return p.now_as("time")
+        sql.word.CURRENT_TIMESTAMP => return p.now_as("datetime")
+        _ => {}
+    }
+    if !is_name(it) && !is_join(it.word) { p.fault()? }
+    let quoted: u64 = if it.kind == sql.words.QUOTED { 1 } else { 0 }
+    p.step()
+    let first = sql.name(p.arena, sql.words.plain(it))
+    if p.is_sign("(") && quoted == 0 { return p.call(first)? }
+    if !p.take_sign(".") { return p.node([sql.node.NAME, 0, 0, first, quoted]) }
+    let second = p.name()?
+    if !p.take_sign(".") { return p.node([sql.node.NAME, 0, first, second, 0]) }
+    p.node([sql.node.NAME, first, second, p.name()?, 0])
+}
+fn is_hex_number(it: sql.words.Piece) -> bool needs { std.Unsafe } { it.to - it.from > 2 && sql.small(k.r8(it.from + 1)) == 'x' }
+fn hex(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() } else { (sql.small(c) - 'a').to_u64() + 10 } }
+
+/// CURRENT_DATE and the like are `date('now')`.
+fn Parser.now_as(mut p: Parser, called: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let now = p.constant(sql.text(p.arena, "now"))
+    p.call_node(sql.name(p.arena, called), p.list_of([now]), 0)
+}
+
+fn Parser.parameter(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let said = k.text(p.now.from, p.now.to - p.now.from)
+    p.step()
+    let n = p.parameters + 1
+    if said != "?" {
+        if said.starts_with("?") {
+            n = std.num.parse_u64(said[1..]) ?? 0
+            if n == 0 || n > 32766 { sql.wrong("variable number must be between ?1 and ?32766")? }
+        } else { for (number, called) in p.names { if called == said { n = number } } }
+        if !p.names.any({ one => one.0 == n }) { p.names.push((n, said)) }
+    }
+    p.parameters = std.num.max(p.parameters, n)
+    p.node([sql.node.PARAMETER, n])
+}
+
+fn Parser.case(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    let base = if p.is(sql.word.WHEN) { 0 } else { p.expression()? }
+    let list: Vec<u64> = []
+    while p.take(sql.word.WHEN) {
+        list.push(p.expression()?)
+        p.want(sql.word.THEN)?
+        list.push(p.expression()?)
+    }
+    if list.is_empty() { p.fault()? }
+    let otherwise = if p.take(sql.word.ELSE) { p.expression()? } else { 0 }
+    p.want(sql.word.END)?
+    p.node([sql.node.CASE, base, p.list_of(list), otherwise, 0, 0])
+}
+
+fn Parser.call(mut p: Parser, called: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.want_sign("(")?
+    let flags: u64 = 0
+    let args: u64 = 0
+    if p.take_sign("*") { flags = sql.node.IS_STAR } else if !p.is_sign(")") {
+        if p.take(sql.word.DISTINCT) { flags = sql.node.IS_DISTINCT } else { let _ = p.take(sql.word.ALL) }
+        args = p.expressions()?
+    }
+    p.want_sign(")")?
+    let call = p.call_node(called, args, flags)
+    if p.is(sql.word.FILTER) && p.after().kind == sql.words.sign("(") {
+        p.step()
+        p.step()
+        p.want(sql.word.WHERE)?
+        sql.node.set(call, 4, p.expression()?)
+        p.want_sign(")")?
+    }
+    if p.is(sql.word.OVER) && (p.after().kind == sql.words.sign("(") || is_name(p.after())) {
+        p.step()
+        sql.node.set(call, 5, if p.is_sign("(") { p.window()? } else { sql.node.make_long(p.arena, [p.name()?], sql.node.O_WORDS) })
+    }
+    call
+}
+
+/// `(base PARTITION BY … ORDER BY … ROWS …)`.
+fn Parser.window(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let w = sql.node.make_long(p.arena, [], sql.node.O_WORDS)
+    p.want_sign("(")?
+    if is_name(p.now) && !(p.is(sql.word.PARTITION) || p.is(sql.word.ROWS) || p.is(sql.word.RANGE) || p.is(sql.word.GROUPS)) { sql.node.set(w, sql.node.O_BASE, p.name()?) }
+    if p.take(sql.word.PARTITION) {
+        p.want(sql.word.BY)?
+        sql.node.set(w, sql.node.O_PARTITION, p.expressions()?)
+    }
+    if p.take(sql.word.ORDER) {
+        p.want(sql.word.BY)?
+        sql.node.set(w, sql.node.O_ORDER, p.terms()?)
+    }
+    for (word, kind) in [(sql.word.RANGE, sql.node.RANGE), (sql.word.ROWS, sql.node.ROWS), (sql.word.GROUPS, sql.node.GROUPS)] {
+        if !p.take(word) { continue }
+        sql.node.set(w, sql.node.O_FRAME, kind)
+        if p.take(sql.word.BETWEEN) {
+            p.bound(w, sql.node.O_FROM)?
+            p.want(sql.word.AND)?
+            p.bound(w, sql.node.O_TO)?
+        } else {
+            p.bound(w, sql.node.O_FROM)?
+            sql.node.set(w, sql.node.O_TO, sql.node.HERE)
+        }
+        if p.take(sql.word.EXCLUDE) {
+            if p.take(sql.word.NO) { p.want(sql.word.OTHERS)? } else if p.take(sql.word.CURRENT) {
+                p.want(sql.word.ROW)?
+                sql.node.set(w, sql.node.O_EXCEPT, 1)
+            } else if p.take(sql.word.GROUP) { sql.node.set(w, sql.node.O_EXCEPT, 2) } else {
+                p.want(sql.word.TIES)?
+                sql.node.set(w, sql.node.O_EXCEPT, 3)
+            }
+        }
+        break
+    }
+    p.want_sign(")")?
+    w
+}
+fn Parser.bound(mut p: Parser, w: u64, at: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.take(sql.word.UNBOUNDED) {
+        let is_start = p.take(sql.word.PRECEDING)
+        if !is_start { p.want(sql.word.FOLLOWING)? }
+        return sql.node.set(w, at, if is_start { sql.node.FROM_START } else { sql.node.TO_END })
+    }
+    if p.take(sql.word.CURRENT) {
+        p.want(sql.word.ROW)?
+        return sql.node.set(w, at, sql.node.HERE)
+    }
+    sql.node.set(w, at + 1, p.expression()?)
+    let is_before = p.take(sql.word.PRECEDING)
+    if !is_before { p.want(sql.word.FOLLOWING)? }
+    sql.node.set(w, at, if is_before { sql.node.BEFORE } else { sql.node.AFTER })
+}
+
+/// `VARCHAR(20)`, or 0.
+fn Parser.type_name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let from = p.now.from
+    if !is_name(p.now) || p.is(sql.word.GENERATED) { return 0 }
+    while is_name(p.now) && !(p.is(sql.word.GENERATED) && p.after().word == sql.word.ALWAYS) { p.step() }
+    if p.take_sign("(") {
+        while !p.is_sign(")") {
+            if p.now.kind == sql.words.END || p.now.kind == sql.words.WRONG { p.fault()? }
+            p.step()
+        }
+        p.step()
+    }
+    // Written once, blanks are one each.
+    let said = k.text(from, p.before - from)
+    sql.name(p.arena, if said.starts_with("\"") || said.starts_with("[") || said.starts_with("`") { sql.words.plain(sql.words.next(from, p.before)) } else { said })
+}
+
+/// The terms of an ORDER BY or an index.
+fn Parser.terms(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let out: Vec<u64> = []
+    while true {
+        let from = p.now.from
+        let what = p.expression()?
+        let said = p.text_from(from)
+        let down: u64 = if p.take(sql.word.DESC) { 1 } else {
+            let _ = p.take(sql.word.ASC)
+            0
+        }
+        let nulls: u64 = if p.take(sql.word.NULLS) { if p.take(sql.word.FIRST) { 1 } else {
+            p.want(sql.word.LAST)?
+            2
+        } } else { 0 }
+        out.push(p.node([what, down, nulls, said, 0]))
+        if !p.take_sign(",") { break }
+    }
+    p.list_of(out)
+}
+
+// ---- select ----
+
+/// A select with everything that belongs to it: `WITH`, `UNION`, `ORDER BY`, `LIMIT`.
+pub fn Parser.select(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.depth += 1
+    if p.depth > 1000 { sql.wrong("parser stack overflow")? }
+    let with = p.with()?
+    let s = p.core()?
+    while true {
+        let op = if p.take(sql.word.UNION) { if p.take(sql.word.ALL) { sql.node.UNION_ALL } else { sql.node.UNION } } else if p.take(sql.word.INTERSECT) { sql.node.INTERSECT } else if p.take(sql.word.EXCEPT) { sql.node.EXCEPT } else { break }
+        let next = p.core()?
+        sql.node.set(next, sql.node.S_JOINED, op)
+        sql.node.set(next, sql.node.S_BEFORE, s)
+        s = next
+    }
+    if p.take(sql.word.ORDER) {
+        p.want(sql.word.BY)?
+        sql.node.set(s, sql.node.S_ORDER, p.terms()?)
+    }
+    p.limit(s, sql.node.S_LIMIT)?
+    // VALUES and ORDER BY do not go together, but SQLite says so in the same words.
+    if sql.node.at(s, sql.node.S_VALUES) != 0 && sql.node.at(s, sql.node.S_BEFORE) == 0 && sql.node.at(s, sql.node.S_ORDER) + sql.node.at(s, sql.node.S_LIMIT) != 0 { sql.wrong("near \"ORDER\": syntax error")? }
+    sql.node.set(s, sql.node.S_WITH, with)
+    p.depth -= 1
+    s
+}
+/// LIMIT, and OFFSET in the word after it.
+fn Parser.limit(mut p: Parser, n: u64, at: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if !p.take(sql.word.LIMIT) { return }
+    let first = p.expression()?
+    if p.take(sql.word.OFFSET) { sql.node.set(n, at + 1, p.expression()?) } else if p.take_sign(",") {
+        // `LIMIT 10, 5` skips ten.
+        sql.node.set(n, at + 1, first)
+        first = p.expression()?
+    }
+    sql.node.set(n, at, first)
+}
+fn Parser.with(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if !p.take(sql.word.WITH) { return 0 }
+    let _ = p.take(sql.word.RECURSIVE)
+    let out: Vec<u64> = []
+    while true {
+        let called = p.name()?
+        let columns = if p.is_sign("(") { p.names_in()? } else { 0 }
+        p.want(sql.word.AS)?
+        if p.take(sql.word.NOT) { p.want(sql.word.MATERIALIZED)? } else { let _ = p.take(sql.word.MATERIALIZED) }
+        p.want_sign("(")?
+        let from = p.select()?
+        p.want_sign(")")?
+        out.push(sql.node.make_long(p.arena, [called, columns, from], sql.node.W_WORDS))
+        if !p.take_sign(",") { break }
+    }
+    p.list_of(out)
+}
+
+fn Parser.core(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let s = sql.node.make_long(p.arena, [sql.node.SELECT], sql.node.S_WORDS)
+    if p.take(sql.word.VALUES) {
+        let rows: Vec<u64> = []
+        while true {
+            p.want_sign("(")?
+            rows.push(p.expressions()?)
+            p.want_sign(")")?
+            if sql.node.count(rows[rows.len() - 1]) != sql.node.count(rows[0]) { sql.wrong("all VALUES must have the same number of terms")? }
+            if !p.take_sign(",") { break }
+        }
+        sql.node.set(s, sql.node.S_VALUES, p.list_of(rows))
+        return s
+    }
+    p.want(sql.word.SELECT)?
+    if p.take(sql.word.DISTINCT) { sql.node.set(s, sql.node.S_IS_DISTINCT, 1) } else { let _ = p.take(sql.word.ALL) }
+    sql.node.set(s, sql.node.S_COLUMNS, p.columns()?)
+    if p.take(sql.word.FROM) { sql.node.set(s, sql.node.S_FROM, p.list_of(p.sources()?)) }
+    if p.take(sql.word.WHERE) { sql.node.set(s, sql.node.S_WHERE, p.expression()?) }
+    if p.take(sql.word.GROUP) {
+        p.want(sql.word.BY)?
+        sql.node.set(s, sql.node.S_GROUP, p.expressions()?)
+    }
+    if p.take(sql.word.HAVING) { sql.node.set(s, sql.node.S_HAVING, p.expression()?) }
+    if p.is(sql.word.WINDOW) && is_name(p.after()) {
+        p.step()
+        let out: Vec<u64> = []
+        while true {
+            let called = p.name()?
+            p.want(sql.word.AS)?
+            out.push(p.node([called, p.window()?]))
+            if !p.take_sign(",") { break }
+        }
+        sql.node.set(s, sql.node.S_WINDOWS, p.list_of(out))
+    }
+    s
+}
+
+/// The columns of a result or of RETURNING.
+fn Parser.columns(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let out: Vec<u64> = []
+    while true {
+        if p.take_sign("*") { out.push(p.node([0, 0, 1, 0, 0])) } else {
+            let from = p.now
+            if is_name(from) && p.after().kind == sql.words.sign(".") && sql.words.next(p.after().to, p.end).kind == sql.words.sign("*") {
+                let table = p.name()?
+                p.step()
+                p.step()
+                out.push(p.node([0, 0, 2, table, 0]))
+            } else {
+                let what = p.expression()?
+                let said = p.text_from(from.from)
+                out.push(p.node([what, p.alias()?, 0, 0, said]))
+            }
+        }
+        if !p.take_sign(",") { break }
+    }
+    p.list_of(out)
+}
+
+/// What stands behind FROM. Joins in parentheses are taken apart where that means the same.
+fn Parser.sources(mut p: Parser) -> Vec<u64> needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let out: Vec<u64> = []
+    let join: u64 = 0
+    while true {
+        let at = out.len()
+        for source in p.source()? { out.push(source) }
+        let first = out[at]
+        sql.node.set(first, sql.node.F_JOIN, sql.node.at(first, sql.node.F_JOIN) | join)
+        let last = out[out.len() - 1]
+        if p.take(sql.word.ON) {
+            let on = p.expression()?
+            let had = sql.node.at(last, sql.node.F_ON)
+            sql.node.set(last, sql.node.F_ON, if had == 0 { on } else { p.node([sql.node.BINARY, sql.node.AND, had, on, 0, 0, 0]) })
+        } else if p.take(sql.word.USING) { sql.node.set(first, sql.node.F_USING, p.names_in()?) }
+        if p.take_sign(",") {
+            join = 0
+            continue
+        }
+        join = 0
+        if !is_join(p.now.word) && !p.is(sql.word.JOIN) { return out }
+        while !p.take(sql.word.JOIN) {
+            join = join | match p.now.word {
+                sql.word.LEFT => sql.node.LEFT
+                sql.word.RIGHT => sql.node.RIGHT
+                sql.word.FULL => sql.node.LEFT | sql.node.RIGHT
+                sql.word.NATURAL => sql.node.NATURAL
+                sql.word.CROSS => sql.node.CROSS
+                sql.word.INNER | sql.word.OUTER => 0
+                _ => {
+                    p.fault()?
+                    0
+                }
+            }
+            p.step()
+        }
+    }
+    out
+}
+fn Parser.source(mut p: Parser) -> Vec<u64> needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.take_sign("(") {
+        if p.is(sql.word.SELECT) || p.is(sql.word.WITH) || p.is(sql.word.VALUES) {
+            let from = p.select()?
+            p.want_sign(")")?
+            return [sql.node.make_long(p.arena, [0, 0, p.alias()?, from], sql.node.F_WORDS)]
+        }
+        let inside = p.sources()?
+        p.want_sign(")")?
+        let called = p.alias()?
+        if called == 0 { return inside }
+        // One that has a name is a select of everything in it.
+        let s = sql.node.make_long(p.arena, [sql.node.SELECT], sql.node.S_WORDS)
+        sql.node.set(s, sql.node.S_COLUMNS, p.list_of([p.node([0, 0, 1, 0, 0])]))
+        sql.node.set(s, sql.node.S_FROM, p.list_of(inside))
+        return [sql.node.make_long(p.arena, [0, 0, called, s], sql.node.F_WORDS)]
+    }
+    let (schema, called) = p.full_name()?
+    let arguments: u64 = 0
+    if p.take_sign("(") {
+        arguments = if p.is_sign(")") { p.no_arguments() } else { p.expressions()? }
+        p.want_sign(")")?
+    }
+    let n = sql.node.make_long(p.arena, [schema, called, p.alias()?, 0, arguments], sql.node.F_WORDS)
+    if p.take(sql.word.INDEXED) {
+        p.want(sql.word.BY)?
+        sql.node.set(n, sql.node.F_INDEX, p.name()?)
+    } else if p.is(sql.word.NOT) && p.after().word == sql.word.INDEXED {
+        p.step()
+        p.step()
+        sql.node.set(n, sql.node.F_INDEX, sql.node.NO_INDEX)
+    }
+    [n]
+}
+
+// ---- statements that change rows ----
+
+fn conflict_of(word: u64) -> u64 {
+    match word {
+        sql.word.ROLLBACK => sql.node.ON_ROLLBACK
+        sql.word.ABORT => sql.node.ON_ABORT
+        sql.word.FAIL => sql.node.ON_FAIL
+        sql.word.IGNORE => sql.node.ON_IGNORE
+        sql.word.REPLACE => sql.node.ON_REPLACE
+        _ => 0
+    }
+}
+fn Parser.conflict(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let v = conflict_of(p.now.word)
+    if v == 0 { p.fault()? }
+    p.step()
+    v
+}
+/// `ON CONFLICT ROLLBACK` behind a constraint.
+fn Parser.on_conflict(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if !p.is(sql.word.ON) || p.after().word != sql.word.CONFLICT { return 0 }
+    p.step()
+    p.step()
+    p.conflict()?
+}
+/// `a = 1, (b, c) = (2, 3)`: a list of pairs of names and an expression.
+fn Parser.changes(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let out: Vec<u64> = []
+    while true {
+        let columns = if p.is_sign("(") { p.names_in()? } else { p.list_of([p.name()?]) }
+        p.want_sign("=")?
+        out.push(p.node([columns, p.expression()?]))
+        if !p.take_sign(",") { break }
+    }
+    p.list_of(out)
+}
+fn Parser.returning(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } { if p.take(sql.word.RETURNING) { p.columns()? } else { 0 } }
+
+fn Parser.insert(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let on: u64 = 0
+    if p.take(sql.word.REPLACE) { on = sql.node.ON_REPLACE } else {
+        p.step()
+        if p.take(sql.word.OR) { on = p.conflict()? }
+    }
+    p.want(sql.word.INTO)?
+    let (schema, table) = p.full_name()?
+    let called = if p.take(sql.word.AS) { p.name()? } else { 0 }
+    let columns = if p.is_sign("(") { p.names_in()? } else { 0 }
+    let from: u64 = 0
+    let clauses: Vec<u64> = []
+    if p.take(sql.word.DEFAULT) { p.want(sql.word.VALUES)? } else {
+        from = p.select()?
+        if with != 0 && sql.node.at(from, sql.node.S_WITH) == 0 { sql.node.set(from, sql.node.S_WITH, with) }
+        while p.take(sql.word.ON) {
+            p.want(sql.word.CONFLICT)?
+            let target: u64 = 0
+            let where_there: u64 = 0
+            if p.take_sign("(") {
+                target = p.terms()?
+                p.want_sign(")")?
+                if p.take(sql.word.WHERE) { where_there = p.expression()? }
+            }
+            p.want(sql.word.DO)?
+            if p.take(sql.word.NOTHING) { clauses.push(p.node([target, where_there, 0, 0, 1])) } else {
+                p.want(sql.word.UPDATE)?
+                p.want(sql.word.SET)?
+                let sets = p.changes()?
+                clauses.push(p.node([target, where_there, sets, if p.take(sql.word.WHERE) { p.expression()? } else { 0 }, 0]))
+            }
+        }
+    }
+    p.node([sql.node.INSERT, on, schema, table, called, columns, from, p.list_of(clauses), p.returning()?])
+}
+
+fn Parser.update(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    let on = if p.take(sql.word.OR) { p.conflict()? } else { 0 }
+    let source = p.source()?[0]
+    p.want(sql.word.SET)?
+    let sets = p.changes()?
+    let from = if p.take(sql.word.FROM) { p.list_of(p.sources()?) } else { 0 }
+    p.changing(sql.node.UPDATE, on, source, sets, from, with)?
+}
+fn Parser.delete(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    p.want(sql.word.FROM)?
+    let source = p.source()?[0]
+    p.changing(sql.node.DELETE, 0, source, 0, 0, with)?
+}
+fn Parser.changing(mut p: Parser, kind: u64, on: u64, source: u64, sets: u64, from: u64, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let where = if p.take(sql.word.WHERE) { p.expression()? } else { 0 }
+    let returning = p.returning()?
+    let n = sql.node.make_long(p.arena, [kind, on, sql.node.at(source, sql.node.F_SCHEMA), sql.node.at(source, sql.node.F_NAME), sql.node.at(source, sql.node.F_ALIAS), sets, from, where, returning], 14)
+    if p.take(sql.word.ORDER) {
+        p.want(sql.word.BY)?
+        sql.node.set(n, 9, p.terms()?)
+    }
+    p.limit(n, 10)?
+    sql.node.set(n, 12, with)
+    n
+}
+
+// ---- statements about the schema ----
+
+fn Parser.if_not_exists(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if !(p.is(sql.word.IF) && p.after().word == sql.word.NOT) { return 0 }
+    p.step()
+    p.step()
+    p.want(sql.word.EXISTS)?
+    1
+}
+fn Parser.create(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    let temp: u64 = if p.take(sql.word.TEMP) || p.take(sql.word.TEMPORARY) { 1 } else { 0 }
+    if p.take(sql.word.TABLE) { return p.create_table(temp)? }
+    if p.take(sql.word.VIEW) {
+        let is_there = p.if_not_exists()?
+        let from = p.now.from
+        let (schema, called) = p.full_name()?
+        let columns = if p.is_sign("(") { p.names_in()? } else { 0 }
+        p.want(sql.word.AS)?
+        let start = p.now.from
+        let s = p.select()?
+        return p.node([sql.node.CREATE_VIEW, temp, is_there, schema, called, columns, s, p.text_from(start), 0, p.text_from(from)])
+    }
+    if p.take(sql.word.TRIGGER) { return p.create_trigger(temp)? }
+    if p.take(sql.word.VIRTUAL) {
+        p.want(sql.word.TABLE)?
+        let is_there = p.if_not_exists()?
+        let from = p.now.from
+        let (schema, called) = p.full_name()?
+        p.want(sql.word.USING)?
+        let module = p.name()?
+        let args: Vec<u64> = []
+        if p.take_sign("(") {
+            // The arguments are the module's own language.
+            let start = p.now.from
+            let deep: u64 = 0
+            while deep > 0 || !p.is_sign(")") {
+                if p.now.kind == sql.words.END { p.fault()? }
+                if p.is_sign("(") { deep += 1 } else if p.is_sign(")") { deep -= 1 }
+                if deep == 0 && p.is_sign(",") {
+                    args.push(p.text_from(start))
+                    p.step()
+                    start = p.now.from
+                } else { p.step() }
+            }
+            if p.before > start { args.push(p.text_from(start)) }
+            p.step()
+        }
+        return p.node([sql.node.CREATE_VIRTUAL, 0, is_there, schema, called, module, p.list_of(args), 0, 0, p.text_from(from)])
+    }
+    let unique: u64 = if p.take(sql.word.UNIQUE) { 1 } else { 0 }
+    p.want(sql.word.INDEX)?
+    let is_there = p.if_not_exists()?
+    let from = p.now.from
+    let (schema, called) = p.full_name()?
+    p.want(sql.word.ON)?
+    let table = p.name()?
+    p.want_sign("(")?
+    let terms = p.terms()?
+    p.want_sign(")")?
+    let where: u64 = 0
+    let said: u64 = 0
+    if p.take(sql.word.WHERE) {
+        let start = p.now.from
+        where = p.expression()?
+        said = p.text_from(start)
+    }
+    p.node([sql.node.CREATE_INDEX, unique, is_there, schema, called, table, terms, said, where, p.text_from(from)])
+}
+
+fn Parser.create_table(mut p: Parser, temp: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let is_there = p.if_not_exists()?
+    let from = p.now.from
+    let (schema, called) = p.full_name()?
+    if p.take(sql.word.AS) {
+        let s = p.select()?
+        return p.node([sql.node.CREATE_TABLE, temp, is_there, schema, called, 0, 0, 0, s, p.text_from(from)])
+    }
+    p.want_sign("(")?
+    let columns: Vec<u64> = [p.column()?]
+    let rules: Vec<u64> = []
+    while p.take_sign(",") {
+        if p.is(sql.word.CONSTRAINT) || p.is(sql.word.PRIMARY) || p.is(sql.word.UNIQUE) || p.is(sql.word.CHECK) || p.is(sql.word.FOREIGN) { break }
+        columns.push(p.column()?)
+    }
+    // The commas between constraints are often forgotten, which SQLite allows.
+    while !p.is_sign(")") {
+        rules.push(p.table_rule()?)
+        let _ = p.take_sign(",")
+    }
+    p.want_sign(")")?
+    let options: u64 = 0
+    while p.now.kind == sql.words.NAME {
+        if p.take(sql.word.WITHOUT) {
+            if sql.small_text(k.text(p.now.from, p.now.to - p.now.from)) != "rowid" { p.fault()? }
+            p.step()
+            options = options | WITHOUT_ROWID
+        } else if p.take(sql.word.STRICT) { options = options | IS_STRICT } else { p.fault()? }
+        if !p.take_sign(",") { break }
+    }
+    p.node([sql.node.CREATE_TABLE, temp, is_there, schema, called, p.list_of(columns), p.list_of(rules), options, 0, p.text_from(from)])
+}
+pub const WITHOUT_ROWID: u64 = 1
+pub const IS_STRICT: u64 = 2
+
+fn Parser.column(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let called = p.name()?
+    let kind = p.type_name()?
+    let rules: Vec<u64> = []
+    while true {
+        let rule_name = if p.take(sql.word.CONSTRAINT) { p.name()? } else { 0 }
+        if p.take(sql.word.PRIMARY) {
+            p.want(sql.word.KEY)?
+            let down: u64 = if p.take(sql.word.DESC) { 1 } else {
+                let _ = p.take(sql.word.ASC)
+                0
+            }
+            let on = p.on_conflict()?
+            rules.push(p.node([sql.node.KEY, rule_name, on, down, if p.take(sql.word.AUTOINCREMENT) { 1 } else { 0 }]))
+        } else if p.is(sql.word.NOT) && p.after().word == sql.word.NULL {
+            p.step()
+            p.step()
+            rules.push(p.node([sql.node.NOT_NULL, rule_name, p.on_conflict()?, 0, 0]))
+        } else if p.take(sql.word.NULL) { let _ = p.on_conflict()? } else if p.take(sql.word.UNIQUE) { rules.push(p.node([sql.node.UNIQUE, rule_name, p.on_conflict()?, 0, 0])) } else if p.take(sql.word.CHECK) {
+            let (said, what) = p.in_parentheses()?
+            let _ = p.on_conflict()?
+            rules.push(p.node([sql.node.CHECK, rule_name, 0, said, what]))
+        } else if p.take(sql.word.DEFAULT) {
+            let (said, what) = p.default()?
+            rules.push(p.node([sql.node.DEFAULT, rule_name, 0, said, what]))
+        } else if p.take(sql.word.COLLATE) { rules.push(p.node([sql.node.COLLATED, rule_name, 0, p.name()?, 0])) } else if p.is(sql.word.REFERENCES) {
+            let there = p.references()?
+            sql.node.set(there, sql.node.K_COLUMNS, p.list_of([called]))
+            rules.push(p.node([sql.node.REFERS, rule_name, 0, there, 0]))
+        } else if p.is(sql.word.GENERATED) || p.is(sql.word.AS) {
+            if p.take(sql.word.GENERATED) { p.want(sql.word.ALWAYS)? }
+            p.want(sql.word.AS)?
+            let (said, _) = p.in_parentheses()?
+            let stored = p.now.kind == sql.words.NAME && sql.small_text(k.text(p.now.from, p.now.to - p.now.from)) == "stored"
+            if stored || p.is(sql.word.VIRTUAL) { p.step() }
+            rules.push(p.node([sql.node.GENERATED, rule_name, 0, said, if stored { 1 } else { 0 }]))
+        } else if rule_name != 0 { p.fault()? } else if (p.is(sql.word.NOT) && p.after().word == sql.word.DEFERRABLE) || p.is(sql.word.DEFERRABLE) {
+            let late = p.is_late()?
+            if !rules.is_empty() && sql.node.at(rules[rules.len() - 1], 0) == sql.node.REFERS { sql.node.set(sql.node.at(rules[rules.len() - 1], sql.node.RULE_A), sql.node.K_IS_LATE, late) }
+        } else { break }
+    }
+    p.node([called, kind, p.list_of(rules)])
+}
+/// `(expression)`: as text without the parentheses, and as a node.
+fn Parser.in_parentheses(mut p: Parser) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.want_sign("(")?
+    let from = p.now.from
+    let what = p.expression()?
+    let said = p.text_from(from)
+    p.want_sign(")")?
+    (said, what)
+}
+fn Parser.default(mut p: Parser) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let from = p.now.from
+    if p.is_sign("(") {
+        let (said, what) = p.in_parentheses()?
+        return (said, what)
+    }
+    // A name alone is a string.
+    if is_name(p.now) && p.now.kind != sql.words.STRING && p.now.word == 0 {
+        let what = p.constant(sql.text(p.arena, sql.words.plain(p.now)))
+        return (p.text_from(from), what)
+    }
+    let what = p.operand()?
+    (p.text_from(from), what)
+}
+fn Parser.references(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.want(sql.word.REFERENCES)?
+    let table = p.name()?
+    let there = if p.is_sign("(") { p.names_in()? } else { 0 }
+    let n = sql.node.make_long(p.arena, [0, table, there], sql.node.K_WORDS)
+    while true {
+        if p.take(sql.word.MATCH) {
+            let _ = p.name()?
+            continue
+        }
+        if !p.take(sql.word.ON) { break }
+        let at = if p.take(sql.word.DELETE) { sql.node.K_ON_DELETE } else {
+            p.want(sql.word.UPDATE)?
+            sql.node.K_ON_UPDATE
+        }
+        sql.node.set(n, at, if p.take(sql.word.CASCADE) { sql.node.CASCADE } else if p.take(sql.word.RESTRICT) { sql.node.RESTRICT } else if p.take(sql.word.NO) {
+            p.want(sql.word.ACTION)?
+            sql.node.NO_ACTION
+        } else {
+            p.want(sql.word.SET)?
+            if p.take(sql.word.NULL) { sql.node.SET_NULL } else {
+                p.want(sql.word.DEFAULT)?
+                sql.node.SET_DEFAULT
+            }
+        })
+    }
+    if p.is(sql.word.DEFERRABLE) || (p.is(sql.word.NOT) && p.after().word == sql.word.DEFERRABLE) { sql.node.set(n, sql.node.K_IS_LATE, p.is_late()?) }
+    n
+}
+fn Parser.is_late(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let not = p.take(sql.word.NOT)
+    p.want(sql.word.DEFERRABLE)?
+    let late = false
+    if p.take(sql.word.INITIALLY) {
+        late = p.take(sql.word.DEFERRED)
+        if !late { p.want(sql.word.IMMEDIATE)? }
+    }
+    if late && !not { 1 } else { 0 }
+}
+fn Parser.table_rule(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let called = if p.take(sql.word.CONSTRAINT) { p.name()? } else { 0 }
+    if p.is(sql.word.PRIMARY) || p.is(sql.word.UNIQUE) {
+        let is_key = p.take(sql.word.PRIMARY)
+        p.want(if is_key { sql.word.KEY } else { sql.word.UNIQUE })?
+        p.want_sign("(")?
+        let terms = p.terms()?
+        let counts: u64 = if p.take(sql.word.AUTOINCREMENT) { 1 } else { 0 }
+        p.want_sign(")")?
+        return p.node([if is_key { sql.node.KEY } else { sql.node.UNIQUE }, called, p.on_conflict()?, terms, counts])
+    }
+    if p.take(sql.word.CHECK) {
+        let (said, what) = p.in_parentheses()?
+        let _ = p.on_conflict()?
+        return p.node([sql.node.CHECK, called, 0, said, what])
+    }
+    p.want(sql.word.FOREIGN)?
+    p.want(sql.word.KEY)?
+    let columns = p.names_in()?
+    let there = p.references()?
+    sql.node.set(there, sql.node.K_COLUMNS, columns)
+    p.node([sql.node.REFERS, called, 0, there, 0])
+}
+
+fn Parser.create_trigger(mut p: Parser, temp: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let is_there = p.if_not_exists()?
+    let from = p.now.from
+    let (schema, called) = p.full_name()?
+    let time: u64 = if p.take(sql.word.BEFORE) { 0 } else if p.take(sql.word.AFTER) { 1 } else if p.take(sql.word.INSTEAD) {
+        p.want(sql.word.OF)?
+        2
+    } else { 0 }
+    let columns: u64 = 0
+    let event: u64 = if p.take(sql.word.INSERT) { 0 } else if p.take(sql.word.DELETE) { 2 } else {
+        p.want(sql.word.UPDATE)?
+        if p.take(sql.word.OF) {
+            let out: Vec<u64> = [p.name()?]
+            while p.take_sign(",") { out.push(p.name()?) }
+            columns = p.list_of(out)
+        }
+        1
+    }
+    p.want(sql.word.ON)?
+    let (_, table) = p.full_name()?
+    if p.take(sql.word.FOR) {
+        p.want(sql.word.EACH)?
+        p.want(sql.word.ROW)?
+    }
+    let when = if p.take(sql.word.WHEN) { p.expression()? } else { 0 }
+    p.want(sql.word.BEGIN)?
+    let steps: Vec<u64> = []
+    while !p.take(sql.word.END) {
+        steps.push(match p.now.word {
+            sql.word.INSERT | sql.word.REPLACE => p.insert(0)?
+            sql.word.UPDATE => p.update(0)?
+            sql.word.DELETE => p.delete(0)?
+            sql.word.SELECT | sql.word.WITH | sql.word.VALUES => p.select()?
+            _ => {
+                p.fault()?
+                0
+            }
+        })
+        p.want_sign(";")?
+    }
+    p.node([sql.node.CREATE_TRIGGER, temp, is_there, schema, called, time, event, columns, table, p.text_from(from), when, p.list_of(steps)])
+}
+
+fn Parser.drop(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    let what = if p.take(sql.word.TABLE) { sql.node.A_TABLE } else if p.take(sql.word.INDEX) { sql.node.AN_INDEX } else if p.take(sql.word.VIEW) { sql.node.A_VIEW } else {
+        p.want(sql.word.TRIGGER)?
+        sql.node.A_TRIGGER
+    }
+    let maybe: u64 = 0
+    if p.is(sql.word.IF) && p.after().word == sql.word.EXISTS {
+        p.step()
+        p.step()
+        maybe = 1
+    }
+    let (schema, called) = p.full_name()?
+    p.node([sql.node.DROP, what, maybe, schema, called])
+}
+fn Parser.alter(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    p.want(sql.word.TABLE)?
+    let (schema, table) = p.full_name()?
+    if p.take(sql.word.RENAME) {
+        if p.take(sql.word.TO) { return p.node([sql.node.ALTER, sql.node.RENAME_TABLE, schema, table, p.name()?, 0, 0]) }
+        let _ = p.take(sql.word.COLUMN)
+        let old = p.name()?
+        p.want(sql.word.TO)?
+        return p.node([sql.node.ALTER, sql.node.RENAME_COLUMN, schema, table, old, p.name()?, 0])
+    }
+    if p.take(sql.word.DROP) {
+        let _ = p.take(sql.word.COLUMN)
+        return p.node([sql.node.ALTER, sql.node.DROP_COLUMN, schema, table, p.name()?, 0, 0])
+    }
+    p.want(sql.word.ADD)?
+    let _ = p.take(sql.word.COLUMN)
+    let from = p.now.from
+    let column = p.column()?
+    p.node([sql.node.ALTER, sql.node.ADD_COLUMN, schema, table, sql.node.at(column, sql.node.D_NAME), column, p.text_from(from)])
+}
+
+/// `PRAGMA a.b = c` or `PRAGMA a.b(c)`; the value is a name, a string or a number.
+fn Parser.pragma(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    p.step()
+    let (schema, called) = p.full_name()?
+    let value: u64 = 0
+    let is_call = p.is_sign("(")
+    if is_call || p.is_sign("=") {
+        p.step()
+        let from = p.now.from
+        if !p.take_sign("-") { let _ = p.take_sign("+") }
+        value = if p.now.kind == sql.words.WHOLE || p.now.kind == sql.words.REAL {
+            p.step()
+            p.text_from(from)
+        } else if p.now.kind == sql.words.NAME || p.now.kind == sql.words.QUOTED || p.now.kind == sql.words.STRING {
+            let said = sql.name(p.arena, sql.words.plain(p.now))
+            p.step()
+            said
+        } else {
+            p.fault()?
+            0
+        }
+        if is_call { p.want_sign(")")? }
+    }
+    p.node([sql.node.PRAGMA, schema, called, value, if is_call { 1 } else { 0 }])
+}
+
+/// The next statement: its node, or 0 if there was only a semicolon or nothing, and where the text
+/// after it starts.
+pub fn Parser.statement(mut p: Parser) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.now.kind == sql.words.END || p.is_sign(";") { return (0, p.now.to) }
+    let n = p.one()?
+    if p.now.kind != sql.words.END && !p.is_sign(";") { p.fault()? }
+    (n, p.now.to)
+}
+fn Parser.one(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    match p.now.word {
+        sql.word.SELECT | sql.word.VALUES => p.select()?
+        sql.word.WITH => {
+            // It may belong to any of four statements; a select reads it by itself.
+            let at = p.now
+            let before = p.before
+            let with = p.with()?
+            match p.now.word {
+                sql.word.INSERT | sql.word.REPLACE => p.insert(with)?
+                sql.word.UPDATE => p.update(with)?
+                sql.word.DELETE => p.delete(with)?
+                _ => {
+                    p.now = at
+                    p.before = before
+                    p.select()?
+                }
+            }
+        }
+        sql.word.INSERT | sql.word.REPLACE => p.insert(0)?
+        sql.word.UPDATE => p.update(0)?
+        sql.word.DELETE => p.delete(0)?
+        sql.word.CREATE => p.create()?
+        sql.word.DROP => p.drop()?
+        sql.word.ALTER => p.alter()?
+        sql.word.PRAGMA => p.pragma()?
+        sql.word.BEGIN => {
+            p.step()
+            let how: u64 = if p.take(sql.word.IMMEDIATE) { 1 } else if p.take(sql.word.EXCLUSIVE) { 2 } else {
+                let _ = p.take(sql.word.DEFERRED)
+                0
+            }
+            p.transaction()?
+            p.node([sql.node.BEGIN, how])
+        }
+        sql.word.COMMIT | sql.word.END => {
+            p.step()
+            p.transaction()?
+            p.node([sql.node.COMMIT])
+        }
+        sql.word.ROLLBACK => {
+            p.step()
+            p.transaction()?
+            if !p.take(sql.word.TO) { return p.node([sql.node.ROLLBACK, 0]) }
+            let _ = p.take(sql.word.SAVEPOINT)
+            p.node([sql.node.ROLLBACK, p.name()?])
+        }
+        sql.word.SAVEPOINT => {
+            p.step()
+            p.node([sql.node.SAVEPOINT, p.name()?])
+        }
+        sql.word.RELEASE => {
+            p.step()
+            let _ = p.take(sql.word.SAVEPOINT)
+            p.node([sql.node.RELEASE, p.name()?])
+        }
+        sql.word.VACUUM => {
+            p.step()
+            let schema = if is_name(p.now) { p.name()? } else { 0 }
+            p.node([sql.node.VACUUM, schema, if p.take(sql.word.INTO) { p.expression()? } else { 0 }])
+        }
+        sql.word.ANALYZE | sql.word.REINDEX => {
+            let kind = if p.is(sql.word.ANALYZE) { sql.node.ANALYZE } else { sql.node.REINDEX }
+            p.step()
+            p.node([kind, if is_name(p.now) { p.full_name()?.1 } else { 0 }])
+        }
+        sql.word.ATTACH => {
+            p.step()
+            let _ = p.take(sql.word.DATABASE)
+            let file = p.expression()?
+            p.want(sql.word.AS)?
+            p.node([sql.node.ATTACH, file, p.expression()?])
+        }
+        sql.word.DETACH => {
+            p.step()
+            let _ = p.take(sql.word.DATABASE)
+            p.node([sql.node.DETACH, p.expression()?])
+        }
+        sql.word.EXPLAIN => {
+            p.step()
+            let is_plan = p.take(sql.word.QUERY)
+            if is_plan { p.want(sql.word.PLAN)? }
+            p.node([sql.node.EXPLAIN, p.one()?, if is_plan { 1 } else { 0 }])
+        }
+        _ => {
+            p.fault()?
+            0
+        }
+    }
+}
+fn Parser.transaction(mut p: Parser) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if p.take(sql.word.TRANSACTION) && is_name(p.now) { let _ = p.name()? }
+}
