@@ -1,0 +1,243 @@
+/// Values as bytes, for the file of a store. Each says what it is, so that a newer version of an
+/// app, for which a property may be of another type, can still make something of it.
+///
+///     0 nothing   1 a whole number   2 a number   3 a text   4 bytes   5 a list   6 a property list, for
+///     types of the app's that encode themselves   7 an archive of an object
+///
+/// Whole numbers take as many bytes as they need, seven bits in each.
+namespace store.codec
+
+pub const NONE: u8 = 0
+pub const WHOLE: u8 = 1
+pub const NUMBER: u8 = 2
+pub const TEXT: u8 = 3
+pub const DATA: u8 = 4
+const LIST: u8 = 5
+const PACKED: u8 = 6
+pub const ARCHIVE: u8 = 7
+
+// ---- writing ----
+
+pub fn put_count(mut out: std.bytes.Bytes, given: u64) {
+    let n = given
+    while n >= 128 {
+        out.push_byte((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push_byte(n.to_u8())
+}
+/// Small negative numbers are short too: the sign goes to the lowest bit.
+pub fn put_whole(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(WHOLE)
+    put_count(mut out, if (v >> 63) != 0 { (~v << 1) | 1 } else { v << 1 })
+}
+pub fn put_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    put_count(mut out, b.len())
+    out.push_bytes(b)
+}
+
+/// Writes a value of the Swift type `t`.
+pub fn put_value(mut out: std.bytes.Bytes, p: u64, t: u64) needs { guest.App } {
+    match swift.coder.sort_of(t) {
+        swift.coder.BOOL => put_whole(mut out, (k.r8(p) & 1).to_u64())
+        n if n >= swift.coder.INT && n < swift.coder.BYTE - 1 => put_whole(mut out, swift.show.signed(p, swift.abi.size(t)).to_u64())
+        n if n >= swift.coder.BYTE - 1 && n < swift.coder.PRIMITIVES => put_whole(mut out, swift.show.integer(p, swift.abi.size(t)))
+        swift.coder.DOUBLE | swift.coder.DATE | swift.coder.WRAPPER => {
+            out.push_byte(NUMBER)
+            out.push_u64_le(k.r64(p))
+        }
+        swift.coder.FLOAT => {
+            out.push_byte(NUMBER)
+            out.push_u64_le(k.rf32(p).to_f64().to_bits())
+        }
+        swift.coder.STRING => {
+            out.push_byte(TEXT)
+            put_bytes(mut out, swift.text.bytes(k.r64(p), k.r64(p + 8)))
+        }
+        swift.coder.DATA => {
+            out.push_byte(DATA)
+            put_bytes(mut out, swift.data.bytes(k.r64(p), k.r64(p + 8)))
+        }
+        swift.coded.UUID => {
+            out.push_byte(DATA)
+            put_bytes(mut out, k.bytes(p, 16))
+        }
+        swift.coder.OPTIONAL => if swift.values.case_of(p, t) != 0 { out.push_byte(NONE) } else { put_value(mut out, p, swift.abi.argument(t, 0)) }
+        swift.coder.LIST => {
+            let of = swift.abi.argument(t, 0)
+            let a = k.r64(p)
+            out.push_byte(LIST)
+            put_count(mut out, swift.arrays.count(a))
+            for i in 0..swift.arrays.count(a) { put_value(mut out, swift.arrays.element(a, of, i), of) }
+        }
+        _ => pack(mut out, p, t)
+    }
+}
+
+/// Anything else writes itself, as a property list.
+fn pack(mut out: std.bytes.Bytes, p: u64, t: u64) needs { guest.App } {
+    let w = swift.coder.encodable(t)
+    if w == 0 {
+        out.push_byte(NONE)
+        return
+    }
+    let tree = swift.coders.tree_of(p, t, w) catch { x => {
+        objc.release(x.error)
+        out.push_byte(NONE)
+        return
+    } }
+    out.push_byte(PACKED)
+    put_bytes(mut out, foundation.write_binary_plist(tree))
+}
+
+// ---- reading ----
+
+/// Bytes in the app's memory that are read from front to back. Whoever reads beyond the end gets
+/// zeros; [[Reader.good]] tells.
+pub struct Reader {
+    pub at: u64
+    pub end: u64
+}
+pub fn Reader.good(r: Reader) -> bool { r.at <= r.end }
+
+pub fn Reader.byte(mut r: Reader) -> u8 needs { std.Unsafe } {
+    let at = r.at
+    r.at = at + 1
+    if at < r.end { k.r8(at) } else { 0 }
+}
+pub fn Reader.count(mut r: Reader) -> u64 needs { std.Unsafe } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let b = r.byte()
+        out |= (b & 127).to_u64() << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    out
+}
+pub fn Reader.whole(mut r: Reader) -> u64 needs { std.Unsafe } {
+    let v = r.count()
+    if (v & 1) != 0 { ~(v >> 1) } else { v >> 1 }
+}
+pub fn Reader.word(mut r: Reader) -> u64 needs { std.Unsafe } {
+    let at = r.at
+    r.at = at + 8
+    if at + 8 <= r.end { k.r64(at) } else { 0 }
+}
+/// Where the next bytes are, and how many.
+pub fn Reader.span(mut r: Reader) -> (u64, u64) needs { std.Unsafe } {
+    let n = r.count()
+    let at = r.at
+    if n > r.end - std.num.min(r.end, at) {
+        r.at = r.end + 1
+        return (at, 0)
+    }
+    r.at = at + n
+    (at, n)
+}
+pub fn Reader.text(mut r: Reader) -> str needs { std.Unsafe, k.Sys } {
+    let (at, n) = r.span()
+    std.text.from_utf8_lossy(k.bytes(at, n))
+}
+
+/// Goes over a value without making it.
+pub fn Reader.skip(mut r: Reader) needs { std.Unsafe } {
+    match r.byte() {
+        WHOLE => { let _ = r.count() }
+        NUMBER => { let _ = r.word() }
+        TEXT | DATA | PACKED | ARCHIVE => { let _ = r.span() }
+        LIST => {
+            let n = r.count()
+            for _ in 0..n { if r.good() { r.skip() } }
+        }
+        _ => {}
+    }
+}
+
+/// Reads a value into `to` as one of the Swift type `t`. False, with `to` as it was, if what is
+/// there cannot be made into one.
+pub fn Reader.value(mut r: Reader, to: u64, t: u64) -> bool needs { guest.App } {
+    let sort = swift.coder.sort_of(t)
+    if sort == swift.coder.OPTIONAL {
+        if k.r8(r.at) == NONE {
+            let _ = r.byte()
+            swift.values.set_case(to, 1, t)
+            return true
+        }
+        let good = r.value(to, swift.abi.argument(t, 0))
+        if good { swift.values.set_case(to, 0, t) }
+        return good
+    }
+    let what = r.byte()
+    match what {
+        WHOLE => {
+            let v = r.whole()
+            put_number(to, t, sort, v, v.to_i64().to_f64())
+        }
+        NUMBER => {
+            let v = f64.from_bits(r.word())
+            put_number(to, t, sort, if v > -9.2e18 && v < 9.2e18 { v.to_i64().to_u64() } else { 0 }, v)
+        }
+        TEXT => {
+            let text = r.text()
+            if sort != swift.coder.STRING { return false }
+            swift.text.put(to, text)
+            true
+        }
+        DATA => {
+            let (at, n) = r.span()
+            if sort == swift.coded.UUID && n == 16 {
+                let _ = k.Sys.memcpy(to, at, 16)
+                return true
+            }
+            if sort != swift.coder.DATA { return false }
+            swift.data.put(to, k.bytes(at, n))
+            true
+        }
+        LIST => {
+            let n = r.count()
+            if sort != swift.coder.LIST {
+                for _ in 0..n { r.skip() }
+                return false
+            }
+            let of = swift.abi.argument(t, 0)
+            let out = swift.lists.build(of, n)
+            for _ in 0..n { if r.value(out.slot(), of) { out.added() } }
+            k.w64(to, out.done())
+            true
+        }
+        PACKED => {
+            let (at, n) = r.span()
+            let w = swift.coder.decodable(t)
+            if w == 0 { return false }
+            let tree = foundation.parse_plist(k.bytes(at, n)) catch { _ => return false }
+            swift.coders.from_tree(to, tree, t, w) catch { x => {
+                objc.release(x.error)
+                return false
+            } }
+            true
+        }
+        ARCHIVE => {
+            let _ = r.span()
+            false
+        }
+        _ => false
+    }
+}
+
+fn put_number(to: u64, t: u64, sort: u64, whole: u64, number: f64) -> bool needs { std.Unsafe } {
+    match sort {
+        swift.coder.BOOL => k.w8(to, if number != 0.0 { 1 } else { 0 })
+        swift.coder.DOUBLE | swift.coder.DATE | swift.coder.WRAPPER => k.wf64(to, number)
+        swift.coder.FLOAT => k.wf32(to, number.to_f32())
+        n if n >= swift.coder.INT && n < swift.coder.PRIMITIVES => match swift.abi.size(t) {
+            1 => k.w8(to, (whole & 0xff).to_u8())
+            2 => k.w16(to, (whole & 0xffff).to_u16())
+            4 => k.w32(to, (whole & 0xffff_ffff).to_u32())
+            _ => k.w64(to, whole)
+        }
+        _ => return false
+    }
+    true
+}
