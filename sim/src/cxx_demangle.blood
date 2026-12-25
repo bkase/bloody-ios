@@ -1,5 +1,1836 @@
-/// Names as C++ compilers write them, back to how people do.
+/// Names as C++ compilers write them, back to how people do: `__cxa_demangle`.
+///
+/// The grammar is the one of the Itanium C++ ABI. A name is read into a tree, because the same part may be meant
+/// several times (a substitution), once for each argument of a pack, or before what it stands for has been read; then
+/// the tree is written out. How it is written is what `libc++abi` prints, down to its spaces, since apps cut these
+/// texts into pieces.
+///
+/// A type around a function or an array stands on both sides of it, as in `int (*f)(char)`: so types are written in
+/// a left and a right half.
 namespace cxx.demangle
 
-/// The name of a type.
-pub fn type(name: str) -> str { name.clone() }
+pub const FIRST: u64 = 540
+
+@derive(Copy, Eq, Show)
+enum Fn { None, Demangle }
+
+const TABLE: [(str, Fn, u64); 1] = [("___cxa_demangle", .Demangle, 0)]
+
+pub fn symbols(mut out: Map<str, u64>) { cxx.export(mut out, cxx.TEXT, FIRST, TABLE, cxx.ONCE) }
+pub fn name(i: u64) -> str { cxx.name_in(i, TABLE, cxx.ONCE) }
+
+/// What `__cxa_demangle` answers besides the text: 0 if all is well.
+const NO_NAME: u32 = 0xffff_fffe
+const NO_ARGUMENTS: u32 = 0xffff_fffd
+
+/// The text goes to `buffer` if it fits, whose length `n` points to; else to new memory the app has to free.
+pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
+    if TABLE[i].1 == Fn.None { return }
+    let (mangled, buffer, n, status) = (f.x(0), f.x(1), f.x(2), f.x(3))
+    let answer = if mangled == 0 || buffer != 0 && n == 0 { NO_ARGUMENTS } else { 0 }
+    let out: u64 = 0
+    if answer == 0 {
+        match demangled(k.cstr(mangled)) {
+            .None => answer = NO_NAME
+            .Some(text) => {
+                out = if buffer == 0 { heap.alloc(text.len() + 1) } else if k.r64(n) <= text.len() { heap.realloc(buffer, text.len() + 1) } else { buffer }
+                k.put_cstr(out, text)
+                if n != 0 { k.w64(n, text.len() + 1) }
+            }
+        }
+    }
+    if status != 0 { k.w32(status, answer) }
+    f.ret(out)
+}
+
+/// The name of a type, as `type_info::name` has it; itself if it is none.
+pub fn type(name: str) -> str { demangled(name) ?? name.clone() }
+
+/// What a compiler's name says, or nothing if it is not one. Anything not called `_Z…` is a type.
+pub fn demangled(name: str) -> Option<str> {
+    let p = Parser { text: std.bytes.of_str(name), at: 0, nodes: [], known: [], levels: [], ahead: [], bad: false, depth: 0, may_apply: true, may_wait: false, in_lambda: NONE, in_condition: false, made_up: [0, 0, 0] }
+    let n = whole(mut p)
+    if p.bad || p.at != p.text.len() { return .None }
+    let w = Page { out: std.bytes.Bytes.new(), at: UNSET, count: UNSET, open: 1, depth: 0, bad: false }
+    write(mut w, p.nodes, n)
+    if w.bad { .None } else { .Some(w.out.into_str_lossy()) }
+}
+
+// ---- the tree ----
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    /// A piece of text.
+    Text
+    /// Text with a `%` for each of the parts.
+    Phrase
+    /// `a::b`, and `a::b` where `a` is a function that `b` is inside of.
+    Nested
+    Local
+    /// `std::string` and its like: short, and in full in front of a constructor.
+    Short
+    Full
+    /// A constructor or destructor of `a`.
+    Maker
+    Ender
+    /// A template with its arguments; those; an argument that is a pack; the pack a parameter stands for.
+    Applied
+    Arguments
+    ArgumentPack
+    Pack
+    /// `a...`, written once for each part of the packs in it.
+    Expansion
+    /// A template's parameter used before its arguments are known.
+    Waiting
+    /// Types: `n` has the qualifiers, or which reference it is.
+    Qualified
+    Pointer
+    Reference
+    Array
+    Function
+    MemberPointer
+    Protocol
+    /// A function with its name: `a` is what it returns, `b` its name.
+    Encoding
+    Lambda
+    /// Expressions.
+    Binary
+    Before
+    After
+    Member
+    Choice
+    Call
+    Index
+    Throw
+    Fold
+    /// A list in brackets, `text` in front of it.
+    Braced
+    /// `.a = b` and `[a] = b` in such a list.
+    Placed
+    Subobject
+}
+
+/// How tightly an expression holds together; a higher number less so.
+const PRIMARY: u8 = 0
+const POSTFIX: u8 = 1
+const UNARY: u8 = 2
+const CAST: u8 = 3
+const POINTED: u8 = 4
+const TIMES: u8 = 5
+const PLUS: u8 = 6
+const SHIFT: u8 = 7
+const COMPARED: u8 = 8
+const RELATION: u8 = 9
+const EQUAL: u8 = 10
+const AND: u8 = 11
+const XOR: u8 = 12
+const OR: u8 = 13
+const BOTH: u8 = 14
+const EITHER: u8 = 15
+const CHOICE: u8 = 16
+const ASSIGNED: u8 = 17
+const COMMA: u8 = 18
+const LOOSEST: u8 = 19
+
+struct Node {
+    kind: Kind
+    text: str
+    a: u64
+    b: u64
+    parts: Vec<u64>
+    n: u64
+    order: u8
+}
+
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+// Qualifiers of a type or a function.
+const CONST: u64 = 1
+const VOLATILE: u64 = 2
+const RESTRICT: u64 = 4
+/// Of functions: `&` and `&&`; and whether the first parameter is the object.
+const ON_LEFT: u64 = 8
+const ON_RIGHT: u64 = 16
+const TAKES_THIS: u64 = 32
+
+// ---- reading ----
+
+struct Parser {
+    text: Vec<u8>
+    at: u64
+    nodes: Vec<Node>
+    /// What `S_`, `S0_` and so on mean.
+    known: Vec<u64>
+    /// The arguments of the templates around, the outermost first: what `T_`, `T0_` mean. A lambda has a level of its
+    /// own for its parameters.
+    levels: Vec<Vec<u64>>
+    /// Parameters used before their arguments, still to be found.
+    ahead: Vec<u64>
+    bad: bool
+    depth: u64
+    /// Whether a type may be followed by arguments, and whether a parameter may be used too early.
+    may_apply: bool
+    may_wait: bool
+    /// The level of the lambda whose parameters are being read.
+    in_lambda: u64
+    /// Whether what is being read is a condition: there a parameter stands for itself.
+    in_condition: bool
+    /// How many names have been made up for the types, values and templates a lambda takes.
+    made_up: [u64; 3]
+}
+
+/// What came out of reading a name, for the function around it.
+struct Found {
+    /// A constructor, destructor or conversion: it does not say what it returns.
+    says_no_type: bool
+    has_arguments: bool
+    n: u64
+    waits_from: u64
+}
+
+const MOST_DEPTH: u64 = 600
+
+priv fn fail_at(mut p: Parser) -> u64 {
+    p.bad = true
+    NONE
+}
+priv fn new(mut p: Parser, kind: Kind, a: u64, b: u64) -> u64 { add(mut p, Node { kind, text: "", a, b, parts: [], n: 0, order: PRIMARY }) }
+priv fn add(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+priv fn text(mut p: Parser, s: str) -> u64 { add(mut p, Node { kind: .Text, text: s.clone(), a: NONE, b: NONE, parts: [], n: 0, order: PRIMARY }) }
+priv fn phrase(mut p: Parser, s: str, parts: [u64], order: u8 = PRIMARY) -> u64 { add(mut p, Node { kind: .Phrase, text: s.clone(), a: NONE, b: NONE, parts: parts.to_vec(), n: 0, order }) }
+priv fn list(mut p: Parser, kind: Kind, parts: [u64]) -> u64 { add(mut p, Node { kind, text: "", a: NONE, b: NONE, parts: parts.to_vec(), n: 0, order: PRIMARY }) }
+
+/// The next character, or the one so many behind it; 0 behind the end.
+priv fn peek(p: Parser, n: u64 = 0) -> u8 { if p.at + n < p.text.len() { p.text[p.at + n] } else { 0 } }
+priv fn is_ahead(p: Parser, s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() { if peek(p, i) != bytes[i] { return false } }
+    true
+}
+priv fn take(mut p: Parser, s: str) -> bool {
+    let there = is_ahead(p, s)
+    if there { p.at += s.len() }
+    there
+}
+priv fn one_expression(mut p: Parser) -> Vec<u64> {
+    let all: Vec<u64> = []
+    all.push(expression(mut p))
+    all
+}
+priv fn is_one_of(c: u8, all: str) -> bool { std.bytes.of_str(all).any({ x => x == c }) }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A number, `n` in front of a negative one, as it is written; empty if there is none.
+priv fn digits(mut p: Parser, negative: bool = false) -> str {
+    let from = p.at
+    if negative { let _ = take(mut p, "n") }
+    if !is_digit(peek(p)) {
+        p.at = from
+        return ""
+    }
+    while is_digit(peek(p)) { p.at += 1 }
+    std.text.from_utf8_lossy(p.text[from..p.at])
+}
+priv fn positive(mut p: Parser) -> Option<u64> {
+    let (from, n) = (p.at, 0u64)
+    while is_digit(peek(p)) {
+        // More than any name has of anything.
+        if n > 1 << 40 { return .None }
+        n = n * 10 + (peek(p) - '0').to_u64()
+        p.at += 1
+    }
+    if p.at == from { return .None }
+    .Some(n)
+}
+
+/// The number of a substitution, of base 36.
+priv fn sequence(mut p: Parser) -> Option<u64> {
+    let (n, any): (u64, bool) = (0, false)
+    while true {
+        let c = peek(p)
+        let v = if is_digit(c) { c - '0' } else if c >= 'A' && c <= 'Z' { c - 'A' + 10 } else { break }
+        n = n.wrapping_mul(36).wrapping_add(v.to_u64())
+        any = true
+        p.at += 1
+    }
+    if any { .Some(n) } else { .None }
+}
+
+priv fn learn(mut p: Parser, n: u64) -> u64 {
+    if !p.bad { p.known.push(n) }
+    n
+}
+
+/// Reads things until an `E`.
+priv fn until_end(mut p: Parser, one: Item) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while !p.bad && !take(mut p, "E") { out.push(match one {
+        .Type => type_at(mut p)
+        .Expression => expression(mut p)
+        .Argument => argument(mut p)
+        .Braced => braced(mut p)
+    }) }
+    out
+}
+@derive(Copy)
+enum Item { Type, Expression, Argument, Braced }
+
+/// All of a name.
+priv fn whole(mut p: Parser) -> u64 {
+    if take(mut p, "____Z") || take(mut p, "___Z") {
+        let inside = encoding(mut p, true)
+        if !take(mut p, "_block_invoke") { return fail_at(mut p) }
+        let numbered = take(mut p, "_")
+        if digits(mut p).is_empty() && numbered { return fail_at(mut p) }
+        if peek(p) == '.' { p.at = p.text.len() }
+        return phrase(mut p, "invocation function for block in %", [inside])
+    }
+    if take(mut p, "__Z") || take(mut p, "_Z") {
+        let n = encoding(mut p, true)
+        if peek(p) != '.' { return n }
+        let more = text(mut p, std.text.from_utf8_lossy(p.text[p.at..]))
+        p.at = p.text.len()
+        return phrase(mut p, "% (%)", [n, more])
+    }
+    type_at(mut p)
+}
+
+priv fn is_at_end(p: Parser) -> bool {
+    let c = peek(p)
+    c == 0 || c == 'E' || c == '.' || c == '_'
+}
+
+/// A function with its parameters, a variable, or something the compiler made itself.
+priv fn encoding(mut p: Parser, has_parameters: bool) -> u64 {
+    p.depth += 1
+    if p.depth > MOST_DEPTH { return fail_at(mut p) }
+    // What a parameter means is this function's business.
+    let levels = p.levels.clone()
+    p.levels = []
+    let n = encoding_of(mut p)
+    p.levels = levels
+    p.depth -= 1
+    n
+}
+priv fn encoding_of(mut p: Parser) -> u64 {
+    if peek(p) == 'G' || peek(p) == 'T' { return special(mut p) }
+    let found = Found { says_no_type: false, has_arguments: false, n: 0, waits_from: p.ahead.len() }
+    let named = name_at(mut p, mut found, true)
+    if p.bad || !settle(mut p, found.waits_from) { return fail_at(mut p) }
+    if is_at_end(p) { return named }
+    let attributes = NONE
+    if take(mut p, "Ua9enable_ifI") { attributes = phrase(mut p, " [enable_if:%]", [listed(mut p, until_end(mut p, .Argument))]) }
+    let returns = NONE
+    if !found.says_no_type && found.has_arguments { returns = type_at(mut p) }
+    let takes: Vec<u64> = []
+    if !take(mut p, "v") {
+        while !p.bad {
+            let one = type_at(mut p)
+            takes.push(if takes.is_empty() && found.n & TAKES_THIS != 0 { phrase(mut p, "this %", [one]) } else { one })
+            if is_at_end(p) || peek(p) == 'Q' { break }
+        }
+    }
+    let tail: Vec<u64> = []
+    if attributes != NONE { tail.push(attributes) }
+    if take(mut p, "Q") {
+        let needed = condition(mut p)
+        tail.push(phrase(mut p, " requires %", [needed]))
+    }
+    let more = if tail.is_empty() { NONE } else { list(mut p, .Pack, []) }
+    if more != NONE { p.nodes[more] = Node { kind: .Phrase, text: if tail.len() == 1 { "%" } else { "%%" }, a: NONE, b: NONE, parts: tail, n: 0, order: PRIMARY } }
+    let f = list(mut p, .Encoding, [more])
+    p.nodes[f].parts = [more]
+    for t in takes { p.nodes[f].parts.push(t) }
+    p.nodes[f].a = returns
+    p.nodes[f].b = named
+    p.nodes[f].n = found.n
+    f
+}
+
+/// Things with commas between them.
+priv fn listed(mut p: Parser, move parts: Vec<u64>) -> u64 { add(mut p, Node { kind: .ArgumentPack, text: "", a: NONE, b: NONE, parts, n: 0, order: PRIMARY }) }
+
+/// Finds what the parameters used too early mean, now that the arguments are known.
+priv fn settle(mut p: Parser, from: u64) -> bool {
+    for i in from..p.ahead.len() {
+        let n = p.ahead[i]
+        let index = p.nodes[n].n
+        if p.levels.is_empty() || index >= p.levels[0].len() { return false }
+        let meant = p.levels[0][index]
+        p.nodes[n].a = meant
+    }
+    p.ahead.truncate(from)
+    true
+}
+
+const SPECIALS: [(str, str); 6] = [("TV", "vtable for %"), ("TT", "VTT for %"), ("TI", "typeinfo for %"), ("TS", "typeinfo name for %"), ("TW", "thread-local wrapper routine for %"), ("TH", "thread-local initialization routine for %")]
+
+priv fn special(mut p: Parser) -> u64 {
+    for (code, said) in SPECIALS { if take(mut p, code) {
+        let n = if code == "TW" || code == "TH" { plain_name(mut p) } else { type_at(mut p) }
+        return phrase(mut p, said, [n])
+    } }
+    if take(mut p, "TA") { return phrase(mut p, "template parameter object for %", [argument(mut p)]) }
+    if take(mut p, "TC") {
+        let made = type_at(mut p)
+        if digits(mut p, true).is_empty() || !take(mut p, "_") { return fail_at(mut p) }
+        let part = type_at(mut p)
+        return phrase(mut p, "construction vtable for %-in-%", [part, made])
+    }
+    if take(mut p, "Tc") {
+        if !offset(mut p) || !offset(mut p) { return fail_at(mut p) }
+        return phrase(mut p, "covariant return thunk to %", [encoding(mut p, true)])
+    }
+    if take(mut p, "GV") { return phrase(mut p, "guard variable for %", [plain_name(mut p)]) }
+    if take(mut p, "GR") {
+        let n = plain_name(mut p)
+        let numbered = sequence(mut p) is .Some(_)
+        if !take(mut p, "_") && numbered { return fail_at(mut p) }
+        return phrase(mut p, "reference temporary for %", [n])
+    }
+    if take(mut p, "GI") {
+        let m = module(mut p)
+        if m == NONE { return fail_at(mut p) }
+        return phrase(mut p, "initializer for module %", [m])
+    }
+    if !take(mut p, "T") { return fail_at(mut p) }
+    let moves = peek(p) == 'v'
+    if !offset(mut p) { return fail_at(mut p) }
+    phrase(mut p, if moves { "virtual thunk to %" } else { "non-virtual thunk to %" }, [encoding(mut p, true)])
+}
+
+/// How far a thunk moves the object.
+priv fn offset(mut p: Parser) -> bool {
+    if take(mut p, "h") { return !digits(mut p, true).is_empty() && take(mut p, "_") }
+    take(mut p, "v") && !digits(mut p, true).is_empty() && take(mut p, "_") && !digits(mut p, true).is_empty() && take(mut p, "_")
+}
+
+// ---- names ----
+
+/// A name that is nobody's function.
+priv fn plain_name(mut p: Parser) -> u64 {
+    let found = Found { says_no_type: false, has_arguments: false, n: 0, waits_from: 0 }
+    name_at(mut p, mut found, false)
+}
+
+/// Any name. If it is `whose` own its arguments are what `T_` means from here on.
+priv fn name_at(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    p.depth += 1
+    if p.depth > MOST_DEPTH { return fail_at(mut p) }
+    let n = name_of_any(mut p, mut found, whose)
+    p.depth -= 1
+    n
+}
+priv fn name_of_any(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    match peek(p) {
+        'N' => return nested(mut p, mut found, whose)
+        'Z' => return local(mut p, mut found, whose)
+        _ => {}
+    }
+    let (n, known): (u64, bool) = if peek(p) == 'S' && peek(p, 1) != 't' { (substitution(mut p), true) } else { (unscoped(mut p, mut found, whose), false) }
+    if p.bad { return NONE }
+    if peek(p) != 'I' { return if known { fail_at(mut p) } else { n } }
+    if !known { let _ = learn(mut p, n) }
+    let with = arguments(mut p, whose)
+    if whose { found.has_arguments = true }
+    new(mut p, .Applied, n, with)
+}
+
+priv fn unscoped(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    let scope = if take(mut p, "St") { text(mut p, "std") } else { NONE }
+    unqualified(mut p, mut found, whose, scope)
+}
+
+/// `N…E`: a name inside of others.
+priv fn nested(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    p.at += 1
+    if take(mut p, "H") { found.n |= TAKES_THIS }
+    let q = qualifiers(mut p)
+    if take(mut p, "O") { q |= ON_RIGHT } else if take(mut p, "R") { q |= ON_LEFT }
+    found.n |= q
+    let so_far = NONE
+    while !p.bad && !take(mut p, "E") {
+        found.has_arguments = false
+        let c = peek(p)
+        if c == 'T' {
+            if so_far != NONE { return fail_at(mut p) }
+            so_far = parameter(mut p)
+        } else if c == 'I' {
+            if so_far == NONE || p.nodes[so_far].kind == Kind.Applied { return fail_at(mut p) }
+            let with = arguments(mut p, whose)
+            so_far = new(mut p, .Applied, so_far, with)
+            found.has_arguments = true
+        } else if c == 'D' && (peek(p, 1) == 't' || peek(p, 1) == 'T') {
+            if so_far != NONE { return fail_at(mut p) }
+            so_far = declared(mut p)
+        } else if c == 'S' && so_far == NONE {
+            so_far = if take(mut p, "St") { text(mut p, "std") } else { substitution(mut p) }
+            // What is known already is not learnt again.
+            continue
+        } else { so_far = unqualified(mut p, mut found, whose, so_far) }
+        let _ = learn(mut p, so_far)
+        // A member of a lambda in a class's initialiser.
+        let _ = take(mut p, "M")
+    }
+    if p.bad || so_far == NONE || p.known.is_empty() { return fail_at(mut p) }
+    // The whole is learnt as a type, if it is one.
+    let _ = p.known.pop() ?? 0
+    so_far
+}
+
+/// `Z…E…`: something inside of a function.
+priv fn local(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    p.at += 1
+    let around = encoding(mut p, true)
+    if !take(mut p, "E") { return fail_at(mut p) }
+    if whose { return local_to(mut p, around, mut found, true) }
+    // What is in a function knows nothing of the arguments out here.
+    let levels = p.levels.clone()
+    p.levels = []
+    let n = local_to(mut p, around, mut found, false)
+    p.levels = levels
+    n
+}
+priv fn local_to(mut p: Parser, around: u64, mut found: Found, whose: bool) -> u64 {
+    if take(mut p, "s") {
+        counted(mut p)
+        return new(mut p, .Local, around, text(mut p, "string literal"))
+    }
+    if take(mut p, "d") {
+        // In what a parameter is if nobody gives it.
+        let _ = digits(mut p, true)
+        if !take(mut p, "_") { return fail_at(mut p) }
+        let inside = name_at(mut p, mut found, whose)
+        return new(mut p, .Local, around, inside)
+    }
+    let inside = name_at(mut p, mut found, whose)
+    counted(mut p)
+    new(mut p, .Local, around, inside)
+}
+
+/// Which of several with the same name: `_3` or `__12_`. Nobody is told.
+priv fn counted(mut p: Parser) {
+    if peek(p) == '_' && is_digit(peek(p, 1)) { p.at += 2 } else if peek(p) == '_' && peek(p, 1) == '_' {
+        let from = p.at
+        p.at += 2
+        if digits(mut p).is_empty() || !take(mut p, "_") { p.at = from }
+    } else if is_digit(peek(p)) {
+        let from = p.at
+        let _ = digits(mut p)
+        if p.at != p.text.len() { p.at = from }
+    }
+}
+
+/// The modules in front of a name, or nothing.
+priv fn module(mut p: Parser) -> u64 {
+    let out = NONE
+    while !p.bad && take(mut p, "W") {
+        let part = take(mut p, "P")
+        let own = source_name(mut p)
+        out = if out == NONE { if part { phrase(mut p, ":%", [own]) } else { own } } else { phrase(mut p, if part { "%:%" } else { "%.%" }, [out, own]) }
+        let _ = learn(mut p, out)
+    }
+    out
+}
+
+priv fn unqualified(mut p: Parser, mut found: Found, whose: bool, scope: u64) -> u64 {
+    let m = module(mut p)
+    let friendly = scope != NONE && take(mut p, "F")
+    let _ = take(mut p, "L")
+    let c = peek(p)
+    let n = if c >= '1' && c <= '9' { source_name(mut p) } else if c == 'U' { unnamed(mut p, whose) } else if take(mut p, "DC") {
+        let names: Vec<u64> = []
+        while !p.bad {
+            names.push(source_name(mut p))
+            if take(mut p, "E") { break }
+        }
+        phrase(mut p, "[%]", [listed(mut p, names)])
+    } else if c == 'C' || c == 'D' {
+        if scope == NONE || m != NONE { return fail_at(mut p) }
+        if p.nodes[scope].kind == Kind.Short { p.nodes[scope].kind = .Full }
+        maker(mut p, mut found, whose, scope)
+    } else { operator_name(mut p, mut found, whose) }
+    if p.bad { return NONE }
+    if m != NONE { n = phrase(mut p, "%@%", [n, m]) }
+    n = tagged(mut p, n)
+    if scope == NONE { n } else if friendly { phrase(mut p, "%::friend %", [scope, n]) } else { new(mut p, .Nested, scope, n) }
+}
+
+/// `B` and a name: marks for other versions of the same.
+priv fn tagged(mut p: Parser, n: u64) -> u64 {
+    let out = n
+    while !p.bad && take(mut p, "B") {
+        let mark = bare_name(mut p)
+        out = phrase(mut p, "%[abi:%]", [out, text(mut p, mark)])
+    }
+    out
+}
+
+/// A name with its length in front.
+priv fn bare_name(mut p: Parser) -> str {
+    let n = positive(mut p) ?? 0
+    if n == 0 || n > p.text.len() - p.at {
+        p.bad = true
+        return ""
+    }
+    p.at += n
+    std.text.from_utf8_lossy(p.text[(p.at - n)..p.at])
+}
+priv fn source_name(mut p: Parser) -> u64 {
+    let s = bare_name(mut p)
+    text(mut p, if s.starts_with("_GLOBAL__N") { "(anonymous namespace)" } else { s })
+}
+
+/// `C1` and `D2` and their like.
+priv fn maker(mut p: Parser, mut found: Found, whose: bool, scope: u64) -> u64 {
+    if take(mut p, "C") {
+        let inherited = take(mut p, "I")
+        let c = peek(p)
+        if c < '1' || c > '5' { return fail_at(mut p) }
+        p.at += 1
+        if whose { found.says_no_type = true }
+        if inherited { let _ = plain_name(mut p) }
+        return new(mut p, .Maker, scope, NONE)
+    }
+    let c = peek(p, 1)
+    if c != '0' && c != '1' && c != '2' && c != '4' && c != '5' { return fail_at(mut p) }
+    p.at += 2
+    if whose { found.says_no_type = true }
+    new(mut p, .Ender, scope, NONE)
+}
+
+/// Types without a name, lambdas and blocks.
+priv fn unnamed(mut p: Parser, whose: bool) -> u64 {
+    if take(mut p, "Ut") {
+        let i = digits(mut p)
+        if !take(mut p, "_") { return fail_at(mut p) }
+        return text(mut p, "'unnamed$i'")
+    }
+    if take(mut p, "Ub") {
+        let _ = digits(mut p)
+        if !take(mut p, "_") { return fail_at(mut p) }
+        return text(mut p, "'block-literal'")
+    }
+    if !take(mut p, "Ul") { return fail_at(mut p) }
+    // In a function's name it is a new beginning: what the arguments in front of it were is forgotten.
+    if whose { p.levels = [] }
+    let (was, made_up) = (p.in_lambda, p.made_up)
+    p.in_lambda = p.levels.len()
+    p.levels.push([])
+    let own: Vec<u64> = []
+    while !p.bad && peek(p) == 'T' && is_one_of(peek(p, 1), "yptnk") {
+        let (said, named) = parameter_declared(mut p)
+        own.push(said)
+        p.levels[p.in_lambda].push(named)
+    }
+    // Without any written ones `T_` is an `auto`.
+    if own.is_empty() { let _ = p.levels.pop() ?? [] }
+    let first = if take(mut p, "Q") { condition(mut p) } else { NONE }
+    let takes = if take(mut p, "vE") { [] } else {
+        let all: Vec<u64> = []
+        while !p.bad {
+            all.push(type_at(mut p))
+            if peek(p) == 'Q' || take(mut p, "E") { break }
+        }
+        all
+    }
+    let second = if take(mut p, "Q") { condition(mut p) } else { NONE }
+    if second != NONE && !take(mut p, "E") { return fail_at(mut p) }
+    let i = digits(mut p)
+    p.levels.truncate(p.in_lambda)
+    p.in_lambda = was
+    p.made_up = made_up
+    if !take(mut p, "_") { return fail_at(mut p) }
+    let form = "'lambda$i'${if own.is_empty() { "" } else { "<%>" }}${if first == NONE { "" } else { " requires % " }}(%)${if second == NONE { "" } else { " requires %" }}"
+    let parts: Vec<u64> = []
+    if !own.is_empty() { parts.push(listed(mut p, own)) }
+    if first != NONE { parts.push(first) }
+    parts.push(listed(mut p, takes))
+    if second != NONE { parts.push(second) }
+    let n = phrase(mut p, form, parts)
+    p.nodes[n].kind = .Lambda
+    n
+}
+
+/// What a lambda takes as a template, and what its parameter is called: they have no names, so they get one.
+priv fn parameter_declared(mut p: Parser) -> (u64, u64) {
+    if take(mut p, "Ty") {
+        let named = made_up(mut p, 0)
+        return (phrase(mut p, "typename %", [named]), named)
+    }
+    if take(mut p, "Tk") {
+        let limited = plain_name(mut p)
+        let named = made_up(mut p, 0)
+        return (phrase(mut p, "% %", [limited, named]), named)
+    }
+    if take(mut p, "Tn") {
+        let named = made_up(mut p, 1)
+        let of = type_at(mut p)
+        return (phrase(mut p, "% %", [of, named]), named)
+    }
+    if take(mut p, "Tt") {
+        let named = made_up(mut p, 2)
+        p.levels.push([])
+        let own: Vec<u64> = []
+        while !p.bad && !take(mut p, "E") {
+            let (said, inner) = parameter_declared(mut p)
+            own.push(said)
+            let last = p.levels.len() - 1
+            p.levels[last].push(inner)
+            if take(mut p, "Q") {
+                let _ = condition(mut p)
+                if !take(mut p, "E") { let _ = fail_at(mut p) }
+                break
+            }
+        }
+        let _ = p.levels.pop() ?? []
+        return (phrase(mut p, "template<%> typename %", [listed(mut p, own), named]), named)
+    }
+    if !take(mut p, "Tp") {
+        let _ = fail_at(mut p)
+        return (NONE, NONE)
+    }
+    let (said, named) = parameter_declared(mut p)
+    // Three points go in front of the name, which is the last part.
+    if !p.bad {
+        let form = p.nodes[said].text.clone()
+        p.nodes[said].text = "${form[0..(form.len() - 1)]}...%"
+    }
+    (said, named)
+}
+priv fn made_up(mut p: Parser, kind: u64) -> u64 {
+    let i = p.made_up[kind]
+    p.made_up[kind] += 1
+    text(mut p, "$$${["T", "N", "TT"][kind]}${if i == 0 { "" } else { "${i - 1}" }}")
+}
+
+// ---- operators ----
+
+/// What an operator does with the expressions behind it.
+@derive(Copy, Eq, Show)
+enum Way { Prefix, Postfix, Two, Item, Element, Newly, Away, Call, Convert, Choose, Name, Cast, About }
+
+/// By the two letters: what kind it is, how tightly it binds, how it is written. The last three kinds have no function
+/// one could name; nor have those with a space in front. A division gets more brackets than it needs: so it is written
+/// everywhere.
+const OPERATORS: [(str, Way, u8, str); 63] = [
+    ("aN", .Two, ASSIGNED, "&="), ("aS", .Two, ASSIGNED, "="), ("aa", .Two, BOTH, "&&"), ("ad", .Prefix, UNARY, "&"), ("an", .Two, AND, "&"), ("at", .About, UNARY, "alignof")
+    ("aw", .Name, PRIMARY, "co_await"), ("az", .About, UNARY, "alignof"), ("cc", .Cast, POSTFIX, "const_cast"), ("cl", .Call, POSTFIX, "()"), ("cm", .Two, COMMA, ",")
+    ("co", .Prefix, UNARY, "~"), ("cv", .Convert, CAST, ""), ("dV", .Two, ASSIGNED, "/="), ("da", .Away, UNARY, "delete[]"), ("dc", .Cast, POSTFIX, "dynamic_cast"), ("de", .Prefix, UNARY, "*")
+    ("dl", .Away, UNARY, "delete"), ("ds", .Item, POINTED, " .*"), ("dt", .Item, POSTFIX, " ."), ("dv", .Two, ASSIGNED, "/"), ("eO", .Two, ASSIGNED, "^="), ("eo", .Two, XOR, "^"), ("eq", .Two, EQUAL, "==")
+    ("ge", .Two, RELATION, ">="), ("gt", .Two, RELATION, ">"), ("ix", .Element, POSTFIX, "[]"), ("lS", .Two, ASSIGNED, "<<="), ("le", .Two, RELATION, "<="), ("ls", .Two, SHIFT, "<<")
+    ("lt", .Two, RELATION, "<"), ("mI", .Two, ASSIGNED, "-="), ("mL", .Two, ASSIGNED, "*="), ("mi", .Two, PLUS, "-"), ("ml", .Two, TIMES, "*"), ("mm", .Postfix, POSTFIX, "--")
+    ("na", .Newly, UNARY, "new[]"), ("ne", .Two, EQUAL, "!="), ("ng", .Prefix, UNARY, "-"), ("nt", .Prefix, UNARY, "!"), ("nw", .Newly, UNARY, "new"), ("oR", .Two, ASSIGNED, "|=")
+    ("oo", .Two, EITHER, "||"), ("or", .Two, OR, "|"), ("pL", .Two, ASSIGNED, "+="), ("pl", .Two, PLUS, "+"), ("pm", .Item, POINTED, " ->*"), ("pp", .Postfix, POSTFIX, "++")
+    ("ps", .Prefix, UNARY, "+"), ("pt", .Item, POSTFIX, "->"), ("qu", .Choose, CHOICE, "?"), ("rM", .Two, ASSIGNED, "%="), ("rS", .Two, ASSIGNED, ">>="), ("rc", .Cast, POSTFIX, "reinterpret_cast")
+    ("rm", .Two, TIMES, "%"), ("rs", .Two, SHIFT, ">>"), ("sc", .Cast, POSTFIX, "static_cast"), ("ss", .Two, COMPARED, "<=>"), ("st", .About, UNARY, "sizeof"), ("sz", .About, UNARY, "sizeof")
+    ("te", .About, POSTFIX, "typeid"), ("ti", .About, POSTFIX, "typeid"), ("li", .Name, PRIMARY, "\"\" ")
+]
+
+priv fn operator_at(mut p: Parser) -> Option<(str, Way, u8, str)> {
+    for row in OPERATORS { if take(mut p, row.0) { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn operator_name(mut p: Parser, mut found: Found, whose: bool) -> u64 {
+    if take(mut p, "cv") {
+        // The arguments behind it are the operator's and not the type's; the type may use them before they are there.
+        let (may_apply, may_wait) = (p.may_apply, p.may_wait)
+        p.may_apply = false
+        p.may_wait = may_wait || whose
+        let to = type_at(mut p)
+        p.may_apply = may_apply
+        p.may_wait = may_wait
+        if whose { found.says_no_type = true }
+        return phrase(mut p, "operator %", [to])
+    }
+    if peek(p) == 'v' && is_digit(peek(p, 1)) {
+        p.at += 2
+        let own = bare_name(mut p)
+        return text(mut p, "operator $own")
+    }
+    let .Some(op) = operator_at(mut p) else { return fail_at(mut p) }
+    if op.0 == "li" {
+        let own = bare_name(mut p)
+        return text(mut p, "operator\"\" $own")
+    }
+    if op.1 == Way.Cast || op.1 == Way.About || op.3.starts_with(" ") { return fail_at(mut p) }
+    let first = std.bytes.of_str(op.3)[0]
+    text(mut p, "operator${if first >= 'a' && first <= 'z' { " " } else { "" }}${op.3}")
+}
+
+// ---- what is known, and what templates get ----
+
+const SHORTS: [(u8, str, str, str); 6] = [
+    ('a', "std::allocator", "std::allocator", "allocator"), ('b', "std::basic_string", "std::basic_string", "basic_string")
+    ('s', "std::string", "std::basic_string<char, std::char_traits<char>, std::allocator<char>>", "basic_string"), ('i', "std::istream", "std::basic_istream<char, std::char_traits<char>>", "basic_istream")
+    ('o', "std::ostream", "std::basic_ostream<char, std::char_traits<char>>", "basic_ostream"), ('d', "std::iostream", "std::basic_iostream<char, std::char_traits<char>>", "basic_iostream")
+]
+
+priv fn substitution(mut p: Parser) -> u64 {
+    if !take(mut p, "S") { return fail_at(mut p) }
+    for i in 0..SHORTS.len() { if peek(p) == SHORTS[i].0 {
+        p.at += 1
+        let n = new(mut p, .Short, NONE, NONE)
+        p.nodes[n].n = i
+        let marked = tagged(mut p, n)
+        return if marked == n { n } else { learn(mut p, marked) }
+    } }
+    let i: u64 = if take(mut p, "_") { 0 } else {
+        let i = sequence(mut p) ?? return fail_at(mut p)
+        if !take(mut p, "_") { return fail_at(mut p) }
+        i + 1
+    }
+    if i < p.known.len() { p.known[i] } else { fail_at(mut p) }
+}
+
+/// `T_`, `T0_`, `TL0__`: an argument of a template around this.
+priv fn parameter(mut p: Parser) -> u64 {
+    let from = p.at
+    if !take(mut p, "T") { return fail_at(mut p) }
+    let level: u64 = 0
+    if take(mut p, "L") {
+        level = (positive(mut p) ?? return fail_at(mut p)) + 1
+        if !take(mut p, "_") { return fail_at(mut p) }
+    }
+    let i: u64 = 0
+    if !take(mut p, "_") {
+        i = (positive(mut p) ?? return fail_at(mut p)) + 1
+        if !take(mut p, "_") { return fail_at(mut p) }
+    }
+    if p.in_condition { return text(mut p, std.text.from_utf8_lossy(p.text[from..(p.at - 1)])) }
+    if p.may_wait && level == 0 {
+        let n = new(mut p, .Waiting, NONE, NONE)
+        p.nodes[n].n = i
+        p.ahead.push(n)
+        return n
+    }
+    if level < p.levels.len() && i < p.levels[level].len() { return p.levels[level][i] }
+    if level == p.in_lambda && level <= p.levels.len() { return text(mut p, "auto") }
+    fail_at(mut p)
+}
+
+/// `I…E`. If they are `ours` they are what `T_` and so on mean from here on.
+priv fn arguments(mut p: Parser, ours: bool) -> u64 {
+    if !take(mut p, "I") { return fail_at(mut p) }
+    if ours {
+        p.levels = [[]]
+    }
+    let all: Vec<u64> = []
+    while !p.bad && !take(mut p, "E") {
+        let declared = is_declared(p)
+        let one = argument(mut p)
+        if p.bad { break }
+        all.push(one)
+        if ours {
+            let meant = if !declared && p.nodes[one].kind == Kind.ArgumentPack {
+                let parts = p.nodes[one].parts.clone()
+                list(mut p, .Pack, parts)
+            } else { one }
+            p.levels[0].push(meant)
+        }
+        if take(mut p, "Q") {
+            // Nobody is told.
+            let _ = condition(mut p)
+            if !take(mut p, "E") { return fail_at(mut p) }
+            break
+        }
+    }
+    list(mut p, .Arguments, all)
+}
+/// Whether an argument says what its parameter is, as it does where that is not clear from the argument.
+priv fn is_declared(p: Parser) -> bool { peek(p) == 'T' && is_one_of(peek(p, 1), "yptnk") }
+
+priv fn argument(mut p: Parser) -> u64 {
+    if take(mut p, "X") {
+        let n = expression(mut p)
+        return if take(mut p, "E") { n } else { fail_at(mut p) }
+    }
+    if take(mut p, "J") { return listed(mut p, until_end(mut p, .Argument)) }
+    if is_ahead(p, "LZ") {
+        p.at += 2
+        let n = encoding(mut p, true)
+        return if take(mut p, "E") { n } else { fail_at(mut p) }
+    }
+    if peek(p) == 'L' { return literal(mut p) }
+    if is_declared(p) {
+        let made_up = p.made_up
+        p.levels.push([])
+        let _ = parameter_declared(mut p)
+        let _ = p.levels.pop() ?? []
+        p.made_up = made_up
+        return argument(mut p)
+    }
+    type_at(mut p)
+}
+
+// ---- types ----
+
+priv fn qualifiers(mut p: Parser) -> u64 {
+    (if take(mut p, "r") { RESTRICT } else { 0 }) | (if take(mut p, "V") { VOLATILE } else { 0 }) | (if take(mut p, "K") { CONST } else { 0 })
+}
+
+/// The language's own types by their letter; they are never learnt.
+const BASIC: [(u8, str); 21] = [
+    ('v', "void"), ('w', "wchar_t"), ('b', "bool"), ('c', "char"), ('a', "signed char"), ('h', "unsigned char"), ('s', "short"), ('t', "unsigned short"), ('i', "int"), ('j', "unsigned int"), ('l', "long")
+    ('m', "unsigned long"), ('x', "long long"), ('y', "unsigned long long"), ('n', "__int128"), ('o', "unsigned __int128"), ('f', "float"), ('d', "double"), ('e', "long double"), ('g', "__float128"), ('z', "...")
+]
+/// The same behind a `D`.
+const LATER: [(u8, str); 10] = [
+    ('d', "decimal64"), ('e', "decimal128"), ('f', "decimal32"), ('h', "half"), ('i', "char32_t"), ('s', "char16_t"), ('u', "char8_t"), ('a', "auto"), ('c', "decltype(auto)"), ('n', "std::nullptr_t")
+]
+
+priv fn type_at(mut p: Parser) -> u64 {
+    p.depth += 1
+    if p.depth > MOST_DEPTH || p.bad { return fail_at(mut p) }
+    let n = type_of(mut p)
+    p.depth -= 1
+    n
+}
+priv fn type_of(mut p: Parser) -> u64 {
+    let c = peek(p)
+    if c == 'r' || c == 'V' || c == 'K' {
+        // Those of a function belong to it.
+        let behind: u64 = 0
+        while peek(p, behind) == 'r' || peek(p, behind) == 'V' || peek(p, behind) == 'K' { behind += 1 }
+        let next = peek(p, behind)
+        if next == 'F' || next == 'D' && is_one_of(peek(p, behind + 1), "oOwx") { return learn(mut p, function(mut p)) }
+        return learn(mut p, qualified(mut p))
+    }
+    if c == 'U' { return learn(mut p, qualified(mut p)) }
+    for (letter, said) in BASIC { if c == letter && c != 0 {
+        p.at += 1
+        return text(mut p, said)
+    } }
+    match c {
+        'D' => {
+            let d = peek(p, 1)
+            for (letter, said) in LATER { if d == letter {
+                p.at += 2
+                return text(mut p, said)
+            } }
+            if d == 'F' {
+                p.at += 2
+                let bits = digits(mut p)
+                if bits.is_empty() || !take(mut p, "_") { return fail_at(mut p) }
+                return text(mut p, "_Float$bits")
+            }
+            if d == 'B' || d == 'U' {
+                p.at += 2
+                let bits = if is_digit(peek(p)) { let n = digits(mut p); text(mut p, n) } else { expression(mut p) }
+                if !take(mut p, "_") { return fail_at(mut p) }
+                return phrase(mut p, if d == 'U' { "unsigned _BitInt(%)" } else { "_BitInt(%)" }, [bits])
+            }
+            if d == 'p' {
+                p.at += 2
+                return learn(mut p, new(mut p, .Expansion, type_at(mut p), NONE))
+            }
+            if d == 't' || d == 'T' { return learn(mut p, declared(mut p)) }
+            if d == 'v' { return learn(mut p, vector(mut p)) }
+            if is_one_of(d, "oOwx") { return learn(mut p, function(mut p)) }
+            fail_at(mut p)
+        }
+        'F' => learn(mut p, function(mut p))
+        'A' => {
+            p.at += 1
+            let size = NONE
+            if is_digit(peek(p)) { size = text(mut p, digits(mut p)) } else if peek(p) != '_' { size = expression(mut p) }
+            if !take(mut p, "_") { return fail_at(mut p) }
+            learn(mut p, new(mut p, .Array, type_at(mut p), size))
+        }
+        'M' => {
+            p.at += 1
+            let class = type_at(mut p)
+            learn(mut p, new(mut p, .MemberPointer, class, type_at(mut p)))
+        }
+        'T' => {
+            let kind = peek(p, 1)
+            if kind == 's' || kind == 'u' || kind == 'e' {
+                p.at += 2
+                return learn(mut p, phrase(mut p, if kind == 's' { "struct %" } else if kind == 'u' { "union %" } else { "enum %" }, [plain_name(mut p)]))
+            }
+            let n = learn(mut p, parameter(mut p))
+            if p.may_apply && peek(p) == 'I' {
+                let with = arguments(mut p, false)
+                return learn(mut p, new(mut p, .Applied, n, with))
+            }
+            n
+        }
+        'P' => {
+            p.at += 1
+            learn(mut p, new(mut p, .Pointer, type_at(mut p), NONE))
+        }
+        'R' | 'O' => {
+            p.at += 1
+            let n = new(mut p, .Reference, type_at(mut p), NONE)
+            p.nodes[n].n = if c == 'R' { ON_LEFT } else { ON_RIGHT }
+            learn(mut p, n)
+        }
+        'C' | 'G' => {
+            p.at += 1
+            learn(mut p, phrase(mut p, if c == 'C' { "% complex" } else { "% imaginary" }, [type_at(mut p)]))
+        }
+        'S' if peek(p, 1) != 't' => {
+            let n = substitution(mut p)
+            if !p.may_apply || peek(p) != 'I' { return n }
+            let with = arguments(mut p, false)
+            learn(mut p, new(mut p, .Applied, n, with))
+        }
+        'u' => {
+            p.at += 1
+            let n = source_name(mut p)
+            if !take(mut p, "I") { return learn(mut p, n) }
+            let of = type_at(mut p)
+            if !take(mut p, "E") { return fail_at(mut p) }
+            learn(mut p, phrase(mut p, "%(%)", [n, of]))
+        }
+        _ => learn(mut p, plain_name(mut p))
+    }
+}
+
+priv fn qualified(mut p: Parser) -> u64 {
+    if take(mut p, "U") {
+        let said = bare_name(mut p)
+        if said.starts_with("objcproto") {
+            // The protocol an object has is a name inside of this one.
+            let inner = Parser { text: std.bytes.of_str(said[9..]), at: 0, nodes: [], known: [], levels: [], ahead: [], bad: false, depth: 0, may_apply: true, may_wait: false, in_lambda: NONE, in_condition: false, made_up: [0, 0, 0] }
+            let protocol = bare_name(mut inner)
+            if inner.bad { return fail_at(mut p) }
+            let of = qualified(mut p)
+            let n = new(mut p, .Protocol, of, NONE)
+            p.nodes[n].text = protocol
+            return n
+        }
+        let with = if peek(p) == 'I' { arguments(mut p, false) } else { NONE }
+        let of = qualified(mut p)
+        return if with == NONE { phrase(mut p, "% %", [of, text(mut p, said)]) } else { phrase(mut p, "% %%", [of, text(mut p, said), with]) }
+    }
+    let q = qualifiers(mut p)
+    let of = type_at(mut p)
+    if q == 0 { return of }
+    let n = new(mut p, .Qualified, of, NONE)
+    p.nodes[n].n = q
+    n
+}
+
+/// `[r][V][K] [Do | DO…E | Dw…E] [Dx] F [Y] … [R | O] E`: a function's type.
+priv fn function(mut p: Parser) -> u64 {
+    let q = qualifiers(mut p)
+    let throws = NONE
+    if take(mut p, "Do") { throws = text(mut p, "noexcept") } else if take(mut p, "DO") {
+        throws = phrase(mut p, "noexcept(%)", [expression(mut p)])
+        if !take(mut p, "E") { return fail_at(mut p) }
+    } else if take(mut p, "Dw") { throws = phrase(mut p, "throw(%)", [listed(mut p, until_end(mut p, .Type))]) }
+    let _ = take(mut p, "Dx")
+    if !take(mut p, "F") { return fail_at(mut p) }
+    let _ = take(mut p, "Y")
+    let returns = type_at(mut p)
+    let takes: Vec<u64> = []
+    while !p.bad && !take(mut p, "E") {
+        if take(mut p, "v") { continue }
+        if take(mut p, "RE") {
+            q |= ON_LEFT
+            break
+        }
+        if take(mut p, "OE") {
+            q |= ON_RIGHT
+            break
+        }
+        takes.push(type_at(mut p))
+    }
+    let n = list(mut p, .Function, takes)
+    p.nodes[n].a = returns
+    p.nodes[n].b = throws
+    p.nodes[n].n = q
+    n
+}
+
+/// `Dv…_…`: several numbers in one register.
+priv fn vector(mut p: Parser) -> u64 {
+    p.at += 2
+    let size = if peek(p) >= '1' && peek(p) <= '9' { text(mut p, digits(mut p)) } else if peek(p) == '_' { NONE } else { expression(mut p) }
+    if !take(mut p, "_") { return fail_at(mut p) }
+    if take(mut p, "p") { return if size == NONE { fail_at(mut p) } else { phrase(mut p, "pixel vector[%]", [size]) } }
+    let of = type_at(mut p)
+    if size == NONE { phrase(mut p, "% vector[]", [of]) } else { phrase(mut p, "% vector[%]", [of, size]) }
+}
+
+/// `Dt…E`: the type of an expression.
+priv fn declared(mut p: Parser) -> u64 {
+    p.at += 2
+    let of = expression(mut p)
+    if take(mut p, "E") { phrase(mut p, "decltype(%)", [of]) } else { fail_at(mut p) }
+}
+
+// ---- expressions ----
+
+priv fn expression(mut p: Parser) -> u64 {
+    p.depth += 1
+    if p.depth > MOST_DEPTH || p.bad { return fail_at(mut p) }
+    let n = expression_of(mut p)
+    p.depth -= 1
+    n
+}
+
+/// What a template demands of its arguments.
+priv fn condition(mut p: Parser) -> u64 {
+    let was = p.in_condition
+    p.in_condition = true
+    let n = expression(mut p)
+    p.in_condition = was
+    n
+}
+
+priv fn operation(mut p: Parser, kind: Kind, said: str, a: u64, b: u64, order: u8) -> u64 { add(mut p, Node { kind, text: said.clone(), a, b, parts: [], n: 0, order }) }
+
+priv fn expression_of(mut p: Parser) -> u64 {
+    let global = take(mut p, "gs")
+    if operator_at(mut p) is .Some(op) { return applied(mut p, op, global) }
+    let c = peek(p)
+    if c == 'L' { return literal(mut p) }
+    if c == 'T' { return parameter(mut p) }
+    if c == 'f' { return if peek(p, 1) == 'p' || peek(p, 1) == 'L' && is_digit(peek(p, 2)) { function_parameter(mut p) } else { fold(mut p) } }
+    if take(mut p, "il") { return bracketed(mut p, NONE) }
+    if take(mut p, "tl") { return bracketed(mut p, type_at(mut p)) }
+    if take(mut p, "mc") {
+        let to = type_at(mut p)
+        let of = expression(mut p)
+        let _ = digits(mut p, true)
+        return if take(mut p, "E") { phrase(mut p, "(%)(%)", [to, of], CAST) } else { fail_at(mut p) }
+    }
+    if take(mut p, "nx") { return phrase(mut p, "noexcept (%)", [expression(mut p)], UNARY) }
+    if take(mut p, "sP") { return phrase(mut p, "sizeof... (%)", [listed(mut p, until_end(mut p, .Argument))]) }
+    if take(mut p, "sZ") {
+        if peek(p) == 'T' { return phrase(mut p, "sizeof...(%)", [new(mut p, .Expansion, parameter(mut p), NONE)]) }
+        return phrase(mut p, "sizeof... (%)", [function_parameter(mut p)])
+    }
+    if take(mut p, "so") {
+        let of = type_at(mut p)
+        let whole = expression(mut p)
+        let far = digits(mut p, true)
+        while !p.bad && take(mut p, "_") { let _ = digits(mut p) }
+        let _ = take(mut p, "p")
+        if !take(mut p, "E") { return fail_at(mut p) }
+        let at = text(mut p, if far.is_empty() { "0" } else { signed(far) })
+        return add(mut p, Node { kind: .Subobject, text: "", a: whole, b: of, parts: [at], n: 0, order: PRIMARY })
+    }
+    if take(mut p, "sp") { return new(mut p, .Expansion, expression(mut p), NONE) }
+    if take(mut p, "tw") { return operation(mut p, .Throw, "throw ", expression(mut p), NONE, PRIMARY) }
+    if take(mut p, "tr") { return text(mut p, "throw") }
+    if take(mut p, "rq") || is_ahead(p, "rQ") { return requirements(mut p) }
+    if take(mut p, "u") {
+        let own = source_name(mut p)
+        return phrase(mut p, "%(%)", [own, listed(mut p, until_end(mut p, .Argument))])
+    }
+    if is_digit(c) || is_ahead(p, "sr") || is_ahead(p, "on") || is_ahead(p, "dn") { return unresolved(mut p, global) }
+    fail_at(mut p)
+}
+
+/// An operator with what it works on.
+priv fn applied(mut p: Parser, op: (str, Way, u8, str), global: bool) -> u64 {
+    let (code, way, order, said) = op
+    let sign = if said.starts_with(" ") { said[1..].clone() } else { said.clone() }
+    match way {
+        .Prefix => operation(mut p, .Before, sign, expression(mut p), NONE, order)
+        // `_` behind it says that it stands in front.
+        .Postfix => if take(mut p, "_") { operation(mut p, .Before, sign, expression(mut p), NONE, order) } else { operation(mut p, .After, sign, expression(mut p), NONE, order) }
+        .Two => {
+            let a = expression(mut p)
+            operation(mut p, .Binary, sign, a, expression(mut p), order)
+        }
+        .Item => {
+            let a = expression(mut p)
+            operation(mut p, .Member, sign, a, expression(mut p), order)
+        }
+        .Element => {
+            let a = expression(mut p)
+            operation(mut p, .Index, "", a, expression(mut p), order)
+        }
+        .Choose => {
+            let a = expression(mut p)
+            let b = expression(mut p)
+            let c = expression(mut p)
+            add(mut p, Node { kind: .Choice, text: "", a, b, parts: [c], n: 0, order })
+        }
+        .Call => {
+            let a = expression(mut p)
+            add(mut p, Node { kind: .Call, text: "", a, b: NONE, parts: until_end(mut p, .Expression), n: 0, order })
+        }
+        .Convert => {
+            // The type is a template's own, whatever stands behind it.
+            let may_apply = p.may_apply
+            p.may_apply = false
+            let to = type_at(mut p)
+            p.may_apply = may_apply
+            let of = if take(mut p, "_") { until_end(mut p, .Expression) } else { one_expression(mut p) }
+            phrase(mut p, "(%)(%)", [to, listed(mut p, of)], order)
+        }
+        .Cast => {
+            let to = type_at(mut p)
+            let of = expression(mut p)
+            phrase(mut p, "$sign<%>(%)", [to, of], order)
+        }
+        .About => phrase(mut p, "$sign (%)", [if ["at", "st", "ti"].any({ x => x == code }) { type_at(mut p) } else { expression(mut p) }], order)
+        .Away => operation(mut p, .Throw, "${if global { "::" } else { "" }}$sign ", expression(mut p), NONE, order)
+        .Newly => {
+            let where: Vec<u64> = []
+            while !p.bad && !take(mut p, "_") { where.push(expression(mut p)) }
+            let of = type_at(mut p)
+            let with: Vec<u64> = []
+            if take(mut p, "pi") { with = until_end(mut p, .Expression) } else if !take(mut p, "E") { return fail_at(mut p) }
+            let form = "${if global { "::" } else { "" }}$sign${if where.is_empty() { "" } else { "(%)" }} %${if with.is_empty() { "" } else { "(%)" }}"
+            let parts: Vec<u64> = []
+            if !where.is_empty() { parts.push(listed(mut p, where)) }
+            parts.push(of)
+            if !with.is_empty() { parts.push(listed(mut p, with)) }
+            phrase(mut p, form, parts, order)
+        }
+        .Name => fail_at(mut p)
+    }
+}
+
+/// `T{…}` and `{…}`.
+priv fn bracketed(mut p: Parser, of: u64) -> u64 {
+    let n = list(mut p, .Braced, until_end(mut p, .Braced))
+    p.nodes[n].a = of
+    n
+}
+/// One of a list in brackets, which may say where it goes.
+priv fn braced(mut p: Parser) -> u64 {
+    if take(mut p, "di") {
+        let at = source_name(mut p)
+        return operation(mut p, .Placed, ".", at, braced(mut p), ASSIGNED)
+    }
+    if take(mut p, "dx") {
+        let at = expression(mut p)
+        return operation(mut p, .Placed, "[", at, braced(mut p), ASSIGNED)
+    }
+    if take(mut p, "dX") {
+        let from = expression(mut p)
+        let to = expression(mut p)
+        return operation(mut p, .Placed, "[", phrase(mut p, "% ... %", [from, to]), braced(mut p), ASSIGNED)
+    }
+    expression(mut p)
+}
+
+/// `fp_`, `fL0p1_` and `fpT`: a parameter of the function, or its object.
+priv fn function_parameter(mut p: Parser) -> u64 {
+    if take(mut p, "fpT") { return text(mut p, "this") }
+    if take(mut p, "fL") { if digits(mut p).is_empty() || !take(mut p, "p") { return fail_at(mut p) } } else if !take(mut p, "fp") { return fail_at(mut p) }
+    let _ = qualifiers(mut p)
+    let i = digits(mut p)
+    if take(mut p, "_") { text(mut p, "fp$i") } else { fail_at(mut p) }
+}
+
+/// `(… + args)` in its four forms: `a` is the pack, `b` where it starts.
+const FROM_LEFT: u64 = 1
+priv fn fold(mut p: Parser) -> u64 {
+    p.at += 1
+    let way = peek(p)
+    if way != 'l' && way != 'r' && way != 'L' && way != 'R' { return fail_at(mut p) }
+    p.at += 1
+    let .Some(op) = operator_at(mut p) else { return fail_at(mut p) }
+    if op.1 != Way.Two && op.1 != Way.Item || op.3 == " ." || op.3 == "->" { return fail_at(mut p) }
+    let first = expression(mut p)
+    let (pack, start) = if way == 'L' { (expression(mut p), first) } else { (first, if way == 'R' { expression(mut p) } else { NONE }) }
+    let n = operation(mut p, .Fold, if op.3.starts_with(" ") { op.3[1..].clone() } else { op.3.clone() }, pack, start, PRIMARY)
+    p.nodes[n].n = if way == 'l' || way == 'L' { FROM_LEFT } else { 0 }
+    n
+}
+
+/// `requires (…) { … }`.
+priv fn requirements(mut p: Parser) -> u64 {
+    let takes: Vec<u64> = []
+    let has = take(mut p, "rQ")
+    if has { while !p.bad && !take(mut p, "_") { takes.push(type_at(mut p)) } }
+    let (form, parts): (str, Vec<u64>) = (if has { "requires (%) {" } else { "requires {" }, [])
+    if has { parts.push(listed(mut p, takes)) }
+    while !p.bad {
+        if take(mut p, "X") {
+            parts.push(expression(mut p))
+            let quiet = take(mut p, "N")
+            let of = if take(mut p, "R") { plain_name(mut p) } else { NONE }
+            form = "$form ${if quiet || of != NONE { "{%}" } else { "%" }}${if quiet { " noexcept" } else { "" }}${if of != NONE { " -> %" } else { "" }};"
+            if of != NONE { parts.push(of) }
+        } else if take(mut p, "T") {
+            parts.push(type_at(mut p))
+            form = "$form typename %;"
+        } else if take(mut p, "Q") {
+            parts.push(expression(mut p))
+            form = "$form requires %;"
+        } else { return fail_at(mut p) }
+        if take(mut p, "E") { break }
+    }
+    phrase(mut p, "$form }", parts)
+}
+
+/// Names whose meaning depends on a template's arguments, as they were written.
+priv fn unresolved(mut p: Parser, global: bool) -> u64 {
+    if take(mut p, "srN") {
+        let so_far = unresolved_type(mut p)
+        while !p.bad && !take(mut p, "E") { so_far = new(mut p, .Nested, so_far, simple(mut p)) }
+        return new(mut p, .Nested, so_far, unresolved_end(mut p))
+    }
+    if !take(mut p, "sr") {
+        let n = unresolved_end(mut p)
+        return if global { phrase(mut p, "::%", [n]) } else { n }
+    }
+    let so_far = NONE
+    if is_digit(peek(p)) {
+        while !p.bad {
+            let one = simple(mut p)
+            so_far = if so_far != NONE { new(mut p, .Nested, so_far, one) } else if global { phrase(mut p, "::%", [one]) } else { one }
+            if take(mut p, "E") { break }
+        }
+    } else { so_far = unresolved_type(mut p) }
+    new(mut p, .Nested, so_far, unresolved_end(mut p))
+}
+priv fn unresolved_type(mut p: Parser) -> u64 {
+    let n = if peek(p) == 'T' { learn(mut p, parameter(mut p)) } else if peek(p) == 'D' { learn(mut p, declared(mut p)) } else { substitution(mut p) }
+    if peek(p) == 'I' { new(mut p, .Applied, n, arguments(mut p, false)) } else { n }
+}
+priv fn simple(mut p: Parser) -> u64 {
+    let n = source_name(mut p)
+    if peek(p) == 'I' { new(mut p, .Applied, n, arguments(mut p, false)) } else { n }
+}
+priv fn unresolved_end(mut p: Parser) -> u64 {
+    if is_digit(peek(p)) { return simple(mut p) }
+    if take(mut p, "dn") { return phrase(mut p, "~%", [if is_digit(peek(p)) { simple(mut p) } else { unresolved_type(mut p) }]) }
+    let _ = take(mut p, "on")
+    let found = Found { says_no_type: false, has_arguments: false, n: 0, waits_from: 0 }
+    if is_ahead(p, "cv") { return fail_at(mut p) }
+    let n = operator_name(mut p, mut found, false)
+    if peek(p) == 'I' { new(mut p, .Applied, n, arguments(mut p, false)) } else { n }
+}
+
+/// A number as people write it.
+priv fn signed(digits: str) -> str { if digits.starts_with("n") { "-${digits[1..]}" } else { digits.clone() } }
+
+/// What stands behind a number to say its type, or in front of it.
+const SUFFIXES: [(u8, str); 6] = [('i', ""), ('j', "u"), ('l', "l"), ('m', "ul"), ('x', "ll"), ('y', "ull")]
+
+/// `L…E`: a value that was written down.
+priv fn literal(mut p: Parser) -> u64 {
+    if !take(mut p, "L") { return fail_at(mut p) }
+    let c = peek(p)
+    if take(mut p, "b0E") { return text(mut p, "false") }
+    if take(mut p, "b1E") { return text(mut p, "true") }
+    for (letter, behind) in SUFFIXES { if c == letter {
+        p.at += 1
+        return number_there(mut p, NONE, behind)
+    } }
+    if is_one_of(c, "wcahstno") { return number_there(mut p, type_at(mut p), "") }
+    if c == 'f' || c == 'd' || c == 'e' { return floating(mut p) }
+    if take(mut p, "_Z") {
+        let n = encoding(mut p, true)
+        return if take(mut p, "E") { n } else { fail_at(mut p) }
+    }
+    if c == 'A' {
+        let of = type_at(mut p)
+        return if take(mut p, "E") { phrase(mut p, "\"<%>\"", [of]) } else { fail_at(mut p) }
+    }
+    if take(mut p, "Dn") {
+        let _ = take(mut p, "0")
+        return if take(mut p, "E") { text(mut p, "nullptr") } else { fail_at(mut p) }
+    }
+    if c == 'T' || c == 'D' || c == 'b' { return fail_at(mut p) }
+    if c == 'U' {
+        if peek(p, 1) != 'l' { return fail_at(mut p) }
+        let n = unnamed(mut p, false)
+        if !take(mut p, "E") { return fail_at(mut p) }
+        // Of what it takes, not what it is called.
+        let form = p.nodes[n].text.clone()
+        let parts = p.nodes[n].parts.clone()
+        return phrase(mut p, "[]${form[(form.rfind("'") ?? 0) + 1..]}{...}", parts)
+    }
+    number_there(mut p, type_at(mut p), "")
+}
+
+priv fn number_there(mut p: Parser, of: u64, behind: str) -> u64 {
+    let n = digits(mut p, true)
+    if n.is_empty() || !take(mut p, "E") { return fail_at(mut p) }
+    let said = text(mut p, "${signed(n)}$behind")
+    if of == NONE { said } else { phrase(mut p, "(%)%", [of, said]) }
+}
+
+/// The bits of a floating number, as its hexadecimal digits.
+priv fn floating(mut p: Parser) -> u64 {
+    let c = peek(p)
+    p.at += 1
+    let (n, from) = (p.at, p.at)
+    while is_digit(peek(p)) || peek(p) >= 'a' && peek(p) <= 'f' { p.at += 1 }
+    let bits: u64 = 0
+    for i in from..std.num.min(p.at, from + 16) { bits = bits << 4 | (if is_digit(p.text[i]) { p.text[i] - '0' } else { p.text[i] - 'a' + 10 }).to_u64() }
+    let count = p.at - n
+    if !take(mut p, "E") { return fail_at(mut p) }
+    // A `long double` is a `double` here, but other machines have 16 bytes for it.
+    let v = if c == 'f' && count == 8 { std.f32.from_bits(bits.to_u32()).to_f64() } else if c != 'f' && count == 16 { std.f64.from_bits(bits) } else if c == 'e' && count == 32 { of_quadruple(bits, p.text[(from + 16)..(from + 17)]) } else { return fail_at(mut p) }
+    text(mut p, "${as_hex(v)}${if c == 'f' { "f" } else if c == 'e' { "L" } else { "" }}")
+}
+/// A number as `printf`'s `%a` writes it: `0x1.8p+0`.
+priv fn as_hex(v: f64) -> str {
+    let bits = v.to_bits()
+    let sign = if bits >> 63 == 1 { "-" } else { "" }
+    let (raised, part) = ((bits >> 52 & 0x7ff).to_i64(), bits & ((1 << 52) - 1))
+    if raised == 0x7ff { return "$sign${if part == 0 { "inf" } else { "nan" }}" }
+    if v == 0.0 { return "${sign}0x0p+0" }
+    let exponent = if raised == 0 { -1022 } else { raised - 1023 }
+    // A number too small for a leading one gets it all the same.
+    if raised == 0 {
+        while part >> 52 == 0 {
+            part = part << 1
+            exponent -= 1
+        }
+        part = part & ((1 << 52) - 1)
+    }
+    let digits = ""
+    while part != 0 {
+        digits = "$digits${"0123456789abcdef"[(part >> 48)..((part >> 48) + 1)]}"
+        part = part << 4 & ((1 << 52) - 1)
+    }
+    "${sign}0x1${if digits.len() > 0 { "." } else { "" }}${digits}p${if exponent < 0 { "-" } else { "+" }}${exponent.abs()}"
+}
+/// The nearest `double` to the upper half of a number with 15 bits of exponent.
+priv fn of_quadruple(upper: u64, more: [u8]) -> f64 {
+    let exponent = (upper >> 48 & 0x7fff).to_i64() - 16383 + 1023
+    let next: u64 = if is_digit(more[0]) { (more[0] - '0').to_u64() } else { (more[0] - 'a' + 10).to_u64() }
+    let sign = upper & 1 << 63
+    if exponent <= 0 { return std.f64.from_bits(sign) }
+    if exponent >= 2047 { return std.f64.from_bits(sign | 0x7ff << 52) }
+    std.f64.from_bits(sign | exponent.to_u64() << 52 | (upper & 0xffff_ffff_ffff) << 4 | next)
+}
+
+// ---- writing ----
+
+struct Page {
+    out: std.bytes.Bytes
+    /// Which part of the packs is meant now, and how many there are; [[UNSET]] while no pack has been met.
+    at: u64
+    count: u64
+    /// How many brackets are open since the last `<`: only inside of one is a `>` clear.
+    open: u64
+    depth: u64
+    bad: bool
+}
+const UNSET: u64 = 0xffff_ffff_ffff_ffff
+/// Substitutions can make a short name as long as anybody likes.
+const MOST_BYTES: u64 = 1 << 20
+
+priv fn put(mut w: Page, s: str) {
+    if w.out.len() + s.len() > MOST_BYTES { w.bad = true }
+    if !w.bad { w.out.push_str(s) }
+}
+
+priv fn write(mut w: Page, all: [Node], n: u64) {
+    left(mut w, all, n)
+    right(mut w, all, n)
+}
+
+/// Writes an expression where one that binds less tightly than `order` needs brackets, or `strictly` less.
+priv fn operand(mut w: Page, all: [Node], n: u64, order: u8, strictly: bool) {
+    let needs = n != NONE && all[n].order.to_u64() >= order.to_u64() + (if strictly { 1 } else { 0 })
+    if needs { open(mut w, "(") }
+    write(mut w, all, n)
+    if needs { close(mut w, ")") }
+}
+priv fn open(mut w: Page, s: str) {
+    w.open += 1
+    put(mut w, s)
+}
+priv fn close(mut w: Page, s: str) {
+    w.open = w.open.wrapping_sub(1)
+    put(mut w, s)
+}
+
+/// Writes things with commas between them; what turns out to be empty has none.
+priv fn commas(mut w: Page, all: [Node], parts: [u64]) {
+    let first = true
+    for n in parts {
+        let before = w.out.len()
+        if !first { put(mut w, ", ") }
+        let after = w.out.len()
+        operand(mut w, all, n, COMMA, false)
+        if w.out.len() == after { w.out.truncate(before) } else { first = false }
+    }
+}
+
+/// A node with the parameters and packs in front of it seen through.
+priv fn seen(mut w: Page, all: [Node], n: u64) -> u64 {
+    let at = n
+    for _ in 0..64u64 {
+        if at == NONE { return NONE }
+        match all[at].kind {
+            .Waiting => at = all[at].a
+            .Pack => at = part_of(mut w, all[at])
+            _ => return at
+        }
+    }
+    NONE
+}
+/// The part of a pack that is meant now.
+priv fn part_of(mut w: Page, pack: Node) -> u64 {
+    if w.count == UNSET {
+        w.count = pack.parts.len()
+        w.at = 0
+    }
+    if w.at < pack.parts.len() { pack.parts[w.at] } else { NONE }
+}
+
+priv fn is_array(mut w: Page, all: [Node], n: u64) -> bool {
+    let at = seen(mut w, all, n)
+    at != NONE && (all[at].kind == Kind.Array || all[at].kind == Kind.Qualified && is_array(mut w, all, all[at].a))
+}
+priv fn is_function(mut w: Page, all: [Node], n: u64) -> bool {
+    let at = seen(mut w, all, n)
+    at != NONE && (all[at].kind == Kind.Function || all[at].kind == Kind.Qualified && is_function(mut w, all, all[at].a))
+}
+/// Whether something of it stands on the right.
+priv fn has_right(mut w: Page, all: [Node], n: u64) -> bool {
+    let at = seen(mut w, all, n)
+    if at == NONE { return false }
+    match all[at].kind {
+        .Array | .Function | .Encoding => true
+        .Qualified | .Pointer | .Reference => has_right(mut w, all, all[at].a)
+        .MemberPointer => has_right(mut w, all, all[at].b)
+        _ => false
+    }
+}
+
+/// Two references in a row are one: `&` if one of them is.
+priv fn collapsed(mut w: Page, all: [Node], n: u64) -> (u64, u64) {
+    let (kind, to) = (all[n].n, seen(mut w, all, all[n].a))
+    while to != NONE && all[to].kind == Kind.Reference {
+        kind = std.num.min(kind, all[to].n)
+        to = seen(mut w, all, all[to].a)
+    }
+    (kind, to)
+}
+
+priv fn left(mut w: Page, all: [Node], n: u64) {
+    if n == NONE || w.bad { return }
+    w.depth += 1
+    if w.depth > 2 * MOST_DEPTH { w.bad = true } else { left_of(mut w, all, n, all[n]) }
+    w.depth -= 1
+}
+priv fn left_of(mut w: Page, all: [Node], n: u64, node: Node) {
+    match node.kind {
+        .Text => put(mut w, node.text)
+        .Phrase | .Lambda => said(mut w, all, node)
+        .Nested | .Local => {
+            write(mut w, all, node.a)
+            put(mut w, "::")
+            write(mut w, all, node.b)
+        }
+        .Short => put(mut w, SHORTS[node.n].1)
+        .Full => put(mut w, SHORTS[node.n].2)
+        .Maker => put(mut w, last_name(mut w, all, node.a))
+        .Ender => put(mut w, "~${last_name(mut w, all, node.a)}")
+        .Applied => {
+            write(mut w, all, node.a)
+            write(mut w, all, node.b)
+        }
+        .Arguments => {
+            let was = w.open
+            w.open = 0
+            put(mut w, "<")
+            commas(mut w, all, node.parts)
+            put(mut w, ">")
+            w.open = was
+        }
+        .ArgumentPack => commas(mut w, all, node.parts)
+        .Pack => left(mut w, all, part_of(mut w, node))
+        .Expansion => expanded(mut w, all, node.a)
+        .Waiting => left(mut w, all, node.a)
+        .Qualified => {
+            left(mut w, all, node.a)
+            qualify(mut w, node.n)
+        }
+        .Pointer => {
+            let to = seen(mut w, all, node.a)
+            if to != NONE && all[to].kind == Kind.Protocol && is_object(all, all[to].a) { return put(mut w, "id<${all[to].text}>") }
+            left(mut w, all, node.a)
+            let of_array = is_array(mut w, all, node.a)
+            if of_array { put(mut w, " ") }
+            if of_array || is_function(mut w, all, node.a) { put(mut w, "(") }
+            put(mut w, "*")
+        }
+        .Reference => {
+            let (kind, to) = collapsed(mut w, all, n)
+            left(mut w, all, to)
+            let of_array = is_array(mut w, all, to)
+            if of_array { put(mut w, " ") }
+            if of_array || is_function(mut w, all, to) { put(mut w, "(") }
+            put(mut w, if kind == ON_LEFT { "&" } else { "&&" })
+        }
+        .MemberPointer => {
+            left(mut w, all, node.b)
+            put(mut w, if is_array(mut w, all, node.b) || is_function(mut w, all, node.b) { "(" } else { " " })
+            write(mut w, all, node.a)
+            put(mut w, "::*")
+        }
+        .Protocol => {
+            write(mut w, all, node.a)
+            put(mut w, "<${node.text}>")
+        }
+        .Array => left(mut w, all, node.a)
+        .Function => {
+            left(mut w, all, node.a)
+            put(mut w, " ")
+        }
+        .Encoding => {
+            if node.a != NONE {
+                left(mut w, all, node.a)
+                if !has_right(mut w, all, node.a) { put(mut w, " ") }
+            }
+            write(mut w, all, node.b)
+        }
+
+        .Binary => {
+            // Inside of `<…>` a `>` would be its end.
+            let hides = w.open == 0 && (node.text == ">" || node.text == ">>")
+            if hides { open(mut w, "(") }
+            let assigns = node.order == ASSIGNED
+            operand(mut w, all, node.a, if assigns { EITHER } else { node.order }, !assigns)
+            put(mut w, "${if node.text == "," { "" } else { " " }}${node.text} ")
+            operand(mut w, all, node.b, node.order, assigns)
+            if hides { close(mut w, ")") }
+        }
+        .Before => {
+            put(mut w, node.text)
+            operand(mut w, all, node.a, node.order, false)
+        }
+        .After => {
+            operand(mut w, all, node.a, node.order, true)
+            put(mut w, node.text)
+        }
+        .Member => {
+            operand(mut w, all, node.a, node.order, true)
+            put(mut w, node.text)
+            operand(mut w, all, node.b, node.order, false)
+        }
+        .Index => {
+            operand(mut w, all, node.a, node.order, false)
+            open(mut w, "[")
+            write(mut w, all, node.b)
+            close(mut w, "]")
+        }
+        .Choice => {
+            operand(mut w, all, node.a, node.order, false)
+            put(mut w, " ? ")
+            write(mut w, all, node.b)
+            put(mut w, " : ")
+            operand(mut w, all, node.parts[0], ASSIGNED, true)
+        }
+        .Call => {
+            write(mut w, all, node.a)
+            open(mut w, "(")
+            commas(mut w, all, node.parts)
+            close(mut w, ")")
+        }
+        .Throw => {
+            put(mut w, node.text)
+            write(mut w, all, node.a)
+        }
+        .Fold => {
+            open(mut w, "(")
+            if node.n == FROM_LEFT {
+                if node.b != NONE {
+                    operand(mut w, all, node.b, CAST, true)
+                    put(mut w, " ${node.text} ")
+                }
+                put(mut w, "... ${node.text} ")
+                folded(mut w, all, node.a)
+            } else {
+                folded(mut w, all, node.a)
+                put(mut w, " ${node.text} ...")
+                if node.b != NONE {
+                    put(mut w, " ${node.text} ")
+                    operand(mut w, all, node.b, CAST, true)
+                }
+            }
+            close(mut w, ")")
+        }
+        .Braced => {
+            if node.a != NONE { write(mut w, all, node.a) }
+            open(mut w, "{")
+            commas(mut w, all, node.parts)
+            close(mut w, "}")
+        }
+        .Placed => {
+            put(mut w, node.text)
+            write(mut w, all, node.a)
+            if node.text == "[" { put(mut w, "]") }
+            if all[node.b].kind != Kind.Placed { put(mut w, " = ") }
+            write(mut w, all, node.b)
+        }
+        .Subobject => {
+            write(mut w, all, node.a)
+            put(mut w, ".<")
+            write(mut w, all, node.b)
+            put(mut w, " at offset ")
+            write(mut w, all, node.parts[0])
+            put(mut w, ">")
+        }
+    }
+}
+
+priv fn right(mut w: Page, all: [Node], n: u64) {
+    if n == NONE || w.bad { return }
+    w.depth += 1
+    if w.depth > 2 * MOST_DEPTH { w.bad = true } else { right_of(mut w, all, n, all[n]) }
+    w.depth -= 1
+}
+priv fn right_of(mut w: Page, all: [Node], n: u64, node: Node) {
+    match node.kind {
+        .Pack => right(mut w, all, part_of(mut w, node))
+        .Waiting | .Qualified => right(mut w, all, node.a)
+        .Pointer => {
+            let to = seen(mut w, all, node.a)
+            if to != NONE && all[to].kind == Kind.Protocol && is_object(all, all[to].a) { return }
+            if is_array(mut w, all, node.a) || is_function(mut w, all, node.a) { put(mut w, ")") }
+            right(mut w, all, node.a)
+        }
+        .Reference => {
+            let (_, to) = collapsed(mut w, all, n)
+            if is_array(mut w, all, to) || is_function(mut w, all, to) { put(mut w, ")") }
+            right(mut w, all, to)
+        }
+        .MemberPointer => {
+            if is_array(mut w, all, node.b) || is_function(mut w, all, node.b) { put(mut w, ")") }
+            right(mut w, all, node.b)
+        }
+        .Array => {
+            if w.out.is_empty() || w.out.byte(w.out.len() - 1) != ']' { put(mut w, " ") }
+            open(mut w, "[")
+            write(mut w, all, node.b)
+            close(mut w, "]")
+            right(mut w, all, node.a)
+        }
+        .Function => {
+            taken(mut w, all, node.parts)
+            right(mut w, all, node.a)
+            qualify(mut w, node.n)
+            if node.b != NONE {
+                put(mut w, " ")
+                write(mut w, all, node.b)
+            }
+        }
+        .Encoding => {
+            taken(mut w, all, node.parts[1..])
+            right(mut w, all, node.a)
+            qualify(mut w, node.n)
+            write(mut w, all, node.parts[0])
+        }
+        _ => {}
+    }
+}
+
+priv fn taken(mut w: Page, all: [Node], parts: [u64]) {
+    open(mut w, "(")
+    commas(mut w, all, parts)
+    close(mut w, ")")
+}
+priv fn qualify(mut w: Page, q: u64) { for (bit, s) in [(CONST, " const"), (VOLATILE, " volatile"), (RESTRICT, " restrict"), (ON_LEFT, " &"), (ON_RIGHT, " &&")] { if q & bit != 0 { put(mut w, s) } } }
+
+priv fn is_object(all: [Node], n: u64) -> bool { all[n].kind == Kind.Pointer && all[all[n].a].text == "objc_object" || all[n].text == "objc_object" }
+
+/// Writes a phrase, each `%` as the next of its parts.
+priv fn said(mut w: Page, all: [Node], node: Node) {
+    let (from, i, was): (u64, u64, u64) = (0, 0, w.open)
+    let form = std.bytes.of_str(node.text)
+    for at in 0..form.len() {
+        match form[at] {
+            '%' => {
+                put(mut w, node.text[from..at])
+                from = at + 1
+                write(mut w, all, node.parts[i])
+                i += 1
+            }
+            '(' | '[' | '{' => w.open += 1
+            ')' | ']' | '}' => w.open = w.open.wrapping_sub(1)
+            '<' => w.open = 0
+            '>' => w.open = was
+            _ => {}
+        }
+    }
+    put(mut w, node.text[from..])
+    w.open = was
+}
+
+/// Writes something once for each part of the packs in it.
+priv fn expanded(mut w: Page, all: [Node], n: u64) {
+    let (at, count) = (w.at, w.count)
+    w.at = UNSET
+    w.count = UNSET
+    let from = w.out.len()
+    write(mut w, all, n)
+    if w.count == UNSET {
+        // No pack was in it: its arguments are not known.
+        put(mut w, "...")
+    } else if w.count == 0 { w.out.truncate(from) } else {
+        for i in 1..w.count {
+            if w.bad { break }
+            put(mut w, ", ")
+            w.at = i
+            write(mut w, all, n)
+        }
+    }
+    w.at = at
+    w.count = count
+}
+/// The pack of a fold, in brackets.
+priv fn folded(mut w: Page, all: [Node], n: u64) {
+    open(mut w, "(")
+    expanded(mut w, all, n)
+    close(mut w, ")")
+}
+
+/// What a constructor is called: the last name of its class, without arguments.
+priv fn last_name(mut w: Page, all: [Node], n: u64) -> str {
+    let at = n
+    for _ in 0..64u64 {
+        if at == NONE { return "" }
+        let node = all[at]
+        match node.kind {
+            .Text => return node.text.clone()
+            .Short | .Full => return SHORTS[node.n].3.clone()
+            .Nested | .Local => at = node.b
+            .Applied | .Waiting => at = node.a
+            .Pack => at = part_of(mut w, node)
+            .Phrase => {
+                if node.text != "%[abi:%]" && node.text != "%@%" { return "" }
+                at = node.parts[0]
+            }
+            _ => return ""
+        }
+    }
+    ""
+}
+
+priv fn read(name: str) -> str { demangled(name) ?? "none" }
+
+test "functions, variables and what compilers make" {
+    let known = [
+        ("_Z1fv", "f()"), ("_ZNK1a1b3fooIiEEvT_", "void a::b::foo<int>(int) const"), ("_Z3fooIiEPFvT_ES0_", "void (*foo<int>(int))(int)"), ("_ZN1SIiEcvT_IcEEv", "S<int>::operator char<char>()")
+        ("_ZNSsC1Ev", "std::basic_string<char, std::char_traits<char>, std::allocator<char>>::basic_string()"), ("_ZNSsixEm", "std::string::operator[](unsigned long)"), ("_ZTVN1a1SE", "vtable for a::S")
+        ("_ZTv0_n24_N1S1fEv", "virtual thunk to S::f()"), ("_ZTC1S16_N1a1TE", "construction vtable for a::T-in-S"), ("_ZGVZ3foovE1x", "guard variable for foo()::x"), ("_ZN1a1bC1Ev.cold", "a::b::b() (.cold)")
+        ("_ZZ3foovENKUlT_E_clIiEEDaS_", "auto foo()::'lambda'(auto)::operator()<int>(auto) const"), ("___Z3foov_block_invoke_2", "invocation function for block in foo()")
+        ("_ZN1S1fB3abiEv", "S::f[abi:abi]()"), ("_Z3fooIJicEEvDpOT_", "void foo<int, char>(int&&, char&&)"), ("_Z3fooIJEEvDpT_", "void foo<>()"), ("_Z3fooIRiEvOT_", "void foo<int&>(int&)")
+        ("_Z3fooIiEDTplfp_Li1EET_", "decltype(fp + 1) foo<int>(int)"), ("_Z1fIiEvT_Q1CIS0_E", "void f<int>(int) requires C<int>")
+    ]
+    for (from, to) in known { assert read(from) == to }
+}
+
+test "types" {
+    let known = [
+        ("i", "int"), ("PKc", "char const*"), ("St9bad_alloc", "std::bad_alloc"), ("NSt3__112system_errorE", "std::__1::system_error"), ("PFPFvvEiE", "void (* (*)(int))()"), ("A3_A4_i", "int [3][4]"), ("PA3_i", "int (*) [3]")
+        ("M1SKFivE", "int (S::*)() const"), ("PU11objcproto1P11objc_object", "id<P>"), ("3fooIXgtLi1ELi2EEE", "foo<(1 > 2)>"), ("3fooI3barI3bazIiEEE", "foo<bar<baz<int>>>"), ("Z3foovEUlTyT_E_", "foo()::'lambda'<typename $$T>($$T)")
+        ("PKDoFvvE", "void (*)() const noexcept"), ("Dv4_f", "float vector[4]")
+    ]
+    for (from, to) in known { assert read(from) == to }
+}
+
+test "what is no name" { for s in ["_Z", "_Z1", "_ZN", "main", "", "_Z1fvv", "S_", "_Z1fT_", "_ZN1a1bEE", "_Z1fS_", "9a"] { assert demangled(s) is .None } }
