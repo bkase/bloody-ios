@@ -1,0 +1,642 @@
+/// The values the machine works on, one in each register, parameter and result: 32 bytes each.
+///
+///     +0   kind (1 byte)        [[sqlite.record.INTEGER]] … NULL, as `sqlite3_column_type` numbers them
+///     +1   flags (1 byte)       the `F_` below
+///     +2   subtype (1 byte)     what `sqlite3_result_subtype` said, if [[F_SUBTYPE]]
+///     +4   bytes (4 bytes)      of a text or blob, or of a number's text if [[F_TEXT]]
+///     +8   the number, or the address of the bytes
+///     +16  a block of the heap of the value's own, or 0
+///     +24  how large that is (4 bytes)
+///     +28  zeros behind the bytes of a blob, if [[F_ZEROS]] (4 bytes)
+///
+/// Texts are UTF-8. Bytes a value copies go into its own block, which stays with the value when
+/// something else is put into it, so that a loop over a million rows does not allocate.
+namespace sqlite.value
+
+pub const INTEGER: u8 = 1
+pub const REAL: u8 = 2
+pub const TEXT: u8 = 3
+pub const BLOB: u8 = 4
+pub const NULL: u8 = 5
+
+pub const V_FLAGS: u64 = 1
+pub const V_SUBTYPE: u64 = 2
+pub const V_BYTES: u64 = 4
+pub const V_WORD: u64 = 8
+pub const V_ROOM: u64 = 16
+pub const V_ROOM_BYTES: u64 = 24
+pub const V_ZEROS: u64 = 28
+pub const BYTES: u64 = 32
+
+/// A number whose text is in the value's block.
+pub const F_TEXT: u8 = 1
+/// Bytes that stay where they are as long as the statement: constants.
+pub const F_STATIC: u8 = 2
+/// Bytes that somebody else may change or take away soon.
+pub const F_BORROWED: u8 = 4
+pub const F_SUBTYPE: u8 = 8
+/// NULL, with a pointer that `sqlite3_bind_pointer` hid in it: the block has pointer, type, destructor.
+pub const F_POINTER: u8 = 16
+pub const F_ZEROS: u8 = 32
+/// A NULL that is equal to nothing, not even to another NULL.
+pub const F_APART: u8 = 64
+
+// Affinities, by the letters SQLite's documentation gives them.
+pub const A_NONE: u8 = 0x40
+pub const A_BLOB: u8 = 0x41
+pub const A_TEXT: u8 = 0x42
+pub const A_NUMERIC: u8 = 0x43
+pub const A_INTEGER: u8 = 0x44
+pub const A_REAL: u8 = 0x45
+/// Of columns that come out of a subquery and may be anything.
+pub const A_FLEXIBLE: u8 = 0x46
+
+@inline
+pub fn kind(v: u64) -> u8 needs { std.Unsafe } { k.r8(v) }
+@inline
+pub fn is_null(v: u64) -> bool needs { std.Unsafe } { k.r8(v) == NULL }
+@inline
+pub fn int(v: u64) -> i64 needs { std.Unsafe } { k.r64(v + V_WORD).to_i64() }
+@inline
+pub fn real(v: u64) -> f64 needs { std.Unsafe } { k.rf64(v + V_WORD) }
+@inline
+pub fn length(v: u64) -> u64 needs { std.Unsafe } { k.r32(v + V_BYTES).to_u64() }
+
+/// Kind, no flags and no bytes, in one go.
+@inline
+priv fn head(v: u64, kind: u8) needs { std.Unsafe } { k.w64(v, kind.to_u64()) }
+
+@inline
+pub fn set_null(v: u64) needs { std.Unsafe } { head(v, NULL) }
+@inline
+pub fn set_int(v: u64, i: i64) needs { std.Unsafe } {
+    head(v, INTEGER)
+    k.w64(v + V_WORD, i.to_u64())
+}
+@inline
+pub fn set_bool(v: u64, yes: bool) needs { std.Unsafe } { set_int(v, if yes { 1 } else { 0 }) }
+/// What is not a number is NULL.
+@inline
+pub fn set_real(v: u64, r: f64) needs { std.Unsafe } {
+    head(v, if r.is_nan() { NULL } else { REAL })
+    k.wf64(v + V_WORD, r)
+}
+
+/// Room for `n` bytes and a 0 in the value's own block; what was there is gone.
+pub fn room(v: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r32(v + V_ROOM_BYTES).to_u64() > n && k.r64(v + V_ROOM) != 0 { return k.r64(v + V_ROOM) }
+    let old = k.r64(v + V_ROOM)
+    if old != 0 { heap.free(old) }
+    let size = std.num.max(32, n + 1 + n / 8)
+    let at = heap.alloc(size)
+    k.w64(v + V_ROOM, at)
+    k.w32(v + V_ROOM_BYTES, std.num.min(size, 0xffff_ffff).to_u32())
+    at
+}
+
+/// Copies bytes into the value; they may come from its own block.
+pub fn set_bytes(v: u64, kind: u8, at: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let to = k.r64(v + V_ROOM)
+    if to != 0 && at >= to && at < to + k.r32(v + V_ROOM_BYTES).to_u64() {
+        if at != to { let _ = k.Sys.memmove(to, at, n) }
+    } else {
+        to = room(v, n)
+        if n > 0 { let _ = k.Sys.memcpy(to, at, n) }
+    }
+    k.w8(to + n, 0)
+    done(v, kind, n)
+}
+/// Says that the first `n` bytes of the value's block are what it is now.
+@inline
+pub fn done(v: u64, kind: u8, n: u64) needs { std.Unsafe } {
+    k.w64(v, kind.to_u64() | n << 32)
+    k.w64(v + V_WORD, k.r64(v + V_ROOM))
+}
+pub fn set_text(v: u64, s: str) needs { std.Unsafe, k.Sys } {
+    let to = room(v, s.len())
+    k.put_cstr(to, s)
+    done(v, TEXT, s.len())
+}
+/// Bytes that are not copied; `flag` is [[F_STATIC]] or [[F_BORROWED]].
+@inline
+pub fn set_there(v: u64, kind: u8, at: u64, n: u64, flag: u8) needs { std.Unsafe } {
+    k.w64(v, kind.to_u64() | flag.to_u64() << 8 | n << 32)
+    k.w64(v + V_WORD, at)
+}
+
+/// A copy with bytes of its own, except constants, which nobody needs to copy.
+pub fn copy(to: u64, from: u64) needs { std.Unsafe, k.Sys } {
+    let kind = k.r8(from)
+    if kind == TEXT || kind == BLOB {
+        let flags = k.r8(from + V_FLAGS)
+        if (flags & F_STATIC) != 0 {
+            k.w64(to, k.r64(from))
+            k.w64(to + V_WORD, k.r64(from + V_WORD))
+            if (flags & F_ZEROS) != 0 { k.w32(to + V_ZEROS, k.r32(from + V_ZEROS)) }
+            return
+        }
+        set_bytes(to, kind, k.r64(from + V_WORD), length(from))
+        if (flags & F_ZEROS) != 0 { k.w32(to + V_ZEROS, k.r32(from + V_ZEROS)) }
+        k.w8(to + V_FLAGS, flags & (F_SUBTYPE | F_ZEROS))
+        k.w8(to + V_SUBTYPE, k.r8(from + V_SUBTYPE))
+        return
+    }
+    if kind == NULL && (k.r8(from + V_FLAGS) & F_POINTER) != 0 {
+        copy_pointer(to, from)
+        return
+    }
+    k.w64(to, k.r64(from) & 0xff_40ff & 0xffff_ffff)
+    k.w64(to + V_WORD, k.r64(from + V_WORD))
+}
+/// The pointer goes along, but its destructor stays with the first owner.
+priv fn copy_pointer(to: u64, from: u64) needs { std.Unsafe, k.Sys } {
+    let at = room(to, 24)
+    let _ = k.Sys.memcpy(at, k.r64(from + V_ROOM), 16)
+    k.w64(at + 16, 0)
+    k.w64(to, k.r64(from))
+}
+
+/// The same value in another register without a copy of its bytes, which are good as long as the
+/// first register keeps them.
+@inline
+pub fn lend(to: u64, from: u64) needs { std.Unsafe, k.Sys } {
+    let kind = k.r8(from)
+    if kind == TEXT || kind == BLOB {
+        k.w64(to, k.r64(from) | F_BORROWED.to_u64() << 8)
+        k.w64(to + V_WORD, k.r64(from + V_WORD))
+        if (k.r8(from + V_FLAGS) & F_ZEROS) != 0 { k.w32(to + V_ZEROS, k.r32(from + V_ZEROS)) }
+    } else { copy(to, from) }
+}
+
+/// Takes the value out of a register, which is NULL afterwards. Its block goes along.
+pub fn move_to(to: u64, from: u64) needs { std.Unsafe } {
+    let room = k.r64(to + V_ROOM)
+    let bytes = k.r32(to + V_ROOM_BYTES)
+    for i in 0..4u64 { k.w64(to + i * 8, k.r64(from + i * 8)) }
+    set_null(from)
+    k.w64(from + V_ROOM, room)
+    k.w32(from + V_ROOM_BYTES, bytes)
+}
+
+/// Makes borrowed bytes the value's own.
+pub fn own(v: u64) needs { std.Unsafe, k.Sys } {
+    let flags = k.r8(v + V_FLAGS)
+    if (flags & (F_BORROWED | F_STATIC)) != 0 && k.r8(v) != NULL {
+        set_bytes(v, k.r8(v), k.r64(v + V_WORD), length(v))
+        k.w8(v + V_FLAGS, flags & ~(F_BORROWED | F_STATIC))
+    }
+    spell_zeros(v)
+}
+/// Makes real zeros of the ones that were only promised.
+pub fn spell_zeros(v: u64) needs { std.Unsafe, k.Sys } {
+    if (k.r8(v + V_FLAGS) & F_ZEROS) == 0 { return }
+    let n = length(v)
+    let zeros = k.r32(v + V_ZEROS).to_u64()
+    let from = k.r64(v + V_WORD)
+    let new = heap.alloc(n + zeros + 1)
+    let _ = k.Sys.memcpy(new, from, n)
+    let _ = k.Sys.memset(new + n, 0, zeros + 1)
+    let old = k.r64(v + V_ROOM)
+    if old != 0 { heap.free(old) }
+    k.w64(v + V_ROOM, new)
+    k.w32(v + V_ROOM_BYTES, (n + zeros + 1).to_u32())
+    done(v, BLOB, n + zeros)
+}
+
+/// Gives the value's block back. It is NULL afterwards.
+pub fn release(v: u64) needs { guest.App } {
+    if (k.r8(v + V_FLAGS) & F_POINTER) != 0 { drop_pointer(v) }
+    let at = k.r64(v + V_ROOM)
+    if at != 0 { heap.free(at) }
+    set_null(v)
+    k.w64(v + V_ROOM, 0)
+    k.w64(v + V_ROOM_BYTES, 0)
+}
+priv fn drop_pointer(v: u64) needs { guest.App } {
+    let at = k.r64(v + V_ROOM)
+    let destructor = k.r64(at + 16)
+    if destructor != 0 { let _ = guest.call(destructor, k.r64(at), 0, 0, 0) }
+    k.w64(at + 16, 0)
+}
+pub fn set_pointer(v: u64, pointer: u64, type: u64, destructor: u64) needs { std.Unsafe, k.Sys } {
+    let at = room(v, 24)
+    k.w64(at, pointer)
+    k.w64(at + 8, type)
+    k.w64(at + 16, destructor)
+    head(v, NULL)
+    k.w8(v + V_FLAGS, F_POINTER | F_APART)
+}
+
+/// `n` new values, all NULL, side by side.
+pub fn make(n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = heap.zalloc(n * BYTES)
+    for i in 0..n { k.w8(at + i * BYTES, NULL) }
+    at
+}
+pub fn release_all(at: u64, n: u64) needs { guest.App } { for i in 0..n { release(at + i * BYTES) } }
+
+// ---- Text of numbers ---------------------------------------------------------------------------------
+
+/// Writes an integer in decimal; how many bytes.
+pub fn put_int(to: u64, i: i64) -> u64 needs { std.Unsafe } {
+    let u = if i < 0 { (~i.to_u64()) + 1 } else { i.to_u64() }
+    let digits: u64 = 1
+    let rest = u / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    let sign: u64 = if i < 0 { 1 } else { 0 }
+    if i < 0 { k.w8(to, '-') }
+    let p = to + sign + digits
+    while p > to + sign {
+        p -= 1
+        k.w8(p, '0' + (u % 10).to_u8())
+        u = u / 10
+    }
+    sign + digits
+}
+
+/// A double as digits: `0.d1d2d3… * 10^point`, at most `most` digits, without zeros at the end.
+pub struct Digits {
+    pub negative: bool
+    pub point: i64
+    pub digits: Vec<u8>
+}
+
+/// Rounds the way SQLite does: half up, by the digit behind the last one that is wanted. `places`
+/// says how many are wanted: significant ones, or if `behind`, ones behind the point.
+pub fn digits_of(r: f64, places: i64, behind: bool, most: u64) -> Digits needs { std.Unsafe, k.Sys } {
+    if r == 0.0 { return Digits { negative: false, point: 1, digits: [] } }
+    let b = heap.alloc(64)
+    let format = heap.alloc(8)
+    k.put_cstr(format, "%.18e")
+    let n = k.Sys.format_f64(b, 64, format, r).to_i64().to_u64()
+    heap.free(format)
+    let out: Vec<u8> = Vec.with_capacity(20)
+    let i: u64 = if k.r8(b) == '-' { 1 } else { 0 }
+    while i < n && k.r8(b + i) != 'e' {
+        if k.r8(b + i) != '.' { out.push(k.r8(b + i)) }
+        i += 1
+    }
+    let e: i64 = 0
+    let minus = k.r8(b + i + 1) == '-'
+    for j in i + 2..n { e = e * 10 + (k.r8(b + j) - '0').to_i64() }
+    if minus { e = -e }
+    heap.free(b)
+    let point = e + 1
+    let keep = if behind { places + point } else { places }
+    keep = std.num.min(keep, most.to_i64())
+    if keep < 0 { return Digits { negative: r < 0.0, point: 1, digits: [] } }
+    if keep.to_u64() < out.len() {
+        let up = out[keep.to_u64()] >= '5'
+        out.truncate(keep.to_u64())
+        if up {
+            let j = keep.to_u64()
+            while j > 0 {
+                j -= 1
+                if out[j] != '9' {
+                    out[j] += 1
+                    up = false
+                    break
+                }
+                out[j] = '0'
+            }
+            if up {
+                out = ['1']
+                point += 1
+            }
+        }
+    }
+    while out.len() > 0 && out[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+    if out.is_empty() { point = 1 }
+    Digits { negative: r < 0.0, point, digits: out }
+}
+
+/// Writes a double as SQLite shows it: 15 digits, always with a point; how many bytes, at most 32.
+pub fn put_real(to: u64, r: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    if r.is_infinite() {
+        k.put_bytes(to, if r < 0.0 { "-Inf" } else { "Inf" })
+        return if r < 0.0 { 4 } else { 3 }
+    }
+    // Whole numbers of a size that is common need no digits after the point.
+    if r.abs() < 1e15 && r.to_i64().to_f64() == r {
+        let n = put_int(to, r.to_i64())
+        k.w8(to + n, '.')
+        k.w8(to + n + 1, '0')
+        return n + 2
+    }
+    let d = digits_of(r, 15, false, 17)
+    let p = to
+    if d.negative {
+        k.w8(p, '-')
+        p += 1
+    }
+    let n = d.digits.len()
+    let e = d.point - 1
+    if e < -4 || e > 14 {
+        k.w8(p, d.digits[0])
+        k.w8(p + 1, '.')
+        p += 2
+        if n == 1 {
+            k.w8(p, '0')
+            p += 1
+        }
+        for i in 1..n {
+            k.w8(p, d.digits[i])
+            p += 1
+        }
+        k.w8(p, 'e')
+        k.w8(p + 1, if e < 0 { '-' } else { '+' })
+        p += 2
+        let a = e.abs().to_u64()
+        if a < 10 {
+            k.w8(p, '0')
+            p += 1
+        }
+        p += put_int(p, a.to_i64())
+        return p - to
+    }
+    if d.point <= 0 {
+        k.w8(p, '0')
+        k.w8(p + 1, '.')
+        p += 2
+        for _ in 0..(-d.point).to_u64() {
+            k.w8(p, '0')
+            p += 1
+        }
+        for c in d.digits {
+            k.w8(p, c)
+            p += 1
+        }
+        return p - to
+    }
+    let whole = d.point.to_u64()
+    for i in 0..whole {
+        k.w8(p, if i < n { d.digits[i] } else { '0' })
+        p += 1
+    }
+    k.w8(p, '.')
+    p += 1
+    if n <= whole {
+        k.w8(p, '0')
+        p += 1
+    }
+    if n > whole {
+        for i in whole..n {
+            k.w8(p, d.digits[i])
+            p += 1
+        }
+    }
+    p - to
+}
+
+// ---- Numbers from text ----------------------------------------------------------------------------------
+
+/// What a text is as a number.
+@derive(Copy)
+pub struct Number {
+    /// 0 no number at all, 1 an integer, 2 one with a point or an exponent, or too large for 64 bits.
+    pub kind: u8
+    /// Nothing but the number and spaces around it.
+    pub whole: bool
+    pub i: i64
+    pub r: f64
+}
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+/// Reads the number at the start of a text.
+pub fn read_number(at: u64, n: u64) -> Number needs { std.Unsafe, k.Sys } {
+    let p = at
+    let end = at + n
+    while p < end && is_space(k.r8(p)) { p += 1 }
+    let start = p
+    let minus = false
+    if p < end && (k.r8(p) == '-' || k.r8(p) == '+') {
+        minus = k.r8(p) == '-'
+        p += 1
+    }
+    let u: u64 = 0
+    let big = false
+    let digits: u64 = 0
+    while p < end {
+        let d = k.r8(p).wrapping_sub('0')
+        if d > 9 { break }
+        if u > 922_337_203_685_477_580 { big = true } else { u = u * 10 + d.to_u64() }
+        digits += 1
+        p += 1
+    }
+    let fraction = false
+    if p < end && k.r8(p) == '.' {
+        let q = p + 1
+        let more: u64 = 0
+        while q < end && k.r8(q) >= '0' && k.r8(q) <= '9' {
+            more += 1
+            q += 1
+        }
+        if digits + more > 0 {
+            fraction = true
+            digits += more
+            p = q
+        }
+    }
+    if digits == 0 { return Number { kind: 0, whole: false, i: 0, r: 0.0 } }
+    let valid = true
+    if p < end && (k.r8(p) == 'e' || k.r8(p) == 'E') {
+        let q = p + 1
+        if q < end && (k.r8(q) == '-' || k.r8(q) == '+') { q += 1 }
+        if q < end && k.r8(q) >= '0' && k.r8(q) <= '9' {
+            while q < end && k.r8(q) >= '0' && k.r8(q) <= '9' { q += 1 }
+            fraction = true
+            p = q
+        } else { valid = false }
+    }
+    let stop = p
+    while p < end && is_space(k.r8(p)) { p += 1 }
+    let whole = valid && p == end
+    if !fraction && !big && (u <= 0x7fff_ffff_ffff_ffff || minus && u == 0x8000_0000_0000_0000) {
+        let i = if minus { (~u).wrapping_add(1).to_i64() } else { u.to_i64() }
+        return Number { kind: 1, whole, i, r: i.to_f64() }
+    }
+    let r = double_at(start, stop - start)
+    let i = if fraction { r.to_i64() } else if minus { std.i64.MIN } else { std.i64.MAX }
+    Number { kind: 2, whole, i, r }
+}
+
+/// The double that `n` bytes are, which are nothing else.
+priv fn double_at(at: u64, n: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    let b = heap.alloc(n + 1)
+    let _ = k.Sys.memcpy(b, at, n)
+    k.w8(b + n, 0)
+    let r = k.Sys.strtod(b, 0)
+    heap.free(b)
+    r
+}
+
+/// The integer at the start of a text, held to 64 bits, as `CAST(… AS INTEGER)` reads it: a point ends it.
+pub fn read_int(at: u64, n: u64) -> i64 needs { std.Unsafe } {
+    let p = at
+    let end = at + n
+    while p < end && is_space(k.r8(p)) { p += 1 }
+    let minus = false
+    if p < end && (k.r8(p) == '-' || k.r8(p) == '+') {
+        minus = k.r8(p) == '-'
+        p += 1
+    }
+    let u: u64 = 0
+    while p < end {
+        let d = k.r8(p).wrapping_sub('0')
+        if d > 9 { break }
+        if u > 922_337_203_685_477_580 || u * 10 + d.to_u64() > 0x7fff_ffff_ffff_ffff { return if minus { std.i64.MIN } else { std.i64.MAX } }
+        u = u * 10 + d.to_u64()
+        p += 1
+    }
+    if minus { -u.to_i64() } else { u.to_i64() }
+}
+
+/// The double at the start of a text, or 0.
+pub fn read_real(at: u64, n: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    let got = read_number(at, n)
+    if got.kind == 0 { 0.0 } else { got.r }
+}
+
+/// `2.0` as 2, if nothing is lost by it.
+@inline
+pub fn as_int(r: f64) -> Option<i64> {
+    let i = r.to_i64()
+    if i.to_f64() == r && i > std.i64.MIN && i < std.i64.MAX { .Some(i) } else { .None }
+}
+
+// ---- Asking a value for something it may not be ----------------------------------------------------------
+
+/// Its bytes as text, which numbers are written out for, and how many. NULL has none.
+pub fn text(v: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    match k.r8(v) {
+        TEXT | BLOB => {
+            if (k.r8(v + V_FLAGS) & F_ZEROS) != 0 { spell_zeros(v) }
+            (k.r64(v + V_WORD), length(v))
+        }
+        NULL => (0, 0)
+        _ => {
+            if (k.r8(v + V_FLAGS) & F_TEXT) == 0 {
+                let to = room(v, 40)
+                let n = if k.r8(v) == INTEGER { put_int(to, int(v)) } else { put_real(to, real(v)) }
+                k.w8(to + n, 0)
+                k.w32(v + V_BYTES, n.to_u32())
+                k.w8(v + V_FLAGS, k.r8(v + V_FLAGS) | F_TEXT)
+            }
+            (k.r64(v + V_ROOM), length(v))
+        }
+    }
+}
+
+/// The same, sure to have a 0 behind the last byte, as the app expects.
+pub fn text_ended(v: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let kind = k.r8(v)
+    if (kind == TEXT || kind == BLOB) && (k.r8(v + V_FLAGS) & (F_BORROWED | F_STATIC)) != 0 { own(v) }
+    text(v)
+}
+pub fn as_str(v: u64) -> str needs { std.Unsafe, k.Sys } {
+    let (at, n) = text(v)
+    k.text(at, n)
+}
+
+pub fn to_int(v: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    match k.r8(v) {
+        INTEGER => int(v)
+        REAL => real(v).to_i64()
+        TEXT | BLOB => read_int(k.r64(v + V_WORD), length(v))
+        _ => 0
+    }
+}
+pub fn to_real(v: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    match k.r8(v) {
+        INTEGER => int(v).to_f64()
+        REAL => real(v)
+        TEXT | BLOB => read_real(k.r64(v + V_WORD), length(v))
+        _ => 0.0
+    }
+}
+
+/// Its truth, or `null` for NULL.
+pub fn truth(v: u64, null: bool) -> bool needs { std.Unsafe, k.Sys } {
+    match k.r8(v) {
+        INTEGER => int(v) != 0
+        NULL => null
+        _ => to_real(v) != 0.0
+    }
+}
+
+/// `sqlite3_value_numeric_type`: turns text that is a number into that number.
+pub fn numeric(v: u64) -> u8 needs { std.Unsafe, k.Sys } {
+    if k.r8(v) == TEXT {
+        let n = read_number(k.r64(v + V_WORD), length(v))
+        if n.kind != 0 && n.whole { if n.kind == 1 { set_int(v, n.i) } else { set_real(v, n.r) } }
+    }
+    k.r8(v)
+}
+
+/// What a column of this affinity makes of a value.
+pub fn apply(v: u64, affinity: u8) needs { std.Unsafe, k.Sys } {
+    let kind = k.r8(v)
+    if affinity >= A_NUMERIC {
+        if kind == INTEGER {
+            if affinity == A_REAL { set_real(v, int(v).to_f64()) }
+            return
+        }
+        if kind == TEXT {
+            let n = read_number(k.r64(v + V_WORD), length(v))
+            if n.kind == 0 || !n.whole { return }
+            if affinity == A_REAL { set_real(v, n.r) } else if n.kind == 1 { set_int(v, n.i) } else {
+                set_real(v, n.r)
+                if affinity != A_FLEXIBLE { if as_int(n.r) is .Some(i) { set_int(v, i) } }
+            }
+            return
+        }
+        if kind == REAL && (affinity == A_INTEGER || affinity == A_NUMERIC) { if as_int(real(v)) is .Some(i) { set_int(v, i) } }
+        return
+    }
+    if affinity == A_TEXT && (kind == INTEGER || kind == REAL) {
+        let (_, n) = text(v)
+        done(v, TEXT, n)
+    }
+}
+
+/// `CAST`.
+pub fn cast(v: u64, affinity: u8) needs { std.Unsafe, k.Sys } {
+    let kind = k.r8(v)
+    if kind == NULL {
+        set_null(v)
+        return
+    }
+    match affinity {
+        A_BLOB | A_NONE => {
+            if kind == INTEGER || kind == REAL {
+                let (_, n) = text(v)
+                done(v, BLOB, n)
+            } else {
+                spell_zeros(v)
+                k.w8(v, BLOB)
+            }
+        }
+        A_TEXT => {
+            if kind == INTEGER || kind == REAL {
+                let (_, n) = text(v)
+                done(v, TEXT, n)
+            } else {
+                spell_zeros(v)
+                k.w8(v, TEXT)
+            }
+        }
+        A_INTEGER => set_int(v, to_int(v))
+        A_REAL => set_real(v, to_real(v))
+        _ => {
+            // Numeric: whatever number is at the start, whole if it can be.
+            if kind == INTEGER || kind == REAL { return }
+            let n = read_number(k.r64(v + V_WORD), length(v))
+            if n.kind == 0 { set_int(v, 0) } else if n.kind == 1 { set_int(v, n.i) } else if as_int(n.r) is .Some(i) { set_int(v, i) } else { set_real(v, n.r) }
+        }
+    }
+}

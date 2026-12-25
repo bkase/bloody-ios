@@ -1,0 +1,2218 @@
+/// SQL as SQLite writes it: from text to a tree ([[sqlite]] in sqlite_tree.blood).
+///
+/// One function per rule of the grammar, each taking the words it wants from the front. Operators are
+/// put together by how tightly they bind ([[binary_level]]). A word that no rule has a use for is
+/// where the error is reported, in SQLite's words.
+namespace sqlite
+
+/// A statement that was not understood or cannot be done: a result code of SQLite's. The message is
+/// with whoever was at work.
+pub struct Bad { pub code: u32 = 1 }
+
+/// A name as it was written, for `ALTER TABLE … RENAME`, which writes others in their places.
+@derive(Copy)
+pub struct Written {
+    pub name: u64
+    pub at: u32
+    pub len: u32
+}
+
+pub struct Parser {
+    pub arena: u64
+    /// The text: its first byte, and the end if it does not end in a 0.
+    pub sql: u64
+    pub end: u64
+    /// The word that comes next.
+    pub at: u64
+    pub token: u32 = 0
+    pub len: u64 = 0
+    /// Where the word before it ended.
+    pub done: u64 = 0
+    pub message: str = ""
+    pub error_at: i64 = -1
+    /// Parameters: the highest number so far, and those with names.
+    pub parameters: u32 = 0
+    pub named: Vec<(u64, u32)> = []
+    /// The deepest an expression may be, and the highest number of a parameter.
+    pub max_depth: u32 = 1000
+    pub max_parameter: u32 = 500_000
+    pub max_columns: u64 = 2000
+    /// Remember every name with its place.
+    pub renaming: bool = false
+    pub written: Vec<Written> = []
+    pub nested: u64 = 0
+}
+
+/// Kinds of statements and their words.
+pub const K_NOTHING: u32 = 0
+/// 8 query
+pub const K_SELECT: u32 = 1
+/// 8 with, 16 table (as a `FROM` of one), 24 names of columns, 32 query or 0 for `DEFAULT VALUES`,
+/// 40 upsert, 48 returning, 56 conflict
+pub const K_INSERT: u32 = 2
+/// 8 with, 16 table and what follows `FROM`, 24 assignments, 32 where, 40 order, 48 limit, 56 offset,
+/// 64 returning, 72 conflict
+pub const K_UPDATE: u32 = 3
+/// 8 with, 16 table, 32 where, 40 order, 48 limit, 56 offset, 64 returning
+pub const K_DELETE: u32 = 4
+/// 8 schema, 16 name, 24 columns, 32 constraints, 40 query, 48 [[DF_TEMP]] and so on, 56 where the name
+/// is, 60 where the statement ends
+pub const K_CREATE_TABLE: u32 = 5
+/// 8 schema, 16 name, 24 table, 32 columns, 40 where, 48 flags, 56 where the name is, 60 end
+pub const K_CREATE_INDEX: u32 = 6
+/// 8 schema, 16 name, 24 names of columns, 32 query, 48 flags, 56 where the name is, 60 end
+pub const K_CREATE_VIEW: u32 = 7
+/// 8 schema, 16 name, 24 table (as a `FROM` of one), 32 when, 40 steps, 48 flags, 56, 60 as above,
+/// 64 columns of `UPDATE OF`, 72 `T_BEFORE`, `T_AFTER` or `T_INSTEAD`, 76 `T_INSERT`, `T_UPDATE` or `T_DELETE`
+pub const K_CREATE_TRIGGER: u32 = 8
+/// 8 schema, 16 name, 24 module, 32 arguments (names), 48 flags, 56, 60 as above
+pub const K_CREATE_VIRTUAL: u32 = 9
+/// 8 schema, 16 name, 24 `T_TABLE` or another kind, 28 whether `IF EXISTS`
+pub const K_DROP: u32 = 10
+/// 8 table (as a `FROM` of one), 16 `T_RENAME`, `T_COLUMN` (rename one), `T_ADD`, `T_DROP`, 24 the
+/// column's name, 32 the new name, 40 columns (one), 48 constraints, 56 and 60 the definition's place
+pub const K_ALTER: u32 = 11
+/// 8 `T_DEFERRED`, `T_IMMEDIATE`, `T_EXCLUSIVE`
+pub const K_BEGIN: u32 = 12
+pub const K_COMMIT: u32 = 13
+pub const K_ROLLBACK: u32 = 14
+/// 8 name
+pub const K_SAVEPOINT: u32 = 15
+pub const K_RELEASE: u32 = 16
+pub const K_ROLLBACK_TO: u32 = 17
+/// 8 schema, 16 name, 24 value
+pub const K_PRAGMA: u32 = 18
+/// 8 file, 16 name (both expressions)
+pub const K_ATTACH: u32 = 19
+/// 8 name
+pub const K_DETACH: u32 = 20
+/// 8 schema's name, 16 file
+pub const K_VACUUM: u32 = 21
+/// 8 schema or 0, 16 name or 0
+pub const K_ANALYZE: u32 = 22
+pub const K_REINDEX: u32 = 23
+
+pub const DF_TEMP: u32 = 1
+pub const DF_IF_NOT_EXISTS: u32 = 2
+pub const DF_WITHOUT_ROWID: u32 = 4
+pub const DF_STRICT: u32 = 8
+pub const DF_UNIQUE: u32 = 0x10
+
+/// A column of a table's definition.
+pub const D_NAME: u64 = 0
+pub const D_TYPE: u64 = 8
+pub const D_FLAGS: u64 = 16
+/// What `NOT NULL` does on conflict.
+pub const D_NOT_NULL: u64 = 20
+pub const D_DEFAULT: u64 = 24
+pub const D_DEFAULT_TEXT: u64 = 32
+pub const D_COLLATE: u64 = 40
+pub const D_GENERATED: u64 = 48
+pub const D_POS: u64 = 56
+pub const D_BYTES: u64 = 64
+
+pub const CF_PRIMARY: u32 = 1
+pub const CF_VIRTUAL: u32 = 2
+pub const CF_STORED: u32 = 4
+pub const CF_HIDDEN: u32 = 8
+pub const CF_UNIQUE: u32 = 0x10
+
+/// A constraint, in the order they were written.
+pub const L_KIND: u64 = 0
+/// The column it stands behind, or -1.
+pub const L_COLUMN: u64 = 4
+pub const L_NAME: u64 = 8
+/// Expressions of `PRIMARY KEY` and `UNIQUE`, 0 for the column's own.
+pub const L_LIST: u64 = 16
+pub const L_EXPR: u64 = 24
+pub const L_CONFLICT: u64 = 32
+pub const L_FLAGS: u64 = 36
+/// `REFERENCES` this table and these columns, by those of this table.
+pub const L_PARENT: u64 = 40
+pub const L_PARENT_COLUMNS: u64 = 48
+pub const L_CHILD_COLUMNS: u64 = 56
+/// `T_SET` with [[LF_TO_NULL]] …: the actions.
+pub const L_ON_DELETE: u64 = 64
+pub const L_ON_UPDATE: u64 = 68
+pub const L_DEFERRED: u64 = 72
+/// The text of a check.
+pub const L_TEXT: u64 = 80
+pub const L_POS: u64 = 88
+pub const L_BYTES: u64 = 96
+
+pub const LF_DESC: u32 = 1
+pub const LF_AUTOINCREMENT: u32 = 2
+
+/// What happens to children: nothing (0), or one of these.
+pub const ACT_RESTRICT: u32 = 1
+pub const ACT_SET_NULL: u32 = 2
+pub const ACT_SET_DEFAULT: u32 = 3
+pub const ACT_CASCADE: u32 = 4
+
+/// `ON CONFLICT` of an insert.
+pub const U_TARGET: u64 = 0
+pub const U_WHERE: u64 = 8
+pub const U_SET: u64 = 16
+pub const U_SET_WHERE: u64 = 24
+pub const U_NEXT: u64 = 32
+/// 1 for `DO UPDATE`.
+pub const U_UPDATE: u64 = 40
+/// The index it is about, once that is known.
+pub const U_INDEX: u64 = 48
+pub const U_BYTES: u64 = 64
+
+pub fn parser(arena: u64, sql: u64, end: u64) -> Parser needs { std.Unsafe } {
+    let p = Parser { arena, sql, end, at: sql, done: sql }
+    skip(mut p)
+    p
+}
+
+// ---- Words -----------------------------------------------------------------------------------------
+
+/// Finds the next word from where we are.
+priv fn skip(mut p: Parser) needs { std.Unsafe } {
+    while true {
+        let (token, len) = next_token(p.at, p.end)
+        if token != T_SPACE {
+            p.token = token
+            p.len = len
+            return
+        }
+        p.at += len
+    }
+}
+
+@inline
+pub fn advance(mut p: Parser) needs { std.Unsafe } {
+    p.at += p.len
+    p.done = p.at
+    skip(mut p)
+}
+
+/// The word after the next one, and its place.
+priv fn second(p: Parser) -> (u32, u64) needs { std.Unsafe } {
+    let at = p.at + p.len
+    while true {
+        let (token, len) = next_token(at, p.end)
+        if token != T_SPACE { return (token, at) }
+        at += len
+    }
+    (0, 0)
+}
+
+/// Takes the next word if it is this one.
+@inline
+pub fn take_word(mut p: Parser, token: u32) -> bool needs { std.Unsafe } {
+    if p.token != token { return false }
+    advance(mut p)
+    true
+}
+
+pub fn want(mut p: Parser, token: u32) needs { std.Unsafe, k.Sys } fails { Bad } { if !take_word(mut p, token) { unexpected(mut p)? } }
+
+/// Reports the next word as the one that is wrong.
+pub fn unexpected(mut p: Parser) needs { std.Unsafe, k.Sys } fails { Bad } {
+    p.error_at = (p.at - p.sql).to_i64()
+    p.message = match p.token {
+        T_END_OF_TEXT => "incomplete input"
+        T_ILLEGAL => "unrecognized token: \"${k.text(p.at, p.len)}\""
+        _ => "near \"${k.text(p.at, p.len)}\": syntax error"
+    }
+    if p.token == T_END_OF_TEXT { p.error_at = -1 }
+    fail Bad {}
+}
+
+pub fn complain(mut p: Parser, message: str) -> () fails { Bad } {
+    p.message = message.clone()
+    fail Bad {}
+}
+
+/// Takes the quotes off `n` bytes that may have some.
+pub fn unquoted(arena: u64, from: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let q = k.r8(from)
+    if n < 2 || q != '\'' && q != '"' && q != '`' && q != '[' { return keep(arena, from, n) }
+    let close: u8 = if q == '[' { ']' } else { q }
+    let to = take(arena, n)
+    let j: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let c = k.r8(from + i)
+        if c == close {
+            if i + 1 < n && k.r8(from + i + 1) == close && q != '[' { i += 1 } else { break }
+        }
+        k.w8(to + j, c)
+        i += 1
+        j += 1
+    }
+    to
+}
+
+/// The next word as a name, whatever it is.
+priv fn take_name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } {
+    let name = unquoted(p.arena, p.at, p.len)
+    if p.renaming { p.written.push(Written { name, at: (p.at - p.sql).to_u32(), len: p.len.to_u32() }) }
+    advance(mut p)
+    name
+}
+
+priv fn is_plain_name(token: u32) -> bool { may_name(token) || token == T_INDEXED || is_join_word(token) }
+
+/// A name or a text in quotes: what a table, a column or an index is called.
+pub fn name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if !is_plain_name(p.token) && p.token != T_STRING { unexpected(mut p)? }
+    take_name(mut p)
+}
+
+/// The same without the words of joins, which mean something where this is asked for.
+priv fn simple_name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if !may_name(p.token) && p.token != T_STRING { unexpected(mut p)? }
+    take_name(mut p)
+}
+
+/// `name` or `schema.name`: the schema, or 0, and the name.
+pub fn full_name(mut p: Parser) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let first = name(mut p)?
+    if take_word(mut p, T_DOT) { (first, name(mut p)?) } else { (0, first) }
+}
+
+@inline
+priv fn here(p: Parser) -> u32 { (p.at - p.sql).to_u32() }
+
+/// The text from an address to the end of the last word taken.
+priv fn text_since(p: Parser, from: u64) -> u64 needs { std.Unsafe, k.Sys } { keep(p.arena, from, p.done - from) }
+
+// ---- Expressions -----------------------------------------------------------------------------------
+
+/// How tightly an operator binds what is on both its sides.
+priv fn binary_level(token: u32) -> u64 {
+    match token {
+        T_OR => 1
+        T_AND => 2
+        T_NE | T_EQ | T_IS | T_LIKE | T_GLOB | T_REGEXP | T_MATCH | T_BETWEEN | T_IN | T_ISNULL | T_NOTNULL | T_NOT => 4
+        T_LT | T_LE | T_GT | T_GE => 5
+        T_BITAND | T_BITOR | T_LSHIFT | T_RSHIFT => 7
+        T_PLUS | T_MINUS => 8
+        T_STAR | T_SLASH | T_REM => 9
+        T_CONCAT | T_PTR => 10
+        T_COLLATE => 11
+        _ => 0
+    }
+}
+
+priv fn node(mut p: Parser, op: u32, left: u64, right: u64, at: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let e = expr_new(p.arena, op, left, right)
+    k.w32(e + E_POS, (at - p.sql).to_u32())
+    check_depth(mut p, e)?
+    e
+}
+
+priv fn check_depth(mut p: Parser, e: u64) needs { std.Unsafe } fails { Bad } {
+    if p.max_depth > 0 && k.r32(e + E_DEPTH) > p.max_depth { complain(mut p, "Expression tree is too large (maximum depth ${p.max_depth})")? }
+}
+
+pub fn expression(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } { climb(mut p, 1)? }
+
+/// An expression of operators that bind at least as tightly as `least`.
+priv fn climb(mut p: Parser, least: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let left = operand(mut p)?
+    while true {
+        let token = p.token
+        let level = binary_level(token)
+        if level == 0 || level < least { return left }
+        let at = p.at
+        if level != 4 {
+            advance(mut p)
+            if token == T_COLLATE {
+                if !may_name(p.token) && p.token != T_STRING { unexpected(mut p)? }
+                let c = node(mut p, T_COLLATE, left, 0, at)?
+                k.w64(c + E_TEXT, take_name(mut p))
+                set_flag(c, EF_COLLATE)
+                left = c
+                continue
+            }
+            let long = token == T_PTR && p.done - at == 3
+            let right = climb(mut p, level + 1)?
+            if token == T_PTR {
+                left = call(mut p, if long { "->>" } else { "->" }, [left, right], at)?
+                continue
+            }
+            if token == T_AND {
+                // `x AND false` is false without a look at x.
+                left = node(mut p, T_AND, left, right, at)?
+                continue
+            }
+            left = node(mut p, token, left, right, at)?
+            continue
+        }
+        left = compare(mut p, left)?
+    }
+    left
+}
+
+/// A call of a function of ours that an operator stands for.
+priv fn call(mut p: Parser, name: str, args: [u64], at: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let e = expr_new(p.arena, X_FUNCTION, 0, 0)
+    k.w64(e + E_TEXT, keep_text(p.arena, name))
+    k.w32(e + E_POS, (at - p.sql).to_u32())
+    let list: u64 = 0
+    for a in args { list = append(p.arena, list, a) }
+    k.w64(e + E_LIST, list)
+    set_depth(e)
+    check_depth(mut p, e)?
+    e
+}
+
+/// The operators that are as weak as `=`.
+priv fn compare(mut p: Parser, left: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = p.at
+    let token = p.token
+    let not = token == T_NOT
+    if not {
+        // Only some may follow; otherwise the word that does is wrong.
+        advance(mut p)
+        match p.token {
+            T_NULL => {
+                advance(mut p)
+                return node(mut p, X_NOTNULL, left, 0, at)?
+            }
+            T_LIKE | T_GLOB | T_REGEXP | T_MATCH | T_BETWEEN | T_IN => {}
+            _ => unexpected(mut p)?
+        }
+    }
+    let token = p.token
+    advance(mut p)
+    let e: u64 = match token {
+        T_EQ | T_NE => {
+            let right = climb(mut p, 5)?
+            node(mut p, token, left, right, at)?
+        }
+        T_ISNULL => node(mut p, X_ISNULL, left, 0, at)?
+        T_NOTNULL => node(mut p, X_NOTNULL, left, 0, at)?
+        T_IS => {
+            let other = take_word(mut p, T_NOT)
+            if p.token == T_DISTINCT {
+                advance(mut p)
+                want(mut p, T_FROM)?
+                other = !other
+            }
+            let right = climb(mut p, 5)?
+            if op_of(right) == T_NULL { node(mut p, if other { X_NOTNULL } else { X_ISNULL }, left, 0, at)? } else { node(mut p, if other { X_ISNOT } else { X_IS }, left, right, at)? }
+        }
+        T_LIKE | T_GLOB | T_REGEXP | T_MATCH => {
+            let pattern = climb(mut p, 5)?
+            let word = match token {
+                T_LIKE => "like"
+                T_GLOB => "glob"
+                T_REGEXP => "regexp"
+                _ => "match"
+            }
+            let e = if take_word(mut p, T_ESCAPE) {
+                let escape = climb(mut p, 5)?
+                call(mut p, word, [pattern, left, escape], at)?
+            } else { call(mut p, word, [pattern, left], at)? }
+            // Which is how the planner knows an operator from a function.
+            k.w32(e + E_REG, token)
+            e
+        }
+        T_BETWEEN => {
+            let low = climb(mut p, 3)?
+            want(mut p, T_AND)?
+            let high = climb(mut p, 5)?
+            let e = expr_new(p.arena, T_BETWEEN, left, 0)
+            k.w32(e + E_POS, (at - p.sql).to_u32())
+            k.w64(e + E_LIST, append(p.arena, append(p.arena, 0, low), high))
+            set_depth(e)
+            check_depth(mut p, e)?
+            e
+        }
+        _ => return inside(mut p, left, not, at)?
+    }
+    if not { node(mut p, T_NOT, e, 0, at)? } else { e }
+}
+
+/// What follows `x IN`.
+priv fn inside(mut p: Parser, left: u64, not: bool, at: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let e = expr_new(p.arena, T_IN, left, 0)
+    k.w32(e + E_POS, (at - p.sql).to_u32())
+    if take_word(mut p, T_LP) {
+        if starts_query(p.token) {
+            k.w64(e + E_LIST, query(mut p)?)
+            set_flag(e, EF_SELECT)
+        } else {
+            let list = if p.token == T_RP { 0u64 } else { expressions(mut p)? }
+            if list == 0 {
+                want(mut p, T_RP)?
+                // Nothing is in nothing, not even null, whatever is on the left.
+                let e = expr_int(p.arena, if not { 1 } else { 0 })
+                return e
+            }
+            if count(list) == 1 && op_of(left) != X_VECTOR && is_literal(k.r64(item(list, 0))) {
+                want(mut p, T_RP)?
+                let only = node(mut p, X_UPLUS, k.r64(item(list, 0)), 0, at)?
+                let same = node(mut p, T_EQ, left, only, at)?
+                return if not { node(mut p, T_NOT, same, 0, at)? } else { same }
+            }
+            k.w64(e + E_LIST, list)
+        }
+        want(mut p, T_RP)?
+    } else {
+        // The name of a table, or of a function that gives rows.
+        let at = here(p)
+        let (schema, table) = full_name(mut p)?
+        let from = list_new(p.arena, FROM_BYTES)
+        let f = list_add(p.arena, from)
+        k.w64(f + F_SCHEMA, schema)
+        k.w64(f + F_NAME, table)
+        k.w32(f + F_POS, at)
+        if take_word(mut p, T_LP) {
+            k.w32(f + F_FLAGS, FF_HAS_ARGS)
+            if p.token != T_RP { k.w64(f + F_ARGS, expressions(mut p)?) }
+            want(mut p, T_RP)?
+        }
+        let s = take(p.arena, SELECT_BYTES)
+        k.w32(s, T_SELECT)
+        k.w64(s + S_FROM, from)
+        k.w64(s + S_COLUMNS, append(p.arena, 0, expr_new(p.arena, X_STAR, 0, 0)))
+        k.w64(e + E_LIST, s)
+        set_flag(e, EF_SELECT)
+    }
+    set_depth(e)
+    check_depth(mut p, e)?
+    if not { node(mut p, T_NOT, e, 0, at)? } else { e }
+}
+
+/// Is it the same whenever it is asked?
+pub fn is_literal(e: u64) -> bool needs { std.Unsafe } {
+    match op_of(e) {
+        T_INTEGER | T_FLOAT | T_STRING | T_BLOB | T_NULL | T_VARIABLE | X_BOOL => true
+        X_UMINUS | X_UPLUS | T_BITNOT | T_NOT | X_ISNULL | X_NOTNULL => is_literal(k.r64(e + E_LEFT))
+        T_PLUS | T_MINUS | T_STAR | T_SLASH | T_REM | T_CONCAT | T_BITAND | T_BITOR | T_LSHIFT | T_RSHIFT | T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | T_AND | T_OR => is_literal(k.r64(e + E_LEFT)) && is_literal(k.r64(e + E_RIGHT))
+        X_COLUMN => has_flag(e, EF_QUOTED) == false && k.r64(e + E_TEXT) != 0 && (is_named(k.r64(e + E_TEXT), "true") || is_named(k.r64(e + E_TEXT), "false"))
+        _ => false
+    }
+}
+
+pub fn starts_query(token: u32) -> bool { token == T_SELECT || token == T_VALUES || token == T_WITH }
+
+/// Something with operators in front of it or none.
+priv fn operand(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = p.at
+    let token = p.token
+    let called = (token == T_CAST || token == T_RAISE) && second(p).0 == T_LP
+    match token {
+        T_MINUS | T_PLUS | T_BITNOT => {
+            advance(mut p)
+            let of = climb(mut p, 12)?
+            node(mut p, if token == T_MINUS { X_UMINUS } else if token == T_PLUS { X_UPLUS } else { T_BITNOT }, of, 0, at)?
+        }
+        T_NOT => {
+            advance(mut p)
+            let of = climb(mut p, 4)?
+            node(mut p, T_NOT, of, 0, at)?
+        }
+        T_NULL => {
+            advance(mut p)
+            node(mut p, T_NULL, 0, 0, at)?
+        }
+        T_INTEGER | T_FLOAT => {
+            let e = node(mut p, token, 0, 0, at)?
+            k.w64(e + E_TEXT, keep(p.arena, p.at, p.len))
+            k.w32(e + E_LEN, p.len.to_u32())
+            advance(mut p)
+            e
+        }
+        T_BLOB => {
+            // The hex digits between the quotes.
+            let e = node(mut p, T_BLOB, 0, 0, at)?
+            k.w64(e + E_TEXT, keep(p.arena, p.at + 2, p.len - 3))
+            k.w32(e + E_LEN, (p.len - 3).to_u32())
+            advance(mut p)
+            e
+        }
+        T_STRING => {
+            if second(p).0 == T_DOT { return named(mut p)? }
+            let e = node(mut p, T_STRING, 0, 0, at)?
+            let text = unquoted(p.arena, p.at, p.len)
+            k.w64(e + E_TEXT, text)
+            k.w32(e + E_LEN, k.cstr_len(text).to_u32())
+            advance(mut p)
+            e
+        }
+        T_VARIABLE => parameter(mut p)?
+        T_LP => {
+            advance(mut p)
+            if starts_query(p.token) {
+                p.nested += 1
+                let s = query(mut p)?
+                p.nested -= 1
+                want(mut p, T_RP)?
+                return subquery(mut p, X_SELECT, s, at)?
+            }
+            let first = expression(mut p)?
+            if take_word(mut p, T_RP) { return first }
+            if p.token != T_COMMA { unexpected(mut p)? }
+            let list = append(p.arena, 0, first)
+            while take_word(mut p, T_COMMA) {
+                let next = expression(mut p)?
+                list = append(p.arena, list, next)
+            }
+            want(mut p, T_RP)?
+            let e = expr_new(p.arena, X_VECTOR, 0, 0)
+            k.w32(e + E_POS, (at - p.sql).to_u32())
+            k.w64(e + E_LIST, list)
+            set_depth(e)
+            check_depth(mut p, e)?
+            e
+        }
+        T_CAST if called => {
+            advance(mut p)
+            advance(mut p)
+            let of = expression(mut p)?
+            want(mut p, T_AS)?
+            let type = type_name(mut p)?
+            want(mut p, T_RP)?
+            let e = node(mut p, T_CAST, of, 0, at)?
+            k.w64(e + E_TEXT, if type == 0 { keep_text(p.arena, "") } else { type })
+            e
+        }
+        T_EXISTS => {
+            advance(mut p)
+            want(mut p, T_LP)?
+            let s = query(mut p)?
+            want(mut p, T_RP)?
+            subquery(mut p, T_EXISTS, s, at)?
+        }
+        T_CASE => {
+            advance(mut p)
+            let of = if p.token == T_WHEN { 0u64 } else { expression(mut p)? }
+            let list: u64 = 0
+            if p.token != T_WHEN { unexpected(mut p)? }
+            while take_word(mut p, T_WHEN) {
+                let when = expression(mut p)?
+                want(mut p, T_THEN)?
+                let then = expression(mut p)?
+                list = append(p.arena, append(p.arena, list, when), then)
+            }
+            if take_word(mut p, T_ELSE) {
+                let other = expression(mut p)?
+                list = append(p.arena, list, other)
+            }
+            want(mut p, T_END)?
+            let e = expr_new(p.arena, T_CASE, of, 0)
+            k.w32(e + E_POS, (at - p.sql).to_u32())
+            k.w64(e + E_LIST, list)
+            set_depth(e)
+            check_depth(mut p, e)?
+            e
+        }
+        T_RAISE if called => {
+            advance(mut p)
+            advance(mut p)
+            let how = p.token
+            match how {
+                T_IGNORE | T_ROLLBACK | T_ABORT | T_FAIL => advance(mut p)
+                _ => unexpected(mut p)?
+            }
+            let e = node(mut p, T_RAISE, 0, 0, at)?
+            k.w32(e + E_COLUMN, how)
+            if how != T_IGNORE {
+                want(mut p, T_COMMA)?
+                k.w64(e + E_TEXT, name(mut p)?)
+            }
+            want(mut p, T_RP)?
+            e
+        }
+        T_CURRENT_DATE | T_CURRENT_TIME | T_CURRENT_TIMESTAMP => {
+            let e = node(mut p, X_FUNCTION, 0, 0, at)?
+            k.w64(e + E_TEXT, take_name(mut p))
+            // Written without parentheses.
+            k.w32(e + E_REG, T_CURRENT)
+            e
+        }
+        _ => {
+            if !is_plain_name(token) { unexpected(mut p)? }
+            named(mut p)?
+        }
+    }
+}
+
+priv fn subquery(mut p: Parser, op: u32, select: u64, at: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let e = expr_new(p.arena, op, 0, 0)
+    k.w32(e + E_POS, (at - p.sql).to_u32())
+    k.w64(e + E_LIST, select)
+    set_flag(e, EF_SELECT | EF_SUBQUERY)
+    set_depth(e)
+    check_depth(mut p, e)?
+    e
+}
+
+/// `?`, `?5`, `:name`: numbers are given in the order they are read.
+priv fn parameter(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let e = node(mut p, T_VARIABLE, 0, 0, p.at)?
+    let text = keep(p.arena, p.at, p.len)
+    k.w64(e + E_TEXT, text)
+    k.w32(e + E_LEN, p.len.to_u32())
+    let number: u32 = 0
+    if p.len == 1 {
+        p.parameters += 1
+        number = p.parameters
+    } else if k.r8(text) == '?' {
+        let n: u64 = 0
+        for i in 1..p.len { n = std.num.min(n * 10 + (k.r8(text + i) - '0').to_u64(), 0xffff_ffff) }
+        if n < 1 || n > p.max_parameter.to_u64() {
+            p.error_at = (p.at - p.sql).to_i64()
+            complain(mut p, "variable number must be between ?1 and ?${p.max_parameter}")?
+        }
+        number = n.to_u32()
+        p.parameters = std.num.max(p.parameters, number)
+        if !p.named.any({ one => one.1 == number }) { p.named.push((text, number)) }
+    } else {
+        for one in p.named { if k.cstr_eq(one.0, text) { number = one.1 } }
+        if number == 0 {
+            p.parameters += 1
+            number = p.parameters
+            p.named.push((text, number))
+        }
+    }
+    if number > p.max_parameter {
+        p.error_at = (p.at - p.sql).to_i64()
+        complain(mut p, "too many SQL variables")?
+    }
+    k.w32(e + E_COLUMN, number)
+    advance(mut p)
+    e
+}
+
+/// A column, a function, `true`.
+priv fn named(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = p.at
+    let text = p.token == T_STRING
+    let next = second(p).0
+    if next == T_LP && !text && !(p.token == T_INDEXED) { return function(mut p)? }
+    let quoted = k.r8(p.at) == '"' || k.r8(p.at) == '\''
+    let first = expr_name(p.arena, take_name(mut p))
+    k.w32(first + E_POS, (at - p.sql).to_u32())
+    if quoted { set_flag(first, EF_QUOTED) }
+    if p.token != T_DOT { return first }
+    clear_flag(first, EF_QUOTED)
+    advance(mut p)
+    let second_at = here(p)
+    let e = expr_name(p.arena, name(mut p)?)
+    k.w32(e + E_POS, second_at)
+    if !take_word(mut p, T_DOT) { return node(mut p, X_DOT, first, e, at)? }
+    let third_at = here(p)
+    let last = expr_name(p.arena, name(mut p)?)
+    k.w32(last + E_POS, third_at)
+    let inner = node(mut p, X_DOT, e, last, at)?
+    node(mut p, X_DOT, first, inner, at)?
+}
+
+priv fn function(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = p.at
+    let e = node(mut p, X_FUNCTION, 0, 0, at)?
+    k.w64(e + E_TEXT, take_name(mut p))
+    if k.r8(at) == '"' { set_flag(e, EF_QUOTED) }
+    want(mut p, T_LP)?
+    if take_word(mut p, T_STAR) { set_flag(e, EF_STAR) } else {
+        if take_word(mut p, T_DISTINCT) { set_flag(e, EF_DISTINCT) } else { let _ = take_word(mut p, T_ALL) }
+        if p.token != T_RP && p.token != T_ORDER {
+            let list = expressions(mut p)?
+            k.w64(e + E_LIST, list)
+        } else if has_flag(e, EF_DISTINCT) && p.token == T_RP { clear_flag(e, EF_DISTINCT) }
+        if take_word(mut p, T_ORDER) {
+            want(mut p, T_BY)?
+            // The order its rows come in, kept on its right side as a list of its own.
+            let order = expr_new(p.arena, T_ORDER, 0, 0)
+            k.w64(order + E_LIST, sort_list(mut p)?)
+            k.w64(e + E_RIGHT, order)
+        }
+    }
+    want(mut p, T_RP)?
+    set_depth(e)
+    check_depth(mut p, e)?
+    let filter: u64 = 0
+    if p.token == T_FILTER && second(p).0 == T_LP {
+        advance(mut p)
+        advance(mut p)
+        want(mut p, T_WHERE)?
+        filter = expression(mut p)?
+        want(mut p, T_RP)?
+    }
+    let over = false
+    if p.token == T_OVER {
+        let after = second(p).0
+        over = after == T_LP || may_name(after) || after == T_STRING
+    }
+    if filter == 0 && !over { return e }
+    let w: u64 = 0
+    if over {
+        advance(mut p)
+        if take_word(mut p, T_LP) {
+            w = window(mut p)?
+            want(mut p, T_RP)?
+        } else {
+            w = take(p.arena, WINDOW_BYTES)
+            k.w64(w + W_NAME, simple_name(mut p)?)
+        }
+        set_flag(e, EF_OVER)
+    } else {
+        w = take(p.arena, WINDOW_BYTES)
+        set_flag(e, EF_FILTER)
+    }
+    k.w64(w + W_FILTER, filter)
+    k.w64(w + W_OWNER, e)
+    k.w64(e + E_TABLE, w)
+    e
+}
+
+/// What stands between the parentheses of a window.
+priv fn window(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let w = take(p.arena, WINDOW_BYTES)
+    k.w32(w + W_POS, here(p))
+    let starts = p.token == T_PARTITION && second(p).0 == T_BY || (p.token == T_RANGE || p.token == T_ROWS || p.token == T_GROUPS) && frame_follows(second(p).0)
+    if !starts && may_name(p.token) { k.w64(w + W_BASE, simple_name(mut p)?) }
+    if p.token == T_PARTITION {
+        advance(mut p)
+        want(mut p, T_BY)?
+        k.w64(w + W_PARTITION, expressions(mut p)?)
+    }
+    if take_word(mut p, T_ORDER) {
+        want(mut p, T_BY)?
+        k.w64(w + W_ORDER, sort_list(mut p)?)
+    }
+    let kind = p.token
+    if kind != T_RANGE && kind != T_ROWS && kind != T_GROUPS {
+        k.w32(w + W_KIND, T_RANGE)
+        k.w32(w + W_START, T_UNBOUNDED)
+        k.w32(w + W_END, T_CURRENT)
+        k.w32(w + W_IMPLICIT, 1)
+        return w
+    }
+    advance(mut p)
+    k.w32(w + W_KIND, kind)
+    if take_word(mut p, T_BETWEEN) {
+        frame_edge(mut p, w, true)?
+        want(mut p, T_AND)?
+        frame_edge(mut p, w, false)?
+    } else {
+        frame_edge(mut p, w, true)?
+        k.w32(w + W_END, T_CURRENT)
+    }
+    let start = k.r32(w + W_START)
+    let end = k.r32(w + W_END)
+    // An end before its start.
+    if start == T_CURRENT && end == T_PRECEDING || start == T_FOLLOWING && (end == T_PRECEDING || end == T_CURRENT) { complain(mut p, "unsupported frame specification")? }
+    if take_word(mut p, T_EXCLUDE) {
+        let what = p.token
+        match what {
+            T_NO => {
+                advance(mut p)
+                want(mut p, T_OTHERS)?
+            }
+            T_CURRENT => {
+                advance(mut p)
+                want(mut p, T_ROW)?
+            }
+            T_GROUP | T_TIES => advance(mut p)
+            _ => unexpected(mut p)?
+        }
+        k.w32(w + W_EXCLUDE, if what == T_NO { 0 } else { what })
+    }
+    w
+}
+
+priv fn frame_follows(token: u32) -> bool {
+    match token {
+        T_BETWEEN | T_UNBOUNDED | T_CURRENT | T_INTEGER | T_FLOAT | T_VARIABLE | T_LP | T_STRING | T_ID => true
+        _ => false
+    }
+}
+
+priv fn frame_edge(mut p: Parser, w: u64, first: bool) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = if first { W_START } else { W_END }
+    if p.token == T_UNBOUNDED {
+        advance(mut p)
+        want(mut p, if first { T_PRECEDING } else { T_FOLLOWING })?
+        k.w32(w + at, T_UNBOUNDED)
+        return
+    }
+    if p.token == T_CURRENT && second(p).0 == T_ROW {
+        advance(mut p)
+        advance(mut p)
+        k.w32(w + at, T_CURRENT)
+        return
+    }
+    let by = expression(mut p)?
+    if p.token != T_PRECEDING && p.token != T_FOLLOWING { unexpected(mut p)? }
+    k.w32(w + at, p.token)
+    k.w64(w + (if first { W_START_EXPR } else { W_END_EXPR }), by)
+    advance(mut p)
+}
+
+/// One or more expressions, with the text of each.
+pub fn expressions(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let list = list_new(p.arena, ITEM_BYTES)
+    while true {
+        let e = expression(mut p)?
+        let at = list_add(p.arena, list)
+        k.w64(at, e)
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    if count(list) > p.max_columns { complain(mut p, "too many terms in an expression list")? }
+    list
+}
+
+/// Expressions with directions.
+pub fn sort_list(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let list = list_new(p.arena, ITEM_BYTES)
+    while true {
+        let from = p.at
+        let e = expression(mut p)?
+        let at = list_add(p.arena, list)
+        k.w64(at, e)
+        k.w64(at + I_SPAN, text_since(p, from))
+        let flags: u32 = 0
+        if take_word(mut p, T_DESC) { flags = IF_DESC } else { let _ = take_word(mut p, T_ASC) }
+        if p.token == T_NULLS {
+            advance(mut p)
+            if take_word(mut p, T_FIRST) { flags = flags | IF_NULLS_FIRST } else {
+                want(mut p, T_LAST)?
+                flags = flags | IF_NULLS_LAST
+            }
+            let first = (flags & IF_NULLS_FIRST) != 0
+            if first == ((flags & IF_DESC) != 0) { flags = flags | IF_NULLS_ODD }
+        }
+        k.w32(at + I_FLAGS, flags)
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    list
+}
+
+/// `INTEGER`, `VARCHAR ( 10 )`, `DOUBLE PRECISION`: as it was written, or 0.
+priv fn type_name(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let from = p.at
+    if !may_name(p.token) && p.token != T_STRING { return 0 }
+    while may_name(p.token) || p.token == T_STRING {
+        // `GENERATED ALWAYS` belongs to what comes behind the type.
+        if p.token == T_GENERATED && second(p).0 == T_ALWAYS { break }
+        advance(mut p)
+    }
+    if p.done <= from { return 0 }
+    if take_word(mut p, T_LP) {
+        signed(mut p)?
+        if take_word(mut p, T_COMMA) { signed(mut p)? }
+        want(mut p, T_RP)?
+    }
+    text_since(p, from)
+}
+
+priv fn signed(mut p: Parser) needs { std.Unsafe, k.Sys } fails { Bad } {
+    if p.token == T_PLUS || p.token == T_MINUS { advance(mut p) }
+    if p.token != T_INTEGER && p.token != T_FLOAT { unexpected(mut p)? }
+    advance(mut p)
+}
+
+// ---- Queries ---------------------------------------------------------------------------------------
+
+/// A query with what may stand before and behind it: `WITH`, compounds, order, limit.
+pub fn query(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let with = if p.token == T_WITH { with_clause(mut p)? } else { 0u64 }
+    let s = one_query(mut p)?
+    let terms: u64 = 1
+    while p.token == T_UNION || p.token == T_EXCEPT || p.token == T_INTERSECT {
+        let op = p.token
+        let at = here(p)
+        advance(mut p)
+        if op == T_UNION && take_word(mut p, T_ALL) { op = T_ALL }
+        if p.token != T_SELECT && p.token != T_VALUES { unexpected(mut p)? }
+        let right = one_query(mut p)?
+        // Several rows of VALUES are a compound themselves; they go in as a subquery.
+        if k.r64(right + S_PRIOR) != 0 {
+            let outer = take(p.arena, SELECT_BYTES)
+            k.w32(outer, T_SELECT)
+            let from = list_new(p.arena, FROM_BYTES)
+            let f = list_add(p.arena, from)
+            k.w64(f + F_SELECT, right)
+            k.w64(outer + S_FROM, from)
+            k.w64(outer + S_COLUMNS, append(p.arena, 0, expr_new(p.arena, X_STAR, 0, 0)))
+            right = outer
+        }
+        k.w32(right + S_POS, at)
+        k.w32(right + S_OP, op)
+        k.w64(right + S_PRIOR, s)
+        s = right
+        terms += 1
+    }
+    if terms > 500 { complain(mut p, "too many terms in compound SELECT")? }
+    if take_word(mut p, T_ORDER) {
+        want(mut p, T_BY)?
+        k.w64(s + S_ORDER, sort_list(mut p)?)
+    }
+    limit(mut p, s + S_LIMIT, s + S_OFFSET)?
+    if k.r64(s + S_PRIOR) != 0 {
+        let after: u64 = 0
+        let one = s
+        while one != 0 {
+            k.w64(one + S_NEXT, after)
+            k.w32(one + S_FLAGS, k.r32(one + S_FLAGS) | SF_COMPOUND)
+            after = one
+            one = k.r64(one + S_PRIOR)
+        }
+    }
+    k.w64(s + S_WITH, with)
+    s
+}
+
+priv fn limit(mut p: Parser, limit_at: u64, offset_at: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    if !take_word(mut p, T_LIMIT) { return }
+    let first = expression(mut p)?
+    if take_word(mut p, T_OFFSET) {
+        k.w64(limit_at, first)
+        k.w64(offset_at, expression(mut p)?)
+    } else if take_word(mut p, T_COMMA) {
+        k.w64(offset_at, first)
+        k.w64(limit_at, expression(mut p)?)
+    } else { k.w64(limit_at, first) }
+}
+
+pub fn with_clause(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    want(mut p, T_WITH)?
+    let with = take(p.arena, H_BYTES)
+    // `recursive` may also be the name of a query.
+    if p.token == T_RECURSIVE && second(p).0 != T_AS && second(p).0 != T_LP {
+        advance(mut p)
+        k.w32(with + H_RECURSIVE, 1)
+    }
+    let list = list_new(p.arena, C_BYTES)
+    k.w64(with + H_LIST, list)
+    while true {
+        let called = name(mut p)?
+        for i in 0..count(list) { if same_name(k.r64(item(list, i)), called) { complain(mut p, "duplicate WITH table name: ${k.cstr(called)}")? } }
+        let columns = if p.token == T_LP { name_list(mut p)? } else { 0u64 }
+        want(mut p, T_AS)?
+        let how: u32 = 0
+        if take_word(mut p, T_MATERIALIZED) { how = 1 } else if p.token == T_NOT {
+            advance(mut p)
+            want(mut p, T_MATERIALIZED)?
+            how = 2
+        }
+        want(mut p, T_LP)?
+        let s = query(mut p)?
+        want(mut p, T_RP)?
+        let one = list_add(p.arena, list)
+        k.w64(one + C_NAME, called)
+        k.w64(one + C_COLUMNS, columns)
+        k.w64(one + C_SELECT, s)
+        k.w32(one + C_HOW, how)
+        k.w32(one + C_CURSOR, 0xffff_ffff)
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    with
+}
+
+/// `(a, b, c)` as names.
+priv fn name_list(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    want(mut p, T_LP)?
+    let list = bare_names(mut p)?
+    want(mut p, T_RP)?
+    list
+}
+
+/// `a, b, c`; `COLLATE` and a direction behind one are read over, as they once were allowed there.
+priv fn bare_names(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let list = list_new(p.arena, N_BYTES)
+    while true {
+        let at = here(p)
+        let called = name(mut p)?
+        if p.token == T_COLLATE {
+            advance(mut p)
+            let _ = simple_name(mut p)?
+        }
+        if p.token == T_ASC || p.token == T_DESC { advance(mut p) }
+        let one = list_add(p.arena, list)
+        k.w64(one, called)
+        k.w32(one + N_POS, at)
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    list
+}
+
+/// `SELECT …` without what follows the last of a compound, or `VALUES …`.
+priv fn one_query(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if p.token == T_VALUES { return values(mut p)? }
+    let s = take(p.arena, SELECT_BYTES)
+    k.w32(s, T_SELECT)
+    k.w32(s + S_POS, here(p))
+    want(mut p, T_SELECT)?
+    if take_word(mut p, T_DISTINCT) { k.w32(s + S_FLAGS, SF_DISTINCT) } else if take_word(mut p, T_ALL) { k.w32(s + S_FLAGS, SF_ALL) }
+    k.w64(s + S_COLUMNS, results(mut p)?)
+    if take_word(mut p, T_FROM) { k.w64(s + S_FROM, sources(mut p)?) }
+    if take_word(mut p, T_WHERE) { k.w64(s + S_WHERE, expression(mut p)?) }
+    if take_word(mut p, T_GROUP) {
+        want(mut p, T_BY)?
+        k.w64(s + S_GROUP, expressions(mut p)?)
+    }
+    if take_word(mut p, T_HAVING) { k.w64(s + S_HAVING, expression(mut p)?) }
+    if p.token == T_WINDOW {
+        advance(mut p)
+        let list = list_new(p.arena, 8)
+        while true {
+            let called = name(mut p)?
+            want(mut p, T_AS)?
+            want(mut p, T_LP)?
+            let w = window(mut p)?
+            want(mut p, T_RP)?
+            k.w64(w + W_NAME, called)
+            k.w64(list_add(p.arena, list), w)
+            if !take_word(mut p, T_COMMA) { break }
+        }
+        k.w64(s + S_NAMED, list)
+    }
+    gather_windows(s)
+    s
+}
+
+/// Rows of values are queries without tables, one after the other.
+priv fn values(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    want(mut p, T_VALUES)?
+    let last: u64 = 0
+    while true {
+        let s = take(p.arena, SELECT_BYTES)
+        k.w32(s, if last == 0 { T_SELECT } else { T_ALL })
+        k.w32(s + S_FLAGS, SF_VALUES)
+        k.w32(s + S_POS, here(p))
+        want(mut p, T_LP)?
+        k.w64(s + S_COLUMNS, expressions(mut p)?)
+        want(mut p, T_RP)?
+        gather_windows(s)
+        if last != 0 {
+            k.w64(s + S_PRIOR, last)
+            k.w64(last + S_NEXT, s)
+            k.w32(s + S_FLAGS, SF_VALUES | SF_MULTI_VALUES | SF_COMPOUND)
+            k.w32(last + S_FLAGS, k.r32(last + S_FLAGS) | SF_COMPOUND | SF_MULTI_VALUES)
+        }
+        last = s
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    last
+}
+
+/// What a query shows, or what `RETURNING` does.
+priv fn results(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let list = list_new(p.arena, ITEM_BYTES)
+    while true {
+        let from = p.at
+        if p.token == T_STAR {
+            let e = node(mut p, X_STAR, 0, 0, p.at)?
+            advance(mut p)
+            k.w64(list_add(p.arena, list), e)
+        } else {
+            let e: u64 = 0
+            if is_plain_name(p.token) || p.token == T_STRING { e = table_star(mut p)? }
+            if e == 0 { e = expression(mut p)? }
+            let at = list_add(p.arena, list)
+            k.w64(at, e)
+            k.w64(at + I_SPAN, text_since(p, from))
+            if take_word(mut p, T_AS) { k.w64(at + I_NAME, name(mut p)?) } else if (may_name(p.token) || p.token == T_STRING) && !window_starts(p) { k.w64(at + I_NAME, simple_name(mut p)?) }
+        }
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    if count(list) > p.max_columns { complain(mut p, "too many columns in result set")? }
+    list
+}
+
+/// `WINDOW w AS (…)`, where `WINDOW` could be a name.
+priv fn window_starts(p: Parser) -> bool needs { std.Unsafe } {
+    if p.token != T_WINDOW { return false }
+    let (after, at) = second(p)
+    if !may_name(after) { return false }
+    let (_, len) = next_token(at, p.end)
+    let to = at + len
+    while true {
+        let (token, len) = next_token(to, p.end)
+        if token != T_SPACE { return token == T_AS }
+        to += len
+    }
+    false
+}
+
+/// `t.*`, or 0 without having taken anything.
+priv fn table_star(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let (dot, dot_at) = second(p)
+    if dot != T_DOT { return 0 }
+    let to = dot_at + 1
+    while true {
+        let (token, len) = next_token(to, p.end)
+        if token == T_SPACE {
+            to += len
+            continue
+        }
+        if token != T_STAR { return 0 }
+        break
+    }
+    let at = p.at
+    let table = expr_name(p.arena, take_name(mut p))
+    k.w32(table + E_POS, (at - p.sql).to_u32())
+    advance(mut p)
+    let star = node(mut p, X_STAR, 0, 0, p.at)?
+    advance(mut p)
+    node(mut p, X_DOT, table, star, at)?
+}
+
+/// What follows `FROM`.
+priv fn sources(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let from = list_new(p.arena, FROM_BYTES)
+    let join: u32 = 0
+    while true {
+        source(mut p, from, join)?
+        if take_word(mut p, T_COMMA) {
+            join = JT_INNER
+            continue
+        }
+        if p.token != T_JOIN && !is_join_word(p.token) { break }
+        join = join_words(mut p)?
+    }
+    if count(from) > 200 { complain(mut p, "too many FROM clause terms, max: 200")? }
+    // What stands left of a RIGHT JOIN may be missing.
+    let i = count(from)
+    let right = false
+    while i > 0 {
+        i -= 1
+        let f = item(from, i)
+        if right { k.w32(f + F_JOIN, k.r32(f + F_JOIN) | JT_LTORJ) }
+        if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 { right = true }
+    }
+    from
+}
+
+priv fn join_words(mut p: Parser) -> u32 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let join: u32 = 0
+    let first = p.at
+    let words: u64 = 0
+    let wrong = false
+    while p.token != T_JOIN && words < 3 {
+        if words > 0 && !is_plain_name(p.token) && p.token != T_STRING { unexpected(mut p)? }
+        join = join | match p.token {
+            T_NATURAL => JT_NATURAL
+            T_LEFT => JT_LEFT | JT_OUTER
+            T_OUTER => JT_OUTER
+            T_RIGHT => JT_RIGHT | JT_OUTER
+            T_FULL => JT_LEFT | JT_RIGHT | JT_OUTER
+            T_INNER => JT_INNER
+            T_CROSS => JT_INNER | JT_CROSS
+            _ => {
+                wrong = true
+                0
+            }
+        }
+        words += 1
+        advance(mut p)
+    }
+    let last = p.done
+    want(mut p, T_JOIN)?
+    if words == 0 { return JT_INNER }
+    if (join & (JT_INNER | JT_OUTER)) == (JT_INNER | JT_OUTER) || wrong || (join & (JT_OUTER | JT_LEFT | JT_RIGHT)) == JT_OUTER {
+        // The words with one space between them.
+        let said: Vec<str> = []
+        let at = first
+        while at < last {
+            let (token, len) = next_token(at, p.end)
+            if token != T_SPACE { said.push(k.text(at, len)) }
+            at += len
+        }
+        complain(mut p, "unknown join type: ${std.text.join(said, " ")}")?
+    }
+    if (join & (JT_INNER | JT_OUTER)) == 0 { join | JT_INNER } else { join }
+}
+
+priv fn source(mut p: Parser, from: u64, join: u32) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = here(p)
+    let schema: u64 = 0
+    let table: u64 = 0
+    let select: u64 = 0
+    let args: u64 = 0
+    let flags: u32 = 0
+    if take_word(mut p, T_LP) {
+        if starts_query(p.token) { select = query(mut p)? } else {
+            // Tables in parentheses: one of them is itself, several are a subquery with all columns.
+            let inner = sources(mut p)?
+            select = 0
+            want(mut p, T_RP)?
+            let has_alias = p.token == T_AS || may_name(p.token) || p.token == T_STRING
+            if count(inner) == 1 && !has_alias {
+                let f = list_add(p.arena, from)
+                let _ = k.Sys.memcpy(f, item(inner, 0), FROM_BYTES)
+                k.w32(f + F_JOIN, join)
+                return joined_by(mut p, f, join)?
+            }
+            if count(inner) == 1 {
+                let one = item(inner, 0)
+                let f = list_add(p.arena, from)
+                let _ = k.Sys.memcpy(f, one, FROM_BYTES)
+                k.w32(f + F_JOIN, join)
+                let _ = take_word(mut p, T_AS)
+                k.w64(f + F_ALIAS, simple_name(mut p)?)
+                return joined_by(mut p, f, join)?
+            }
+            select = take(p.arena, SELECT_BYTES)
+            k.w32(select, T_SELECT)
+            k.w32(select + S_FLAGS, SF_NESTED_FROM)
+            k.w64(select + S_FROM, inner)
+            k.w64(select + S_COLUMNS, append(p.arena, 0, expr_new(p.arena, X_STAR, 0, 0)))
+            flags = FF_NESTED
+        }
+        if flags == 0 { want(mut p, T_RP)? }
+    } else {
+        let (s, t) = full_name(mut p)?
+        schema = s
+        table = t
+        if take_word(mut p, T_LP) {
+            flags = FF_HAS_ARGS
+            if p.token != T_RP { args = expressions(mut p)? }
+            want(mut p, T_RP)?
+        }
+    }
+    let f = list_add(p.arena, from)
+    k.w64(f + F_SCHEMA, schema)
+    k.w64(f + F_NAME, table)
+    k.w64(f + F_SELECT, select)
+    k.w64(f + F_ARGS, args)
+    k.w32(f + F_FLAGS, flags)
+    k.w32(f + F_JOIN, join)
+    k.w32(f + F_POS, at)
+    k.w32(f + F_CURSOR, 0xffff_ffff)
+    if take_word(mut p, T_AS) { k.w64(f + F_ALIAS, name(mut p)?) } else if (may_name(p.token) || p.token == T_STRING) && !window_starts(p) { k.w64(f + F_ALIAS, simple_name(mut p)?) }
+    if p.token == T_INDEXED && table != 0 && args == 0 {
+        advance(mut p)
+        want(mut p, T_BY)?
+        k.w64(f + F_INDEX_NAME, name(mut p)?)
+    } else if p.token == T_NOT && table != 0 {
+        advance(mut p)
+        want(mut p, T_INDEXED)?
+        k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_NOT_INDEXED)
+    }
+    joined_by(mut p, f, join)?
+}
+
+/// `ON …` or `USING (…)`.
+priv fn joined_by(mut p: Parser, f: u64, join: u32) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let on = p.token == T_ON
+    let using = p.token == T_USING
+    if !on && !using { return }
+    if join == 0 { complain(mut p, "a JOIN clause is required before ${if on { "ON" } else { "USING" }}")? }
+    if (join & JT_NATURAL) != 0 { complain(mut p, "a NATURAL join may not have an ON or USING clause")? }
+    advance(mut p)
+    if on { k.w64(f + F_ON, expression(mut p)?) } else {
+        k.w64(f + F_USING, name_list(mut p)?)
+        k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_USING)
+    }
+}
+
+// ---- Statements --------------------------------------------------------------------------------------
+
+priv fn statement(p: Parser, kind: u32) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = take(p.arena, STATEMENT_BYTES)
+    k.w32(s, kind)
+    s
+}
+
+/// One statement with its semicolon. The second word (at 4) is 1 for `EXPLAIN` and 2 for
+/// `EXPLAIN QUERY PLAN`.
+pub fn parse(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if p.token == T_SEMI || p.token == T_END_OF_TEXT {
+        let _ = take_word_end(mut p)
+        return statement(p, K_NOTHING)
+    }
+    let explain: u32 = 0
+    if take_word(mut p, T_EXPLAIN) {
+        explain = 1
+        if take_word(mut p, T_QUERY) {
+            want(mut p, T_PLAN)?
+            explain = 2
+        }
+    }
+    let s = command(mut p)?
+    k.w32(s + 4, explain)
+    if !take_word_end(mut p) { unexpected(mut p)? }
+    s
+}
+
+/// The semicolon is the last thing looked at: what follows it is for another time.
+priv fn take_word_end(mut p: Parser) -> bool needs { std.Unsafe } {
+    if p.token == T_SEMI {
+        p.at += 1
+        p.done = p.at
+        p.token = T_END_OF_TEXT
+        p.len = 0
+        return true
+    }
+    p.token == T_END_OF_TEXT
+}
+
+priv fn command(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    match p.token {
+        T_SELECT | T_VALUES => {
+            let q = query(mut p)?
+            let s = statement(p, K_SELECT)
+            k.w64(s + 8, q)
+            s
+        }
+        T_WITH => {
+            let with = with_clause(mut p)?
+            match p.token {
+                T_INSERT | T_REPLACE => insert(mut p, with)?
+                T_UPDATE => update(mut p, with)?
+                T_DELETE => delete(mut p, with)?
+                T_SELECT | T_VALUES => {
+                    let q = query(mut p)?
+                    k.w64(q + S_WITH, with)
+                    let s = statement(p, K_SELECT)
+                    k.w64(s + 8, q)
+                    s
+                }
+                _ => {
+                    unexpected(mut p)?
+                    0
+                }
+            }
+        }
+        T_INSERT | T_REPLACE => insert(mut p, 0)?
+        T_UPDATE => update(mut p, 0)?
+        T_DELETE => delete(mut p, 0)?
+        T_CREATE => create(mut p)?
+        T_DROP => drop(mut p)?
+        T_ALTER => alter(mut p)?
+        T_BEGIN => {
+            advance(mut p)
+            let s = statement(p, K_BEGIN)
+            let kind = T_DEFERRED
+            if p.token == T_DEFERRED || p.token == T_IMMEDIATE || p.token == T_EXCLUSIVE {
+                kind = p.token
+                advance(mut p)
+            }
+            k.w32(s + 8, kind)
+            transaction_words(mut p)
+            s
+        }
+        T_COMMIT | T_END => {
+            advance(mut p)
+            transaction_words(mut p)
+            statement(p, K_COMMIT)
+        }
+        T_ROLLBACK => {
+            advance(mut p)
+            transaction_words(mut p)
+            if !take_word(mut p, T_TO) { return statement(p, K_ROLLBACK) }
+            let _ = take_word(mut p, T_SAVEPOINT)
+            let s = statement(p, K_ROLLBACK_TO)
+            k.w64(s + 8, name(mut p)?)
+            s
+        }
+        T_SAVEPOINT => {
+            advance(mut p)
+            let s = statement(p, K_SAVEPOINT)
+            k.w64(s + 8, name(mut p)?)
+            s
+        }
+        T_RELEASE => {
+            advance(mut p)
+            let _ = take_word(mut p, T_SAVEPOINT)
+            let s = statement(p, K_RELEASE)
+            k.w64(s + 8, name(mut p)?)
+            s
+        }
+        T_PRAGMA => pragma(mut p)?
+        T_ATTACH => {
+            advance(mut p)
+            let _ = take_word(mut p, T_DATABASE)
+            let s = statement(p, K_ATTACH)
+            k.w64(s + 8, expression(mut p)?)
+            want(mut p, T_AS)?
+            k.w64(s + 16, expression(mut p)?)
+            if take_word(mut p, T_KEY) { let _ = expression(mut p)? }
+            s
+        }
+        T_DETACH => {
+            advance(mut p)
+            let _ = take_word(mut p, T_DATABASE)
+            let s = statement(p, K_DETACH)
+            k.w64(s + 8, expression(mut p)?)
+            s
+        }
+        T_VACUUM => {
+            advance(mut p)
+            let s = statement(p, K_VACUUM)
+            if is_plain_name(p.token) || p.token == T_STRING { k.w64(s + 8, name(mut p)?) }
+            if take_word(mut p, T_INTO) { k.w64(s + 16, expression(mut p)?) }
+            s
+        }
+        T_ANALYZE | T_REINDEX => {
+            let kind = if p.token == T_ANALYZE { K_ANALYZE } else { K_REINDEX }
+            advance(mut p)
+            let s = statement(p, kind)
+            if p.token != T_SEMI && p.token != T_END_OF_TEXT {
+                let (schema, name) = full_name(mut p)?
+                k.w64(s + 8, schema)
+                k.w64(s + 16, name)
+            }
+            s
+        }
+        _ => {
+            unexpected(mut p)?
+            0
+        }
+    }
+}
+
+/// `TRANSACTION` and a name that means nothing.
+priv fn transaction_words(mut p: Parser) needs { std.Unsafe, k.Sys } {
+    if take_word(mut p, T_TRANSACTION) && (is_plain_name(p.token) || p.token == T_STRING) { advance(mut p) }
+}
+
+/// `OR REPLACE` and the like, or 0.
+priv fn or_what(mut p: Parser) -> u32 needs { std.Unsafe, k.Sys } fails { Bad } { if take_word(mut p, T_OR) { conflict_word(mut p)? } else { 0 } }
+
+priv fn conflict_word(mut p: Parser) -> u32 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let how = p.token
+    match how {
+        T_ROLLBACK | T_ABORT | T_FAIL | T_IGNORE | T_REPLACE => advance(mut p)
+        _ => unexpected(mut p)?
+    }
+    how
+}
+
+/// The table a statement changes, as a `FROM` of one.
+priv fn target(mut p: Parser, indexed: bool) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let from = list_new(p.arena, FROM_BYTES)
+    let f = list_add(p.arena, from)
+    k.w32(f + F_POS, here(p))
+    k.w32(f + F_CURSOR, 0xffff_ffff)
+    let (schema, table) = full_name(mut p)?
+    k.w64(f + F_SCHEMA, schema)
+    k.w64(f + F_NAME, table)
+    if take_word(mut p, T_AS) { k.w64(f + F_ALIAS, name(mut p)?) }
+    if !indexed { return from }
+    if take_word(mut p, T_INDEXED) {
+        want(mut p, T_BY)?
+        k.w64(f + F_INDEX_NAME, name(mut p)?)
+    } else if take_word(mut p, T_NOT) {
+        want(mut p, T_INDEXED)?
+        k.w32(f + F_FLAGS, FF_NOT_INDEXED)
+    }
+    from
+}
+
+priv fn returning(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } { if take_word(mut p, T_RETURNING) { results(mut p)? } else { 0 } }
+
+priv fn insert(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_INSERT)
+    let how: u32 = T_REPLACE
+    if p.token == T_REPLACE { advance(mut p) } else {
+        advance(mut p)
+        how = or_what(mut p)?
+    }
+    want(mut p, T_INTO)?
+    k.w64(s + 8, with)
+    k.w64(s + 16, target(mut p, false)?)
+    k.w32(s + 56, how)
+    if p.token == T_LP { k.w64(s + 24, name_list(mut p)?) }
+    if take_word(mut p, T_DEFAULT) {
+        want(mut p, T_VALUES)?
+        k.w64(s + 48, returning(mut p)?)
+        return s
+    }
+    if !starts_query(p.token) { unexpected(mut p)? }
+    k.w64(s + 32, query(mut p)?)
+    let last: u64 = 0
+    while p.token == T_ON {
+        advance(mut p)
+        want(mut p, T_CONFLICT)?
+        let u = take(p.arena, U_BYTES)
+        if last == 0 { k.w64(s + 40, u) } else { k.w64(last + U_NEXT, u) }
+        last = u
+        if take_word(mut p, T_LP) {
+            k.w64(u + U_TARGET, sort_list(mut p)?)
+            want(mut p, T_RP)?
+            if take_word(mut p, T_WHERE) { k.w64(u + U_WHERE, expression(mut p)?) }
+        }
+        want(mut p, T_DO)?
+        if take_word(mut p, T_UPDATE) {
+            k.w32(u + U_UPDATE, 1)
+            want(mut p, T_SET)?
+            k.w64(u + U_SET, assignments(mut p)?)
+            if take_word(mut p, T_WHERE) { k.w64(u + U_SET_WHERE, expression(mut p)?) }
+        } else { want(mut p, T_NOTHING)? }
+        // Only the last may go without a target.
+        if k.r64(u + U_TARGET) == 0 { break }
+    }
+    k.w64(s + 48, returning(mut p)?)
+    s
+}
+
+/// `a = 1, (b, c) = (2, 3)`
+priv fn assignments(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let list = list_new(p.arena, ITEM_BYTES)
+    while true {
+        if p.token == T_LP {
+            let names = name_list(mut p)?
+            want(mut p, T_EQ)?
+            let e = expression(mut p)?
+            let n = count(names)
+            let op = op_of(e)
+            if op != X_SELECT && op != X_VECTOR && n != 1 || op == X_VECTOR && count(k.r64(e + E_LIST)) != n {
+                let have = if op == X_VECTOR { count(k.r64(e + E_LIST)) } else { 1 }
+                complain(mut p, "$n columns assigned $have values")?
+            }
+            for i in 0..n {
+                let at = list_add(p.arena, list)
+                k.w64(at + I_NAME, k.r64(item(names, i)))
+                if op == X_VECTOR { k.w64(at, k.r64(item(k.r64(e + E_LIST), i))) } else if n == 1 && op != X_SELECT { k.w64(at, e) } else {
+                    let one = expr_new(p.arena, X_SELECT_COLUMN, e, 0)
+                    k.w32(one + E_COLUMN, i.to_u32())
+                    k.w32(one + E_CURSOR, n.to_u32())
+                    k.w64(at, one)
+                    k.w32(at + I_FLAGS, IF_VECTOR)
+                }
+            }
+        } else {
+            let to = name(mut p)?
+            want(mut p, T_EQ)?
+            let e = expression(mut p)?
+            let at = list_add(p.arena, list)
+            k.w64(at, e)
+            k.w64(at + I_NAME, to)
+        }
+        if !take_word(mut p, T_COMMA) { break }
+    }
+    list
+}
+
+priv fn update(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_UPDATE)
+    advance(mut p)
+    k.w64(s + 8, with)
+    k.w32(s + 72, or_what(mut p)?)
+    let from = target(mut p, true)?
+    k.w64(s + 16, from)
+    want(mut p, T_SET)?
+    k.w64(s + 24, assignments(mut p)?)
+    if take_word(mut p, T_FROM) {
+        let more = sources(mut p)?
+        for i in 0..count(more) {
+            let f = list_add(p.arena, from)
+            let _ = k.Sys.memcpy(f, item(more, i), FROM_BYTES)
+            if i == 0 { k.w32(f + F_JOIN, JT_INNER) }
+        }
+    }
+    changed_rows(mut p, s)?
+    s
+}
+
+priv fn delete(mut p: Parser, with: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_DELETE)
+    advance(mut p)
+    want(mut p, T_FROM)?
+    k.w64(s + 8, with)
+    k.w64(s + 16, target(mut p, true)?)
+    changed_rows(mut p, s)?
+    s
+}
+
+/// Which rows, and what to say about them.
+priv fn changed_rows(mut p: Parser, s: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    if take_word(mut p, T_WHERE) { k.w64(s + 32, expression(mut p)?) }
+    k.w64(s + 64, returning(mut p)?)
+    if take_word(mut p, T_ORDER) {
+        want(mut p, T_BY)?
+        k.w64(s + 40, sort_list(mut p)?)
+    }
+    limit(mut p, s + 48, s + 56)?
+}
+
+priv fn pragma(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    advance(mut p)
+    let s = statement(p, K_PRAGMA)
+    let (schema, name) = full_name(mut p)?
+    k.w64(s + 8, schema)
+    k.w64(s + 16, name)
+    if take_word(mut p, T_EQ) { k.w64(s + 24, pragma_value(mut p)?) } else if take_word(mut p, T_LP) {
+        k.w64(s + 24, pragma_value(mut p)?)
+        want(mut p, T_RP)?
+    }
+    s
+}
+
+priv fn pragma_value(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let from = p.at
+    if p.token == T_PLUS || p.token == T_MINUS {
+        let minus = p.token == T_MINUS
+        advance(mut p)
+        if p.token != T_INTEGER && p.token != T_FLOAT { unexpected(mut p)? }
+        let digits = p.at
+        advance(mut p)
+        let to = take(p.arena, p.done - digits + 2)
+        if minus { k.w8(to, '-') }
+        let _ = k.Sys.memcpy(to + (if minus { 1 } else { 0 }), digits, p.done - digits)
+        return to
+    }
+    match p.token {
+        T_INTEGER | T_FLOAT | T_ON | T_DELETE | T_DEFAULT => {
+            advance(mut p)
+            text_since(p, from)
+        }
+        _ => name(mut p)?
+    }
+}
+
+priv fn drop(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    advance(mut p)
+    let s = statement(p, K_DROP)
+    let what = p.token
+    match what {
+        T_TABLE | T_INDEX | T_VIEW | T_TRIGGER => advance(mut p)
+        _ => unexpected(mut p)?
+    }
+    k.w32(s + 24, what)
+    if p.token == T_IF && second(p).0 == T_EXISTS {
+        advance(mut p)
+        advance(mut p)
+        k.w32(s + 28, 1)
+    }
+    let (schema, name) = full_name(mut p)?
+    k.w64(s + 8, schema)
+    k.w64(s + 16, name)
+    s
+}
+
+priv fn if_not_exists(mut p: Parser) -> u32 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if p.token != T_IF || second(p).0 != T_NOT { return 0 }
+    advance(mut p)
+    advance(mut p)
+    want(mut p, T_EXISTS)?
+    DF_IF_NOT_EXISTS
+}
+
+priv fn create(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    advance(mut p)
+    let flags: u32 = 0
+    if p.token == T_TEMP || p.token == T_TEMPORARY {
+        advance(mut p)
+        flags = DF_TEMP
+        if p.token != T_TABLE && p.token != T_VIEW && p.token != T_TRIGGER { unexpected(mut p)? }
+    }
+    match p.token {
+        T_TABLE => {
+            advance(mut p)
+            create_table(mut p, flags)?
+        }
+        T_UNIQUE | T_INDEX => {
+            if take_word(mut p, T_UNIQUE) { flags = DF_UNIQUE }
+            want(mut p, T_INDEX)?
+            create_index(mut p, flags)?
+        }
+        T_VIEW => {
+            advance(mut p)
+            flags = flags | if_not_exists(mut p)?
+            let s = statement(p, K_CREATE_VIEW)
+            named_thing(mut p, s, flags)?
+            if p.token == T_LP { k.w64(s + 24, name_list(mut p)?) }
+            want(mut p, T_AS)?
+            if !starts_query(p.token) { unexpected(mut p)? }
+            k.w64(s + 32, query(mut p)?)
+            k.w32(s + 60, (p.done - p.sql).to_u32())
+            s
+        }
+        T_TRIGGER => {
+            advance(mut p)
+            create_trigger(mut p, flags)?
+        }
+        T_VIRTUAL => {
+            advance(mut p)
+            want(mut p, T_TABLE)?
+            flags = flags | if_not_exists(mut p)?
+            create_virtual(mut p, flags)?
+        }
+        _ => {
+            unexpected(mut p)?
+            0
+        }
+    }
+}
+
+/// The schema, the name and its place.
+priv fn named_thing(mut p: Parser, s: u64, flags: u32) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = here(p)
+    let first = name(mut p)?
+    k.w32(s + 56, at)
+    if take_word(mut p, T_DOT) {
+        k.w64(s + 8, first)
+        k.w32(s + 56, here(p))
+        first = name(mut p)?
+    }
+    k.w64(s + 16, first)
+    k.w32(s + 48, flags)
+}
+
+priv fn create_index(mut p: Parser, flags: u32) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_CREATE_INDEX)
+    let flags = flags | if_not_exists(mut p)?
+    named_thing(mut p, s, flags)?
+    want(mut p, T_ON)?
+    k.w64(s + 24, name(mut p)?)
+    want(mut p, T_LP)?
+    k.w64(s + 32, sort_list(mut p)?)
+    want(mut p, T_RP)?
+    if take_word(mut p, T_WHERE) { k.w64(s + 40, expression(mut p)?) }
+    k.w32(s + 60, (p.done - p.sql).to_u32())
+    s
+}
+
+priv fn create_virtual(mut p: Parser, flags: u32) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_CREATE_VIRTUAL)
+    named_thing(mut p, s, flags)?
+    want(mut p, T_USING)?
+    k.w64(s + 24, name(mut p)?)
+    let args = list_new(p.arena, N_BYTES)
+    k.w64(s + 32, args)
+    if take_word(mut p, T_LP) {
+        // Anything may stand between the commas; only parentheses must match.
+        while true {
+            let from = p.at
+            let deep: u64 = 0
+            let any = false
+            while p.token != T_END_OF_TEXT && !(deep == 0 && (p.token == T_COMMA || p.token == T_RP)) {
+                if p.token == T_LP { deep += 1 } else if p.token == T_RP { deep -= 1 }
+                if p.token == T_ILLEGAL { unexpected(mut p)? }
+                any = true
+                advance(mut p)
+            }
+            if any || p.token == T_COMMA || count(args) > 0 { k.w64(list_add(p.arena, args), if any { text_since(p, from) } else { keep_text(p.arena, "") }) }
+            if !take_word(mut p, T_COMMA) { break }
+        }
+        want(mut p, T_RP)?
+    }
+    k.w32(s + 60, (p.done - p.sql).to_u32())
+    s
+}
+
+priv fn create_trigger(mut p: Parser, flags: u32) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_CREATE_TRIGGER)
+    let flags = flags | if_not_exists(mut p)?
+    named_thing(mut p, s, flags)?
+    let when = T_BEFORE
+    if p.token == T_BEFORE || p.token == T_AFTER {
+        when = p.token
+        advance(mut p)
+    } else if take_word(mut p, T_INSTEAD) {
+        want(mut p, T_OF)?
+        when = T_INSTEAD
+    }
+    k.w32(s + 72, when)
+    let event = p.token
+    if event != T_DELETE && event != T_INSERT && event != T_UPDATE { unexpected(mut p)? }
+    advance(mut p)
+    k.w32(s + 76, event)
+    if event == T_UPDATE && take_word(mut p, T_OF) { k.w64(s + 64, bare_names(mut p)?) }
+    want(mut p, T_ON)?
+    let from = list_new(p.arena, FROM_BYTES)
+    let f = list_add(p.arena, from)
+    k.w32(f + F_POS, here(p))
+    let (schema, table) = full_name(mut p)?
+    k.w64(f + F_SCHEMA, schema)
+    k.w64(f + F_NAME, table)
+    k.w32(f + F_CURSOR, 0xffff_ffff)
+    k.w64(s + 24, from)
+    if take_word(mut p, T_FOR) {
+        want(mut p, T_EACH)?
+        want(mut p, T_ROW)?
+    }
+    if take_word(mut p, T_WHEN) { k.w64(s + 32, expression(mut p)?) }
+    want(mut p, T_BEGIN)?
+    let steps = list_new(p.arena, 8)
+    while p.token != T_END || count(steps) == 0 {
+        let with = if p.token == T_WITH { with_clause(mut p)? } else { 0u64 }
+        let from = p.at
+        let step: u64 = match p.token {
+            T_UPDATE => update(mut p, with)?
+            T_INSERT | T_REPLACE => insert(mut p, with)?
+            T_DELETE => delete(mut p, with)?
+            T_SELECT | T_VALUES => {
+                let q = query(mut p)?
+                if with != 0 { k.w64(q + S_WITH, with) }
+                let one = statement(p, K_SELECT)
+                k.w64(one + 8, q)
+                one
+            }
+            _ => {
+                unexpected(mut p)?
+                0
+            }
+        }
+        step_allowed(mut p, step, with)?
+        k.w64(step + 120, text_since(p, from))
+        k.w64(list_add(p.arena, steps), step)
+        want(mut p, T_SEMI)?
+    }
+    advance(mut p)
+    k.w64(s + 40, steps)
+    k.w32(s + 60, (p.done - p.sql).to_u32())
+    s
+}
+
+/// What a statement may have elsewhere but not inside a trigger.
+priv fn step_allowed(mut p: Parser, step: u64, with: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let kind = k.r32(step)
+    if kind == K_SELECT { return }
+    if with != 0 { complain(mut p, "near \"WITH\": syntax error")? }
+    let f = item(k.r64(step + 16), 0)
+    if k.r64(f + F_SCHEMA) != 0 { complain(mut p, "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers")? }
+    if k.r64(f + F_INDEX_NAME) != 0 { complain(mut p, "the INDEXED BY clause is not allowed on UPDATE or DELETE statements within triggers")? }
+    if (k.r32(f + F_FLAGS) & FF_NOT_INDEXED) != 0 { complain(mut p, "the NOT INDEXED clause is not allowed on UPDATE or DELETE statements within triggers")? }
+    if kind == K_INSERT && k.r64(step + 32) == 0 { complain(mut p, "near \"DEFAULT\": syntax error")? }
+    if k.r64(step + (if kind == K_INSERT { 48 } else { 64 })) != 0 { complain(mut p, "cannot use RETURNING in a trigger")? }
+}
+
+// ---- Tables -------------------------------------------------------------------------------------------
+
+priv fn create_table(mut p: Parser, flags: u32) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    let s = statement(p, K_CREATE_TABLE)
+    let flags = flags | if_not_exists(mut p)?
+    named_thing(mut p, s, flags)?
+    if take_word(mut p, T_AS) {
+        if !starts_query(p.token) { unexpected(mut p)? }
+        k.w64(s + 40, query(mut p)?)
+        k.w32(s + 60, (p.done - p.sql).to_u32())
+        return s
+    }
+    want(mut p, T_LP)?
+    let columns = list_new(p.arena, D_BYTES)
+    let rules = list_new(p.arena, L_BYTES)
+    k.w64(s + 24, columns)
+    k.w64(s + 32, rules)
+    while true {
+        column(mut p, columns, rules)?
+        if p.token != T_COMMA { break }
+        let after = second(p).0
+        advance(mut p)
+        if starts_constraint(after) {
+            table_constraints(mut p, rules)?
+            break
+        }
+    }
+    want(mut p, T_RP)?
+    // `WITHOUT ROWID, STRICT`
+    while may_name(p.token) || p.token == T_STRING || p.token == T_WITHOUT {
+        if take_word(mut p, T_WITHOUT) {
+            let at = p.at
+            let n = p.len
+            let what = name(mut p)?
+            if !is_named(what, "rowid") { complain(mut p, "unknown table option: ${k.text(at, n)}")? }
+            flags = flags | DF_WITHOUT_ROWID
+        } else {
+            let at = p.at
+            let n = p.len
+            let what = name(mut p)?
+            if !is_named(what, "strict") { complain(mut p, "unknown table option: ${k.text(at, n)}")? }
+            flags = flags | DF_STRICT
+        }
+        if !take_word(mut p, T_COMMA) { break }
+        if !(may_name(p.token) || p.token == T_STRING) { unexpected(mut p)? }
+    }
+    k.w32(s + 48, flags)
+    k.w32(s + 60, (p.done - p.sql).to_u32())
+    s
+}
+
+priv fn starts_constraint(token: u32) -> bool { token == T_CONSTRAINT || token == T_PRIMARY || token == T_UNIQUE || token == T_CHECK || token == T_FOREIGN }
+
+/// A column and everything behind it.
+pub fn column(mut p: Parser, columns: u64, rules: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let at = here(p)
+    let called = name(mut p)?
+    let index = count(columns).to_u32()
+    for i in 0..index.to_u64() { if same_name(k.r64(item(columns, i)), called) { complain(mut p, "duplicate column name: ${k.cstr(called)}")? } }
+    let c = list_add(p.arena, columns)
+    k.w64(c + D_NAME, called)
+    k.w32(c + D_POS, at)
+    let type_at = p.at
+    k.w64(c + D_TYPE, type_name(mut p)?)
+    let rule_name: u64 = 0
+    while true {
+        let start = p.at
+        match p.token {
+            T_CONSTRAINT => {
+                advance(mut p)
+                rule_name = name(mut p)?
+                continue
+            }
+            T_DEFAULT => {
+                advance(mut p)
+                column_default(mut p, c)?
+            }
+            T_NULL => {
+                advance(mut p)
+                let _ = on_conflict(mut p)?
+            }
+            T_NOT => {
+                advance(mut p)
+                want(mut p, T_NULL)?
+                let how = on_conflict(mut p)?
+                k.w32(c + D_NOT_NULL, if how == 0 { T_ABORT } else { how })
+            }
+            T_PRIMARY => {
+                advance(mut p)
+                want(mut p, T_KEY)?
+                let l = rule(p, rules, T_PRIMARY, index, rule_name)
+                let flags: u32 = 0
+                if take_word(mut p, T_DESC) { flags = LF_DESC } else { let _ = take_word(mut p, T_ASC) }
+                k.w32(l + L_CONFLICT, on_conflict(mut p)?)
+                if take_word(mut p, T_AUTOINCREMENT) { flags = flags | LF_AUTOINCREMENT }
+                k.w32(l + L_FLAGS, flags)
+                k.w32(c + D_FLAGS, k.r32(c + D_FLAGS) | CF_PRIMARY)
+            }
+            T_UNIQUE => {
+                advance(mut p)
+                let l = rule(p, rules, T_UNIQUE, index, rule_name)
+                k.w32(l + L_CONFLICT, on_conflict(mut p)?)
+                k.w32(c + D_FLAGS, k.r32(c + D_FLAGS) | CF_UNIQUE)
+            }
+            T_CHECK => {
+                advance(mut p)
+                check(mut p, rules, index, rule_name)?
+            }
+            T_REFERENCES => {
+                let l = rule(p, rules, T_FOREIGN, index, rule_name)
+                references(mut p, l)?
+                deferral(mut p, l)?
+            }
+            T_NOT | T_DEFERRABLE | T_INITIALLY => {
+                if count(rules) == 0 { unexpected(mut p)? }
+                deferral(mut p, item(rules, count(rules) - 1))?
+            }
+            T_COLLATE => {
+                advance(mut p)
+                k.w64(c + D_COLLATE, simple_name(mut p)?)
+            }
+            T_GENERATED | T_AS => {
+                if take_word(mut p, T_GENERATED) { want(mut p, T_ALWAYS)? }
+                want(mut p, T_AS)?
+                want(mut p, T_LP)?
+                let e = expression(mut p)?
+                want(mut p, T_RP)?
+                let stored = false
+                if may_name(p.token) {
+                    let how = name(mut p)?
+                    if is_named(how, "stored") { stored = true } else if !is_named(how, "virtual") { complain(mut p, "error in generated column \"${k.cstr(called)}\"")? }
+                }
+                if k.r64(c + D_DEFAULT) != 0 { complain(mut p, "error in generated column \"${k.cstr(called)}\"")? }
+                k.w64(c + D_GENERATED, e)
+                k.w32(c + D_FLAGS, k.r32(c + D_FLAGS) | (if stored { CF_STORED } else { CF_VIRTUAL }))
+            }
+            _ => break
+        }
+        rule_name = 0
+        if p.at == start { unexpected(mut p)? }
+    }
+    if type_at == p.at && k.r64(c + D_TYPE) == 0 { return }
+}
+
+priv fn column_default(mut p: Parser, c: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let from = p.at
+    let e: u64 = 0
+    if p.token == T_LP {
+        advance(mut p)
+        // Without the outer parentheses, but with the spaces inside them.
+        from = p.at
+        e = expression(mut p)?
+        k.w64(c + D_DEFAULT_TEXT, text_since(p, from))
+        want(mut p, T_RP)?
+        k.w64(c + D_DEFAULT, e)
+    } else if p.token == T_PLUS || p.token == T_MINUS {
+        let minus = p.token == T_MINUS
+        advance(mut p)
+        if p.token == T_LP { unexpected(mut p)? }
+        let of = operand(mut p)?
+        e = if minus { node(mut p, X_UMINUS, of, 0, from)? } else { of }
+        k.w64(c + D_DEFAULT_TEXT, text_since(p, if minus { from } else { from + 1 }))
+        k.w64(c + D_DEFAULT, e)
+    } else {
+        match p.token {
+            T_STRING | T_BLOB | T_INTEGER | T_FLOAT | T_NULL | T_CURRENT_DATE | T_CURRENT_TIME | T_CURRENT_TIMESTAMP => { e = operand(mut p)? }
+            _ => {
+                if !may_name(p.token) { unexpected(mut p)? }
+                // A name stands for itself as a text, except for true and false.
+                e = expr_new(p.arena, T_STRING, 0, 0)
+                let text = take_name(mut p)
+                if is_named(text, "true") || is_named(text, "false") {
+                    k.w32(e, X_COLUMN)
+                }
+                k.w64(e + E_TEXT, text)
+                k.w32(e + E_LEN, k.cstr_len(text).to_u32())
+            }
+        }
+        k.w64(c + D_DEFAULT_TEXT, text_since(p, from))
+        k.w64(c + D_DEFAULT, e)
+    }
+    if k.r64(c + D_GENERATED) != 0 { complain(mut p, "cannot use DEFAULT on a generated column")? }
+}
+
+/// `ON CONFLICT …`, or 0.
+priv fn on_conflict(mut p: Parser) -> u32 needs { std.Unsafe, k.Sys } fails { Bad } {
+    if p.token != T_ON || second(p).0 != T_CONFLICT { return 0 }
+    advance(mut p)
+    advance(mut p)
+    conflict_word(mut p)?
+}
+
+priv fn rule(p: Parser, rules: u64, kind: u32, column: u32, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let l = list_add(p.arena, rules)
+    k.w32(l + L_KIND, kind)
+    k.w32(l + L_COLUMN, column)
+    k.w64(l + L_NAME, name)
+    k.w32(l + L_POS, here(p))
+    l
+}
+
+priv fn check(mut p: Parser, rules: u64, column: u32, name: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    want(mut p, T_LP)?
+    let from = p.at
+    let e = expression(mut p)?
+    let text = text_since(p, from)
+    want(mut p, T_RP)?
+    let l = rule(p, rules, T_CHECK, column, name)
+    k.w64(l + L_EXPR, e)
+    k.w64(l + L_TEXT, text)
+}
+
+/// `REFERENCES t(a, b) ON DELETE CASCADE …`
+priv fn references(mut p: Parser, l: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    want(mut p, T_REFERENCES)?
+    k.w64(l + L_PARENT, name(mut p)?)
+    if p.token == T_LP { k.w64(l + L_PARENT_COLUMNS, name_list(mut p)?) }
+    while true {
+        if p.token == T_ON {
+            advance(mut p)
+            let event = p.token
+            if event != T_DELETE && event != T_UPDATE && event != T_INSERT { unexpected(mut p)? }
+            advance(mut p)
+            let act: u32 = 0
+            if take_word(mut p, T_SET) {
+                if take_word(mut p, T_NULL) { act = ACT_SET_NULL } else {
+                    want(mut p, T_DEFAULT)?
+                    act = ACT_SET_DEFAULT
+                }
+            } else if take_word(mut p, T_CASCADE) { act = ACT_CASCADE } else if take_word(mut p, T_RESTRICT) { act = ACT_RESTRICT } else {
+                want(mut p, T_NO)?
+                want(mut p, T_ACTION)?
+            }
+            if event == T_DELETE { k.w32(l + L_ON_DELETE, act) } else if event == T_UPDATE { k.w32(l + L_ON_UPDATE, act) }
+        } else if take_word(mut p, T_MATCH) { let _ = name(mut p)? } else { break }
+    }
+}
+
+/// `NOT DEFERRABLE INITIALLY DEFERRED`
+priv fn deferral(mut p: Parser, l: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let not = false
+    if p.token == T_NOT {
+        if second(p).0 != T_DEFERRABLE { return }
+        advance(mut p)
+        not = true
+    }
+    if !take_word(mut p, T_DEFERRABLE) { return }
+    let deferred = false
+    if take_word(mut p, T_INITIALLY) {
+        if take_word(mut p, T_DEFERRED) { deferred = true } else { want(mut p, T_IMMEDIATE)? }
+    }
+    k.w32(l + L_DEFERRED, if deferred && !not { 1 } else { 0 })
+}
+
+priv fn table_constraints(mut p: Parser, rules: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let rule_name: u64 = 0
+    while true {
+        let none: u32 = 0xffff_ffff
+        match p.token {
+            T_CONSTRAINT => {
+                advance(mut p)
+                rule_name = name(mut p)?
+                if p.token == T_COMMA || p.token == T_RP {} else { continue }
+            }
+            T_PRIMARY | T_UNIQUE => {
+                let primary = p.token == T_PRIMARY
+                advance(mut p)
+                if primary { want(mut p, T_KEY)? }
+                want(mut p, T_LP)?
+                let list = sort_list(mut p)?
+                let flags: u32 = 0
+                if primary && take_word(mut p, T_AUTOINCREMENT) { flags = LF_AUTOINCREMENT }
+                want(mut p, T_RP)?
+                let l = rule(p, rules, if primary { T_PRIMARY } else { T_UNIQUE }, none, rule_name)
+                k.w64(l + L_LIST, list)
+                k.w32(l + L_FLAGS, flags)
+                k.w32(l + L_CONFLICT, on_conflict(mut p)?)
+            }
+            T_CHECK => {
+                advance(mut p)
+                check(mut p, rules, none, rule_name)?
+                let _ = on_conflict(mut p)?
+            }
+            T_FOREIGN => {
+                advance(mut p)
+                want(mut p, T_KEY)?
+                let columns = name_list(mut p)?
+                let l = rule(p, rules, T_FOREIGN, none, rule_name)
+                k.w64(l + L_CHILD_COLUMNS, columns)
+                references(mut p, l)?
+                deferral(mut p, l)?
+            }
+            _ => unexpected(mut p)?
+        }
+        rule_name = 0
+        // The comma between constraints may be missing.
+        let comma = take_word(mut p, T_COMMA)
+        if !comma && !starts_constraint(p.token) { return }
+    }
+}
+
+priv fn alter(mut p: Parser) -> u64 needs { std.Unsafe, k.Sys } fails { Bad } {
+    advance(mut p)
+    want(mut p, T_TABLE)?
+    let s = statement(p, K_ALTER)
+    k.w64(s + 8, target(mut p, false)?)
+    match p.token {
+        T_RENAME => {
+            advance(mut p)
+            if take_word(mut p, T_TO) {
+                k.w32(s + 16, T_RENAME)
+                k.w64(s + 32, name(mut p)?)
+                return s
+            }
+            if p.token == T_COLUMN && second(p).0 != T_TO { advance(mut p) }
+            k.w32(s + 16, T_COLUMN)
+            k.w64(s + 24, name(mut p)?)
+            want(mut p, T_TO)?
+            k.w32(s + 56, here(p))
+            k.w64(s + 32, name(mut p)?)
+            k.w32(s + 60, (p.done - p.sql).to_u32())
+        }
+        T_ADD => {
+            advance(mut p)
+            if p.token == T_COLUMN { advance(mut p) }
+            k.w32(s + 16, T_ADD)
+            k.w32(s + 56, here(p))
+            let columns = list_new(p.arena, D_BYTES)
+            let rules = list_new(p.arena, L_BYTES)
+            column(mut p, columns, rules)?
+            k.w64(s + 40, columns)
+            k.w64(s + 48, rules)
+            k.w32(s + 60, (p.done - p.sql).to_u32())
+        }
+        T_DROP => {
+            advance(mut p)
+            if p.token == T_COLUMN { advance(mut p) }
+            k.w32(s + 16, T_DROP)
+            k.w64(s + 24, name(mut p)?)
+        }
+        _ => unexpected(mut p)?
+    }
+    s
+}

@@ -1,0 +1,654 @@
+/// A statement as a tree, in the app's memory.
+///
+/// Trees are made of plain records of words, each found by the address of its first one, and live in
+/// *arenas* that are given back as a whole. The tree of a statement goes when the statement has been
+/// compiled; those of views, triggers, defaults and checks stay with the schema and are copied
+/// ([[copy_expr]]) before a compiler works on them, which it does in place.
+///
+/// Names and texts are addresses of bytes that end in a 0, with quotes taken off. 0 stands for
+/// something left out.
+namespace sqlite
+
+// ---- Arenas ----------------------------------------------------------------------------------
+
+const ARENA_CHUNK: u64 = 4080
+
+/// An arena is `first chunk, next free byte, end of the chunk`. A chunk begins with the next chunk.
+pub fn arena_new() -> u64 needs { std.Unsafe, k.Sys } { heap.zalloc(32) }
+
+pub fn arena_free(arena: u64) needs { std.Unsafe, k.Sys } {
+    let chunk = k.r64(arena)
+    while chunk != 0 {
+        let next = k.r64(chunk)
+        heap.free(chunk)
+        chunk = next
+    }
+    heap.free(arena)
+}
+
+/// `bytes` zeros.
+pub fn take(arena: u64, bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = (bytes + 7) & ~7
+    let at = k.r64(arena + 8)
+    if at + n > k.r64(arena + 16) {
+        let size = std.num.max(ARENA_CHUNK, n + 16)
+        let chunk = heap.zalloc(size)
+        k.w64(chunk, k.r64(arena))
+        k.w64(arena, chunk)
+        k.w64(arena + 16, chunk + size)
+        at = chunk + 16
+    }
+    k.w64(arena + 8, at + n)
+    at
+}
+
+/// A copy of `n` bytes, with a 0 after them.
+pub fn keep(arena: u64, from: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = take(arena, n + 1)
+    let _ = k.Sys.memcpy(at, from, n)
+    at
+}
+
+pub fn keep_text(arena: u64, text: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = take(arena, text.len() + 1)
+    k.put_bytes(at, text)
+    at
+}
+
+pub fn keep_name(arena: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } { if name == 0 { 0 } else { keep(arena, name, k.cstr_len(name)) } }
+
+// ---- Lists -----------------------------------------------------------------------------------
+
+/// A list is `count u32, room u32, address of the items, bytes of an item`. Its items move when it
+/// grows.
+pub fn list_new(arena: u64, item_bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let list = take(arena, 24)
+    k.w64(list + 16, item_bytes)
+    list
+}
+
+/// A new item at the end, all zeros.
+pub fn list_add(arena: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = k.r32(list)
+    let size = k.r64(list + 16)
+    if n == k.r32(list + 4) {
+        let room = if n == 0 { 4 } else { n * 2 }
+        let at = take(arena, room.to_u64() * size)
+        if n > 0 { let _ = k.Sys.memcpy(at, k.r64(list + 8), n.to_u64() * size) }
+        k.w64(list + 8, at)
+        k.w32(list + 4, room)
+    }
+    k.w32(list, n + 1)
+    k.r64(list + 8) + n.to_u64() * size
+}
+
+/// How many items a list has; none if there is no list.
+@inline
+pub fn count(list: u64) -> u64 needs { std.Unsafe } { if list == 0 { 0 } else { k.r32(list).to_u64() } }
+@inline
+pub fn item(list: u64, i: u64) -> u64 needs { std.Unsafe } { k.r64(list + 8) + i * k.r64(list + 16) }
+
+// ---- Expressions -------------------------------------------------------------------------------
+
+/// What it is: a token of the operator (`T_PLUS`) or one of the `X_` below.
+pub const E_OP: u64 = 0
+pub const E_FLAGS: u64 = 4
+pub const E_LEFT: u64 = 8
+pub const E_RIGHT: u64 = 16
+/// A list of expressions, or the subquery if [[EF_SELECT]] is set.
+pub const E_LIST: u64 = 24
+/// The name, the text, or the number as it was written.
+pub const E_TEXT: u64 = 32
+pub const E_LEN: u64 = 40
+/// Where it stands in the statement, for messages.
+pub const E_POS: u64 = 44
+/// A column's cursor and number (-1 is the rowid).
+pub const E_CURSOR: u64 = 48
+pub const E_COLUMN: u64 = 52
+/// A column's table; a function's window.
+pub const E_TABLE: u64 = 56
+/// Its place among what a query aggregates.
+pub const E_AGG: u64 = 64
+/// The register it is in, for [[X_REGISTER]]; the operator that was here before, for some others.
+pub const E_REG: u64 = 68
+pub const E_DEPTH: u64 = 72
+/// The cursor it was joined by, for terms of `ON`.
+pub const E_JOIN: u64 = 76
+pub const E_AFFINITY: u64 = 80
+pub const EXPR_BYTES: u64 = 88
+
+/// A name not looked up yet, or a column once [[EF_RESOLVED]].
+pub const X_COLUMN: u32 = 200
+pub const X_FUNCTION: u32 = 201
+/// `left.right`
+pub const X_DOT: u32 = 202
+pub const X_UMINUS: u32 = 203
+pub const X_UPLUS: u32 = 204
+/// `(SELECT …)` as a value.
+pub const X_SELECT: u32 = 205
+/// `(a, b)`
+pub const X_VECTOR: u32 = 206
+pub const X_STAR: u32 = 207
+/// Something already in a register.
+pub const X_REGISTER: u32 = 208
+/// An aggregate function, and a column read while aggregating.
+pub const X_AGG_FUNCTION: u32 = 209
+pub const X_AGG_COLUMN: u32 = 210
+/// `IS TRUE` and the like: the operator is in [[E_REG]].
+pub const X_TRUTH: u32 = 211
+/// `TRUE` and `FALSE`.
+pub const X_BOOL: u32 = 212
+/// One value of a row value: `left`, number [[E_COLUMN]] of it.
+pub const X_SELECT_COLUMN: u32 = 213
+/// Null if the table [[E_CURSOR]] has no row here, else `left`.
+pub const X_IF_ROW: u32 = 214
+pub const X_NOTNULL: u32 = 215
+pub const X_ISNULL: u32 = 216
+/// The columns of the row a trigger is about: [[E_CURSOR]] 0 old, 1 new.
+pub const X_TRIGGER: u32 = 217
+pub const X_IS: u32 = 218
+pub const X_ISNOT: u32 = 219
+/// Stops with "row value misused" when somebody wants its value.
+pub const X_ERROR: u32 = 220
+/// Null without a look at anything: what a refused column is.
+pub const X_SPAN: u32 = 221
+
+pub const EF_SELECT: u32 = 1
+/// A name in double quotes, which is a text if there is no such column.
+pub const EF_QUOTED: u32 = 2
+pub const EF_DISTINCT: u32 = 4
+/// From the `ON` or `USING` of an outer join, or of an inner one.
+pub const EF_OUTER_ON: u32 = 8
+pub const EF_INNER_ON: u32 = 0x10
+pub const EF_RESOLVED: u32 = 0x20
+/// Has an aggregate, a window function, a subquery, a function or a `COLLATE` in it.
+pub const EF_AGG: u32 = 0x40
+pub const EF_WINDOW: u32 = 0x80
+pub const EF_SUBQUERY: u32 = 0x100
+pub const EF_COLLATE: u32 = 0x200
+/// A function whose answer only depends on its arguments.
+pub const EF_CONSTANT: u32 = 0x400
+/// This function has a window: [[E_TABLE]].
+pub const EF_OVER: u32 = 0x800
+/// A subquery that looks at the row around it.
+pub const EF_CORRELATED: u32 = 0x1000
+/// Written inside `( )` with a left side that is a list of one.
+pub const EF_FILTER: u32 = 0x2000
+/// Column names that were an alias of a result.
+pub const EF_ALIAS: u32 = 0x4000
+/// A whole number that fits: [[E_LEFT]] holds it.
+pub const EF_INT: u32 = 0x8000
+/// Never null, as far as the table's definition says.
+pub const EF_STAR: u32 = 0x1_0000
+pub const EF_FIXED_COLUMN: u32 = 0x2_0000
+/// An `IN` whose list came from a schema and may not be turned around.
+pub const EF_CANNOT_FACTOR: u32 = 0x4_0000
+/// `RAISE(IGNORE)` and its like in [[E_COLUMN]].
+pub const EF_COMMUTED: u32 = 0x8_0000
+
+/// What an item of a list of expressions has besides the expression.
+pub const I_EXPR: u64 = 0
+/// `AS` this name, or the column to set.
+pub const I_NAME: u64 = 8
+pub const I_FLAGS: u64 = 16
+/// Which result of the query a term of `ORDER BY` is, from 1; or the column a value goes to.
+pub const I_COLUMN: u64 = 20
+/// The text it was written as.
+pub const I_SPAN: u64 = 24
+pub const I_REG: u64 = 32
+/// Table and column that a star stood for.
+pub const I_ORIGIN: u64 = 40
+pub const ITEM_BYTES: u64 = 48
+
+pub const IF_DESC: u32 = 1
+pub const IF_NULLS_FIRST: u32 = 2
+pub const IF_NULLS_LAST: u32 = 4
+/// Nulls stand where they would not for the direction.
+pub const IF_NULLS_ODD: u32 = 8
+pub const IF_DONE: u32 = 0x10
+/// The name is one the query gave, not one it was given.
+pub const IF_NAMED: u32 = 0x20
+/// The columns `USING` leaves out of a star.
+pub const IF_NO_EXPAND: u32 = 0x40
+/// Set several columns from one row value.
+pub const IF_VECTOR: u32 = 0x80
+pub const IF_USING: u32 = 0x100
+pub const IF_ROWID: u32 = 0x200
+
+// ---- Queries -----------------------------------------------------------------------------------
+
+/// `T_SELECT`, or how it goes together with the one before it: `T_ALL`, `T_UNION`, `T_EXCEPT`, `T_INTERSECT`.
+pub const S_OP: u64 = 0
+pub const S_FLAGS: u64 = 4
+pub const S_COLUMNS: u64 = 8
+pub const S_FROM: u64 = 16
+pub const S_WHERE: u64 = 24
+pub const S_GROUP: u64 = 32
+pub const S_HAVING: u64 = 40
+pub const S_ORDER: u64 = 48
+pub const S_LIMIT: u64 = 56
+pub const S_OFFSET: u64 = 64
+/// The query on the left of this one, and the one on its right.
+pub const S_PRIOR: u64 = 72
+pub const S_NEXT: u64 = 80
+pub const S_WITH: u64 = 88
+/// Windows with names.
+pub const S_NAMED: u64 = 96
+/// Windows that functions of this query use, as a chain by [[W_NEXT]].
+pub const S_WINDOWS: u64 = 104
+/// Its number in the plan.
+pub const S_ID: u64 = 112
+/// Registers that count down the limit, and hold the offset.
+pub const S_LIMIT_REG: u64 = 116
+pub const S_OFFSET_REG: u64 = 120
+pub const S_POS: u64 = 124
+pub const SELECT_BYTES: u64 = 136
+
+pub const SF_DISTINCT: u32 = 1
+pub const SF_ALL: u32 = 2
+pub const SF_VALUES: u32 = 4
+pub const SF_AGGREGATE: u32 = 8
+pub const SF_RESOLVED: u32 = 0x10
+pub const SF_EXPANDED: u32 = 0x20
+pub const SF_RECURSIVE: u32 = 0x40
+pub const SF_CORRELATED: u32 = 0x80
+/// Only `min` or `max` of something, so that one row is enough.
+pub const SF_MINMAX: u32 = 0x100
+pub const SF_COMPOUND: u32 = 0x200
+pub const SF_VIEW: u32 = 0x400
+pub const SF_CONVERTED: u32 = 0x800
+pub const SF_HAS_AGG: u32 = 0x1000
+/// The order only matters for what an aggregate of the query around it says.
+pub const SF_MULTI_VALUES: u32 = 0x2000
+pub const SF_USES_EPHEMERAL: u32 = 0x4000
+pub const SF_WHERE_BEGIN: u32 = 0x8000
+pub const SF_NESTED_FROM: u32 = 0x1_0000
+
+/// One table, view, subquery or function in `FROM`.
+pub const F_SCHEMA: u64 = 0
+pub const F_NAME: u64 = 8
+pub const F_ALIAS: u64 = 16
+pub const F_SELECT: u64 = 24
+pub const F_ON: u64 = 32
+/// Names, as a list of [[N_BYTES]].
+pub const F_USING: u64 = 40
+/// `JT_…`: how it is joined to what is on its left.
+pub const F_JOIN: u64 = 48
+pub const F_CURSOR: u64 = 52
+pub const F_INDEX_NAME: u64 = 56
+pub const F_FLAGS: u64 = 64
+/// Where a subquery that runs beside this one keeps its place, and its first result.
+pub const F_RETURN: u64 = 68
+pub const F_ARGS: u64 = 72
+pub const F_TABLE: u64 = 80
+/// One bit for each column that is used; the last is for all from the 64th on.
+pub const F_USED: u64 = 88
+pub const F_CTE: u64 = 96
+pub const F_RESULT: u64 = 104
+pub const F_START: u64 = 108
+pub const F_POS: u64 = 112
+/// Which schema its table is in.
+pub const F_DB: u64 = 116
+/// The number of the subquery's own plan, and the rows expected of it.
+pub const F_ID: u64 = 120
+pub const F_INDEX: u64 = 128
+pub const FROM_BYTES: u64 = 136
+
+pub const JT_INNER: u32 = 1
+pub const JT_CROSS: u32 = 2
+pub const JT_NATURAL: u32 = 4
+pub const JT_LEFT: u32 = 8
+pub const JT_RIGHT: u32 = 0x10
+pub const JT_OUTER: u32 = 0x20
+/// To the left of a `RIGHT JOIN`.
+pub const JT_LTORJ: u32 = 0x40
+
+pub const FF_NOT_INDEXED: u32 = 1
+pub const FF_HAS_ARGS: u32 = 2
+pub const FF_CO_ROUTINE: u32 = 4
+pub const FF_CORRELATED: u32 = 8
+/// The table of a recursive query that is being filled.
+pub const FF_RECURSIVE: u32 = 0x10
+pub const FF_USING: u32 = 0x20
+pub const FF_FROM_DDL: u32 = 0x40
+pub const FF_MATERIALIZED: u32 = 0x80
+/// Parentheses around several tables.
+pub const FF_NESTED: u32 = 0x100
+pub const FF_CTE_NAMED: u32 = 0x200
+
+/// A name with its place.
+pub const N_NAME: u64 = 0
+pub const N_POS: u64 = 8
+pub const N_BYTES: u64 = 16
+
+/// One query of `WITH`.
+pub const C_NAME: u64 = 0
+pub const C_COLUMNS: u64 = 8
+pub const C_SELECT: u64 = 16
+/// 1 `MATERIALIZED`, 2 `NOT MATERIALIZED`.
+pub const C_HOW: u64 = 24
+/// How often it is used, and where it was put if it was put somewhere.
+pub const C_USES: u64 = 28
+pub const C_CURSOR: u64 = 32
+pub const C_REG: u64 = 36
+pub const C_START: u64 = 40
+/// The message for those who name it from inside itself where they may not.
+pub const C_ERROR: u64 = 48
+pub const C_TABLE: u64 = 56
+pub const C_BYTES: u64 = 64
+
+/// A `WITH`: its queries, and the `WITH` around it.
+pub const H_LIST: u64 = 0
+pub const H_OUTER: u64 = 8
+pub const H_RECURSIVE: u64 = 16
+/// The query it belongs to.
+pub const H_VIEW: u64 = 24
+pub const H_BYTES: u64 = 32
+
+/// A window.
+pub const W_NAME: u64 = 0
+pub const W_BASE: u64 = 8
+pub const W_PARTITION: u64 = 16
+pub const W_ORDER: u64 = 24
+/// `T_ROWS`, `T_RANGE`, `T_GROUPS`.
+pub const W_KIND: u64 = 32
+/// `T_UNBOUNDED`, `T_PRECEDING`, `T_CURRENT`, `T_FOLLOWING`.
+pub const W_START: u64 = 36
+pub const W_END: u64 = 40
+/// `T_NO`, `T_CURRENT`, `T_GROUP`, `T_TIES`.
+pub const W_EXCLUDE: u64 = 44
+pub const W_START_EXPR: u64 = 48
+pub const W_END_EXPR: u64 = 56
+pub const W_FILTER: u64 = 64
+pub const W_NEXT: u64 = 72
+/// The function it is for, and that one's place.
+pub const W_FUNCTION: u64 = 80
+pub const W_OWNER: u64 = 88
+/// Its frame was left out.
+pub const W_IMPLICIT: u64 = 96
+/// Registers of the compiler of windows.
+pub const W_ACCUMULATOR: u64 = 100
+pub const W_RESULT: u64 = 104
+pub const W_ARG_COLUMN: u64 = 108
+pub const W_CURSOR: u64 = 112
+pub const W_APP: u64 = 116
+pub const W_START_REG: u64 = 120
+pub const W_END_REG: u64 = 124
+pub const W_PART_REG: u64 = 128
+pub const W_ONE_REG: u64 = 132
+pub const W_APP_REG: u64 = 136
+pub const W_EXCLUDE_REG: u64 = 140
+pub const W_POS: u64 = 144
+pub const WINDOW_BYTES: u64 = 152
+
+// ---- Statements ----------------------------------------------------------------------------------
+
+/// A statement is its kind and up to fifteen words, which [[parse]] says for each kind.
+pub const STATEMENT_BYTES: u64 = 128
+
+/// Makes an expression.
+pub fn expr_new(arena: u64, op: u32, left: u64, right: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = take(arena, EXPR_BYTES)
+    k.w32(e + E_OP, op)
+    k.w32(e + E_AGG, 0xffff_ffff)
+    k.w64(e + E_LEFT, left)
+    k.w64(e + E_RIGHT, right)
+    set_depth(e)
+    e
+}
+
+/// Remembers how deep the tree below `e` is, and what of note is in it.
+pub fn set_depth(e: u64) needs { std.Unsafe } {
+    let deep: u32 = 0
+    let has: u32 = 0
+    let flags = k.r32(e + E_FLAGS)
+    if (flags & EF_INT) == 0 {
+        for side in [E_LEFT, E_RIGHT] {
+            let s = k.r64(e + side)
+            if s != 0 {
+                deep = std.num.max(deep, k.r32(s + E_DEPTH))
+                has = has | k.r32(s + E_FLAGS)
+            }
+        }
+    }
+    let x = k.r64(e + E_LIST)
+    if x != 0 {
+        if (flags & EF_SELECT) != 0 {
+            deep = std.num.max(deep, select_depth(x))
+            has = has | EF_SUBQUERY
+        } else {
+            for i in 0..count(x) {
+                let s = k.r64(item(x, i))
+                if s != 0 {
+                    deep = std.num.max(deep, k.r32(s + E_DEPTH))
+                    has = has | k.r32(s + E_FLAGS)
+                }
+            }
+        }
+    }
+    k.w32(e + E_DEPTH, deep + 1)
+    k.w32(e + E_FLAGS, flags | has & (EF_SUBQUERY | EF_COLLATE))
+}
+
+priv fn list_depth(list: u64) -> u32 needs { std.Unsafe } {
+    let deep: u32 = 0
+    for i in 0..count(list) {
+        let e = k.r64(item(list, i))
+        if e != 0 { deep = std.num.max(deep, k.r32(e + E_DEPTH)) }
+    }
+    deep
+}
+
+priv fn select_depth(select: u64) -> u32 needs { std.Unsafe } {
+    let deep: u32 = 0
+    let s = select
+    while s != 0 {
+        for at in [S_WHERE, S_HAVING, S_LIMIT, S_OFFSET] {
+            let e = k.r64(s + at)
+            if e != 0 { deep = std.num.max(deep, k.r32(e + E_DEPTH)) }
+        }
+        for at in [S_COLUMNS, S_GROUP, S_ORDER] { deep = std.num.max(deep, list_depth(k.r64(s + at))) }
+        s = k.r64(s + S_PRIOR)
+    }
+    deep
+}
+
+@inline
+pub fn op_of(e: u64) -> u32 needs { std.Unsafe } { k.r32(e) }
+@inline
+pub fn has_flag(e: u64, flag: u32) -> bool needs { std.Unsafe } { (k.r32(e + E_FLAGS) & flag) != 0 }
+@inline
+pub fn set_flag(e: u64, flag: u32) needs { std.Unsafe } { k.w32(e + E_FLAGS, k.r32(e + E_FLAGS) | flag) }
+@inline
+pub fn clear_flag(e: u64, flag: u32) needs { std.Unsafe } { k.w32(e + E_FLAGS, k.r32(e + E_FLAGS) & ~flag) }
+
+/// Both conditions; either may be missing.
+pub fn expr_and(arena: u64, left: u64, right: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if left == 0 { return right }
+    if right == 0 { return left }
+    expr_new(arena, T_AND, left, right)
+}
+
+/// A whole number.
+pub fn expr_int(arena: u64, value: i64) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = expr_new(arena, T_INTEGER, 0, 0)
+    k.w64(e + E_LEFT, value.to_u64())
+    set_flag(e, EF_INT)
+    e
+}
+
+pub fn expr_name(arena: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = expr_new(arena, X_COLUMN, 0, 0)
+    k.w64(e + E_TEXT, name)
+    e
+}
+
+/// Adds an expression to a list, which is made if there is none.
+pub fn append(arena: u64, list: u64, e: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let list = if list == 0 { list_new(arena, ITEM_BYTES) } else { list }
+    let at = list_add(arena, list)
+    k.w64(at, e)
+    list
+}
+
+// ---- Copies --------------------------------------------------------------------------------------
+
+/// Copies share names and texts, which nobody changes, with what they are copies of, unless that
+/// goes away before them.
+pub fn copy_expr(arena: u64, e: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if e == 0 { return 0 }
+    let c = take(arena, EXPR_BYTES)
+    let _ = k.Sys.memcpy(c, e, EXPR_BYTES)
+    let flags = k.r32(e + E_FLAGS)
+    if (flags & EF_INT) == 0 {
+        k.w64(c + E_LEFT, copy_expr(arena, k.r64(e + E_LEFT)))
+        k.w64(c + E_RIGHT, copy_expr(arena, k.r64(e + E_RIGHT)))
+    }
+    let x = k.r64(e + E_LIST)
+    if x != 0 { k.w64(c + E_LIST, if (flags & EF_SELECT) != 0 { copy_select(arena, x) } else { copy_list(arena, x) }) }
+    if (flags & EF_OVER) != 0 {
+        let w = copy_window(arena, k.r64(e + E_TABLE))
+        k.w64(c + E_TABLE, w)
+        k.w64(w + W_OWNER, c)
+    }
+    c
+}
+
+pub fn copy_list(arena: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if list == 0 { return 0 }
+    let c = copy_items(arena, list)
+    for i in 0..count(c) {
+        let at = item(c, i)
+        k.w64(at, copy_expr(arena, k.r64(at)))
+    }
+    c
+}
+
+/// A list with the same words in it.
+priv fn copy_items(arena: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if list == 0 { return 0 }
+    let c = take(arena, 24)
+    let n = count(list)
+    let size = k.r64(list + 16)
+    let at = take(arena, n * size)
+    if n > 0 { let _ = k.Sys.memcpy(at, k.r64(list + 8), n * size) }
+    k.w32(c, n.to_u32())
+    k.w32(c + 4, n.to_u32())
+    k.w64(c + 8, at)
+    k.w64(c + 16, size)
+    c
+}
+
+pub fn copy_window(arena: u64, w: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if w == 0 { return 0 }
+    let c = take(arena, WINDOW_BYTES)
+    let _ = k.Sys.memcpy(c, w, WINDOW_BYTES)
+    k.w64(c + W_PARTITION, copy_list(arena, k.r64(w + W_PARTITION)))
+    k.w64(c + W_ORDER, copy_list(arena, k.r64(w + W_ORDER)))
+    for at in [W_START_EXPR, W_END_EXPR, W_FILTER] { k.w64(c + at, copy_expr(arena, k.r64(w + at))) }
+    k.w64(c + W_NEXT, 0)
+    c
+}
+
+pub fn copy_from(arena: u64, from: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if from == 0 { return 0 }
+    let c = copy_items(arena, from)
+    for i in 0..count(c) {
+        let f = item(c, i)
+        k.w64(f + F_SELECT, copy_select(arena, k.r64(f + F_SELECT)))
+        k.w64(f + F_ON, copy_expr(arena, k.r64(f + F_ON)))
+        k.w64(f + F_ARGS, copy_list(arena, k.r64(f + F_ARGS)))
+        k.w64(f + F_USING, copy_items(arena, k.r64(f + F_USING)))
+    }
+    c
+}
+
+pub fn copy_with(arena: u64, with: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if with == 0 { return 0 }
+    let c = take(arena, H_BYTES)
+    let _ = k.Sys.memcpy(c, with, H_BYTES)
+    k.w64(c + H_OUTER, 0)
+    let list = copy_items(arena, k.r64(with + H_LIST))
+    k.w64(c + H_LIST, list)
+    for i in 0..count(list) {
+        let one = item(list, i)
+        k.w64(one + C_SELECT, copy_select(arena, k.r64(one + C_SELECT)))
+        k.w64(one + C_COLUMNS, copy_items(arena, k.r64(one + C_COLUMNS)))
+    }
+    c
+}
+
+pub fn copy_select(arena: u64, select: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let first: u64 = 0
+    let after: u64 = 0
+    let s = select
+    while s != 0 {
+        let c = take(arena, SELECT_BYTES)
+        let _ = k.Sys.memcpy(c, s, SELECT_BYTES)
+        for at in [S_COLUMNS, S_GROUP, S_ORDER] { k.w64(c + at, copy_list(arena, k.r64(s + at))) }
+        for at in [S_WHERE, S_HAVING, S_LIMIT, S_OFFSET] { k.w64(c + at, copy_expr(arena, k.r64(s + at))) }
+        k.w64(c + S_FROM, copy_from(arena, k.r64(s + S_FROM)))
+        k.w64(c + S_WITH, copy_with(arena, k.r64(s + S_WITH)))
+        let named = copy_items(arena, k.r64(s + S_NAMED))
+        for i in 0..count(named) { k.w64(item(named, i), copy_window(arena, k.r64(item(named, i)))) }
+        k.w64(c + S_NAMED, named)
+        k.w64(c + S_WINDOWS, 0)
+        gather_windows(c)
+        k.w64(c + S_NEXT, after)
+        k.w64(c + S_PRIOR, 0)
+        if after == 0 { first = c } else { k.w64(after + S_PRIOR, c) }
+        after = c
+        s = k.r64(s + S_PRIOR)
+    }
+    first
+}
+
+/// Finds the windows used by a query's results and order, and chains them.
+pub fn gather_windows(select: u64) needs { std.Unsafe } {
+    k.w64(select + S_WINDOWS, 0)
+    for at in [S_COLUMNS, S_ORDER] {
+        let list = k.r64(select + at)
+        for i in 0..count(list) { gather_from(select, k.r64(item(list, i))) }
+    }
+}
+
+priv fn gather_from(select: u64, e: u64) needs { std.Unsafe } {
+    if e == 0 { return }
+    let flags = k.r32(e + E_FLAGS)
+    if (flags & EF_INT) != 0 { return }
+    if (flags & EF_OVER) != 0 {
+        let w = k.r64(e + E_TABLE)
+        k.w64(w + W_NEXT, k.r64(select + S_WINDOWS))
+        k.w64(select + S_WINDOWS, w)
+        k.w64(w + W_OWNER, e)
+    }
+    gather_from(select, k.r64(e + E_LEFT))
+    gather_from(select, k.r64(e + E_RIGHT))
+    if (flags & EF_SELECT) == 0 {
+        let list = k.r64(e + E_LIST)
+        for i in 0..count(list) { gather_from(select, k.r64(item(list, i))) }
+    }
+}
+
+// ---- Comparing -----------------------------------------------------------------------------------
+
+/// The same name, whatever the case of its letters.
+pub fn same_name(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == b { return true }
+    if a == 0 || b == 0 { return false }
+    let i: u64 = 0
+    while true {
+        let x = k.r8(a + i)
+        let y = k.r8(b + i)
+        if x != y && lower(x) != lower(y) { return false }
+        if x == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn is_named(name: u64, word: str) -> bool needs { std.Unsafe } {
+    if name == 0 { return false }
+    for i in 0..word.len() { if lower(k.r8(name + i)) != lower(word.byte(i)) { return false } }
+    k.r8(name + word.len()) == 0
+}
