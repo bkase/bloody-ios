@@ -848,10 +848,16 @@ if __name__ == "__main__":
     a = a.parse_args()
     folder = tempfile.mkdtemp()
     o = Ours(a.bloody)
-    bad = skipped = 0
+    bad = skipped = held = 0
+    grown = []
     for seed in range(a.first, a.first + a.count):
         try:
             KINDS[a.kind](o, seed, folder, a.steps)
+            o.do("wipe ~/w.db", "wipe ~/v.db", "wipe ~/d.db", "wipe ~/p.db")
+            now = int(o.one("heap"))
+            if held and now > held:
+                grown.append((now - held, seed))
+            held = now
         except Skipped:
             skipped += 1
             o.close()
@@ -862,11 +868,16 @@ if __name__ == "__main__":
             print(f"{a.kind} {seed}: {type(e).__name__} {e}")
             with open(f"{tempfile.gettempdir()}/storage-{a.kind}-{seed}.log", "w") as f:
                 f.write("\n".join(o.log) + "\n")
+            held = 0
             o.close()
             if bad >= a.most:
                 break
             o.start()
         o.log = []
+    # Where a file is found to be damaged some memory is lost.
+    if len(grown) > 3 and a.kind != "damage":
+        bad += 1
+        print(f"{a.kind}: what tests leave in memory: {grown[:10]}")
     o.close()
     shutil.rmtree(folder)
     print(f"{a.kind}: {seed - a.first + 1} tests, {bad} bad, {skipped} skipped, up to {largest} pages, {left['-journal']} journals and {left['-wal']} logs left by killed apps")
