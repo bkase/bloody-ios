@@ -101,6 +101,7 @@ static void operations(void) {
     NSThread *t = [[NSThread alloc] initWithBlock:^{ onMain = NSThread.isMainThread; [NSThread sleepForTimeInterval:0.01]; [cond lock]; box = 7; [cond signal]; [cond unlock]; }]; t.name = @"helper"; [t start];
     [cond lock]; while (box == 0) [cond wait]; [cond unlock]; printf("box %d, helper on main %s, me %s, named %s\n", box, yn(onMain), yn(NSThread.isMainThread), t.name.UTF8String);
     NSConditionLock *stage = [[NSConditionLock alloc] initWithCondition:0]; [NSThread detachNewThreadWithBlock:^{ [stage lockWhenCondition:1]; printf("stage one"); [stage unlockWithCondition:2]; }]; [stage lock]; [stage unlockWithCondition:1]; [stage lockWhenCondition:2]; printf(", stage two\n"); [stage unlock];
+    __block __weak Node *left; NSThread *bare = [[NSThread alloc] initWithBlock:^{ NSArray *kept = [NSArray arrayWithObject:[[Node alloc] initWithName:@"pool"]]; left = kept[0]; }]; [bare start]; while (!bare.isFinished) usleep(100); usleep(100); printf("the thread's pool was emptied %s\n", yn(left == nil));
     NSRecursiveLock *again = [NSRecursiveLock new]; [again lock]; printf("again %s\n", yn([again tryLock])); [again unlock]; [again unlock];
 }
 
