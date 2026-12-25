@@ -26,6 +26,24 @@ counted) or `world.statics` (forever). Never keep app state in Blood values acro
 Reference counts sit in their own packed area, never in the object, so retain/release does not
 copy the object's page in a fork.
 
+**What a copy costs is the pages it writes to.** A copy shares every page of the frozen app until it
+changes one word on it, and then has 4 KB of its own. So:
+
+- Do not sprinkle writes over what was there before the freeze. A table that gets one new row here and
+  there costs a page for each of them in every copy. New rows of the method cache go to a small table
+  of their own after a freeze (`world.NEW_METHODS`), and caches of types lie side by side
+  (`swift.types.metadata_slot`).
+- `madvise` on frozen memory brings back what the file holds, not zeros. To empty something in a copy,
+  map new memory over it, as `objc.flush` does.
+- `snapshot.tidy()` gives back what is not used any more: pages of the heap without a living block,
+  stacks of ended threads, the host's own heap. It runs after a script has been played in many copies,
+  and in a node on the canvas whenever that has grown by a quarter of a megabyte.
+- To find something that is never freed, write `memory` in a script, repeat an action ten times and
+  write it again: it lists how many blocks of each size are in use. `python3 fixtures/swift/leaks.py
+  NAME…` does so with the scripts of tests; `blocks SIZE` in a script shows the blocks of one size.
+- `blood build bloody.main --symbols -o build/bloody-symbols` names the functions in the backtrace of a
+  crash.
+
 ## The gate (`stubs.blood`, `api.blood`, `frame.blood`)
 
 Each import is an 8-byte stub that puts a function number in x17 and jumps to the gate. The gate
@@ -86,6 +104,15 @@ an iPhone prints.
 Frameworks keep one tree of layers. `layer.picture()` turns it into a display list, with the status
 bar, Dynamic Island and home bar of `chrome.blood` on top (for UIKit and SwiftUI apps); whoever wants
 pixels rasterizes the list. A running app never draws pixels.
+
+`chrome.blood` also decides what is black and what is white up there. A page with a style of its own is
+asked (`preferredStatusBarStyle`, `preferredColorScheme`), and so is one that hides the signs or the home
+bar (`uikit_status.blood`, `swiftui_status.blood`); without one the clock goes by the ground behind it.
+The home bar leaves two seconds after the last touch.
+
+What an app shows has names for those who cannot see it, and tests find things by the same names: a
+layer has a label, an identifier and, if that is not all of it, the part of it that shows anything
+(`layer.set_seen`). `swiftui_spoken.blood` says which views are elements and how large they are.
 
 `runloop.run()` is the main thread's loop: due work, then touches (`ui.handle`), then animation
 (`layer.tick`), then `ui.update()`, then sleep.
@@ -178,6 +205,16 @@ up. Whoever needs to know that an `ObservableObject` is about to change calls
 
 What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to stderr.
 
+### What apps keep (`predicates*.blood`, `store*.blood`, `swiftdata*.blood`, `coredata*.blood`)
+
+SwiftData and Core Data are two faces of one engine whose rows, files included, are in the app's memory.
+[STORE.md](STORE.md) explains it, and how to add to it.
+
+### Swift Charts (`charts*.blood`)
+
+A `Chart` is a view whose content is a description of marks until it knows how large it is; then it is
+laid out and drawn in one go. [CHARTS.md](CHARTS.md) says how, how to add to it, and what is not there.
+
 ### Debug builds
 
 Xcode's debug build of `NAME.app` is a small executable that links `NAME.debug.dylib`, which has
@@ -203,6 +240,11 @@ BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
+
+`bloody stress APP COPIES` forks that many copies at once and says what each costs; with `play FILE` every
+copy plays that script to its end, and answers that differ from the first copy's are counted.
+`fixtures/swift/check.sh` is the large test: small programs and screens, each with what Apple's
+simulator printed or showed.
 
 To measure, and for a program that others use, add `--lto thin` to `blood build`: it takes a minute
 instead of seconds, and our own code runs three times as fast, because without it every read of a
