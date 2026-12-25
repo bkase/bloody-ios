@@ -1,0 +1,187 @@
+/// The older form of compiled nibs: a property list as NSKeyedArchiver writes it, `bplist00`. It says
+/// the same as a `NIBArchive`, so it is turned into one, and nobody else needs to know of it.
+///
+///     $top       what the file's first object has: `UINibObjectsKey` and so on
+///     $objects   everything else; "$null" is the first
+///
+/// An object keeps its number: what was `$top` takes the place of "$null".
+namespace nib
+
+/// Collects what an archive is made of.
+priv struct Writer {
+    names: Vec<str>
+    classes: Vec<(str, u32)>
+    objects: std.bytes.Bytes
+    values: std.bytes.Bytes
+    n_values: u64
+}
+
+priv fn put_small(mut out: std.bytes.Bytes, v: u64) {
+    let rest = v
+    while rest > 0x7f {
+        out.push_byte((rest & 0x7f).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8() | 0x80)
+}
+
+priv fn Writer.name(mut w: Writer, key: str) -> u64 {
+    for i in 0..w.names.len() { if w.names[i] == key { return i } }
+    w.names.push(key.clone())
+    w.names.len() - 1
+}
+/// The number of a class. `others` are those it is made from, nearest first.
+priv fn Writer.class(mut w: Writer, name: str, others: [str]) -> u64 {
+    for i in 0..w.classes.len() { if w.classes[i].0 == name { return i } }
+    let other: u64 = if others.is_empty() { 0 } else { w.class(others[0], others[1..]) + 1 }
+    w.classes.push((name.clone(), other.to_u32()))
+    w.classes.len() - 1
+}
+priv fn Writer.value(mut w: Writer, key: str, kind: u8, bytes: [u8]) {
+    let i = w.name(key)
+    put_small(mut w.values, i)
+    w.values.push_byte(kind)
+    if kind == DATA { put_small(mut w.values, bytes.len()) }
+    w.values.push_bytes(bytes)
+    w.n_values += 1
+}
+priv fn Writer.reference(mut w: Writer, key: str, to: u64) {
+    if to == 0 { w.value(key, NIL, []) } else { w.value(key, OBJECT, little(to, 4)) }
+}
+priv fn little(v: u64, n: u64) -> Vec<u8> { [(v >> i * 8 & 0xff).to_u8() for i in 0..n] }
+
+/// Ends an object that has the values written since `first`.
+priv fn Writer.end_object(mut w: Writer, class: u64, first: u64) {
+    put_small(mut w.objects, class)
+    put_small(mut w.objects, first)
+    let n = w.n_values - first
+    put_small(mut w.objects, n)
+}
+
+priv fn Writer.finish(w: Writer, n_objects: u64) -> Vec<u8> {
+    let names = std.bytes.Bytes.new()
+    for key in w.names {
+        put_small(mut names, key.len())
+        names.push_str(key)
+    }
+    let classes = std.bytes.Bytes.new()
+    for c in w.classes {
+        put_small(mut classes, c.0.len() + 1)
+        put_small(mut classes, if c.1 == 0 { 0 } else { 1 })
+        if c.1 != 0 { classes.push_u32_le(c.1 - 1) }
+        classes.push_str(c.0)
+        classes.push_byte(0)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    out.push_u32_le(1)
+    out.push_u32_le(10)
+    let at = HEADER
+    for (count, size) in [(n_objects, w.objects.len()), (w.names.len(), names.len()), (w.n_values, w.values.len()), (w.classes.len(), classes.len())] {
+        out.push_u32_le(count.to_u32())
+        out.push_u32_le(at.to_u32())
+        at += size
+    }
+    out.push_bytes(w.objects.view_of())
+    out.push_bytes(names.view_of())
+    out.push_bytes(w.values.view_of())
+    out.push_bytes(classes.view_of())
+    out.into_vec()
+}
+
+/// Is this a nib of the older form?
+pub fn is_keyed(b: [u8]) -> bool {
+    let magic: [u8] = "bplist0"
+    b.len() > 8 && b[0..7].eq(magic)
+}
+
+priv fn entry(t: foundation.Tree, key: str) -> Option<foundation.Tree> {
+    if t is .Dict(list) { for e in list { if e.key == key { return .Some(e.value.clone()) } } }
+    .None
+}
+/// The object a value stands for by its number.
+priv fn place(t: foundation.Tree) -> Option<u64> {
+    if t is .Dict(list) { if list.len() == 1 && list[0].key == "CF$$UID" && list[0].value is .Int(i) { return if i < 0 { .Some(0) } else { .Some(i.to_u64()) } } }
+    .None
+}
+
+/// Writes a value of an object. Text never stands in one directly, but costs little to allow: the
+/// string becomes an object behind all others.
+priv fn put_value(mut w: Writer, key: str, v: foundation.Tree, n: u64, mut more: Vec<str>) {
+    if place(v) is .Some(i) {
+        w.reference(key, if i < n { i } else { 0 })
+        return
+    }
+    match v {
+        .Bool(yes) => w.value(key, if yes { TRUE } else { FALSE }, [])
+        .Int(i) => w.value(key, LONG, little(i.to_u64(), 8))
+        .Big(u) => w.value(key, LONG, little(u, 8))
+        .Real(r) => w.value(key, DOUBLE, little(r.to_bits(), 8))
+        .Data(d) => w.value(key, DATA, d)
+        .Text(s) => {
+            more.push(s.clone())
+            w.reference(key, n + more.len() - 1)
+        }
+        .List(list) => for x in list { put_value(mut w, key, x, n, mut more) }
+        _ => w.value(key, NIL, [])
+    }
+}
+
+/// Writes one of `$objects`.
+priv fn put_object(mut w: Writer, o: foundation.Tree, all: Vec<foundation.Tree>, mut more: Vec<str>) {
+    let first = w.n_values
+    let n = all.len()
+    match o {
+        .Dict(list) => {
+            let about = place(entry(o, "$$class") ?? .Null) ?? 0
+            let names: Vec<str> = []
+            if about < n { if entry(all[about], "$$classes") is .Some(.List(classes)) { for c in classes { if c is .Text(s) { names.push(s.clone()) } } } }
+            if names.is_empty() { names.push("NSObject") }
+            let class = w.class(names[0], names.view_of()[1..])
+            if entry(o, "NS.keys") is .Some(.List(keys)) {
+                if entry(o, "NS.objects") is .Some(.List(values)) {
+                    for i in 0..std.num.min(keys.len(), values.len()) {
+                        put_value(mut w, "UINibEncoderEmptyKey", keys[i], n, mut more)
+                        put_value(mut w, "UINibEncoderEmptyKey", values[i], n, mut more)
+                    }
+                }
+            } else {
+                for e in list {
+                    if e.key == "$$class" { continue }
+                    if e.key == "NS.string" && e.value is .Text(s) { w.value("NS.bytes", DATA, s) } else { put_value(mut w, if e.key == "NS.objects" { "UINibEncoderEmptyKey" } else { e.key }, e.value, n, mut more) }
+                }
+            }
+            w.end_object(class, first)
+        }
+        .Text(s) => {
+            w.value("NS.bytes", DATA, s)
+            let class = w.class("NSString", ["NSObject"])
+            w.end_object(class, first)
+        }
+        .Data(d) => {
+            w.value("NS.bytes", DATA, d)
+            let class = w.class("NSData", ["NSObject"])
+            w.end_object(class, first)
+        }
+        _ => {
+            put_value(mut w, if o is .Real(_) { "NS.dblval" } else if o is .Bool(_) { "NS.boolval" } else { "NS.intval" }, o, n, mut more)
+            let class = w.class("NSNumber", ["NSObject"])
+            w.end_object(class, first)
+        }
+    }
+}
+
+/// The same nib as a `NIBArchive`.
+pub fn from_keyed(b: [u8]) -> Vec<u8> fails { Damaged } {
+    let t = foundation.parse_plist(b) catch { foundation.BadDocument { why, at } => fail Damaged { why: "$why at $at" } }
+    let .Some(.List(all)) = entry(t, "$$objects") else { fail Damaged { why: "it is a property list without objects" } }
+    let .Some(.Dict(top)) = entry(t, "$$top") else { fail Damaged { why: "it is a property list without a first object" } }
+    let w = Writer { names: [], classes: [], objects: std.bytes.Bytes.new(), values: std.bytes.Bytes.new(), n_values: 0 }
+    let more: Vec<str> = []
+    let _ = w.class("NSObject", [])
+    for e in top { put_value(mut w, e.key, e.value, all.len(), mut more) }
+    w.end_object(0, 0)
+    for i in 1..all.len() { put_object(mut w, all[i], all, mut more) }
+    for s in more.clone() { put_object(mut w, .Text(s.clone()), [], mut more) }
+    w.finish(std.num.max(all.len(), 1) + more.len())
+}

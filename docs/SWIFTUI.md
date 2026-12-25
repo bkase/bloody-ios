@@ -695,9 +695,8 @@ Mistakes that cost time:
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
 - Right to left: `layoutDirection` is there, but nothing is mirrored.
-- Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings. A
-  symbol that comes or goes with `transition(.symbolEffect)` does so as a whole; Apple's go part by
-  part. `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
+- Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings.
+  `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
   `phaseAnimator` around an `Animatable` modifier of the app's waits two to four times as long
   between phases on Apple's. The first row of a lazy stack that becomes the last leaves over the top
   edge there, and over the lower one here; rows that go far away start or end up to one row from
@@ -877,6 +876,11 @@ again if it comes back. `prepare` puts items around it that look as `swiftui.tra
 phase, rect)` says; lazy stacks and grids do the same. Lists do not: their rows go through
 `swiftui.motion.arrive(layer)` and `depart(node)`, which play the same looks on the layers alone. A
 container that takes views away itself should call those two.
+
+A transition of the app's is a small tree of views around the item, not above its node. What that tree
+puts into the environment (a font, a style, a `textRenderer`) still reaches the view: the passage gives
+its outermost node (`WEARER`, flag `DRESSED`) the environment that the placeholder in the tree has,
+whenever either of them changes. `transition(.symbolEffect)` is a record in such an environment, too.
 
 **Rows out of sight** have no views. When others make room in an animated update, those that come into
 sight have never been anywhere: `swiftui.spots.come` says from their number where they would have been,
