@@ -912,8 +912,8 @@ Rules that were measured, and that are easy to break:
   the covered screens of a stack, then what shows, then the first screen again (`swiftui.farewell`).
   What has never been on the stage of a new stack comes only when what it replaces has gone
   (`swiftui.life.hold_back`).
-- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
-  once, but only the one that shows appears.
+- A tab is evaluated when it first shows, and keeps its state. So does a page of the page style, as
+  far as the number of pages and their tags can be known without it (`swiftui.paging.rests`).
 - A bar shows its background only while something is behind it. The first screen has no bar if there
   is nothing to say in it, further ones always have.
 - Bars are UIKit's: of a gradient that an app wants behind one they show only the first color, of
