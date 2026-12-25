@@ -1,0 +1,268 @@
+/// Groups: a picture of their own, sent through filters, laid down by a rule.
+namespace draw
+
+/// How far filters spread a group's picture, in pixels.
+priv fn spread_of(filters: [Filter], m: Matrix) -> f32 {
+    let out: f32 = 0.0
+    let grow = m.stretch()
+    for f in filters {
+        out += match f {
+            .Blur { radius } => width_of_blur(radius * grow) * 3.0
+            .Shadow { x, y, blur, .. } => {
+                let (dx, dy) = (m.a * x + m.c * y, m.b * x + m.d * y)
+                width_of_blur(blur * grow) * 3.0 + std.num.min(std.num.max(dx.abs(), dy.abs()), FAR)
+            }
+            _ => 0.0
+        }
+    }
+    out
+}
+
+/// True if a rule changes what is behind even where the group is empty.
+priv fn blends_around(blend: u32) -> bool { blend == COPY || blend == SOURCE_IN || blend == SOURCE_OUT || blend == DESTINATION_IN || blend == DESTINATION_ATOP }
+
+/// Draws what is between `from` and `to` onto an empty picture, sends that through the filters
+/// and lays it over `px`.
+priv fn alone_first(mut r: Renderer, ops: [Op], from: u64, to: u64, s: State, opacity: f32, blend: u32, filters: [Filter], area: Area, mut px: [u8]) {
+    let reach = spread_of(filters, s.m)
+    let b = extent(ops, from, to, s.m)
+    let far = reach.ceil().to_i32()
+    let wide = State { x0: s.x0 - far, y0: s.y0 - far, x1: s.x1 + far, y1: s.y1 + far, ..s }
+    // Filters look beyond the clip, and spread the picture by as much.
+    let (x0, y0, x1, y1) = if blends_around(blend) { (wide.x0, wide.y0, wide.x1, wide.y1) } else { seen(wide, Bounds { x0: b.x0 - reach, y0: b.y0 - reach, x1: b.x1 + reach, y1: b.y1 + reach }) }
+    if x0 >= x1 || y0 >= y1 { return }
+    let own = Area { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    let pic: Vec<u8> = (try r.spare.pop()).ok() ?? []
+    pic.clear()
+    make_room(mut pic, own.w.to_u64() * own.h.to_u64() * 4)
+    play(mut r, ops, from, to, State { x0, y0, x1, y1, alpha: 255, round: false, ..s }, own, mut pic)
+    for f in filters { through(mut r, f, s.m, own, mut pic) }
+    let part = by_255((opacity * 255.0 + 0.5).to_u32(), s.alpha)
+    let left = std.num.max(x0, s.x0)
+    let right = std.num.min(x1, s.x1)
+    if left < right {
+        for y in std.num.max(y0, s.y0)..std.num.min(y1, s.y1) { lay_run(mut px, place(area, left, y), pic, place(own, left, y), (right - left).to_u64(), blend, part) }
+    }
+    r.spare.push(move pic)
+}
+
+/// Adds zeros until there are `n` bytes.
+priv fn make_room(mut v: Vec<u8>, n: u64) { if v.len() < n { let _ = v.write_zeroed_u8(n - v.len()) { mut to => to.len() } } }
+
+// ---- filters ----
+
+/// Sends a picture through a filter. `m` leads from the filter's points to pixels.
+priv fn through(mut r: Renderer, f: Filter, m: Matrix, own: Area, mut pic: [u8]) {
+    let n = own.w.to_u64()
+    match f {
+        .Blur { radius } => {
+            let sigma = width_of_blur(radius * m.stretch())
+            if sigma < 0.2 { return }
+            r.backdrop.take(pic, own, own.x, own.y, own.x + own.w, own.y + own.h, sigma, .None, 0)
+            make_room(mut r.colors, n * 4)
+            for y in own.y..own.y + own.h {
+                r.backdrop.row(y, own.x, own.x + own.w, mut r.colors)
+                let at = place(own, own.x, y)
+                for i in 0..n { store(mut pic, at + i, load(r.colors, i)) }
+            }
+        }
+        .Shadow { x, y, blur, color } => {
+            let dx = (m.a * x + m.c * y).round().to_i32()
+            let dy = (m.b * x + m.d * y).round().to_i32()
+            let ink = pixel(color)
+            r.backdrop.take(pic, own, own.x, own.y, own.x + own.w, own.y + own.h, width_of_blur(blur * m.stretch()), .None, 0)
+            make_room(mut r.colors, n * 4)
+            for v in own.y..own.y + own.h {
+                // The picture reaches as far as the shadow, so what moves in at a border is empty.
+                if v - dy < own.y || v - dy >= own.y + own.h { continue }
+                r.backdrop.row(v - dy, own.x - dx, own.x - dx + own.w, mut r.colors)
+                let at = place(own, own.x, v)
+                for i in 0..n {
+                    let shade = r.colors[i * 4 + 3].to_u32()
+                    let p = load(pic, at + i)
+                    if shade != 0 && (p >> 24) != 255 { store(mut pic, at + i, over(faded(ink, shade), p)) }
+                }
+            }
+        }
+        .Colors { by } => if by.len() >= 20 { recolored(mut pic, by) }
+        .Threshold { low, high, color } => {
+            let ink = pixel(color)
+            for i in 0..pic.len() / 4 { store(mut pic, i, faded(ink, inside(pic[i * 4 + 3].to_f32() / 255.0, low, high))) }
+        }
+    }
+}
+
+/// How much of 255 an alpha counts as between two limits. Half a step on each side of a limit
+/// it counts in part, which keeps edges smooth.
+priv fn inside(alpha: f32, low: f32, high: f32) -> u32 {
+    let up = (alpha - low) * 32.0 + 0.5
+    let down = if high >= 1.0 { 1.0 } else { (high - alpha) * 32.0 + 0.5 }
+    (std.num.clamp(std.num.min(up, down), 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+@overflow(wrap)
+priv fn recolored(mut pic: [u8], by: [f32]) {
+    // The columns: how much each old channel gives to the four new ones.
+    let red = std.simd.f32x4.from_array([by[0], by[5], by[10], by[15]])
+    let green = std.simd.f32x4.from_array([by[1], by[6], by[11], by[16]])
+    let blue = std.simd.f32x4.from_array([by[2], by[7], by[12], by[17]])
+    let alpha = std.simd.f32x4.from_array([by[3], by[8], by[13], by[18]])
+    let more = std.simd.f32x4.from_array([by[4], by[9], by[14], by[19]]) * 255.0
+    // Most groups are large and mostly empty.
+    let empty = by[19] == 0.0
+    let before: u32 = 0
+    let after: u32 = 0
+    let any = false
+    for i in 0..pic.len() / 4 {
+        let p = load(pic, i)
+        if p == 0 && empty { continue }
+        if !any || p != before {
+            before = p
+            any = true
+            let c = floats(p)
+            let back = if c[3] > 0.0 { 255.0 / c[3] } else { 0.0 }
+            let sum = std.simd.f32x4.to_array(red * (c[0] * back) + green * (c[1] * back) + blue * (c[2] * back) + alpha * c[3] + more)
+            let a = std.num.clamp(sum[3], 0.0, 255.0)
+            let k = a / 255.0
+            after = from_floats([std.num.clamp(sum[0], 0.0, 255.0) * k, std.num.clamp(sum[1], 0.0, 255.0) * k, std.num.clamp(sum[2], 0.0, 255.0) * k, a])
+        }
+        store(mut pic, i, after)
+    }
+}
+
+// ---- rules ----
+
+/// Lays `n` pixels of `src`, faded by `cover` / 255, over those of `px` by a rule of CGBlendMode.
+priv fn lay_run(mut px: [u8], i: u64, src: [u8], from: u64, n: u64, blend: u32, cover: u32) {
+    if blend == NORMAL { copy_run(mut px, i, src, from, n, cover) } else if blend >= CLEAR && blend < PLUS_DARKER { weigh_run(mut px, i, src, from, n, blend, cover) } else {
+        for k in 0..n {
+            let s = faded(load(src, from + k), cover)
+            // All of these leave alone what they are not on.
+            if (s >> 24) != 0 { store(mut px, i + k, mixed_by(load(px, i + k), s, blend)) }
+        }
+    }
+}
+
+/// The rules of Porter and Duff: a sum of both pixels, each times nothing, all, the other's
+/// alpha, or what that leaves. The two numbers say so as a mask for the alpha and what flips it.
+priv fn weights_of(blend: u32) -> ((u32, u32), (u32, u32)) {
+    let none = (0u32, 0u32)
+    let all = (0u32, 255u32)
+    let where_other = (255u32, 0u32)
+    let elsewhere = (255u32, 255u32)
+    match blend {
+        COPY => (all, none)
+        SOURCE_IN => (where_other, none)
+        SOURCE_OUT => (elsewhere, none)
+        SOURCE_ATOP => (where_other, elsewhere)
+        DESTINATION_OVER => (elsewhere, all)
+        DESTINATION_IN => (none, where_other)
+        DESTINATION_OUT => (none, elsewhere)
+        DESTINATION_ATOP => (elsewhere, where_other)
+        XOR => (elsewhere, elsewhere)
+        _ => (none, none)
+    }
+}
+
+@overflow(wrap)
+priv fn weigh_run(mut px: [u8], i: u64, src: [u8], from: u64, n: u64, blend: u32, cover: u32) {
+    let (s_by, d_by) = weights_of(blend)
+    let k = std.simd.u32x4.splat(cover)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let s = faded4(std.simd.u32x4.load(src, (from + j) * 4), k)
+        let d = std.simd.u32x4.load(px, (i + j) * 4)
+        std.simd.u32x4.store(faded4(s, ((d >> 24) & s_by.0) ^ s_by.1) + faded4(d, ((s >> 24) & d_by.0) ^ d_by.1), mut px, (i + j) * 4)
+        j += 4
+    }
+    while j < n {
+        let s = faded(load(src, from + j), cover)
+        let d = load(px, i + j)
+        store(mut px, i + j, faded(s, ((d >> 24) & s_by.0) ^ s_by.1) + faded(d, ((s >> 24) & d_by.0) ^ d_by.1))
+        j += 1
+    }
+}
+
+/// Two pixels mixed by a rule that looks at their colors. `d` is behind.
+priv fn mixed_by(d: u32, s: u32, blend: u32) -> u32 {
+    if (d >> 24) == 0 { return s }
+    let scale: f32 = 1.0 / 255.0
+    let vd = std.simd.f32x4.from_array(floats(d)) * scale
+    let vs = std.simd.f32x4.from_array(floats(s)) * scale
+    let da = (d >> 24).to_f32() * scale
+    let sa = (s >> 24).to_f32() * scale
+    // Both colors still have alpha in them. Alone they show where the other one is not.
+    let sum = if blend == MULTIPLY { vs * (1.0 - da) + vd * (1.0 - sa) + vs * vd } else if blend == SCREEN { vs + vd - vs * vd } else if blend == EXCLUSION { vs + vd - vs * vd * 2.0 } else if blend == PLUS_LIGHTER { vs + vd } else if blend == DARKEN || blend == LIGHTEN || blend == DIFFERENCE {
+        let p = vs * da
+        let q = vd * sa
+        let less = std.simd.f32x4.select(p < q, p, q)
+        if blend == DARKEN { less + vs * (1.0 - da) + vd * (1.0 - sa) } else if blend == LIGHTEN { vs + vd - less } else { vs + vd - less * 2.0 }
+    } else {
+        let c = std.simd.f32x4.to_array(vd * (1.0 / da))
+        let e = std.simd.f32x4.to_array(vs * (1.0 / sa))
+        let both = if blend >= HUE && blend <= LUMINOSITY { of_two(c, e, blend) } else { [mix_one(c[0], e[0], blend), mix_one(c[1], e[1], blend), mix_one(c[2], e[2], blend), 1.0] }
+        if blend == PLUS_DARKER { std.simd.f32x4.from_array(both) } else { vs * (1.0 - da) + vd * (1.0 - sa) + std.simd.f32x4.from_array(both) * (sa * da) }
+    }
+    let out = std.simd.f32x4.to_array(sum)
+    if blend == PLUS_DARKER {
+        // What is missing to white adds up, in light that has alpha in it.
+        let a = std.num.min(sa + da, 1.0)
+        let p = std.simd.f32x4.to_array(vs)
+        let q = std.simd.f32x4.to_array(vd)
+        for i in 0..3u64 { out[i] = std.num.max(p[i] + q[i] - sa - da + a, 0.0) }
+        out[3] = a
+    } else { out[3] = if blend == PLUS_LIGHTER { std.num.min(sa + da, 1.0) } else { sa + da - sa * da } }
+    for i in 0..4u64 { out[i] = std.num.clamp(out[i], 0.0, out[3]) * 255.0 }
+    from_floats(out)
+}
+
+/// One channel of the color `s` over `d`, both without alpha.
+priv fn mix_one(d: f32, s: f32, blend: u32) -> f32 {
+    match blend {
+        OVERLAY => mix_one(s, d, HARD_LIGHT)
+        HARD_LIGHT => if s <= 0.5 { 2.0 * s * d } else { s * 2.0 + d - 1.0 - (s * 2.0 - 1.0) * d }
+        COLOR_DODGE => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.num.min(d / (1.0 - s), 1.0) }
+        COLOR_BURN => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.num.min((1.0 - d) / s, 1.0) }
+        SOFT_LIGHT => {
+            if s <= 0.5 { return d - (1.0 - 2.0 * s) * d * (1.0 - d) }
+            let g = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { d.sqrt() }
+            d + (2.0 * s - 1.0) * (g - d)
+        }
+        _ => s
+    }
+}
+
+priv fn brightness(c: [f32; 4]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+/// A color of the brightness `l`, with the hue of `c`, and grayer if it would not fit.
+priv fn with_brightness(c: [f32; 4], l: f32) -> [f32; 4] {
+    let more = l - brightness(c)
+    let out: [f32; 4] = [c[0] + more, c[1] + more, c[2] + more, 1.0]
+    let lo = std.num.min(out[0], std.num.min(out[1], out[2]))
+    let hi = std.num.max(out[0], std.num.max(out[1], out[2]))
+    for i in 0..3u64 {
+        if lo < 0.0 { out[i] = l + (out[i] - l) * l / (l - lo) }
+        if hi > 1.0 { out[i] = l + (out[i] - l) * (1.0 - l) / (hi - l) }
+    }
+    out
+}
+
+priv fn colorfulness(c: [f32; 4]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) - std.num.min(c[0], std.num.min(c[1], c[2])) }
+
+/// `c` as far from gray as `s` says.
+priv fn with_colorfulness(c: [f32; 4], s: f32) -> [f32; 4] {
+    let now = colorfulness(c)
+    let lo = std.num.min(c[0], std.num.min(c[1], c[2]))
+    if now <= 0.0 { return [0.0, 0.0, 0.0, 1.0] }
+    [(c[0] - lo) * s / now, (c[1] - lo) * s / now, (c[2] - lo) * s / now, 1.0]
+}
+
+/// The rules that take hue, colorfulness and brightness from one of the two colors each.
+priv fn of_two(d: [f32; 4], s: [f32; 4], blend: u32) -> [f32; 4] {
+    match blend {
+        HUE => with_brightness(with_colorfulness(s, colorfulness(d)), brightness(d))
+        SATURATION => with_brightness(with_colorfulness(d, colorfulness(s)), brightness(d))
+        COLOR => with_brightness(s, brightness(d))
+        _ => with_brightness(d, brightness(s))
+    }
+}
