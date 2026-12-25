@@ -632,6 +632,21 @@ extern NSString *const UIPageViewControllerOptionInterPageSpacingKey;
 - (void)reloadAllComponents;
 @end
 
+typedef NS_ENUM(NSInteger, UIDatePickerMode) { UIDatePickerModeTime, UIDatePickerModeDate, UIDatePickerModeDateAndTime, UIDatePickerModeCountDownTimer };
+typedef NS_ENUM(NSInteger, UIDatePickerStyle) { UIDatePickerStyleAutomatic, UIDatePickerStyleWheels, UIDatePickerStyleCompact, UIDatePickerStyleInline };
+@interface UIDatePicker : UIControl
+@property (nonatomic, strong) NSDate *date;
+@property (nonatomic, strong) NSDate *minimumDate, *maximumDate;
+@property (nonatomic, strong) NSTimeZone *timeZone;
+@property (nonatomic, strong) NSLocale *locale;
+@property (nonatomic) UIDatePickerMode datePickerMode;
+@property (nonatomic) UIDatePickerStyle preferredDatePickerStyle;
+@property (nonatomic, readonly) UIDatePickerStyle datePickerStyle;
+@property (nonatomic) NSTimeInterval countDownDuration;
+@property (nonatomic) NSInteger minuteInterval;
+- (void)setDate:(NSDate *)date animated:(BOOL)animated;
+@end
+
 // ---- the application ----
 
 @class UIApplication;
