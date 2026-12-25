@@ -71,6 +71,8 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
     secret.secureTextEntry = YES;
     secret.clearButtonMode = UITextFieldViewModeWhileEditing;
     [secret addTarget:self action:@selector(typed:) forControlEvents:UIControlEventEditingChanged];
+    // Return puts the keyboard away, which covers the tabs.
+    [secret addTarget:secret action:@selector(resignFirstResponder) forControlEvents:UIControlEventEditingDidEndOnExit];
 
     UIButton *disabled = [UIButton buttonWithType:UIButtonTypeSystem];
     [disabled setTitle:@"Off" forState:UIControlStateNormal];

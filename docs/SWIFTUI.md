@@ -239,7 +239,7 @@ field it fills; without it the arguments are the fields in their order.
 | `-:TYPE` | an argument nobody needs: `-:q_m` is a metatype |
 | `field=2` | no argument: the field is 2 |
 | `keyPath=21248` | no argument: the field is the key path of the environment value with this key |
-| `keyPath>q_` | the argument is a key path, and `q_` the type it leads to |
+| `keyPath>q_`, `keyPath>q_Sg` | the argument is a key path, and `q_` (or an optional `q_`) the type it leads to; Swift does not pass that type then |
 
 `does` is `.Modify` (default), `.Create` for an `init` of a whole view, `.Contain` for a function
 whose result has the view in its first field, and `.Nothing` when the work is done by a row of
@@ -442,15 +442,15 @@ plus decorations. An item that depends on what part of it can be seen calls
 in front, and call `swiftui.life.show(node, on)` for each, so that `onAppear` and `onDisappear` run
 and preferences of hidden ones do not count.
 
-## 9. Example: something over everything (`fullScreenCover`)
+## 9. Example: something over everything (sheets, alerts, menus)
 
 A sheet belongs to the view that presents it: it is a part of that modifier's node, has its
 environment and ends with it. Only its item is lifted out of the page. In `swiftui_presentation`
-the modifier `COVER` shows its content (`EACH`) and, while the binding is true, one more part, a view
-`SCREEN` of ours around what the app's closure makes:
+a modifier of kind `PRESENTS` shows its content (`EACH`) and, while the binding is true, one more
+part, a view `CARD` of ours around what the app's closure makes:
 
 ```
-if kind == SCREEN {
+if kind == CARD {
     swiftui.nodes.add_field(mut c, CONTENT, "content")
     swiftui.nodes.raise(n, swiftui.nodes.APPEARED)       // so that `leave` runs
     swiftui.over.put(swiftui.items.own(n))               // over everything, offered the whole screen
@@ -458,23 +458,46 @@ if kind == SCREEN {
 }
 ```
 
-`SCREEN` sizes itself (`all_of`), draws its background, and places the content in
-`swiftui.over.safe()`. A sheet would add a dimmed layer and a rounded card; an alert would center
-one; a menu would look where its button is: `swiftui.screen.on_screen(item)`.
+`CARD` sizes itself (`all_of`), draws its background, and places the content where it can be seen.
 
 Three things make it behave like Apple's:
 
 - **Later than the page.** SwiftUI looks after what is presented when the page is done with a change.
   So `present` reads the binding, calls `swiftui.life.afterwards(n)`, and acts only when
-  `swiftui.life.is_due(n)`; until then it keeps the cover as it was with `swiftui.nodes.keep`.
+  `swiftui.life.is_due(n)`; until then it keeps the card as it was with `swiftui.nodes.keep`.
 - **`dismiss`** inside means this binding: `show` puts it into the environment before adding the part.
-- **Coming and going**: `swiftui.over.rise(l)` in the first `draw`; `swiftui.over.sink(i)` when the
-  binding turns off, then a timer after which the part is dropped and `onDismiss` runs. If the
-  presenting view itself ends, `leave` calls `swiftui.over.sink_last(i)`: the layers stay until they
-  are out of sight, the views are gone at once.
+- **Coming and going**: springs of `swiftui.over.calm()` in the first `draw`; `hide` when the binding
+  turns off, then a timer after which the part is dropped and `onDismiss` runs. If the presenting
+  view itself ends, `leave` lets the layers stay until they are out of sight; the views are gone at
+  once.
 
 What is over everything takes all touches; raise `swiftui.items.THROUGH` for something that does not.
 Preferences of what is in there do not reach the page.
+
+Only one thing is presented at a time at each level: whoever comes second waits (`is_free`,
+`call_next`), as on iOS.
+
+| file | what |
+|---|---|
+| `swiftui_presentation` | the modifiers and types, when something is shown, `dismiss`, `onDismiss`, what sheets are told (`presentationDetents` and so on, read as preferences of the content) |
+| `swiftui_sheets` | cards: detents, dragging, the darkness and the page stepping back behind them, covers, inspectors |
+| `swiftui_popovers` | a bubble with an arrow, which is a card of another form (`presentationCompactAdaptation(.popover)`) |
+| `swiftui_alerts` | alerts and dialogs; `plan` and `order` say where everything goes and are UIKit's too |
+| `swiftui_menus`, `swiftui_entries` | menus beside a button; every view in a menu becomes an entry |
+| `swiftui_lifts`, `swiftui_rowmenus` | `contextMenu`, for a view or for the rows of a list |
+| `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
+| `swiftui_dialogs` | files and photos: sheets that say they are not there and end with "Cancel" |
+
+For other parts:
+
+- A control that opens a menu ends its `evaluate` with `swiftui.menus.popup(mut c, "content", "selection")`
+  (`popup_view` for a view it makes itself) and calls `swiftui.menus.open(n, item)` when it is tapped.
+- `swiftui.presentation.leave_around(item)` is `dismiss()` for something drawn natively in a sheet, and
+  `cover(n, true)` darkens tints behind, as a sheet does.
+- `swiftui.modifiers.content_shape(node, kinds)` is what the app says with `contentShape`.
+- `swiftui.sheets.is_in_bubble(item)`: a bar in a popover is lower.
+- `symbols.said(name)` is what UIKit calls a symbol; menus have those names.
+- Glass (`swiftui.panels.glaze`) and its lines (`line_ops`) are the same for alerts, menus and bubbles.
 
 ## 10. Example: something that moves (`animation(_:value:)`)
 
@@ -524,8 +547,8 @@ it knows in the item's `MEMORY`. `swiftui.touch.local(i, x, y)` gives points in 
 
 Keys go to one item: `swiftui.touch.take_keys(i)`, or `take_keys(0)` for nobody. Its `key` hook
 gets a `GOT_KEYS` first and a `LOST_KEYS` in the end, and in between `events.KEY`s: a code point, 8 for
-delete, 10 for return. What it does not use goes to the items around it. This is what a `TextField`
-needs, and what `FocusState` has to follow; no on-screen keyboard is drawn. (Nothing uses it yet.)
+delete, 10 for return. What it does not use goes to the items around it. `FocusState` follows by
+itself. Text fields and the keyboard are in section 17.
 
 `scroll` gets wheel events; `ScrollView` shows how. Content that is scrolled moves by the layer's
 `SCROLL_X` and `SCROLL_Y` alone; `swiftui.layout.moved(i)` tells what is inside and cares.
@@ -583,6 +606,11 @@ compares.
 - `swiftui.life.afterwards(n)`: once more when the page has come to rest; section 9.
 - `swiftui.life.at_the_end(function, context)`: when the update is over.
 
+- When the app starts (`swiftui.launch`): the app is made, its delegate hears `willFinish` and
+  `didFinishLaunching`, the app's `body` runs, the scene connects, the app's `body` runs once more if
+  it reads `scenePhase`, then the views come, with `scenePhase` `.inactive`. After the first picture it
+  is `.active`, for the app first, then for its scene's delegate, then for the views.
+
 `body`s run parents first, in the order of the views; `onChange` closures get the value from before
 the update. `fixtures/swift/CoreOrder.swift` prints all of this on Apple's side.
 
@@ -622,9 +650,6 @@ Mistakes that cost time:
 
 ## 16. What is not there
 
-- `List`, `Form`, `Navigation…`, `TabView`, sheets other than `fullScreenCover`, alerts, menus,
-  `TextField`, `Picker`, `Slider`, `Stepper`, `ProgressView`, gestures, transitions other than fading,
-  matched geometry: their parts are empty or nearly so.
 - Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
@@ -634,3 +659,59 @@ Mistakes that cost time:
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
+- What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
+  "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
+  shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
+  as in a compact width; a popover of an iPad does not exist, neither SwiftUI's nor UIKit's.
+- Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
+  there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
+  view takes the keys when the app's state says so, which on Apple's phones it never does.
+- UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
+  cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
+  struct and `defaultContentConfiguration()`.
+- Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
+  `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
+
+## 17. Text, focus, the keyboard, and UIKit
+
+| what | where |
+|---|---|
+| a text that is being typed into: selection, undo, words, rows | `editing`; `editing.hand` for fingers, `editing.keys` for keys. UIKit's fields use the same |
+| `TextField`, `SecureField`, `TextEditor` | `swiftui.editor` (what happens), `swiftui_editor_page` (how it looks), `swiftui_editor_touch` |
+| styles, submit, focus, focused values | `swiftui.fields`, `swiftui.submit`, `swiftui.focus`, `swiftui.offered` |
+| the bar with Cut, Copy, Paste | `editmenu` |
+| `textSelection(.enabled)` | `swiftui.selectable` |
+| the keyboard | `keyboard`, its keys in `keyboard_keys` |
+| views and controllers of UIKit's in SwiftUI | `swiftui.bridge`, `uikit_hosting` |
+| SwiftUI in UIKit: hosting controllers, cells | `swiftui.hosts` |
+| start of an app, delegates, `scenePhase` | `swiftui.launch` |
+| several scenes, modifiers of scenes, commands | `swiftui.windows` |
+
+What other parts use of it:
+
+- `keyboard.height()` is what it takes of the screen; the safe area (`swiftui.over.safe()`) has that
+  taken off already, `swiftui.over.safe_without_keys()` has not. `into.keys` in `place` says the same
+  for `ignoresSafeArea(.keyboard)`. A bar above the keys asks for its height with
+  `keyboard.make_room(h, bare)`.
+- A control that is no field but wants keys calls `swiftui.touch.take_keys(i)` in `touch`; the
+  keyboard comes only for who says `keyboard.want(traits)` when it gets them.
+- `swiftui.scroller.reveal(i, rect_on_screen)` scrolls whatever is around an item. Fields do it with
+  the line that has the caret, when they get the keys and when the keyboard comes.
+- `editmenu.show(around, items, …)` puts Apple's black or white bar over a rectangle on the screen;
+  `editmenu.offer_words(around, words, dark)` offers to copy a text.
+- `layer.set_hint(l, s)`: a field is found in tests by its placeholder too, as with Apple's.
+- `uikit.board_text()` and `uikit.set_board_text(s)` are the pasteboard.
+- `swiftui.life.at_the_end(function, context)` runs when everything of an update has happened.
+  `swiftui.world.DEPARTING` is 1 while `onDisappear` closures run.
+- `events.is_waiting()`: between two keys that arrive together the frameworks bring everything up to
+  date, so each key sees what the one before did.
+
+Rules that were measured, and that are easy to break:
+
+- `focused = .x` is a wish until the update is over; reading it right away gives the old value.
+- `set` of a binding is called twice for each key, and twice when a field gets the focus.
+- While a field has the focus it shows what was typed, even if the setter keeps something else. It
+  takes the app's text when that becomes another one, or when the focus goes.
+- `onSubmit` closures run from the outermost to the innermost, up to a `submitScope`.
+- A field that goes away has lost the focus before its `onDisappear`, but a `FocusState` still says
+  the old value in there.

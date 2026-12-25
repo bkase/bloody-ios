@@ -16,7 +16,7 @@ priv enum BoardRun {
 }
 
 const BOARD_CLASSES: [part.Class; 3] = [
-    part.Class { name: "UIPasteboard", parent: "NSObject", size: 32 }
+    part.Class { name: "UIPasteboard", parent: "NSObject", size: 40 }
     part.Class { name: "NSItemProvider", parent: "NSObject", size: 32 }
     part.Class { name: "UTType", parent: "NSObject", size: 16 }
 ]
@@ -121,10 +121,12 @@ const BOARD_TABLE: [(str, (BoardRun, u64)); 95] = [
 
 priv fn board_code(run: BoardRun, n: u64) -> u64 { part.address(api.BOARDS, BOARD_TABLE, (run, n)) }
 
-// UIPasteboard: its parcels, how often it changed, its name.
+// UIPasteboard: its parcels, how often it changed, its name, and that number as a state of
+// SwiftUI's, if a view has asked.
 const PB_PARCELS: u64 = 8
 const PB_CHANGES: u64 = 16
 const PB_NAME: u64 = 24
+const PB_STATE: u64 = 32
 // NSItemProvider: its parcel, the name for a file, whether `loadItem` gives the object itself.
 const IP_PARCEL: u64 = 8
 const IP_NAME: u64 = 16
@@ -178,7 +180,7 @@ priv fn written_types(o: u64, on_board: bool) -> Vec<str> needs { guest.App } {
     if guest.send(cls, objc.sel("respondsToSelector:"), method, 0) & 0xff != 0 { return [foundation.text(s) for s in foundation.members(guest.send(cls, method, 0, 0))] }
     []
 }
-priv fn parcel_of(o: u64, on_board: bool) -> u64 needs { guest.App } { new_parcel([(t.clone(), o) for t in written_types(o, on_board)]) }
+priv fn parcel_of(o: u64, on_board: bool) -> u64 needs { guest.App } { if part.is(o, "NSItemProvider") { objc.retain(k.r64(o + IP_PARCEL)) } else { new_parcel([(t.clone(), o) for t in written_types(o, on_board)]) } }
 
 /// The thing in a parcel for a type of content, or for one that is a kind of it.
 priv fn thing_for(parcel: u64, want: str) -> Option<(str, u64)> needs { guest.App } {
@@ -245,11 +247,19 @@ priv fn boards() -> u64 needs { guest.App } {
     k.r64(at)
 }
 
+/// The text on the general pasteboard, for whoever draws text fields.
+pub fn board_text() -> str needs { guest.App } {
+    let all = all_as(general(), AS_TEXT)
+    if all.is_empty() { "" } else { foundation.text(all[0]) }
+}
+pub fn set_board_text(s: str) needs { guest.App } { put_objects(general(), [foundation.string(s)]) }
+
 /// Puts other parcels on a pasteboard, which it takes over, and says so.
 priv fn put_parcels(o: u64, parcels: u64) needs { guest.App } {
     objc.release(k.r64(o + PB_PARCELS))
     k.w64(o + PB_PARCELS, parcels)
     k.w64(o + PB_CHANGES, k.r64(o + PB_CHANGES) + 1)
+    if k.r64(o + PB_STATE) != 0 { swiftui.state.write(k.r64(o + PB_STATE), o + PB_CHANGES) }
     notify("UIPasteboardChangedNotification", o)
 }
 /// The same with one parcel for each object.
@@ -295,16 +305,29 @@ pub fn board_types(types: [str]) -> Vec<(str, u64)> needs { guest.App } {
 pub fn paste(t: u64) -> Vec<u64> needs { guest.App } {
     let out: Vec<u64> = []
     for (type_, thing) in board_types(swift.transfer.content_types(t, true)) {
-        let data = bytes_of(thing, type_)
-        if data == 0 { continue }
-        let room = swift.values.room(t)
-        let error = swift.transfer.bring_in(room, t, foundation.data_bytes(data), type_)
-        if error == 0 { out.push(room) } else {
-            objc.release(error)
-            heap.free(room)
-        }
+        let made = made_from(thing, type_, t)
+        if made != 0 { out.push(made) }
     }
     out
+}
+/// A thing as a value of `t`, at a place the caller frees and ends; 0 if it cannot be one.
+priv fn made_from(thing: u64, type_: str, t: u64) -> u64 needs { guest.App } {
+    let data = bytes_of(thing, type_)
+    if data == 0 { return 0 }
+    let room = swift.values.room(t)
+    let error = swift.transfer.bring_in(room, t, foundation.data_bytes(data), type_)
+    if error == 0 { return room }
+    objc.release(error)
+    heap.free(room)
+    0
+}
+/// Does a provider have something of one of these types of content?
+pub fn provides(o: u64, types: [str]) -> bool needs { guest.App } { any_for(k.r64(o + IP_PARCEL), types) }
+/// Makes a value of the `Transferable` type `t` of what a provider has, like [[paste]]; 0 if it
+/// has nothing for that.
+pub fn made_of(o: u64, t: u64) -> u64 needs { guest.App } {
+    for want in swift.transfer.content_types(t, true) { if thing_for(k.r64(o + IP_PARCEL), want) is .Some((type_, thing)) { return made_from(thing, type_, t) } }
+    0
 }
 /// Providers for what is there of these types.
 pub fn paste_providers(types: [str]) -> Vec<u64> needs { guest.App } { [objc.autorelease(new_provider(p)) for p in parcels_on(general()) if types.is_empty() || any_for(p, types)] }
@@ -312,8 +335,17 @@ priv fn any_for(parcel: u64, types: [str]) -> bool needs { guest.App } {
     for t in types { if thing_for(parcel, t) is .Some(_) { return true } }
     false
 }
-/// How often the general pasteboard has changed.
-pub fn board_changes() -> u64 needs { guest.App } { k.r64(general() + PB_CHANGES) }
+/// How often the general pasteboard has changed, as a state of SwiftUI's: a view that reads it is
+/// evaluated again when something else is on the board.
+pub fn board_state() -> u64 needs { guest.App } {
+    let o = general()
+    if k.r64(o + PB_STATE) == 0 {
+        let room = heap.alloc(8)
+        k.w64(room, k.r64(o + PB_CHANGES))
+        k.w64(o + PB_STATE, swiftui.state.stored(swift.meta.apply("Si", []), room))
+    }
+    k.r64(o + PB_STATE)
+}
 /// Puts one thing on the general pasteboard, as somebody who taps Copy does.
 pub fn copy_objects(all: [u64]) needs { guest.App } { put_objects(general(), all) }
 
@@ -323,6 +355,14 @@ pub fn copy_objects(all: [u64]) needs { guest.App } { put_objects(general(), all
 priv fn new_provider(parcel: u64) -> u64 needs { guest.App } {
     let o = part.new("NSItemProvider")
     k.w64(o + IP_PARCEL, objc.retain(parcel))
+    o
+}
+/// A provider that holds nothing yet, for [[provide_value]]. The caller owns it.
+pub fn empty_provider(name: str) -> u64 needs { guest.App } {
+    let parcel = new_parcel([])
+    let o = new_provider(parcel)
+    objc.release(parcel)
+    if !name.is_empty() { k.w64(o + IP_NAME, foundation.new_string(name)) }
     o
 }
 /// Lets a provider also give the value at `p`, of the `Transferable` type `t`.
