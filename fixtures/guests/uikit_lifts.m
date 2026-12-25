@@ -56,6 +56,7 @@
     UIViewController *shown = animator.previewViewController;
     [animator addCompletion:^{ [self presentViewController:shown animated:YES completion:nil]; }];
 }
+- (void)tapped { [self say:@"tapped"]; }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return 3; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:0 reuseIdentifier:nil];
@@ -80,6 +81,13 @@
     [self.view addSubview:_said];
     _box = [self boxAt:CGRectMake(40, 120, 120, 80) color:[UIColor systemBlueColor]];
     _card = [self boxAt:CGRectMake(240, 120, 120, 80) color:[UIColor systemGreenColor]];
+    // A button that does something else when it is tapped.
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:@"Tap or hold" forState:UIControlStateNormal];
+    b.frame = CGRectMake(20, 700, 120, 40);
+    b.menu = [self menuFor:@"button"];
+    [b addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:b];
     UITableView *t = [[UITableView alloc] initWithFrame:CGRectMake(0, 500, 402, 140) style:0];
     t.dataSource = self;
     t.delegate = self;
