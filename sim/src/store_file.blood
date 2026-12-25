@@ -1,0 +1,323 @@
+/// The file of a store: a journal. Saving adds one *entry* to its end, so that a save costs what
+/// has changed and not what there is, and a file that was cut off in the middle of a save is as if
+/// that save had not happened. Opening reads all entries in turn.
+///
+///     the file    "bloody.store 1\n", then entries
+///     an entry    length of what follows after the check (4 bytes), a check over it (4 bytes), then
+///         'U' the store's UUID, once at the start
+///         'K' number of a kind, its name, its version, how many columns; for each its name, sort and original name
+///         'P' number of a kind, number of the row, for each column whether it is set and its value
+///         'D' number of a kind, number of the row
+///         'N' number of a kind, the last number given out
+///
+/// Relationships are written as kind and number. Kinds are numbered in the file in the order in
+/// which they appear there; what they are called finds them again, and columns are found by their
+/// names or what they were called before, so a new version of the app reads what fits.
+///
+/// Once most of the file is about rows that have changed since, it is written anew.
+namespace store.file
+
+const HEAD: str = "bloody.store 1\n"
+/// The entry that is being written: how many bytes a small store may have before it is worth
+/// writing it anew.
+const SMALL: u64 = 0x1_0000
+
+/// The bytes of the entry that a save is writing, as an NSMutableData, kept here because the app
+/// may run in between; see [[begin]].
+const PENDING: u64 = store.ROOT + 40
+
+pub fn begin(s: u64) needs { std.Unsafe } { let _ = s }
+
+fn is_kept(s: u64) -> bool needs { std.Unsafe, k.Sys } { !store.tables.path(s).is_empty() }
+
+/// Adds bytes to what the save has written so far for a store.
+fn add(s: u64, out: std.bytes.Bytes) needs { std.Unsafe, k.Sys } {
+    let i = seq.index_of(PENDING, s)
+    let list = if i < seq.len(PENDING) { k.r64(seq.slot(PENDING, i + 1)) } else {
+        let fresh = heap.zalloc(24)
+        seq.push(PENDING, s)
+        seq.push(PENDING, fresh)
+        fresh
+    }
+    let have = k.r64(list + 8)
+    let need = have + out.len()
+    if need > k.r64(list + 16) {
+        k.w64(list + 16, need * 2)
+        k.w64(list, heap.realloc(k.r64(list), need * 2))
+    }
+    k.put_bytes(k.r64(list) + have, out.view_of())
+    k.w64(list + 8, need)
+}
+
+pub fn write_row(t: u64, n: u64, b: u64, before: u64) needs { guest.App } {
+    let s = store.tables.store_of(t)
+    if !is_kept(s) { return }
+    let _ = before
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    row_entry(mut out, s, t, n, b)
+    add(s, out)
+}
+fn row_entry(mut out: std.bytes.Bytes, s: u64, t: u64, n: u64, b: u64) needs { guest.App } {
+    let kind = store.tables.kind(t)
+    let number = describe(mut out, s, kind)
+    out.push_byte('P')
+    store.codec.put_count(mut out, number)
+    store.codec.put_count(mut out, n)
+    for i in 0..store.count(kind) {
+        let c = store.nth(kind, i)
+        if !store.is_set(b, c) || store.has(c, store.EPHEMERAL) {
+            out.push_byte(0)
+            continue
+        }
+        out.push_byte(1)
+        match store.sort(c) {
+            store.VALUE => if store.flavor(kind) == store.SWIFT { store.codec.put_value(mut out, store.at(b, c), k.r64(c + store.C_TYPE)) } else { coredata.write_object(mut out, k.r64(store.at(b, c))) }
+            store.TO_ONE => {
+                store.codec.put_count(mut out, 1)
+                put_id(mut out, s, store.one(b, c))
+            }
+            _ => {
+                let list = store.list(b, c)
+                store.codec.put_count(mut out, seq.len(list))
+                for j in 0..seq.len(list) { put_id(mut out, s, seq.get(list, j)) }
+            }
+        }
+    }
+}
+/// A kind is written as its number in the file, but one that is not described yet has none, and
+/// this is no place for an entry; then it is written with its name.
+fn put_id(mut out: std.bytes.Bytes, s: u64, id: u64) needs { std.Unsafe, k.Sys } {
+    store.codec.put_count(mut out, store.number(id))
+    if id == 0 { return }
+    let number = seq.index_of(s + store.tables.S_DESCRIBED, store.kind_of(id))
+    if number < seq.len(s + store.tables.S_DESCRIBED) { return store.codec.put_count(mut out, number + 1) }
+    store.codec.put_count(mut out, 0)
+    store.codec.put_bytes(mut out, store.kind_name(store.kind_of(id)))
+}
+
+pub fn write_deleted(t: u64, n: u64) needs { guest.App } {
+    let s = store.tables.store_of(t)
+    if !is_kept(s) { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let number = describe(mut out, s, store.tables.kind(t))
+    out.push_byte('D')
+    store.codec.put_count(mut out, number)
+    store.codec.put_count(mut out, n)
+    add(s, out)
+}
+
+/// The number of a kind in the file, which is described there first if it was not yet.
+fn describe(mut out: std.bytes.Bytes, s: u64, kind: u64) -> u64 needs { guest.App } {
+    let list = s + store.tables.S_DESCRIBED
+    let i = seq.index_of(list, kind)
+    if i < seq.len(list) { return i }
+    seq.push(list, kind)
+    out.push_byte('K')
+    store.codec.put_count(mut out, i)
+    store.codec.put_bytes(mut out, store.kind_name(kind))
+    store.codec.put_bytes(mut out, store.version(kind))
+    store.codec.put_count(mut out, store.count(kind))
+    for j in 0..store.count(kind) {
+        let c = store.nth(kind, j)
+        store.codec.put_bytes(mut out, store.column_name(c))
+        store.codec.put_count(mut out, store.sort(c))
+    }
+    i
+}
+
+/// Ends a save: what it has written goes to the file as one entry.
+pub fn finish(s: u64) needs { guest.App } {
+    let i = seq.index_of(PENDING, s)
+    if i >= seq.len(PENDING) { return }
+    let list = seq.get(PENDING, i + 1)
+    let body = k.bytes(k.r64(list), k.r64(list + 8))
+    heap.free(k.r64(list))
+    heap.free(list)
+    seq.remove_at(PENDING, i + 1)
+    seq.remove_at(PENDING, i)
+    if k.r64(s + store.tables.S_BYTES) == 0 { return write_whole(s) }
+    let entry = sealed(body)
+    let _ = foundation.append_file(store.tables.path(s), entry)
+    k.w64(s + store.tables.S_BYTES, k.r64(s + store.tables.S_BYTES) + entry.len())
+    let size = k.r64(s + store.tables.S_BYTES)
+    if size > SMALL && size > 3 * k.r64(s + store.tables.S_WHOLE) { write_whole(s) }
+}
+
+/// Writes the whole file: every table as it is.
+pub fn write_whole(s: u64) needs { guest.App } {
+    if !is_kept(s) { return }
+    heap.free(k.r64(s + store.tables.S_DESCRIBED))
+    k.w64(s + store.tables.S_DESCRIBED, 0)
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_byte('U')
+    store.codec.put_bytes(mut body, store.tables.uuid(s))
+    for i in 0..store.tables.tables(s) { let _ = describe(mut body, s, store.tables.kind(store.tables.table(s, i))) }
+    for i in 0..store.tables.tables(s) {
+        let t = store.tables.table(s, i)
+        body.push_byte('N')
+        store.codec.put_count(mut body, i)
+        store.codec.put_count(mut body, store.tables.last_number(t))
+        for j in 0..store.tables.places(t) {
+            let b = store.tables.block_at(t, j)
+            if b != 0 { row_entry(mut body, s, t, store.tables.number_at(t, j), b) }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str(HEAD)
+    out.push_bytes(sealed(body.into_vec()))
+    let _ = foundation.write_file(store.tables.path(s), out.view_of(), 0)
+    k.w64(s + store.tables.S_BYTES, out.len())
+    k.w64(s + store.tables.S_WHOLE, out.len())
+}
+
+fn sealed(body: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 8)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(check(body))
+    out.push_bytes(body)
+    out.into_vec()
+}
+/// Tells a whole entry from one that was cut off: FNV-1a over words of eight bytes.
+@overflow(wrap)
+fn check(b: [u8]) -> u32 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for v in b { h = (h ^ v.to_u64()) * 0x100_0000_01b3 }
+    ((h ^ (h >> 32)) & 0xffff_ffff).to_u32()
+}
+
+// ---- opening ----
+
+/// What a file says about a kind it has rows of.
+struct Described {
+    name: str
+    version: str
+    /// The kind it is for this app, or 0; and which of its columns each column in the file is, or 0.
+    kind: u64
+    columns: Vec<u64>
+    sorts: Vec<u64>
+}
+
+/// The names of the kinds in a file with their versions, to choose a migration by; nothing if it is
+/// no file of ours.
+pub fn versions(path: str) -> Option<Vec<(str, str)>> needs { guest.App } {
+    let bytes = foundation.read_file(path) ?? []
+    if !std.text.from_utf8_lossy(bytes).starts_with(HEAD) { return .None }
+    .Some([(d.name.clone(), d.version.clone()) for d in read(0, bytes, [])])
+}
+
+/// Fills an empty store from its file. False if that is not one of ours.
+pub fn load(s: u64) -> bool needs { guest.App } {
+    let bytes = foundation.read_file(store.tables.path(s)) ?? []
+    if bytes.len() < HEAD.len() || std.text.from_utf8_lossy(bytes[..HEAD.len()]) != HEAD { return false }
+    let n = bytes.len()
+    let _ = read(s, bytes, [store.tables.kind(store.tables.table(s, i)) for i in 0..store.tables.tables(s)])
+    // The kinds are numbered anew at the first save.
+    k.w64(s + store.tables.S_BYTES, 0)
+    k.w64(s + store.tables.S_WHOLE, n)
+    true
+}
+
+/// Reads all entries; with no store, only what kinds there are.
+fn read(s: u64, bytes: [u8], kinds: [u64]) -> Vec<Described> needs { guest.App } {
+    let at = heap.alloc(bytes.len() + 8)
+    k.put_bytes(at, bytes)
+    let end = at + bytes.len()
+    let out: Vec<Described> = []
+    let entry = at + HEAD.len()
+    while entry + 8 <= end {
+        let n = k.r32(entry).to_u64()
+        if n > end - entry - 8 || check(bytes[(entry + 8 - at)..(entry + 8 - at + n)]) != k.r32(entry + 4) { break }
+        let r = store.codec.Reader { at: entry + 8, end: entry + 8 + n }
+        while r.at < r.end { if !read_one(s, mut r, kinds, mut out) { break } }
+        entry += 8 + n
+    }
+    heap.free(at)
+    out
+}
+
+fn read_one(s: u64, mut r: store.codec.Reader, kinds: [u64], mut known: Vec<Described>) -> bool needs { guest.App } {
+    match r.byte() {
+        'U' => {
+            let id = r.text()
+            if s != 0 { store.tables.set_uuid(s, id) }
+        }
+        'K' => {
+            let i = r.count()
+            let d = Described { name: r.text(), version: r.text(), kind: 0, columns: [], sorts: [] }
+            for kind in kinds { if store.is_called(kind, d.name) { d.kind = kind } }
+            for _ in 0..r.count() {
+                let name = r.text()
+                d.sorts.push(r.count())
+                d.columns.push(if d.kind == 0 { 0 } else { store.column_for(d.kind, name) })
+            }
+            // A file that was written anew starts over.
+            if i < known.len() { known[i] = d } else { known.push(d) }
+        }
+        'P' => {
+            let i = r.count()
+            let n = r.count()
+            if i >= known.len() { return false }
+            let d = known[i]
+            let b = if s == 0 || d.kind == 0 { 0 } else { store.new_block(d.kind) }
+            for j in 0..d.columns.len() {
+                if r.byte() == 0 { continue }
+                let c = if b == 0 { 0 } else { d.columns[j] }
+                read_column(mut r, b, c, d.sorts[j], kinds, known)
+            }
+            if b != 0 {
+                store.fill_missing(b)
+                store.tables.put_row(store.tables.add_table(s, d.kind), n, b)
+            }
+        }
+        'D' => {
+            let i = r.count()
+            let n = r.count()
+            if i >= known.len() { return false }
+            if s != 0 && known[i].kind != 0 { store.tables.remove_row(store.tables.add_table(s, known[i].kind), n) }
+        }
+        'N' => {
+            let i = r.count()
+            let n = r.count()
+            if s != 0 && i < known.len() && known[i].kind != 0 { store.tables.set_last(store.tables.add_table(s, known[i].kind), n) }
+        }
+        _ => return false
+    }
+    r.good()
+}
+
+/// Reads what a row has for one column into a block, or past it if `c` is 0 or does not fit.
+fn read_column(mut r: store.codec.Reader, b: u64, c: u64, sort: u64, kinds: [u64], known: [Described]) needs { guest.App } {
+    if sort == store.VALUE {
+        if c == 0 || store.sort(c) != store.VALUE { return r.skip() }
+        let t = k.r64(c + store.C_TYPE)
+        if store.flavor(store.block_kind(b)) == store.MANAGED {
+            let o = coredata.read_object(mut r, c)
+            k.w64(store.room(b, c), o)
+            return
+        }
+        let room = swift.values.room(t)
+        if r.value(room, t) {
+            store.put(b, c, room)
+            swift.values.destroy(room, t)
+        }
+        heap.free(room)
+        return
+    }
+    let ids: Vec<u64> = []
+    for _ in 0..r.count() {
+        let n = r.count()
+        if n == 0 { continue }
+        let i = r.count()
+        let kind = if i > 0 { if i <= known.len() { known[i - 1].kind } else { 0 } } else {
+            let name = r.text()
+            let found: u64 = 0
+            for kind in kinds { if store.is_called(kind, name) { found = kind } }
+            found
+        }
+        if kind != 0 { ids.push(store.id(kind, n)) }
+    }
+    if c == 0 || store.sort(c) == store.VALUE { return }
+    if store.sort(c) == store.TO_ONE { return store.set_one(b, c, if ids.is_empty() { 0 } else { ids[0] }) }
+    let list = store.open_list(b, c)
+    for id in ids { seq.push(list, id) }
+}
