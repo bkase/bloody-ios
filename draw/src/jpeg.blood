@@ -1,0 +1,729 @@
+/// JPEG files, both ways: photos in an app's bundle, and `jpegData(compressionQuality:)`.
+///
+/// Read are the files there are: one or several scans, any sampling, gray, YCbCr, RGB, and CMYK as
+/// Photoshop writes it, turned the way the camera was held. Written is the simplest kind.
+/// The standard is ITU T.81; its letters are used below: a frame is cut into blocks of 8 × 8, each
+/// a sum of 64 cosine waves whose sizes are what the file stores.
+namespace draw.jpeg
+
+/// Where the numbers of a block belong, in the order the file has them: slow waves first.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+/// A code of 16 lengths: which symbols have how many bits.
+priv struct Huffman {
+    /// For the next nine bits: the length of the code they start with, times 256, and its symbol. 0
+    /// if it is longer.
+    quick: Vec<u16>
+    /// For each length: the first code that is too large for it, and what to add to a code to find
+    /// its symbol.
+    limit: [i32; 17]
+    shift: [i32; 17]
+    symbols: Vec<u8>
+}
+
+/// One of the colors of the picture.
+priv struct Plane {
+    id: u8
+    /// How many blocks across and down it has in each unit of the picture.
+    h: u64
+    v: u64
+    quant: u64
+    /// Blocks across and down, whole units.
+    wide: u64
+    high: u64
+    /// 64 numbers for each block.
+    waves: Vec<i16>
+    /// Its codes in this scan, and the last block's average.
+    dc: u64
+    ac: u64
+    before: i32
+}
+
+priv struct Jpeg {
+    w: u64
+    h: u64
+    progressive: bool
+    planes: Vec<Plane>
+    /// Units across and down, and the most blocks a plane has in one.
+    units_w: u64
+    units_h: u64
+    most_h: u64
+    most_v: u64
+    quant: Vec<Vec<u16>>
+    /// Four codes for averages, then four for the rest.
+    codes: Vec<Option<Huffman>>
+    restart: u64
+    /// Adobe's word on the colors: 0 as they are, 1 YCbCr, 2 YCCK. None if it is not said.
+    adobe: Option<u8>
+    /// How the camera was held, 1 to 8.
+    turned: u64
+}
+
+/// The bits of a scan. After its end there are only zeros.
+priv struct Bits {
+    at: u64
+    held: u64
+    count: u64
+}
+
+/// Is this the start of a JPEG file?
+pub fn is_one(b: [u8]) -> bool { b.len() > 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff }
+
+/// Width and height as it is shown, from the start of the file.
+pub fn size(b: [u8]) -> Option<(u64, u64)> {
+    if !is_one(b) { return .None }
+    let turned: u64 = 1
+    let at: u64 = 2
+    while at + 9 < b.len() {
+        if b[at] != 0xff { return .None }
+        let kind = b[at + 1]
+        let n = b16(b, at + 2)
+        if at + 2 + n > b.len() { return .None }
+        if kind == 0xe1 { turned = orientation(b[(at + 4)..(at + 2 + n)]) ?? turned }
+        if is_frame(kind) {
+            let (w, h) = (b16(b, at + 7), b16(b, at + 5))
+            return .Some(if turned >= 5 { (h, w) } else { (w, h) })
+        }
+        at += 2 + n
+    }
+    .None
+}
+
+priv fn b16(b: [u8], at: u64) -> u64 { b[at].to_u64() << 8 | b[at + 1].to_u64() }
+
+/// Does a marker start a frame? There are 13 kinds, of which two are in use.
+priv fn is_frame(kind: u8) -> bool { kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc }
+
+/// What the camera's notes say about how it was held.
+priv fn orientation(b: [u8]) -> Option<u64> {
+    if b.len() < 14 || b[0..6] != b"Exif\0\0"[..] { return .None }
+    let t = b[6..b.len()]
+    let small = t[0] == 'I'
+    let at = notes(t, 4, 4, small) ?? return .None
+    for i in 0..(notes(t, at, 2, small) ?? 0) {
+        let entry = at + 2 + i * 12
+        if (notes(t, entry, 2, small) ?? return .None) == 0x112 {
+            let v = notes(t, entry + 8, 2, small) ?? return .None
+            return if v >= 1 && v <= 8 { .Some(v) } else { .None }
+        }
+    }
+    .None
+}
+priv fn notes(t: [u8], at: u64, n: u64, small: bool) -> Option<u64> {
+    if at + n > t.len() { return .None }
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | t[if small { at + n - 1 - i } else { at + i }].to_u64() }
+    .Some(v)
+}
+
+/// Reads a JPEG.
+pub fn read(b: [u8]) -> draw.Image fails { draw.Malformed } {
+    if !is_one(b) { fail draw.Malformed {} }
+    let j = Jpeg { w: 0, h: 0, progressive: false, planes: [], units_w: 0, units_h: 0, most_h: 1, most_v: 1, quant: [[], [], [], []], codes: [.None, .None, .None, .None, .None, .None, .None, .None], restart: 0, adobe: .None, turned: 1 }
+    let at: u64 = 2
+    let scans: u64 = 0
+    while at + 4 <= b.len() {
+        // Between the parts there may be filling, and what is left of a scan.
+        if b[at] != 0xff || b[at + 1] == 0xff || b[at + 1] == 0 || (b[at + 1] >= 0xd0 && b[at + 1] <= 0xd8) {
+            at += 1
+            continue
+        }
+        let kind = b[at + 1]
+        if kind == 0xd9 { break }
+        let n = b16(b, at + 2)
+        if n < 2 || at + 2 + n > b.len() { break }
+        let body = b[(at + 4)..(at + 2 + n)]
+        at += 2 + n
+        if is_frame(kind) {
+            if kind > 0xc2 || j.planes.len() > 0 { fail draw.Malformed {} }
+            j.progressive = kind == 0xc2
+            start_frame(mut j, body)?
+        }
+        match kind {
+            0xdb => read_quant(mut j, body)?
+            0xc4 => read_codes(mut j, body)?
+            0xdd => { if body.len() >= 2 { j.restart = b16(body, 0) } }
+            0xe1 => { j.turned = orientation(body) ?? j.turned }
+            0xee => { if body.len() >= 12 && body[0..5] == b"Adobe"[..] { j.adobe = .Some(body[11]) } }
+            0xda => {
+                at = read_scan(mut j, body, b, at)?
+                scans += 1
+            }
+            _ => {}
+        }
+    }
+    if scans == 0 { fail draw.Malformed {} }
+    turned(finish(j)?, j.turned)
+}
+
+priv fn start_frame(mut j: Jpeg, b: [u8]) fails { draw.Malformed } {
+    if b.len() < 6 || b[0] != 8 { fail draw.Malformed {} }
+    j.h = b16(b, 1)
+    j.w = b16(b, 3)
+    let n = b[5].to_u64()
+    if j.w == 0 || j.h == 0 || j.w * j.h > draw.MOST_PIXELS || (n != 1 && n != 3 && n != 4) || b.len() < 6 + n * 3 { fail draw.Malformed {} }
+    for i in 0..n {
+        let (h, v) = ((b[7 + i * 3] >> 4).to_u64(), (b[7 + i * 3] & 15).to_u64())
+        if h == 0 || h > 4 || v == 0 || v > 4 || b[8 + i * 3] > 3 { fail draw.Malformed {} }
+        j.most_h = std.num.max(j.most_h, h)
+        j.most_v = std.num.max(j.most_v, v)
+        j.planes.push(Plane { id: b[6 + i * 3], h, v, quant: b[8 + i * 3].to_u64(), wide: 0, high: 0, waves: [], dc: 0, ac: 0, before: 0 })
+    }
+    j.units_w = (j.w + 8 * j.most_h - 1) / (8 * j.most_h)
+    j.units_h = (j.h + 8 * j.most_v - 1) / (8 * j.most_v)
+    for i in 0..n {
+        j.planes[i].wide = j.units_w * j.planes[i].h
+        j.planes[i].high = j.units_h * j.planes[i].v
+        j.planes[i].waves = Vec.filled(j.planes[i].wide * j.planes[i].high * 64, 0)
+    }
+}
+
+priv fn read_quant(mut j: Jpeg, b: [u8]) fails { draw.Malformed } {
+    let at: u64 = 0
+    while at < b.len() {
+        let wide: u64 = if b[at] >> 4 == 0 { 1 } else { 2 }
+        let i = (b[at] & 15).to_u64()
+        if i > 3 || at + 1 + 64 * wide > b.len() { fail draw.Malformed {} }
+        let table: Vec<u16> = Vec.filled(64, 0)
+        for n in 0..64u64 { table[ZIGZAG[n].to_u64()] = (if wide == 1 { b[at + 1 + n].to_u64() } else { b16(b, at + 1 + n * 2) }).to_u16() }
+        j.quant[i] = table
+        at += 1 + 64 * wide
+    }
+}
+
+priv fn read_codes(mut j: Jpeg, b: [u8]) fails { draw.Malformed } {
+    let at: u64 = 0
+    while at + 17 <= b.len() {
+        let i = (b[at] & 3).to_u64() + if b[at] >> 4 == 0 { 0u64 } else { 4u64 }
+        let n: u64 = 0
+        for l in 1..17u64 { n += b[at + l].to_u64() }
+        if at + 17 + n > b.len() || n > 256 { fail draw.Malformed {} }
+        j.codes[i] = .Some(huffman(b[(at + 1)..(at + 17 + n)])?)
+        at += 17 + n
+    }
+}
+
+/// From 16 counts and the symbols.
+priv fn huffman(b: [u8]) -> Huffman fails { draw.Malformed } {
+    let out = Huffman { quick: Vec.filled(512, 0), limit: [0; 17], shift: [0; 17], symbols: std.slice.to_vec(b[16..b.len()]) }
+    let code: u64 = 0
+    let i: u64 = 0
+    for l in 1..17u64 {
+        out.shift[l] = i.to_i32() - code.to_i32()
+        for _ in 0..b[l - 1] {
+            if code >= 1 << l { fail draw.Malformed {} }
+            if l <= 9 { for k in (code << (9 - l))..((code + 1) << (9 - l)) { out.quick[k] = (l << 8 | b[16 + i].to_u64()).to_u16() } }
+            code += 1
+            i += 1
+        }
+        out.limit[l] = code.to_i32()
+        code *= 2
+    }
+    out
+}
+
+/// Makes sure that 16 bits are there.
+priv fn fill(mut s: Bits, b: [u8]) {
+    while s.count <= 48 {
+        let next: u64 = 0
+        if s.at < b.len() {
+            if b[s.at] != 0xff {
+                next = b[s.at].to_u64()
+                s.at += 1
+            } else if s.at + 1 < b.len() && b[s.at + 1] == 0 {
+                next = 0xff
+                s.at += 2
+            }
+        }
+        s.held = s.held << 8 | next
+        s.count += 8
+    }
+}
+priv fn take(mut s: Bits, b: [u8], n: u64) -> i32 {
+    if n == 0 { return 0 }
+    if s.count < n { fill(mut s, b) }
+    s.count -= n
+    (s.held >> s.count & ((1u64 << n) - 1)).to_i32()
+}
+/// A number of `n` bits: those that start with 0 are negative.
+priv fn signed(mut s: Bits, b: [u8], n: u64) -> i32 {
+    if n == 0 { return 0 }
+    let v = take(mut s, b, n)
+    if v < 1 << (n - 1).to_i32() { v - (1 << n.to_i32()) + 1 } else { v }
+}
+priv fn symbol(mut s: Bits, b: [u8], h: Huffman) -> u64 {
+    if s.count < 16 { fill(mut s, b) }
+    let quick = h.quick[s.held >> (s.count - 9) & 511].to_u64()
+    if quick != 0 {
+        s.count -= quick >> 8
+        return quick & 255
+    }
+    for l in 10..17u64 {
+        let code = (s.held >> (s.count - l) & ((1u64 << l) - 1)).to_i32()
+        if code < h.limit[l] {
+            s.count -= l
+            let i = (code + h.shift[l]).to_u64()
+            return if i < h.symbols.len() { h.symbols[i].to_u64() } else { 0 }
+        }
+    }
+    s.count -= 16
+    0
+}
+
+/// Which numbers a scan has, and which of their bits.
+priv struct Scan {
+    from: u64
+    to: u64
+    /// Bits that came before, plus the lowest one here; 0 before if these are the first.
+    high: u64
+    low: u64
+    /// Blocks that have nothing more of these numbers.
+    nothing: u64
+}
+
+/// Reads one scan whose bits start at `from`, and says where they end.
+priv fn read_scan(mut j: Jpeg, head: [u8], b: [u8], from: u64) -> u64 fails { draw.Malformed } {
+    if head.len() < 1 { fail draw.Malformed {} }
+    let n = head[0].to_u64()
+    if n == 0 || n > j.planes.len() || head.len() < 4 + n * 2 { fail draw.Malformed {} }
+    let which: Vec<u64> = []
+    for i in 0..n {
+        let c: u64 = 0
+        while c < j.planes.len() && j.planes[c].id != head[1 + i * 2] { c += 1 }
+        if c == j.planes.len() { fail draw.Malformed {} }
+        j.planes[c].dc = (head[2 + i * 2] >> 4 & 3).to_u64()
+        j.planes[c].ac = (head[2 + i * 2] & 3).to_u64()
+        j.planes[c].before = 0
+        which.push(c)
+    }
+    let scan = Scan { from: head[1 + n * 2].to_u64(), to: head[2 + n * 2].to_u64(), high: (head[3 + n * 2] >> 4).to_u64(), low: (head[3 + n * 2] & 15).to_u64(), nothing: 0 }
+    if !j.progressive { scan = Scan { from: 0, to: 63, high: 0, low: 0, nothing: 0 } }
+    if scan.to > 63 || scan.from > scan.to || scan.low > 13 { fail draw.Malformed {} }
+    let s = Bits { at: from, held: 0, count: 0 }
+    // One color alone has only the blocks that show; several take turns, unit by unit.
+    let first = which[0]
+    let (across, down) = if n > 1 { (j.units_w, j.units_h) } else {
+        (((j.w * j.planes[first].h + j.most_h - 1) / j.most_h + 7) / 8, ((j.h * j.planes[first].v + j.most_v - 1) / j.most_v + 7) / 8)
+    }
+    let left = j.restart
+    for y in 0..down {
+        for x in 0..across {
+            if j.restart > 0 && left == 0 {
+                s = Bits { at: next_marker(b, s.at, true), held: 0, count: 0 }
+                for c in which { j.planes[c].before = 0 }
+                scan.nothing = 0
+                left = j.restart
+            }
+            if left > 0 { left -= 1 }
+            if n == 1 { read_block(mut j, first, x, y, mut scan, mut s, b)? } else {
+                for c in which {
+                    let (h, v) = (j.planes[c].h, j.planes[c].v)
+                    for row in 0..v { for column in 0..h { read_block(mut j, c, x * h + column, y * v + row, mut scan, mut s, b)? } }
+                }
+            }
+        }
+    }
+    next_marker(b, s.at, false)
+}
+
+/// The place of the next marker after a scan's bits, or behind it if it is one that restarts.
+priv fn next_marker(b: [u8], from: u64, restarts: bool) -> u64 {
+    let at = from
+    while at + 1 < b.len() {
+        if b[at] == 0xff && b[at + 1] != 0 && b[at + 1] != 0xff {
+            let again = b[at + 1] >= 0xd0 && b[at + 1] <= 0xd7
+            if restarts { return if again { at + 2 } else { at } }
+            if !again { return at }
+        }
+        at += 1
+    }
+    b.len()
+}
+
+priv fn read_block(mut j: Jpeg, c: u64, x: u64, y: u64, mut scan: Scan, mut s: Bits, b: [u8]) fails { draw.Malformed } {
+    let at = (y * j.planes[c].wide + x) * 64
+    let k = scan.from
+    if k == 0 {
+        if scan.high > 0 {
+            if take(mut s, b, 1) != 0 { j.planes[c].waves[at] |= 1i16 << scan.low.to_i16() }
+        } else {
+            let .Some(code) = j.codes[j.planes[c].dc] else { fail draw.Malformed {} }
+            let bits = std.num.min(symbol(mut s, b, code), 16)
+            j.planes[c].before = std.num.clamp(j.planes[c].before + signed(mut s, b, bits), -32768, 32767)
+            j.planes[c].waves[at] = (j.planes[c].before << scan.low.to_i32()).to_i16()
+        }
+        if scan.to == 0 { return }
+        k = 1
+    }
+    if scan.high > 0 { return refine(mut j, c, at, k, mut scan, mut s, b)? }
+    if scan.nothing > 0 {
+        scan.nothing -= 1
+        return
+    }
+    let .Some(code) = j.codes[4 + j.planes[c].ac] else { fail draw.Malformed {} }
+    while k <= scan.to {
+        let v = symbol(mut s, b, code)
+        let (run, bits) = (v >> 4, v & 15)
+        if bits == 0 {
+            if run < 15 {
+                scan.nothing = (1u64 << run) - 1 + take(mut s, b, run).to_u64()
+                return
+            }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { return }
+        j.planes[c].waves[at + ZIGZAG[k].to_u64()] = (signed(mut s, b, bits) << scan.low.to_i32()).to_i16()
+        k += 1
+    }
+}
+
+/// One more bit for the numbers of a block, and the numbers that it makes different from 0.
+priv fn refine(mut j: Jpeg, c: u64, at: u64, from: u64, mut scan: Scan, mut s: Bits, b: [u8]) fails { draw.Malformed } {
+    let one = 1i16 << scan.low.to_i16()
+    let k = from
+    let .Some(code) = j.codes[4 + j.planes[c].ac] else { fail draw.Malformed {} }
+    if scan.nothing == 0 {
+        while k <= scan.to {
+            let v = symbol(mut s, b, code)
+            let (run, bits) = (v >> 4, v & 15)
+            let fresh: i16 = 0
+            if bits == 0 {
+                if run < 15 {
+                    scan.nothing = (1u64 << run) + take(mut s, b, run).to_u64()
+                    break
+                }
+            } else { fresh = if take(mut s, b, 1) != 0 { one } else { -one } }
+            while k <= scan.to {
+                let i = at + ZIGZAG[k].to_u64()
+                k += 1
+                let old = j.planes[c].waves[i]
+                if old != 0 {
+                    j.planes[c].waves[i] = more_exact(old, one, take(mut s, b, 1) != 0)
+                    continue
+                }
+                if run == 0 {
+                    if fresh != 0 { j.planes[c].waves[i] = fresh }
+                    break
+                }
+                run -= 1
+            }
+        }
+    }
+    if scan.nothing > 0 {
+        while k <= scan.to {
+            let i = at + ZIGZAG[k].to_u64()
+            k += 1
+            let old = j.planes[c].waves[i]
+            if old != 0 { j.planes[c].waves[i] = more_exact(old, one, take(mut s, b, 1) != 0) }
+        }
+        scan.nothing -= 1
+    }
+}
+priv fn more_exact(old: i16, one: i16, set: bool) -> i16 { if !set || (old.to_i32().abs() & one.to_i32()) != 0 { old } else if old > 0 { old + one } else { old - one } }
+
+// ---- waves ----
+
+/// Half the cosine of 1, 2, 3, 5, 6 and 7 sixteenths of a half turn, after that of 4.
+const COSINES: (f32, f32, f32, f32, f32, f32, f32) = (0.35355339, 0.49039264, 0.46193977, 0.41573481, 0.27778512, 0.19134172, 0.09754516)
+
+/// Eight waves, `step` apart, become eight points.
+priv fn sum_waves(mut m: [f32; 64], at: u64, step: u64) {
+    let (x0, x1, x2, x3) = (m[at], m[at + step], m[at + step * 2], m[at + step * 3])
+    let (x4, x5, x6, x7) = (m[at + step * 4], m[at + step * 5], m[at + step * 6], m[at + step * 7])
+    let (c0, c1, c2, c3, c5, c6, c7) = COSINES
+    let (sum, less) = ((x0 + x4) * c0, (x0 - x4) * c0)
+    let (p, q) = (x2 * c2 + x6 * c6, x2 * c6 - x6 * c2)
+    let even: [f32; 4] = [sum + p, less + q, less - q, sum - p]
+    let odd: [f32; 4] = [x1 * c1 + x3 * c3 + x5 * c5 + x7 * c7, x1 * c3 - x3 * c7 - x5 * c1 - x7 * c5, x1 * c5 - x3 * c1 + x5 * c7 + x7 * c3, x1 * c7 - x3 * c5 + x5 * c3 - x7 * c1]
+    for i in 0..4u64 {
+        m[at + step * i] = even[i] + odd[i]
+        m[at + step * (7 - i)] = even[i] - odd[i]
+    }
+}
+
+/// The other way around: how much of each wave is in eight points.
+priv fn find_waves(mut m: [f32; 64], at: u64, step: u64) {
+    let sum: [f32; 4] = [0.0; 4]
+    let less: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        sum[i] = m[at + step * i] + m[at + step * (7 - i)]
+        less[i] = m[at + step * i] - m[at + step * (7 - i)]
+    }
+    let (c0, c1, c2, c3, c5, c6, c7) = COSINES
+    m[at] = (sum[0] + sum[1] + sum[2] + sum[3]) * c0
+    m[at + step * 4] = (sum[0] - sum[1] - sum[2] + sum[3]) * c0
+    m[at + step * 2] = (sum[0] - sum[3]) * c2 + (sum[1] - sum[2]) * c6
+    m[at + step * 6] = (sum[0] - sum[3]) * c6 - (sum[1] - sum[2]) * c2
+    m[at + step] = less[0] * c1 + less[1] * c3 + less[2] * c5 + less[3] * c7
+    m[at + step * 3] = less[0] * c3 - less[1] * c7 - less[2] * c1 - less[3] * c5
+    m[at + step * 5] = less[0] * c5 - less[1] * c1 + less[2] * c7 + less[3] * c3
+    m[at + step * 7] = less[0] * c7 - less[1] * c5 + less[2] * c3 - less[3] * c1
+}
+
+/// The points of a plane, 0 to 255.
+priv fn points_of(p: Plane, quant: Vec<u16>) -> Vec<u8> {
+    let stride = p.wide * 8
+    let out: Vec<u8> = Vec.filled(stride * p.high * 8, 0)
+    let m: [f32; 64] = [0.0; 64]
+    for y in 0..p.high {
+        for x in 0..p.wide {
+            let from = (y * p.wide + x) * 64
+            let flat = true
+            for i in 0..64u64 {
+                let v = p.waves[from + i]
+                if i > 0 && v != 0 { flat = false }
+                m[i] = v.to_f32() * quant[i].to_f32()
+            }
+            let to = y * 8 * stride + x * 8
+            if flat {
+                let v = shade(m[0] / 8.0)
+                for row in 0..8u64 { for column in 0..8u64 { out[to + row * stride + column] = v } }
+                continue
+            }
+            for i in 0..8u64 { sum_waves(mut m, i, 8) }
+            for i in 0..8u64 { sum_waves(mut m, i * 8, 1) }
+            for row in 0..8u64 { for column in 0..8u64 { out[to + row * stride + column] = shade(m[row * 8 + column]) } }
+        }
+    }
+    out
+}
+priv fn shade(v: f32) -> u8 { std.num.clamp(v + 128.5, 0.0, 255.0).to_u8() }
+
+/// Where the points of a plane are that a row or column of the picture needs: two of them, and how
+/// much of the second, of 256. The middles of large points lie between those of small ones.
+priv fn mixes(n: u64, own: u64, most: u64) -> Vec<(u64, u64, i32)> {
+    let out: Vec<(u64, u64, i32)> = Vec.with_capacity(n)
+    let last = (n * own + most - 1) / most - 1
+    for i in 0..n {
+        let at = (2 * i + 1).to_i64() * own.to_i64() * 128 / most.to_i64() - 128
+        let whole = std.num.max(at, 0)
+        let first = std.num.min((whole / 256).to_u64(), last)
+        out.push((first, std.num.min(first + 1, last), (whole % 256).to_i32()))
+    }
+    out
+}
+
+/// The picture out of its planes.
+priv fn finish(j: Jpeg) -> draw.Image fails { draw.Malformed } {
+    let planes: Vec<Vec<u8>> = []
+    let across: Vec<Vec<(u64, u64, i32)>> = []
+    let down: Vec<Vec<(u64, u64, i32)>> = []
+    for p in j.planes {
+        if j.quant[p.quant].len() == 0 { fail draw.Malformed {} }
+        planes.push(points_of(p, j.quant[p.quant]))
+        across.push(mixes(j.w, p.h, j.most_h))
+        down.push(mixes(j.h, p.v, j.most_v))
+    }
+    let n = planes.len()
+    let pixels: Vec<u8> = Vec.filled(j.w * j.h * 4, 255)
+    // Three colors are YCbCr unless Adobe or their names say they are red, green and blue.
+    let named = n == 3 && j.planes[0].id == 'R' && j.planes[1].id == 'G' && j.planes[2].id == 'B'
+    let as_seen = n >= 3 && (if j.adobe is .Some(a) { a != 0 } else { n == 3 && !named })
+    let rows: Vec<Vec<i32>> = []
+    for _ in 0..n { rows.push(Vec.filled(j.w, 0)) }
+    for y in 0..j.h {
+        for c in 0..n {
+            let stride = j.planes[c].wide * 8
+            let (r0, r1, part) = down[c][y]
+            let (a, b) = (r0 * stride, r1 * stride)
+            if j.planes[c].h == j.most_h && part == 0 {
+                for x in 0..j.w { rows[c][x] = planes[c][a + x].to_i32() }
+                continue
+            }
+            for x in 0..j.w {
+                let (c0, c1, more) = across[c][x]
+                let above = planes[c][a + c0].to_i32() * (256 - more) + planes[c][a + c1].to_i32() * more
+                let below = planes[c][b + c0].to_i32() * (256 - more) + planes[c][b + c1].to_i32() * more
+                rows[c][x] = (above * (256 - part) + below * part + 32768) >> 16
+            }
+        }
+        for x in 0..j.w {
+            let at = (y * j.w + x) * 4
+            let p: [i32; 3] = [rows[0][x], if n > 1 { rows[1][x] } else { rows[0][x] }, if n > 1 { rows[2][x] } else { rows[0][x] }]
+            if as_seen {
+                let (l, u, v) = (p[0].to_f32(), p[1].to_f32() - 128.0, p[2].to_f32() - 128.0)
+                p = [byte(l + 1.402 * v), byte(l - 0.344136 * u - 0.714136 * v), byte(l + 1.772 * u)]
+            }
+            // Four colors are ink, and Adobe stores how much of the paper shows.
+            if n == 4 { for c in 0..3u64 { p[c] = p[c] * rows[3][x] / 255 } }
+            for c in 0..3u64 { pixels[at + c] = p[c].to_u8() }
+        }
+    }
+    draw.Image { w: j.w, h: j.h, pixels }
+}
+priv fn byte(v: f32) -> i32 { std.num.clamp(v + 0.5, 0.0, 255.0).to_i32() }
+
+/// The picture the way it is looked at: `how` is the number cameras write.
+priv fn turned(move m: draw.Image, how: u64) -> draw.Image {
+    if how <= 1 { return m }
+    let (w, h) = if how >= 5 { (m.h, m.w) } else { (m.w, m.h) }
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = match how {
+                2 => (m.w - 1 - x, y)
+                3 => (m.w - 1 - x, m.h - 1 - y)
+                4 => (x, m.h - 1 - y)
+                5 => (y, x)
+                6 => (y, m.h - 1 - x)
+                7 => (m.w - 1 - y, m.h - 1 - x)
+                _ => (m.w - 1 - y, x)
+            }
+            for c in 0..4u64 { pixels.push(m.pixels[(fy * m.w + fx) * 4 + c]) }
+        }
+    }
+    draw.Image { w, h, pixels }
+}
+
+// ---- writing ----
+
+/// The codes the standard suggests, as they are in a file: for each its number, 16 counts and the
+/// symbols. Averages of brightness, the rest of it, then the same for color.
+const CODES: [u8; 416] = b"\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x10\x00\x02\x01\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01\x7d\x01\x02\x03\x00\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0\x24\x33\x62\x72\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\x01\x00\x03\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x11\x00\x02\x01\x02\x04\x04\x03\x04\x07\x05\x04\x04\x00\x01\x02\x77\x00\x01\x02\x03\x11\x04\x05\x21\x31\x06\x12\x41\x51\x07\x61\x71\x13\x22\x32\x81\x08\x14\x42\x91\xa1\xb1\xc1\x09\x23\x33\x52\xf0\x15\x62\x72\xd1\x0a\x16\x24\x34\xe1\x25\xf1\x17\x18\x19\x1a\x26\x27\x28\x29\x2a\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa"
+/// Where the codes start.
+const CODE_AT: [u64; 4] = [0, 29, 208, 237]
+/// The sizes of steps the standard suggests, for brightness and for color.
+const STEPS: [[u8; 64]; 2] = [
+    [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62
+        18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99
+    ]
+    [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+    ]
+]
+
+/// Bits on their way into a file.
+priv struct Written {
+    out: std.bytes.Bytes
+    held: u64
+    count: u64
+}
+priv fn put(mut w: Written, code: u64, n: u64) {
+    w.held = (w.held << n | code) & 0xffff_ffff
+    w.count += n
+    while w.count >= 8 {
+        let b = (w.held >> (w.count - 8) & 255).to_u8()
+        w.out.push_byte(b)
+        if b == 0xff { w.out.push_byte(0) }
+        w.count -= 8
+    }
+}
+
+/// For each symbol its code, and in the upper half how many bits that has.
+priv fn codes_of(table: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    let code: u32 = 0
+    let i: u64 = 16
+    for l in 0..16u64 {
+        for _ in 0..table[l] {
+            out[table[i].to_u64()] = (l + 1).to_u32() << 16 | code
+            code += 1
+            i += 1
+        }
+        code *= 2
+    }
+    out
+}
+
+priv fn put_part(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_bytes([0xff, kind])
+    out.push_u16_be((body.len() + 2).to_u16())
+    out.push_bytes(body)
+}
+
+/// Writes a picture as a JPEG, without its transparency. `quality` goes from 0 to 1.
+pub fn write(m: draw.Image, quality: f64) -> Vec<u8> {
+    let good = std.num.clamp(quality * 100.0, 1.0, 100.0)
+    let scale = if good < 50.0 { 50.0 / good } else { 2.0 - good / 50.0 }
+    let steps: [[f32; 64]; 2] = [[1.0; 64]; 2]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xff, 0xd8])
+    put_part(mut out, 0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0")
+    for t in 0..2u64 {
+        let table = std.bytes.Bytes.new()
+        table.push_byte(t.to_u8())
+        for z in ZIGZAG {
+            let step = std.num.clamp((STEPS[t][z.to_u64()].to_f64() * scale + 0.5).floor(), 1.0, 255.0)
+            steps[t][z.to_u64()] = step.to_f32()
+            table.push_byte(step.to_u8())
+        }
+        put_part(mut out, 0xdb, table.view_of())
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(8)
+    head.push_u16_be(m.h.to_u16())
+    head.push_u16_be(m.w.to_u16())
+    head.push_bytes([3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
+    put_part(mut out, 0xc0, head.view_of())
+    put_part(mut out, 0xc4, CODES[..])
+    let codes: Vec<Vec<u32>> = []
+    for at in CODE_AT { codes.push(codes_of(CODES[(at + 1)..CODES.len()])) }
+    put_part(mut out, 0xda, [3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])
+    let w = Written { out, held: 0, count: 0 }
+    let before: [i32; 3] = [0; 3]
+    let blocks: [[f32; 64]; 3] = [[0.0; 64]; 3]
+    for y in 0..(m.h + 7) / 8 {
+        for x in 0..(m.w + 7) / 8 {
+            for i in 0..64u64 {
+                // Beyond the edge the last pixel goes on.
+                let at = (std.num.min(y * 8 + i / 8, m.h - 1) * m.w + std.num.min(x * 8 + i % 8, m.w - 1)) * 4
+                let (r, g, b) = (m.pixels[at].to_f32(), m.pixels[at + 1].to_f32(), m.pixels[at + 2].to_f32())
+                blocks[0][i] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                blocks[1][i] = -0.168736 * r - 0.331264 * g + 0.5 * b
+                blocks[2][i] = 0.5 * r - 0.418688 * g - 0.081312 * b
+            }
+            for c in 0..3u64 {
+                let t: u64 = if c == 0 { 0 } else { 1 }
+                for i in 0..8u64 { find_waves(mut blocks[c], i * 8, 1) }
+                for i in 0..8u64 { find_waves(mut blocks[c], i, 8) }
+                before[c] = put_block(mut w, blocks[c], steps[t], codes[t * 2], codes[t * 2 + 1], before[c])
+            }
+        }
+    }
+    // The last byte is filled with ones.
+    if w.count > 0 {
+        let missing = 8 - w.count
+        put(mut w, (1u64 << missing) - 1, missing)
+    }
+    w.out.push_bytes([0xff, 0xd9])
+    w.out.into_vec()
+}
+
+/// Writes a block and returns its average, which the next one is measured from.
+priv fn put_block(mut w: Written, m: [f32; 64], steps: [f32; 64], dc: Vec<u32>, ac: Vec<u32>, before: i32) -> i32 {
+    let average = (m[0] / steps[0]).round().to_i32()
+    put_number(mut w, dc, 0, average - before)
+    let run: u64 = 0
+    for k in 1..64u64 {
+        let i = ZIGZAG[k].to_u64()
+        let v = (m[i] / steps[i]).round().to_i32()
+        if v == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            put(mut w, (ac[0xf0] & 0xffff).to_u64(), (ac[0xf0] >> 16).to_u64())
+            run -= 16
+        }
+        put_number(mut w, ac, run, v)
+        run = 0
+    }
+    if run > 0 { put(mut w, (ac[0] & 0xffff).to_u64(), (ac[0] >> 16).to_u64()) }
+    average
+}
+
+/// The code for a run of zeros and the size of a number, then the number.
+priv fn put_number(mut w: Written, codes: Vec<u32>, run: u64, v: i32) {
+    let size: u64 = 0
+    while v.abs() >> size.to_i32() != 0 { size += 1 }
+    let code = codes[run << 4 | size]
+    put(mut w, (code & 0xffff).to_u64(), (code >> 16).to_u64())
+    if size > 0 { put(mut w, (if v < 0 { v + (1 << size.to_i32()) - 1 } else { v }).to_u64(), size) }
+}
