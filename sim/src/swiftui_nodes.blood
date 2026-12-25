@@ -99,6 +99,9 @@ pub const HEARD: u64 = 1 << 22
 /// has happened; see [[swiftui.paging.rests]].
 pub const PAGED: u64 = 1 << 23
 pub const AWAKE: u64 = 1 << 24
+/// It has to be evaluated for nothing but a `@State` of a view further out, which it read through a
+/// closure of that view's; see [[borrow]].
+const BORROWED: u64 = 1 << 25
 /// For whatever a kind of view has to remember.
 pub const FLAG_A: u64 = 1 << 16
 pub const FLAG_B: u64 = 1 << 17
@@ -442,16 +445,35 @@ pub fn is_modifier(n: u64) -> bool needs { std.Unsafe } { k.r64(n + OF) != k.r64
 /// The view being evaluated, if any, read the location `o`, which keeps its readers at `readers`.
 pub fn depend(o: u64, readers: u64) needs { std.Unsafe, k.Sys } {
     let n = k.r64(swiftui.world.EVALUATING)
-    if n == 0 || swiftui.list.has(k.r64(n + READS), o) { return }
+    if n == 0 || reads(n, o) { return }
     swiftui.list.push(n + READS, objc.retain(o))
     swiftui.list.push(readers, n)
 }
+priv fn reads(n: u64, o: u64) -> bool needs { std.Unsafe } { swiftui.list.has(k.r64(n + READS), o) || swiftui.list.has(k.r64(n + READS), o | BY_CLOSURE) }
+/// Added to a location in READS.
+const BY_CLOSURE: u64 = 1
+
+/// The view being evaluated is about to read the location of a `@State`. If it is not its own, a
+/// closure of a view further out does so, which has a copy of that view as it was: for SwiftUI the
+/// value belongs to the copy. While the view is there that makes no difference, since the one
+/// further out gives it a new closure when the value changes. A view on its way out gets none and
+/// stays as it is, so that `ForEach(items.indices) { Text(items[$0]) }` can go when `items` is empty.
+pub fn borrow(o: u64) needs { std.Unsafe, k.Sys } {
+    let n = k.r64(swiftui.world.EVALUATING)
+    if n == 0 || owns(n, o) || reads(n, o) { return }
+    let _ = objc.retain(o)
+    swiftui.list.push(n + READS, o | BY_CLOSURE)
+    swiftui.list.push(swiftui.state.readers(o), n)
+}
+/// Is this one of the locations its property wrappers have?
+priv fn owns(n: u64, o: u64) -> bool needs { std.Unsafe } { swiftui.list.has(k.r64(n + PROPERTIES), o) }
 
 pub fn forget_reads(n: u64) needs { guest.App } {
     let reads = k.r64(n + READS)
     for i in 0..swiftui.list.count(reads) {
-        swiftui.state.forget(swiftui.list.get(reads, i), n)
-        objc.release(swiftui.list.get(reads, i))
+        let o = swiftui.list.get(reads, i) & ~BY_CLOSURE
+        swiftui.state.forget(o, n)
+        objc.release(o)
     }
     swiftui.list.clear(reads)
     swiftui.list.clear(k.r64(n + ASKED))
@@ -493,14 +515,27 @@ pub fn observed(b: u64) needs { std.Unsafe, k.Sys } {
 
 /// The view has to be evaluated again, in an update with the transaction that runs now.
 pub fn mark(n: u64) needs { std.Unsafe, k.Sys } {
+    lower(n, BORROWED)
     k.w64(swiftui.world.DIRTY, 1)
     events.wake()
     if !swiftui.waves.defers(n) { mark_now(n) }
 }
 
+/// The same because the location `o`, which it read, has another value; with `now` in the very next
+/// update.
+pub fn mark_reader(n: u64, o: u64, now: bool) needs { std.Unsafe, k.Sys } {
+    let only = (has(n, BORROWED) || !has(n, DIRTY)) && swiftui.list.has(k.r64(n + READS), o | BY_CLOSURE)
+    if now { mark_now(n) } else { mark(n) }
+    if only { raise(n, BORROWED) } else { lower(n, BORROWED) }
+}
+
 /// The same for the very next update.
 pub fn mark_now(n: u64) needs { std.Unsafe } {
     raise(n, DIRTY)
+    raise_below(n)
+}
+/// Has the next update look for `n`.
+priv fn raise_below(n: u64) needs { std.Unsafe } {
     let p = k.r64(n + PARENT)
     while p != 0 && !has(p, BELOW) {
         raise(p, BELOW)
@@ -508,20 +543,39 @@ pub fn mark_now(n: u64) needs { std.Unsafe } {
     }
 }
 
-/// Evaluates everything that is marked, parents first.
-pub fn update(n: u64) needs { guest.App } {
-    if has(n, DIRTY) { evaluate(n) }
+/// Evaluates everything that is marked, parents first. `around` is the view on its way out that `n`
+/// is in, or 0.
+pub fn update(n: u64, around: u64 = 0) needs { guest.App } {
+    let going = if around == 0 && has(n, GOING) { n } else { around }
+    // What it borrowed from outside is as it was. If it stays after all it has to hear of it.
+    let waits = going != 0 && has(n, BORROWED) && borrows_outside(n, going)
+    if waits { raise_below(n) }
+    if has(n, DIRTY) && !waits { evaluate(n) }
     if has(n, BELOW) {
         lower(n, BELOW)
         let c = k.r64(n + FIRST)
         while c != 0 {
             let next = k.r64(c + NEXT)
-            update(c)
+            update(c, going)
             c = next
         }
         // Views that `n` only lists were others.
-        if has(n, DIRTY) { evaluate(n) }
+        if has(n, DIRTY) && !waits { evaluate(n) }
     }
+}
+/// Does no `@State` that `n` has borrowed belong to a view in `going`?
+priv fn borrows_outside(n: u64, going: u64) -> bool needs { std.Unsafe } {
+    let reads = k.r64(n + READS)
+    for i in 0..swiftui.list.count(reads) {
+        let o = swiftui.list.get(reads, i)
+        if (o & BY_CLOSURE) == 0 { continue }
+        let p = n
+        while p != going {
+            p = k.r64(p + PARENT)
+            if owns(p, o & ~BY_CLOSURE) { return false }
+        }
+    }
+    true
 }
 
 /// The items `n` stands for may not be the same any more.
@@ -780,7 +834,7 @@ pub fn keep_env(n: u64, made: u64) -> u64 needs { guest.App } {
 
 /// Asks a view what it consists of, and all views below it whose value is another one.
 pub fn evaluate(n: u64) needs { guest.App } {
-    lower(n, DIRTY)
+    lower(n, DIRTY | BORROWED)
     forget_reads(n)
     let kind = k.r64(n + KIND)
     let c = begin(n)
