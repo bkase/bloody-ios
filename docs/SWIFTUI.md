@@ -709,11 +709,9 @@ Mistakes that cost time:
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
   The title of a split view's middle column that came first can stay small on Apple's when somebody
-  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps the color
-  of the first screen that gives it one on Apple's; ours takes each screen's. Closures of
-  `userActivity` run once when a view appears, on Apple's three times. When a stack, a split view or a
-  tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
-  once more; ours stay silent.
+  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps what the
+  first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
+  each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
   any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
@@ -1062,8 +1060,9 @@ Rules that were measured, and that are easy to break:
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
 - An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
-  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
-  of the row. In edit mode the red circle only shows the button.
+  where it came down. A destructive one, such as the `Delete` of `onDelete`, also waits until the
+  finger is 49 points from the other side of the list. In edit mode the red circle only shows the
+  button.
 - Rows of plain and inset lists have the background of the screen behind them, and what `.background`
   puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
