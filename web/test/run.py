@@ -16,7 +16,7 @@ ALT, CONTROL = 1, 2
 failures = 0
 
 # Times every callback the page runs before a refresh of the screen, and keeps what pictures the
-# last one put where, in pixels of the screen.
+# last one put where, in pixels of the screen, and where each word was written last.
 WATCH_FRAMES = """
 window.frames_seen = [];
 window.shown = [];
@@ -28,9 +28,11 @@ window.requestAnimationFrame = (act) => ask((now) => {
   window.frames_seen.push([now, performance.now() - start]);
 });
 window.puzzled = 0;
+window.words = {};
 const write = CanvasRenderingContext2D.prototype.fillText;
 CanvasRenderingContext2D.prototype.fillText = function (text, ...at) {
   window.puzzled += text.includes("do not understand each other");
+  window.words[text] = at;
   write.call(this, text, ...at);
 };
 const draw = CanvasRenderingContext2D.prototype.drawImage;
@@ -71,6 +73,12 @@ def close(a, b, by=1.0):
 
 def near(a, b, by=1.0):
     return a is not None and all(close(p, q, by) for p, q in zip(a, b))
+
+
+def press(b, label):
+    """Clicks the button of the toolbar with this word."""
+    x, y = b.run(f"window.words[{json.dumps(label)}]")[:2]
+    b.click(x + 4, y - 4)
 
 
 class View:
@@ -208,7 +216,7 @@ def main(b):
     e = received()
     check("F forks, and the fork is watched", {"kind": "fork", "node": 1, "count": 1} in e and {"kind": "watch", "node": 2, "on": True} in e, e)
     shot("04-fork")
-    b.click(503, 938)
+    press(b, "×10")
     rest()
     check("×10 forks ten times", {"kind": "fork", "node": 1, "count": 10} in received())
     home()
@@ -360,7 +368,7 @@ def many(b, shot, rest, home):
 
     b.key("ArrowLeft")
     received()
-    b.click(551, 938)
+    press(b, "×100")
     rest()
     rest()
     home()
@@ -388,7 +396,7 @@ def many(b, shot, rest, home):
     check("an animation keeps up", s["apart"] < 20, s)
 
     received()
-    b.click(607, 938)
+    press(b, "×1000")
     time.sleep(3)
     home()
     time.sleep(1)
