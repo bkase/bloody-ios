@@ -1,0 +1,469 @@
+/// NSMethodSignature and NSInvocation: a message as an object, with its arguments and its result.
+///
+/// Compiled code passes arguments in registers and on the stack by fixed rules, which depend on their
+/// types alone. [[plan]] works them out once per signature; the plan says for each argument where its
+/// bytes lie in the invocation and how they travel. [[forward_with]] fills an invocation from the
+/// registers of a call that is under way, [[run]] does the reverse.
+namespace foundation
+
+@derive(Copy, Eq, Show)
+pub enum InvocationFn {
+    SignatureWith, Count, ArgumentAt, FrameLength, OneWay, ResultType, ResultLength, SameSignature, SignatureHash, SignatureText,
+    MethodSignature, InstanceSignature, Forward,
+    New, Signature, Retain, Retained, Target, SetTarget, Selector, SetSelector, GetResult, SetResult, GetArgument, SetArgument, Invoke, InvokeWith, InvokeUsing, Drop,
+    ProxyNew, ProxyYes, ProxyAsk, ProxyForward, ProxySignature, ProxySelf, ProxyText,
+    UndoSignature, UndoForward
+}
+
+const INVOCATION_TABLE: [(str, InvocationFn); 46] = [
+    ("+[NSMethodSignature signatureWithObjCTypes:]", .SignatureWith)
+    ("-[NSMethodSignature numberOfArguments]", .Count)
+    ("-[NSMethodSignature getArgumentTypeAtIndex:]", .ArgumentAt)
+    ("-[NSMethodSignature frameLength]", .FrameLength)
+    ("-[NSMethodSignature isOneway]", .OneWay)
+    ("-[NSMethodSignature methodReturnType]", .ResultType)
+    ("-[NSMethodSignature methodReturnLength]", .ResultLength)
+    ("-[NSMethodSignature isEqual:]", .SameSignature)
+    ("-[NSMethodSignature hash]", .SignatureHash)
+    ("-[NSMethodSignature debugDescription]", .SignatureText)
+    ("+[NSInvocation invocationWithMethodSignature:]", .New)
+    ("-[NSInvocation methodSignature]", .Signature)
+    ("-[NSInvocation retainArguments]", .Retain)
+    ("-[NSInvocation argumentsRetained]", .Retained)
+    ("-[NSInvocation target]", .Target)
+    ("-[NSInvocation setTarget:]", .SetTarget)
+    ("-[NSInvocation selector]", .Selector)
+    ("-[NSInvocation setSelector:]", .SetSelector)
+    ("-[NSInvocation getReturnValue:]", .GetResult)
+    ("-[NSInvocation setReturnValue:]", .SetResult)
+    ("-[NSInvocation getArgument:atIndex:]", .GetArgument)
+    ("-[NSInvocation setArgument:atIndex:]", .SetArgument)
+    ("-[NSInvocation invoke]", .Invoke)
+    ("-[NSInvocation invokeWithTarget:]", .InvokeWith)
+    ("-[NSInvocation invokeUsingIMP:]", .InvokeUsing)
+    ("-[NSInvocation dealloc]", .Drop)
+    ("-[NSObject methodSignatureForSelector:]", .MethodSignature)
+    ("+[NSObject instanceMethodSignatureForSelector:]", .InstanceSignature)
+    ("-[NSObject forwardInvocation:]", .Forward)
+    // A class of its own beside NSObject, that knows hardly anything itself.
+    ("+[NSProxy alloc]", .ProxyNew)
+    ("+[NSProxy allocWithZone:]", .ProxyNew)
+    ("+[NSProxy class]", .ProxySelf)
+    ("+[NSProxy self]", .ProxySelf)
+    ("+[NSProxy initialize]", .ProxySelf)
+    ("+[NSProxy load]", .ProxySelf)
+    ("-[NSProxy methodSignatureForSelector:]", .ProxySignature)
+    ("-[NSProxy forwardInvocation:]", .ProxyForward)
+    ("-[NSProxy isProxy]", .ProxyYes)
+    ("-[NSProxy description]", .ProxyText)
+    ("-[NSProxy debugDescription]", .ProxyText)
+    ("-[NSProxy isKindOfClass:]", .ProxyAsk)
+    ("-[NSProxy isMemberOfClass:]", .ProxyAsk)
+    ("-[NSProxy conformsToProtocol:]", .ProxyAsk)
+    ("-[NSProxy respondsToSelector:]", .ProxyAsk)
+    ("-[NSUndoManagerProxy methodSignatureForSelector:]", .UndoSignature)
+    ("-[NSUndoManagerProxy forwardInvocation:]", .UndoForward)
+]
+
+/// What NSProxy has in common with NSObject.
+const SHARED: str = "retain release autorelease retainCount dealloc self class superclass isEqual: hash zone finalize performSelector: performSelector:withObject: performSelector:withObject:withObject: methodForSelector: doesNotRecognizeSelector: allowsWeakReference retainWeakReference _isDeallocating"
+const SHARED_BY_CLASS: str = "superclass isSubclassOfClass: instancesRespondToSelector: instanceMethodForSelector: instanceMethodSignatureForSelector: hash isEqual: description debugDescription"
+
+const INVOCATION_ROOT: u64 = world.PART_ROOTS + (api.FOUNDATION_REST - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The signatures made so far, one for each text of types, as a chain.
+const SIGNATURES: u64 = INVOCATION_ROOT
+
+// A signature: its types as interned C text, its plan, how many arguments, how many bytes they take in an
+// invocation and on the stack, the next in the chain.
+const SIGN_TYPES: u64 = 1
+const SIGN_PLAN: u64 = 2
+const SIGN_COUNT: u64 = 3
+const SIGN_BYTES: u64 = 4
+const SIGN_STACK: u64 = 5
+const SIGN_NEXT: u64 = 6
+const SIGN_SLOTS: u64 = 7
+
+// A row of a plan. The first is the result's.
+const TRAVELS: u64 = 0
+/// Number of the first register, or how far up the stack.
+const PLACED_AT: u64 = 1
+/// Bytes of each number, for those in floating-point registers.
+const WIDTH: u64 = 2
+/// Where its bytes are in an invocation, and how many.
+const BYTES_AT: u64 = 3
+const BYTE_COUNT: u64 = 4
+/// Its type as interned C text.
+const TYPE_AT: u64 = 5
+const ROW_WORDS: u64 = 6
+
+/// Ways to travel: in x registers, in floating-point registers, on the stack; large ones by their address,
+/// in an x register or on the stack.
+const IN_X: u64 = 0
+const IN_D: u64 = 1
+const ON_STACK: u64 = 2
+const BY_X: u64 = 3
+const BY_STACK: u64 = 4
+
+// An invocation: signature, its bytes, may it keep its arguments alive?, code to call instead of sending.
+const INV_SIGNATURE: u64 = 1
+const INV_BYTES: u64 = 2
+const INV_KEEPS: u64 = 3
+const INV_COPIES: u64 = 4
+const INV_SLOTS: u64 = 5
+
+pub fn create_invocations() needs { std.Unsafe, k.Sys } {
+    let root = k.r64(world.NSOBJECT)
+    let _ = objc.define("NSMethodSignature", root, 8 * SIGN_SLOTS)
+    let _ = objc.define("NSInvocation", root, 8 * INV_SLOTS)
+    let proxy = objc.find("NSProxy")
+    objc.add_methods(proxy, [(objc.sel(n), objc.method(root, objc.sel(n))) for n in SHARED.split(" ") if objc.method(root, objc.sel(n)) != 0])
+    objc.add_methods(objc.isa(proxy), [(objc.sel(n), objc.method(objc.isa(root), objc.sel(n))) for n in SHARED_BY_CLASS.split(" ") if objc.method(objc.isa(root), objc.sel(n)) != 0])
+    // Whom to call and the manager that shall remember it.
+    let _ = objc.define("NSUndoManagerProxy", proxy, 24)
+    part.bind(api.FOUNDATION_REST, INVOCATION_TABLE)
+}
+
+/// How many floating-point numbers of one kind a type is made of, and the bytes of each: none for all
+/// others, and for more than four.
+fn floats_in(types: str) -> (u64, u64) {
+    let b: [u8] = types
+    let kind: u8 = 0
+    let n: u64 = 0
+    let naming = false
+    let times: u64 = 1
+    for i in 0..b.len() {
+        match b[i] {
+            '{' | '(' => { naming = true }
+            '=' => { naming = false }
+            '}' | ')' | ']' => {}
+            '[' => { times = 0 }
+            c if naming => {}
+            c if c >= '0' && c <= '9' => { times = times * 10 + (c - '0').to_u64() }
+            c if (c == 'f' || c == 'd') && (kind == 0 || kind == c) => {
+                kind = c
+                n += times
+                times = 1
+            }
+            _ => return (0, 0)
+        }
+    }
+    if n == 0 || n > 4 { (0, 0) } else { (n, if kind == 'f' { 4 } else { 8 }) }
+}
+
+/// How arguments of these types travel, by Apple's rules for arm64: small ones in x0 to x7, floating-point numbers
+/// and structs of up to four of them in the other registers, the rest on the stack. The numbers are those
+/// of a row; the result comes first.
+fn plan(all: [(str, u64, u64)]) -> (Vec<[u64; 5]>, u64) {
+    let out: Vec<[u64; 5]> = []
+    let (x, d, stack, bytes) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..all.len() {
+        let (type, size, align) = (all[i].0.clone(), if all[i].0.starts_with("[") { 8 } else { all[i].1 }, if all[i].0.starts_with("[") { 8 } else { std.num.max(all[i].2, 1) })
+        let (floats, width) = floats_in(type)
+        let words = k.round_up(size, 8) / 8
+        let row = if i == 0 {
+            if floats > 0 { [IN_D, 0, width, bytes, size] } else if size > 16 { [BY_X, 8, 8, bytes, size] } else { [IN_X, 0, 8, bytes, size] }
+        } else if floats > 0 && d + floats <= 8 {
+            d += floats
+            [IN_D, d - floats, width, bytes, size]
+        } else if floats == 0 && size > 16 {
+            x += 1
+            if x <= 8 { [BY_X, x - 1, 8, bytes, size] } else {
+                stack = k.round_up(stack, 8) + 8
+                [BY_STACK, stack - 8, 8, bytes, size]
+            }
+        } else if floats == 0 && x + words <= 8 {
+            x += words
+            [IN_X, x - words, 8, bytes, size]
+        } else {
+            // After the first that has no room, none goes into registers of its kind.
+            if floats > 0 { d = 8 } else { x = 8 }
+            let at = k.round_up(stack, align)
+            stack = at + size
+            [ON_STACK, at, 8, bytes, size]
+        }
+        out.push(row)
+        bytes += k.round_up(size, 16)
+    }
+    (out, k.round_up(stack, 16))
+}
+
+/// The signature for types as compilers write them.
+pub fn signature_of(types: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let kept = objc.sel(k.cstr(types))
+    let s = k.r64(SIGNATURES)
+    while s != 0 {
+        if slot(s, SIGN_TYPES) == kept { return s }
+        s = slot(s, SIGN_NEXT)
+    }
+    let all = [(t.clone(), 0u64, 0u64) for t in split_types(kept)]
+    for i in 0..all.len() {
+        let (size, align, _) = measure(objc.sel(all[i].0))
+        all[i] = (all[i].0.clone(), size, align)
+    }
+    let (rows, stack) = plan(all)
+    let at = world.statics(rows.len() * ROW_WORDS * 8)
+    let bytes: u64 = 0
+    for i in 0..rows.len() {
+        for j in 0..5u64 { k.w64(at + (i * ROW_WORDS + j) * 8, rows[i][j]) }
+        k.w64(at + (i * ROW_WORDS + TYPE_AT) * 8, objc.sel(all[i].0))
+        bytes = rows[i][BYTES_AT] + k.round_up(rows[i][BYTE_COUNT], 16)
+    }
+    s = part.new("NSMethodSignature")
+    put(s, SIGN_TYPES, kept)
+    put(s, SIGN_PLAN, at)
+    put(s, SIGN_COUNT, rows.len() - 1)
+    put(s, SIGN_BYTES, bytes)
+    put(s, SIGN_STACK, stack)
+    put(s, SIGN_NEXT, k.r64(SIGNATURES))
+    k.w64(SIGNATURES, s)
+    s
+}
+
+/// One number of the plan's row for argument `i`; -1 is the result.
+priv fn planned(signature: u64, i: i64, what: u64) -> u64 needs { std.Unsafe } { k.r64(slot(signature, SIGN_PLAN) + ((i + 1).to_u64() * ROW_WORDS + what) * 8) }
+
+/// The signature of the method a class has or promises, or 0.
+pub fn signature_for(cls: u64, selector: u64) -> u64 needs { guest.App } {
+    if cls == 0 || selector == 0 { return 0 }
+    let types = if objc.find_method(cls, selector) == 0 { objc.promised_types(cls, selector) } else {
+        let own = objc.types_of(cls, selector)
+        if own != 0 && k.r8(own) != 0 { own } else { types_text(cls, selector) }
+    }
+    if types == 0 { 0 } else { signature_of(types) }
+}
+
+pub fn new_invocation(signature: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let v = part.new("NSInvocation")
+    put(v, INV_SIGNATURE, signature)
+    put(v, INV_BYTES, heap.zalloc(slot(signature, SIGN_BYTES) + 16))
+    v
+}
+
+/// Where in an invocation the bytes of argument `i` are; -1 is the result.
+fn bytes_of(v: u64, i: i64) -> u64 needs { std.Unsafe } { slot(v, INV_BYTES) + planned(slot(v, INV_SIGNATURE), i, BYTES_AT) }
+
+/// The first letter that says what an argument is, behind `const` and its like.
+priv fn kind_of_argument(v: u64, i: i64) -> str needs { std.Unsafe, k.Sys } {
+    let t = k.cstr(planned(slot(v, INV_SIGNATURE), i, TYPE_AT))
+    while !t.is_empty() && "rnNoORVA".contains(t[0..1]) { t = t[1..].clone() }
+    if t.starts_with("@?") { "@?" } else { t[0..std.num.min(t.len(), 1)].clone() }
+}
+
+/// Keeps what an argument is from now on alive, or lets go of it.
+priv fn hold_argument(v: u64, i: i64, keep: bool) needs { guest.App } {
+    let at = bytes_of(v, i)
+    match kind_of_argument(v, i) {
+        "@" => { if keep { let _ = objc.retain(k.r64(at)) } else { objc.release(k.r64(at)) } }
+        "@?" => { if keep { k.w64(at, objc_api.block_copy(k.r64(at))) } else { objc_api.block_release(k.r64(at)) } }
+        "*" => {
+            if !keep { return }
+            // Copied texts live as long as the invocation: an array of NSData.
+            let from = k.r64(at)
+            if from == 0 { return }
+            if slot(v, INV_COPIES) == 0 { put(v, INV_COPIES, new(ARRAY_M)) }
+            let copy = new_data(k.bytes(from, k.cstr(from).len() + 1))
+            push_on(slot(v, INV_COPIES), copy)
+            objc.release(copy)
+            k.w64(at, data_at(copy))
+        }
+        _ => {}
+    }
+}
+
+/// Fills an invocation from the registers of the call under way.
+priv fn take(v: u64, f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    let s = slot(v, INV_SIGNATURE)
+    for i in 0..slot(s, SIGN_COUNT).to_i64() {
+        let (to, place, size, width) = (bytes_of(v, i), planned(s, i, PLACED_AT), planned(s, i, BYTE_COUNT), planned(s, i, WIDTH))
+        match planned(s, i, TRAVELS) {
+            IN_X => { let _ = k.Sys.memcpy(to, f.address_of(place), size) }
+            IN_D => { for j in 0..size / width { let _ = k.Sys.memcpy(to + j * width, f.at + 80 + (place + j) * 16, width) } }
+            ON_STACK => { let _ = k.Sys.memcpy(to, f.stack() + place, size) }
+            BY_X => { let _ = k.Sys.memcpy(to, f.x(place), size) }
+            _ => { let _ = k.Sys.memcpy(to, k.r64(f.stack() + place), size) }
+        }
+    }
+}
+
+/// Puts an invocation's result where the caller under way expects it.
+priv fn give(v: u64, f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    let s = slot(v, INV_SIGNATURE)
+    let (from, size, width) = (bytes_of(v, -1), planned(s, -1, BYTE_COUNT), planned(s, -1, WIDTH))
+    match planned(s, -1, TRAVELS) {
+        IN_X => {
+            f.set(0, widened(from, size, kind_of_argument(v, -1)))
+            if size > 8 { f.set(1, k.r64(from + 8)) }
+        }
+        IN_D => { for j in 0..size / width { let _ = k.Sys.memcpy(f.at + 80 + j * 16, from + j * width, width) } }
+        _ => { let _ = k.Sys.memcpy(f.x(8), from, size) }
+    }
+}
+
+/// A number as it is in a register: small ones fill 32 bits, with their sign.
+priv fn widened(at: u64, size: u64, letter: str) -> u64 needs { std.Unsafe } {
+    match letter {
+        "c" => signed(k.r8(at).to_u64(), 8) & 0xffff_ffff
+        "s" => signed(k.r16(at).to_u64(), 16) & 0xffff_ffff
+        _ => match size {
+            0 => 0
+            1 => k.r8(at).to_u64()
+            2 => k.r16(at).to_u64()
+            4 => k.r32(at).to_u64()
+            _ => k.r64(at)
+        }
+    }
+}
+
+// What [[stubs.CALL]] reads and writes: the code, x0 to x8, d0 to d7, where the stack's arguments are and
+// their bytes, x0 and x1 and d0 to d3 of the answer.
+const RECORD_X: u64 = 8
+const RECORD_D: u64 = 80
+const RECORD_STACK: u64 = 144
+const RECORD_ANSWER: u64 = 160
+const RECORD_ANSWER_D: u64 = 176
+const RECORD_BYTES: u64 = 208
+
+/// Calls code with an invocation's arguments and keeps the result in it.
+pub fn run(v: u64, code: u64) needs { guest.App } {
+    let s = slot(v, INV_SIGNATURE)
+    let stack = slot(s, SIGN_STACK)
+    let r = heap.zalloc(RECORD_BYTES + stack)
+    k.w64(r, code)
+    k.w64(r + RECORD_STACK, r + RECORD_BYTES)
+    k.w64(r + RECORD_STACK + 8, stack)
+    for i in 0..slot(s, SIGN_COUNT).to_i64() {
+        let (from, place, size, width) = (bytes_of(v, i), planned(s, i, PLACED_AT), planned(s, i, BYTE_COUNT), planned(s, i, WIDTH))
+        match planned(s, i, TRAVELS) {
+            IN_X => { if size <= 8 { k.w64(r + RECORD_X + place * 8, widened(from, size, kind_of_argument(v, i))) } else { let _ = k.Sys.memcpy(r + RECORD_X + place * 8, from, size) } }
+            IN_D => { for j in 0..size / width { let _ = k.Sys.memcpy(r + RECORD_D + (place + j) * 8, from + j * width, width) } }
+            ON_STACK => { let _ = k.Sys.memcpy(r + RECORD_BYTES + place, from, size) }
+            BY_X => k.w64(r + RECORD_X + place * 8, from)
+            _ => k.w64(r + RECORD_BYTES + place, from)
+        }
+    }
+    let to = bytes_of(v, -1)
+    k.w64(r + RECORD_X + 64, to)
+    let _ = guest.call(stubs.CALL, r, 0, 0, 0)
+    let (size, width) = (planned(s, -1, BYTE_COUNT), planned(s, -1, WIDTH))
+    match planned(s, -1, TRAVELS) {
+        IN_X => { let _ = k.Sys.memcpy(to, r + RECORD_ANSWER, size) }
+        IN_D => { for j in 0..size / width { let _ = k.Sys.memcpy(to + j * width, r + RECORD_ANSWER_D + j * 8, width) } }
+        _ => {}
+    }
+    heap.free(r)
+}
+
+/// Gives the message under way to `forwardInvocation:`, the last chance of an object that has no method for it.
+pub fn forward_with(f: frame.Frame, signature: u64, tell: u64) needs { guest.App } {
+    let v = new_invocation(signature)
+    take(v, f)
+    let _ = guest.send(f.x(0), tell, v, 0)
+    give(v, f)
+    objc.release(v)
+}
+
+priv fn target_of(v: u64) -> u64 needs { std.Unsafe } { k.r64(bytes_of(v, 0)) }
+
+/// `invoke`: nothing happens to nobody, but the result is zero.
+pub fn invoke_on(v: u64, target: u64) needs { guest.App } {
+    if target == 0 {
+        for i in 0..planned(slot(v, INV_SIGNATURE), -1, BYTE_COUNT) { k.w8(bytes_of(v, -1) + i, 0) }
+        return
+    }
+    if target != target_of(v) { set_argument(v, 0, [target]) }
+    run(v, stubs.MSG_SEND)
+}
+
+priv fn set_argument(v: u64, i: i64, value: [u64]) needs { guest.App } {
+    let keeps = slot(v, INV_KEEPS) != 0
+    if keeps { hold_argument(v, i, false) }
+    k.w64(bytes_of(v, i), value[0])
+    if keeps { hold_argument(v, i, true) }
+}
+
+/// What NSUndoManager gives for `prepareWithInvocationTarget:`: it takes any message the target knows, and has
+/// the manager remember it.
+pub fn undo_proxy(manager: u64, target: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = part.new("NSUndoManagerProxy")
+    put(p, 1, manager)
+    put(p, 2, target)
+    objc.autorelease(p)
+}
+
+pub fn invocation_name(i: u64) -> str { INVOCATION_TABLE[i].0.clone() }
+
+pub fn call_invocation(index: u64, f: frame.Frame) needs { guest.App } {
+    let me = f.x(0)
+    let i = f.i(3)
+    match INVOCATION_TABLE[index].1 {
+        .SignatureWith => f.ret(if f.x(2) == 0 { 0 } else { signature_of(f.x(2)) })
+        .Count => f.ret(slot(me, SIGN_COUNT))
+        .ArgumentAt => {
+            if f.x(2) >= slot(me, SIGN_COUNT) { return raise("NSInvalidArgumentException", "*** -[NSMethodSignature getArgumentTypeAtIndex:]: index (${f.x(2)}) out of bounds [0, ${slot(me, SIGN_COUNT) - 1}]") }
+            f.ret(planned(me, f.i(2), TYPE_AT))
+        }
+        // Eight registers of each kind, and what is on the stack.
+        .FrameLength => f.ret(224 + slot(me, SIGN_STACK))
+        .OneWay => f.ret_bool(k.r8(slot(me, SIGN_TYPES)) == 'V')
+        .ResultType => f.ret(planned(me, -1, TYPE_AT))
+        .ResultLength => f.ret(planned(me, -1, BYTE_COUNT))
+        .SameSignature => f.ret_bool(me == f.x(2))
+        .SignatureHash => f.ret(slot(me, SIGN_TYPES) >> 3)
+        .SignatureText => f.ret(string("<NSMethodSignature: 0x${hex(me)}> types: ${k.cstr(slot(me, SIGN_TYPES))}"))
+        .MethodSignature => f.ret(signature_for(objc.isa(me), f.x(2)))
+        .InstanceSignature => f.ret(signature_for(me, f.x(2)))
+        .Forward => { let _ = guest.tell(me, "doesNotRecognizeSelector:", [k.r64(bytes_of(f.x(2), 1))]) }
+
+        .New => f.ret(if f.x(2) == 0 { 0 } else { objc.autorelease(new_invocation(f.x(2))) })
+        .Signature => f.ret(slot(me, INV_SIGNATURE))
+        .Retain => {
+            if slot(me, INV_KEEPS) != 0 { return }
+            put(me, INV_KEEPS, 1)
+            for j in 0..slot(slot(me, INV_SIGNATURE), SIGN_COUNT).to_i64() { hold_argument(me, j, true) }
+        }
+        .Retained => f.ret_bool(slot(me, INV_KEEPS) != 0)
+        .Target => f.ret(target_of(me))
+        .SetTarget => set_argument(me, 0, [f.x(2)])
+        .Selector => f.ret(k.r64(bytes_of(me, 1)))
+        .SetSelector => k.w64(bytes_of(me, 1), f.x(2))
+        .GetResult => { let _ = k.Sys.memcpy(f.x(2), bytes_of(me, -1), planned(slot(me, INV_SIGNATURE), -1, BYTE_COUNT)) }
+        .SetResult => { let _ = k.Sys.memcpy(bytes_of(me, -1), f.x(2), planned(slot(me, INV_SIGNATURE), -1, BYTE_COUNT)) }
+        .GetArgument | .SetArgument => {
+            let s = slot(me, INV_SIGNATURE)
+            if i < -1 || i >= slot(s, SIGN_COUNT).to_i64() { return raise("NSInvalidArgumentException", "*** -[NSInvocation ${if INVOCATION_TABLE[index].1 == InvocationFn.GetArgument { "getArgument" } else { "setArgument" }}:atIndex:]: index ($i) out of bounds [-1, ${slot(s, SIGN_COUNT) - 1}]") }
+            let size = planned(s, i, BYTE_COUNT)
+            if INVOCATION_TABLE[index].1 == InvocationFn.GetArgument { let _ = k.Sys.memcpy(f.x(2), bytes_of(me, i), size) } else {
+                let keeps = slot(me, INV_KEEPS) != 0 && i >= 0
+                if keeps { hold_argument(me, i, false) }
+                let _ = k.Sys.memcpy(bytes_of(me, i), f.x(2), size)
+                if keeps { hold_argument(me, i, true) }
+            }
+        }
+        .Invoke => invoke_on(me, target_of(me))
+        .InvokeWith => invoke_on(me, f.x(2))
+        .InvokeUsing => run(me, f.x(2))
+        .Drop => {
+            if slot(me, INV_KEEPS) != 0 { for j in 0..slot(slot(me, INV_SIGNATURE), SIGN_COUNT).to_i64() { hold_argument(me, j, false) } }
+            objc.release(slot(me, INV_COPIES))
+            heap.free(slot(me, INV_BYTES))
+            objc.dispose(me)
+        }
+
+        .ProxyNew => f.ret(objc.create(me, 0))
+        .ProxySelf => {}
+        .ProxyYes => f.ret(1)
+        // A question about an object is one for whoever stands behind it.
+        .ProxyAsk => objc.forward(f)
+        .ProxySignature => raise("NSInvalidArgumentException", "*** -[NSProxy methodSignatureForSelector:] called!")
+        .ProxyForward => raise("NSInvalidArgumentException", "*** -[NSProxy forwardInvocation:] called!")
+        .ProxyText => f.ret(string("<${objc.shown(objc.isa(me))}: 0x${hex(me)}>"))
+
+        .UndoSignature => f.ret(guest.send(slot(me, 2), f.x(1), f.x(2), 0))
+        .UndoForward => {
+            let v = f.x(2)
+            set_argument(v, 0, [slot(me, 2)])
+            let _ = guest.tell(v, "retainArguments", [])
+            remember_call(slot(me, 1), slot(me, 2), v)
+        }
+    }
+}
