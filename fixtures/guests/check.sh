@@ -53,6 +53,6 @@ for g in "$@"; do
     fi
     run "$g" >"$out"
     if [ $accept = yes ]; then cp "$out" "$here/$g.expected"; echo "accepted $g"; continue; fi
-    if diff -u "$here/$g.expected" "$out"; then echo "ok   $g ($(wc -l <"$out") lines)"; else echo "FAIL $g"; failed=1; fi
+    if diff -a -u "$here/$g.expected" "$out"; then echo "ok   $g ($(wc -l <"$out") lines)"; else echo "FAIL $g"; failed=1; fi
 done
 exit $failed
