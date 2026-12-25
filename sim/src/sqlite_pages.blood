@@ -1,0 +1,326 @@
+/// One page of a tree and the cells on it (https://sqlite.org/fileformat2.html#b_tree_pages).
+///
+///     header          kind (1 byte), first free block (2), number of cells (2), start of the cells'
+///                     contents (2), stray bytes (1), and on interior pages the last child (4)
+///     cell pointers   2 bytes each, in the order of the keys
+///     cells           from the end of the page downwards, in any order, with free blocks between
+///
+/// What a page says may be wrong, as files get damaged. Every place on it is checked before it is
+/// used, so the worst that happens is a [[Fault]].
+namespace sqlite.store
+
+const INDEX_INTERIOR: u64 = 2
+const TABLE_INTERIOR: u64 = 5
+const INDEX_LEAF: u64 = 10
+const TABLE_LEAF: u64 = 13
+
+// Offsets in the header.
+const H_FREE: u64 = 1
+const H_CELLS: u64 = 3
+const H_CONTENT: u64 = 5
+const H_STRAY: u64 = 7
+const H_LAST: u64 = 8
+
+@derive(Copy)
+pub struct Page {
+    n: u64
+    at: u64
+    /// The header: 100 bytes on for page 1.
+    head: u64
+    kind: u64
+    cells: u64
+}
+
+@inline
+pub fn Page.is_leaf(p: Page) -> bool { p.kind >= INDEX_LEAF }
+@inline
+pub fn Page.is_table(p: Page) -> bool { (p.kind & 1) != 0 }
+/// Where the cell pointers are.
+@inline
+pub fn Page.list(p: Page) -> u64 { p.head + (if p.kind >= INDEX_LEAF { 8 } else { 12 }) }
+
+@inline
+priv fn head_of(at: u64, n: u64) -> u64 { if n == 1 { at + HEAD_BYTES } else { at } }
+
+/// Page `n`, which lies at `at`, as a page of a tree.
+priv fn page_at(s: u64, n: u64, at: u64) -> Page needs { std.Unsafe } fails { Fault } {
+    let head = head_of(at, n)
+    let p = Page { n, at, head, kind: k.r8(head).to_u64(), cells: sqlite.record.be16(head + H_CELLS) }
+    if p.kind != TABLE_LEAF && p.kind != TABLE_INTERIOR && p.kind != INDEX_LEAF && p.kind != INDEX_INTERIOR { fail corrupt() }
+    // No cell takes less than six bytes with its place in the list.
+    if p.cells > (k.r64(s + S_SIZE) - 8) / 6 || p.list() + p.cells * 2 > at + k.r64(s + S_USABLE) { fail corrupt() }
+    p
+}
+@inline
+priv fn page(s: u64, n: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } { page_at(s, n, look(s, n)?)? }
+@inline
+priv fn own_page(s: u64, n: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } { page_at(s, n, own(s, n)?)? }
+
+/// Makes an empty page of a tree.
+priv fn empty_page(s: u64, at: u64, n: u64, kind: u64) needs { std.Unsafe } {
+    let head = head_of(at, n)
+    k.w8(head, kind.to_u8())
+    k.w16(head + H_FREE, 0)
+    k.w16(head + H_CELLS, 0)
+    // 65536 does not fit and is written as 0.
+    sqlite.record.put_be16(head + H_CONTENT, k.r64(s + S_USABLE))
+    k.w8(head + H_STRAY, 0)
+    if kind < INDEX_LEAF { k.w32(head + H_LAST, 0) }
+}
+
+/// Where cell `i` is.
+@inline
+priv fn cell_place(s: u64, p: Page, i: u64) -> u64 needs { std.Unsafe } fails { Fault } {
+    let off = sqlite.record.be16(p.list() + i * 2)
+    if off + 4 > k.r64(s + S_USABLE) || p.at + off < p.list() + p.cells * 2 { fail corrupt() }
+    p.at + off
+}
+
+/// The page left of cell `i` of an interior page; for `i` = number of cells the last child.
+@inline
+priv fn child(s: u64, p: Page, i: u64) -> u64 needs { std.Unsafe } fails { Fault } { sqlite.record.be32(if i < p.cells { cell_place(s, p, i)? } else { p.head + H_LAST }) }
+
+/// One cell. An index's cell has no rowid, and a table's interior cell nothing but that.
+@derive(Copy)
+pub struct Cell {
+    at: u64
+    rowid: i64
+    /// The payload: how long it is, where it starts, how much of it is on this page.
+    bytes: u64
+    data: u64
+    here: u64
+    /// How many bytes the cell takes on the page.
+    size: u64
+}
+
+/// How much of a payload lies on its page; the rest is in overflow pages.
+@inline
+priv fn bytes_here(s: u64, table: bool, bytes: u64) -> u64 needs { std.Unsafe } {
+    let usable = k.r64(s + S_USABLE)
+    let most = if table { usable - 35 } else { k.r64(s + S_MOST_KEY) }
+    if bytes <= most { return bytes }
+    let least = k.r64(s + S_LEAST)
+    let n = least + (bytes - least) % (usable - 4)
+    if n <= most { n } else { least }
+}
+
+/// The cell at `at`, whatever its bytes say.
+priv fn parse_cell(s: u64, kind: u64, at: u64) -> Cell needs { std.Unsafe } {
+    let q = if kind < INDEX_LEAF { at + 4 } else { at }
+    if kind == TABLE_INTERIOR {
+        let (rowid, n) = sqlite.record.varint(q)
+        return Cell { at, rowid: rowid.to_i64(), bytes: 0, data: q + n, here: 0, size: 4 + n }
+    }
+    let (length, n) = sqlite.record.varint(q)
+    // Of a varint with nine bytes SQLite takes seven bits of the last one too, here.
+    let bytes = (if n == 9 { (length >> 8) << 7 | (length & 0x7f) } else { length }) & 0xffff_ffff
+    q += n
+    let rowid: u64 = 0
+    if kind == TABLE_LEAF {
+        let (r, m) = sqlite.record.varint(q)
+        rowid = r
+        q += m
+    }
+    let here = bytes_here(s, kind == TABLE_LEAF, bytes)
+    // A freed cell must have room for a free block's four bytes.
+    let size = std.num.max(q + here - at + (if here < bytes { 4 } else { 0 }), 4)
+    Cell { at, rowid: rowid.to_i64(), bytes, data: q, here, size }
+}
+
+/// Reads the cell at `at`, which lies on `p`, or belongs on a page like it but is elsewhere: then
+/// `end` is where the bytes end that may be read.
+priv fn read_cell(s: u64, kind: u64, at: u64, end: u64) -> Cell needs { std.Unsafe } fails { Fault } {
+    let x = parse_cell(s, kind, at)
+    // A damaged length must not ask for more memory than the file could fill.
+    if at + x.size > end || (x.here < x.bytes && x.bytes > k.r64(s + S_PAGES) * k.r64(s + S_SIZE)) { fail corrupt() }
+    x
+}
+@inline
+priv fn cell(s: u64, p: Page, i: u64) -> Cell needs { std.Unsafe } fails { Fault } { read_cell(s, p.kind, cell_place(s, p, i)?, p.at + k.r64(s + S_USABLE))? }
+
+/// The first page of a cell's overflow chain. Only for one that has more than is here.
+@inline
+pub fn Cell.overflow(c: Cell) -> u64 needs { std.Unsafe } { sqlite.record.be32(c.data + c.here) }
+
+/// The rowid of cell `i` of a table's page, quickly.
+@inline
+priv fn cell_rowid(s: u64, p: Page, i: u64) -> i64 needs { std.Unsafe } fails { Fault } {
+    let q = cell_place(s, p, i)?
+    q += if p.kind == TABLE_LEAF { sqlite.record.varint(q).1 } else { 4 }
+    sqlite.record.varint(q).0.to_i64()
+}
+
+// ---- free space ----
+
+/// Where the contents of cells begin on a page.
+priv fn content_start(p: Page) -> u64 needs { std.Unsafe } {
+    let v = sqlite.record.be16(p.head + H_CONTENT)
+    if v == 0 { 0x1_0000 } else { v }
+}
+
+/// All bytes of a page that hold nothing.
+priv fn free_bytes(s: u64, p: Page) -> u64 needs { std.Unsafe } fails { Fault } {
+    let usable = k.r64(s + S_USABLE)
+    let first = p.list() + p.cells * 2 - p.at
+    let top = content_start(p)
+    let sum = top + k.r8(p.head + H_STRAY).to_u64()
+    let b = sqlite.record.be16(p.head + H_FREE)
+    let least = top
+    while b != 0 {
+        if b < least || b + 4 > usable { fail corrupt() }
+        let n = sqlite.record.be16(p.at + b + 2)
+        if b + n > usable { fail corrupt() }
+        sum += n
+        // What is nearer would be one block with it.
+        least = b + n + 4
+        b = sqlite.record.be16(p.at + b)
+    }
+    if sum > usable || sum < first { fail corrupt() }
+    sum - first
+}
+
+/// Puts a cell at place `i` of a page that is owned. False if there is no room for it.
+priv fn put_cell(s: u64, p: Page, i: u64, from: u64, size: u64) -> bool needs { std.Unsafe, k.Sys } fails { Fault } {
+    let end = p.list() + p.cells * 2 - p.at
+    let top = content_start(p)
+    if top < end || top > k.r64(s + S_USABLE) { fail corrupt() }
+    let to: u64 = 0
+    if top - end < size + 2 {
+        if top - end >= 2 && k.r16(p.head + H_FREE) != 0 { to = take_block(s, p, size)? }
+        if to == 0 {
+            if free_bytes(s, p)? < size + 2 { return false }
+            pack(s, p)?
+            top = content_start(p)
+            // Cells that lie over each other have less room between them than it seemed.
+            if top < end + size + 2 { fail corrupt() }
+        }
+    }
+    if to == 0 {
+        to = top - size
+        sqlite.record.put_be16(p.head + H_CONTENT, to)
+    }
+    let _ = k.Sys.memcpy(p.at + to, from, size)
+    let slot = p.list() + i * 2
+    let _ = k.Sys.memmove(slot + 2, slot, (p.cells - i) * 2)
+    sqlite.record.put_be16(slot, to)
+    sqlite.record.put_be16(p.head + H_CELLS, p.cells + 1)
+    true
+}
+
+/// `size` bytes out of the first free block that has so many, or 0. What is left of a block and too
+/// small to be one becomes stray bytes, of which a page may have 60.
+priv fn take_block(s: u64, p: Page, size: u64) -> u64 needs { std.Unsafe } fails { Fault } {
+    let usable = k.r64(s + S_USABLE)
+    let link = p.head + H_FREE
+    let b = sqlite.record.be16(link)
+    let last: u64 = 0
+    while b != 0 {
+        if b <= last || b + 4 > usable { fail corrupt() }
+        let n = sqlite.record.be16(p.at + b + 2)
+        if b + n > usable { fail corrupt() }
+        if n >= size {
+            let rest = n - size
+            if rest < 4 {
+                let stray = k.r8(p.head + H_STRAY).to_u64() + rest
+                if stray > 60 { return 0 }
+                k.w16(link, k.r16(p.at + b))
+                k.w8(p.head + H_STRAY, stray.to_u8())
+            } else { sqlite.record.put_be16(p.at + b + 2, rest) }
+            return b + rest
+        }
+        last = b
+        link = p.at + b
+        b = sqlite.record.be16(link)
+    }
+    0
+}
+
+/// Moves all cells to the end of the page, so that all free space is in one piece.
+priv fn pack(s: u64, p: Page) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let usable = k.r64(s + S_USABLE)
+    let copy = heap.alloc(usable)
+    defer heap.free(copy)
+    let _ = k.Sys.memcpy(copy, p.at, usable)
+    let top = usable
+    let first = p.list() + p.cells * 2 - p.at
+    for i in 0..p.cells {
+        let from = copy + sqlite.record.be16(p.list() + i * 2)
+        if from + 4 > copy + usable { fail corrupt() }
+        let size = read_cell(s, p.kind, from, copy + usable)?.size
+        if top < first + size { fail corrupt() }
+        top -= size
+        let _ = k.Sys.memcpy(p.at + top, from, size)
+        sqlite.record.put_be16(p.list() + i * 2, top)
+    }
+    k.w16(p.head + H_FREE, 0)
+    k.w8(p.head + H_STRAY, 0)
+    sqlite.record.put_be16(p.head + H_CONTENT, top)
+}
+
+/// Takes cell `i`, which has `size` bytes, off a page that is owned.
+priv fn drop_cell(s: u64, p: Page, i: u64, size: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let slot = p.list() + i * 2
+    let at = sqlite.record.be16(slot)
+    if p.cells == 1 {
+        // The last one: the page is as good as new.
+        k.w16(p.head + H_FREE, 0)
+        k.w16(p.head + H_CELLS, 0)
+        k.w8(p.head + H_STRAY, 0)
+        sqlite.record.put_be16(p.head + H_CONTENT, k.r64(s + S_USABLE))
+        return
+    }
+    free_block(s, p, at, size)?
+    let _ = k.Sys.memmove(slot, slot + 2, (p.cells - i - 1) * 2)
+    sqlite.record.put_be16(p.head + H_CELLS, p.cells - 1)
+}
+
+/// Makes `size` bytes at `from` free, together with free neighbours and stray bytes between them.
+priv fn free_block(s: u64, p: Page, from: u64, size: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let usable = k.r64(s + S_USABLE)
+    let top = content_start(p)
+    if from < top || from + size > usable { fail corrupt() }
+    // `PRAGMA secure_delete = FAST`, Apple's default: what is deleted cannot be read in the file.
+    let _ = k.Sys.memset(p.at + from, 0, size)
+    let (a, end) = (from, from + size)
+    let stray = k.r8(p.head + H_STRAY).to_u64()
+    // The block before, and the word that names the one after.
+    let before: u64 = 0
+    let link = p.head + H_FREE
+    let next = sqlite.record.be16(link)
+    while next != 0 && next < from {
+        if next <= before || next + 4 > usable { fail corrupt() }
+        before = next
+        link = p.at + next
+        next = sqlite.record.be16(link)
+    }
+    if next != 0 {
+        if next < end || next + 4 > usable { fail corrupt() }
+        if next - end < 4 {
+            let gap = next - end
+            if gap > stray { fail corrupt() }
+            stray -= gap
+            end = next + sqlite.record.be16(p.at + next + 2)
+            if end > usable { fail corrupt() }
+            next = sqlite.record.be16(p.at + next)
+        }
+    }
+    if before != 0 {
+        let stop = before + sqlite.record.be16(p.at + before + 2)
+        if stop > a { fail corrupt() }
+        if a - stop < 4 {
+            if a - stop > stray { fail corrupt() }
+            stray -= a - stop
+            a = before
+        }
+    }
+    k.w8(p.head + H_STRAY, stray.to_u8())
+    if a == top {
+        // It lies where the free middle ends, which it becomes a part of.
+        sqlite.record.put_be16(p.head + H_FREE, next)
+        sqlite.record.put_be16(p.head + H_CONTENT, end)
+        return
+    }
+    if a != before { sqlite.record.put_be16(link, a) }
+    sqlite.record.put_be16(p.at + a, next)
+    sqlite.record.put_be16(p.at + a + 2, end - a)
+}
