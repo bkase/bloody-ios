@@ -225,6 +225,7 @@ typedef NS_ENUM(NSInteger, UIViewContentMode) { UIViewContentModeScaleToFill, UI
 typedef NS_OPTIONS(NSUInteger, UIViewAutoresizing) { UIViewAutoresizingFlexibleWidth = 2, UIViewAutoresizingFlexibleHeight = 16 };
 typedef NS_OPTIONS(NSUInteger, UIViewAnimationOptions) { UIViewAnimationOptionRepeat = 8, UIViewAnimationOptionAutoreverse = 16, UIViewAnimationOptionCurveEaseOut = 2 << 16 };
 @interface UIView : UIResponder
+@property (nonatomic, copy) NSString *accessibilityIdentifier;
 - (instancetype)initWithFrame:(CGRect)frame;
 @property (nonatomic) CGRect frame, bounds;
 @property (nonatomic) CGPoint center;
@@ -372,11 +373,24 @@ typedef NS_ENUM(NSInteger, UIButtonType) { UIButtonTypeCustom, UIButtonTypeSyste
 @end
 @interface UIStepper : UIControl
 @property (nonatomic) double value, minimumValue, maximumValue, stepValue;
+@property (nonatomic) BOOL autorepeat, wraps;
+@property (nonatomic, getter=isContinuous) BOOL continuous;
+- (void)setIncrementImage:(UIImage *)image forState:(UIControlState)state;
+- (void)setDecrementImage:(UIImage *)image forState:(UIControlState)state;
 @end
 @interface UISegmentedControl : UIControl
 - (instancetype)initWithItems:(NSArray *)items;
 @property (nonatomic) NSInteger selectedSegmentIndex;
 - (NSString *)titleForSegmentAtIndex:(NSUInteger)index;
+- (instancetype)initWithFrame:(CGRect)frame actions:(NSArray<UIAction *> *)actions;
+- (void)insertSegmentWithTitle:(NSString *)title atIndex:(NSUInteger)index animated:(BOOL)animated;
+- (void)removeSegmentAtIndex:(NSUInteger)index animated:(BOOL)animated;
+- (void)setWidth:(CGFloat)width forSegmentAtIndex:(NSUInteger)index;
+- (CGFloat)widthForSegmentAtIndex:(NSUInteger)index;
+- (void)setEnabled:(BOOL)enabled forSegmentAtIndex:(NSUInteger)index;
+- (NSInteger)segmentIndexForActionIdentifier:(NSString *)identifier;
+@property (nonatomic) BOOL apportionsSegmentWidthsByContent;
+@property (nonatomic, getter=isMomentary) BOOL momentary;
 @end
 @interface UIProgressView : UIView
 @property (nonatomic) float progress;
