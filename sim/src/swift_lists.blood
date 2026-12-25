@@ -1,0 +1,211 @@
+/// Changing arrays and slices of arrays: getting elements of their own before the first change,
+/// growing, and putting a run of elements in place of another. Also [[Builder]], for a new array
+/// whose length is not known yet.
+namespace swift.lists
+
+const COUNT: u64 = 16
+const CAPACITY: u64 = 24
+
+/// How many elements fit into what Apple's `malloc` gives for `n` of them; apps can ask.
+pub fn room_for(t: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let first = swift.arrays.first(t)
+    let step = swift.abi.stride(t)
+    let bytes = first + n * step
+    let real = if bytes <= 1008 { k.round_up(bytes, 16) } else if bytes <= 32768 { k.round_up(bytes, 512) } else { k.round_up(bytes, 16384) }
+    (real - first) / step
+}
+
+/// A new array object with room for `capacity` elements and none in it.
+pub fn empty(t: u64, capacity: u64) -> u64 needs { guest.App } {
+    if capacity == 0 { return k.r64(swift.arrays.EMPTY) }
+    let room = room_for(t, capacity)
+    let o = swift.arrays.make(t, room)
+    k.w64(o + COUNT, 0)
+    o
+}
+
+pub fn capacity(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + CAPACITY) >> 1 }
+pub fn set_count(o: u64, n: u64) needs { std.Unsafe } { if n != 0 || k.r64(o + COUNT) != 0 { k.w64(o + COUNT, n) } }
+
+/// Is this object only used here, so that it may be changed?
+pub fn alone(o: u64) -> bool needs { std.Unsafe } { heap.owns(o) && objc.references(o) == 1 }
+
+priv fn copy_run(to: u64, from: u64, n: u64, t: u64) needs { guest.App } {
+    if n == 0 { return }
+    let step = swift.abi.stride(t)
+    if (swift.abi.flags(t) & swift.abi.NON_POD) == 0 {
+        let _ = k.Sys.memcpy(to, from, n * step)
+        return
+    }
+    for i in 0..n { swift.values.copy(to + i * step, from + i * step, t) }
+}
+
+/// Moves `n` elements to a place that may overlap with where they are.
+priv fn move_run(to: u64, from: u64, n: u64, t: u64) needs { guest.App } {
+    if n == 0 || to == from { return }
+    let step = swift.abi.stride(t)
+    if (swift.abi.flags(t) & swift.abi.NON_TAKABLE) == 0 {
+        let _ = k.Sys.memmove(to, from, n * step)
+        return
+    }
+    if to < from { for i in 0..n { swift.values.take(to + i * step, from + i * step, t) } } else {
+        for i in 0..n { swift.values.take(to + (n - 1 - i) * step, from + (n - 1 - i) * step, t) }
+    }
+}
+
+pub fn destroy_run(at: u64, n: u64, t: u64) needs { guest.App } {
+    if (swift.abi.flags(t) & swift.abi.NON_POD) == 0 { return }
+    for i in 0..n { swift.values.destroy(at + i * swift.abi.stride(t), t) }
+}
+
+/// Makes the array at `p` the only user of its elements, with room for `need` of them. `growing`
+/// arrays get more than that, so that adding one after the other takes no time.
+pub fn own(p: u64, t: u64, need: u64, growing: bool) -> u64 needs { guest.App } {
+    let o = k.r64(p)
+    let n = k.r64(o + COUNT)
+    let mine = alone(o)
+    let have = capacity(o)
+    if mine && have >= need { return o }
+    let want = if need <= have { std.num.max(need, n) } else if growing { std.num.max(need, have * 2) } else { need }
+    let to = empty(t, want)
+    let first = swift.arrays.first(t)
+    if mine {
+        move_run(to + first, o + first, n, t)
+        k.w64(o + COUNT, 0)
+    } else { copy_run(to + first, o + first, n, t) }
+    set_count(to, n)
+    k.w64(p, to)
+    objc.release(o)
+    to
+}
+
+/// An array or slice about to be changed: the object with its elements, all its own.
+@derive(Copy)
+pub struct List {
+    p: u64
+    t: u64
+    pub o: u64
+    /// What a slice's first index is; 0 for an array.
+    pub start: u64
+    slice: bool
+}
+
+pub fn List.count(l: List) -> u64 needs { std.Unsafe } { k.r64(l.o + COUNT) }
+/// Address of element `i`, counted from the first.
+pub fn List.at(l: List, i: u64) -> u64 needs { std.Unsafe } { swift.arrays.element(l.o, l.t, i) }
+
+/// Opens the array, or slice of one, at `p` with room for `more` elements than it has.
+pub fn open(p: u64, how: swift.items.Facts, more: u64) -> List needs { guest.App } {
+    let t = how.element()
+    if how.kind() != swift.kind.ARRAY_SLICE {
+        let n = swift.arrays.count(k.r64(p))
+        return List { p, t, o: own(p, t, n + more, true), start: 0, slice: false }
+    }
+    let r = how.run(p)
+    let n = r.to - r.from
+    let owner = k.r64(p)
+    let first = swift.arrays.first(t)
+    // A slice may only change an object that has no elements but its own.
+    if owner != 0 && alone(owner) && r.base + r.from * r.step == owner + first && swift.arrays.count(owner) == n && capacity(owner) >= n + more {
+        return List { p, t, o: owner, start: r.from, slice: true }
+    }
+    let to = empty(t, if more == 0 { n } else { std.num.max(n + more, n * 2) })
+    copy_run(to + first, r.base + r.from * r.step, n, t)
+    set_count(to, n)
+    k.w64(p, to)
+    objc.release(owner)
+    let l = List { p, t, o: to, start: r.from, slice: true }
+    l.settle()
+    l
+}
+
+/// Says how many elements there are now.
+pub fn List.settle(l: List) needs { std.Unsafe } {
+    if !l.slice { return }
+    k.w64(l.p + 8, l.o + swift.arrays.first(l.t) - l.start.wrapping_mul(swift.abi.stride(l.t)))
+    k.w64(l.p + 16, l.start)
+    k.w64(l.p + 24, (l.start + l.count()) << 1 | 1)
+}
+
+/// Destroys `gone` elements from element `i` on and makes a gap for `fresh` new ones there, which
+/// the caller fills. The list must have been opened with enough room.
+pub fn List.splice(l: List, i: u64, gone: u64, fresh: u64) -> u64 needs { guest.App } {
+    let n = l.count()
+    let at = l.at(i)
+    destroy_run(at, gone, l.t)
+    move_run(at + fresh * swift.abi.stride(l.t), at + gone * swift.abi.stride(l.t), n - i - gone, l.t)
+    set_count(l.o, n - gone + fresh)
+    l.settle()
+    at
+}
+
+/// A new array while it is being made.
+pub struct Builder {
+    pub t: u64
+    o: u64
+    n: u64
+    room: u64
+    step: u64
+}
+
+pub fn build(t: u64, expected: u64) -> Builder needs { guest.App } {
+    let o = empty(t, expected)
+    Builder { t, o, n: 0, room: capacity(o), step: swift.abi.stride(t) }
+}
+
+pub fn Builder.count(b: Builder) -> u64 { b.n }
+
+/// Where the next element goes. Once it is there, say so with [[Builder.added]].
+pub fn Builder.slot(mut b: Builder) -> u64 needs { guest.App } {
+    if b.n == b.room {
+        let to = empty(b.t, std.num.max(b.room * 2, 4))
+        let first = swift.arrays.first(b.t)
+        move_run(to + first, b.o + first, b.n, b.t)
+        objc.release(b.o)
+        b.o = to
+        b.room = capacity(to)
+    }
+    b.o + swift.arrays.first(b.t) + b.n * b.step
+}
+
+pub fn Builder.added(mut b: Builder) { b.n = b.n + 1 }
+
+/// Adds a copy of what is at `p`.
+pub fn Builder.push(mut b: Builder, p: u64) needs { guest.App } {
+    let to = b.slot()
+    swift.values.copy(to, p, b.t)
+    b.added()
+}
+
+pub fn Builder.at(b: Builder, i: u64) -> u64 needs { std.Unsafe } { b.o + swift.arrays.first(b.t) + i * b.step }
+
+/// The array, which the caller owns.
+pub fn Builder.done(b: Builder) -> u64 needs { guest.App } {
+    set_count(b.o, b.n)
+    b.o
+}
+
+/// Everything a sequence has, as an array.
+pub fn array_of(how: swift.items.Facts, p: u64) -> u64 needs { guest.App } {
+    if how.kind() == swift.show.ARRAY { return objc.retain(k.r64(p)) }
+    let t = how.element()
+    if how.has_run() {
+        let r = how.run(p)
+        if r.base != 0 && r.step != 0 {
+            let n = r.to - r.from
+            let o = empty(t, n)
+            copy_run(o + swift.arrays.first(t), r.base + r.from * r.step, n, t)
+            set_count(o, n)
+            return o
+        }
+    }
+    let b = build(t, how.least(p))
+    let w = how.walk(p)
+    while true {
+        let to = b.slot()
+        if !w.put(to) { break }
+        b.added()
+    }
+    w.done()
+    b.done()
+}
