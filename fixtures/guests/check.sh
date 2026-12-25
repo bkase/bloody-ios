@@ -18,9 +18,9 @@ if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected'
 
 # Runs an app once: its output, then how it ended. Where an object lies is nobody's business.
 once() { # app, arguments
-    app="$root/build/guests/$1"
-    [ -d "$app.app" ] && app="$app.app"
-    { timeout 30 "$root/build/bloody" run "$app" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
+    app="build/guests/$1"
+    [ -d "$root/$app.app" ] && app="$app.app"
+    { cd "$root" && timeout 30 build/bloody run "$app" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {
