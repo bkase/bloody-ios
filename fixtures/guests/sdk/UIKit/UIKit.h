@@ -586,6 +586,21 @@ enum { UIAlertControllerStyleActionSheet, UIAlertControllerStyleAlert };
 @property (class, readonly) UIApplication *sharedApplication;
 @property (nonatomic, weak) id<UIApplicationDelegate> delegate;
 @end
+@class UISceneSession, UIWindowScene, UISceneConnectionOptions;
+@interface UISceneConfiguration : NSObject
++ (instancetype)configurationWithName:(NSString *)name sessionRole:(NSString *)role;
+@property (nonatomic) Class delegateClass;
+@end
+@interface UISceneSession : NSObject
+@property (nonatomic, readonly) NSString *role;
+@end
+@interface UIScene : UIResponder
+@end
+@interface UIWindowScene : UIScene
+@end
+@interface UIWindow (Scenes)
+- (instancetype)initWithWindowScene:(UIWindowScene *)scene;
+@end
 int UIApplicationMain(int argc, char *argv[], NSString *principal, NSString *delegate);
 
 #endif

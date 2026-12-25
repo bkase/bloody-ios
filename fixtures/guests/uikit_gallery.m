@@ -328,13 +328,13 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 - (void)dark:(UISwitch *)sender { self.view.window.overrideUserInterfaceStyle = sender.on ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight; }
 @end
 
-// ---- the application ----
+// ---- the application, with a scene of its own ----
 
-@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@interface SceneDelegate : UIResponder
 @property (nonatomic, strong) UIWindow *window;
 @end
-@implementation AppDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+@implementation SceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     ControlsController *controls = [ControlsController new];
     controls.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Controls" image:[UIImage systemImageNamed:@"slider.horizontal.3"] tag:0];
     UINavigationController *groups = [[UINavigationController alloc] initWithRootViewController:[GroupsController new]];
@@ -347,10 +347,19 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
     writing.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Writing" image:[UIImage systemImageNamed:@"pencil"] tag:3];
     UITabBarController *tabs = [UITabBarController new];
     tabs.viewControllers = @[ controls, groups, play, writing ];
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
-    return YES;
+}
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@end
+@implementation AppDelegate
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    UISceneConfiguration *configuration = [UISceneConfiguration configurationWithName:@"Main" sessionRole:session.role];
+    configuration.delegateClass = SceneDelegate.class;
+    return configuration;
 }
 @end
 
