@@ -30,7 +30,7 @@ PRAGMA quick_check;
 PRAGMA quick_check(2);
 PRAGMA integrity_check(p);
 PRAGMA integrity_check(t);
-CREATE INDEX pa ON p(b) WHERE a IS NOT NULL;
+CREATE INDEX pa ON p(b) WHERE c IS NOT NULL;
 CREATE INDEX pc ON p(c);
 PRAGMA writable_schema=1;
 UPDATE sqlite_schema SET sql='CREATE INDEX pa ON p(b)' WHERE name='pa';
