@@ -1,0 +1,370 @@
+/// Swiping a row aside: `UISwipeActionsConfiguration` for tables and for lists of collection
+/// views, and the `Delete` that every row of a table has which the app can take away.
+///
+/// What is drawn of the row moves ([[layer.TX]]), and beside it stand buttons in the colors of the
+/// actions, which share the room that opens. Only one row is open at a time, so its words are this
+/// part's own.
+namespace uikit
+
+const SWIPE_ROOT: u64 = world.PART_ROOTS + (api.SWIPES - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The row that is open, its table or list, and its index path; all retained.
+const SW_CELL: u64 = SWIPE_ROOT
+const SW_LIST: u64 = SWIPE_ROOT + 8
+const SW_PATH: u64 = SWIPE_ROOT + 16
+const SW_CONFIG: u64 = SWIPE_ROOT + 24
+/// What holds the buttons, a subview of the list.
+const SW_PANEL: u64 = SWIPE_ROOT + 32
+/// Are they at the leading end?
+const SW_LEADS: u64 = SWIPE_ROOT + 40
+/// How far the row is shifted now, and was when the finger came.
+const SW_SHIFT: u64 = SWIPE_ROOT + 48
+const SW_FROM: u64 = SWIPE_ROOT + 56
+
+// UIContextualAction and UISwipeActionsConfiguration.
+const CA_STYLE: u64 = 8
+const CA_TITLE: u64 = 16
+const CA_IMAGE: u64 = 24
+const CA_COLOR: u64 = 32
+const CA_RUN: u64 = 40
+/// It takes a row out of a table by the old way of `commitEditingStyle`.
+const CA_COMMITS: u64 = 48
+const CA_BYTES: u64 = 56
+const SA_ACTIONS: u64 = 8
+const SA_FAR: u64 = 16
+const SA_BYTES: u64 = 24
+
+const SWIPE_TIME: u64 = 350_000_000
+/// The least width of a button and what is beside its text; a line of that is not longer than so.
+const SWIPE_WIDE: f64 = 74.0
+const SWIPE_BESIDE: f64 = 6.0
+const SWIPE_LONGEST: f64 = 108.0
+/// The part of the row's width after which the first action happens by itself.
+const SWIPE_FAR: f64 = 0.8
+
+@derive(Copy, Eq)
+pub enum SwipeFn { New, Dealloc, ConfigNew, ConfigDealloc, Swiped, Pushed, PushEnds, Finish }
+const SWIPE_TABLE: [(str, SwipeFn); 9] = [
+    ("+[UIContextualAction contextualActionWithStyle:title:handler:]", .New)
+    ("-[UIContextualAction dealloc]", .Dealloc)
+    ("+[UISwipeActionsConfiguration configurationWithActions:]", .ConfigNew)
+    ("-[UISwipeActionsConfiguration dealloc]", .ConfigDealloc)
+    ("-[UITableView _swiped:]", .Swiped)
+    ("-[UICollectionView _swiped:]", .Swiped)
+    // Blocks, not methods.
+    ("a button beside a row: touched", .Pushed)
+    ("a button beside a row: end", .PushEnds)
+    ("an action beside a row: done", .Finish)
+]
+const SWIPE_CLASSES: [part.Class; 3] = [
+    part.Class { name: "UIContextualAction", parent: "NSObject", size: CA_BYTES }
+    part.Class { name: "UISwipeActionsConfiguration", parent: "NSObject", size: SA_BYTES }
+    part.Class { name: "_UISwipeActionPanGestureRecognizer", parent: "UIPanGestureRecognizer", size: G_BYTES }
+]
+
+priv fn swipe_call(index: u64, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    match SWIPE_TABLE[index].1 {
+        .New => f.ret(objc.autorelease(new_swipe_action(f.x(2), f.x(3), f.x(4))))
+        .Dealloc | .ConfigDealloc => {
+            props.release_all(o)
+            objc.dispose(o)
+        }
+        .ConfigNew => {
+            let c = part.new("UISwipeActionsConfiguration")
+            k.w64(c + SA_ACTIONS, props.copied(f.x(2)))
+            k.w64(c + SA_FAR, 1)
+            f.ret(objc.autorelease(c))
+        }
+        .Swiped => swiped(o, f.x(2))
+        .Pushed => push_swipe(k.r64(o + BLOCK_CODE), k.r64(o + BLOCK_CONTEXT))
+        .PushEnds => {
+            objc.release(k.r64(o + BLOCK_CONTEXT))
+            heap.free(k.r64(o + 24))
+        }
+        .Finish => close_swipes(true)
+    }
+}
+priv fn new_swipe_action(style: u64, title: u64, run: u64) -> u64 needs { guest.App } {
+    let a = part.new("UIContextualAction")
+    k.w64(a + CA_STYLE, style)
+    k.w64(a + CA_TITLE, props.copied(title))
+    k.w64(a + CA_RUN, objc_api.block_copy(run))
+    a
+}
+
+/// Tables and collections watch for it with a recognizer of their own, before the one that scrolls.
+priv fn watch_swipes(v: u64) needs { guest.App } {
+    let g = new_gesture("_UISwipeActionPanGestureRecognizer", v, "_swiped:")
+    attach_gesture(v, g)
+    objc.release(g)
+}
+
+/// Is this movement of a finger the beginning of a swipe over a row that has actions?
+priv fn may_swipe(v: u64, g: u64) -> bool needs { guest.App } {
+    let from = geo.read_point(g + G_FROM)
+    let at = geo.read_point(g + G_AT)
+    let across = at.x - from.x
+    if across.abs() <= (at.y - from.y).abs() || k.r64(v + if kind_of(v) == TABLE { TB_EDITING } else { GV_EDITING }) != 0 { return false }
+    let (cell, path) = row_under(v, point_in(from, v))
+    if cell == 0 { return false }
+    if k.r64(SW_CELL) == cell { return true }
+    close_swipes(true)
+    let c = swipe_config(v, path, across > 0.0)
+    if c == 0 || seq_len_of(k.r64(c + SA_ACTIONS)) == 0 { return false }
+    begin_swipe(v, cell, path, c, across > 0.0)
+    true
+}
+priv fn seq_len_of(a: u64) -> u64 needs { guest.App } { if a == 0 { 0 } else { foundation.items(a).len() } }
+
+/// The cell under a point of a table or a list, with its path; zeros if there is none.
+priv fn row_under(v: u64, p: geo.Point) -> (u64, u64) needs { guest.App } {
+    if kind_of(v) == TABLE {
+        let n = row_at(v, p)
+        if n == NOTHING { return (0, 0) }
+        let (s, row) = row_place(v, n)
+        return (cell_at(v, s, row), index_path(s, row))
+    }
+    let n = cell_under(v, p)
+    if n == NOTHING { (0, 0) } else { (shown_word(v, n, 4), shown_path(v, n)) }
+}
+
+/// What the app offers beside a row, or 0.
+priv fn swipe_config(v: u64, path: u64, leads: bool) -> u64 needs { guest.App } {
+    if kind_of(v) == GRID {
+        let ly = k.r64(v + GV_LAYOUT)
+        let c = list_config_of(ly, path_section(path))
+        let run = if c == 0 { 0 } else { k.r64(c + if leads { QL_LEADING } else { QL_TRAILING }) }
+        return if run == 0 { 0 } else { guest.run_block(run, path, 0, 0) }
+    }
+    let d = k.r64(v + SC_DELEGATE)
+    let ask = if leads { "tableView:leadingSwipeActionsConfigurationForRowAtIndexPath:" } else { "tableView:trailingSwipeActionsConfigurationForRowAtIndexPath:" }
+    if objc.responds(d, objc.sel(ask)) { return guest.tell(d, ask, [v, path]) }
+    if leads || !can_edit(v, path) || edit_style(v, path) != 1 || !objc.responds(k.r64(v + TB_SOURCE), objc.sel("tableView:commitEditingStyle:forRowAtIndexPath:")) { return 0 }
+    let title = ask_if(d, "tableView:titleForDeleteConfirmationButtonForRowAtIndexPath:", [v, path])
+    let a = new_swipe_action(1, if title != 0 { title } else { foundation.string("Delete") }, 0)
+    k.w64(a + CA_COMMITS, 1)
+    let c = guest.tell(part.class("UISwipeActionsConfiguration"), "configurationWithActions:", [foundation.array([a])])
+    objc.release(a)
+    c
+}
+
+/// May the row of a table be edited at all, and how: 0 not, 1 deleted, 2 inserted at, 3 chosen.
+priv fn can_edit(v: u64, path: u64) -> bool needs { guest.App } {
+    let source = k.r64(v + TB_SOURCE)
+    let ask = "tableView:canEditRowAtIndexPath:"
+    !objc.responds(source, objc.sel(ask)) || flagged(guest.tell(source, ask, [v, path]))
+}
+priv fn edit_style(v: u64, path: u64) -> u64 needs { guest.App } {
+    let d = k.r64(v + SC_DELEGATE)
+    let ask = "tableView:editingStyleForRowAtIndexPath:"
+    if objc.responds(d, objc.sel(ask)) { guest.tell(d, ask, [v, path]) } else { 1 }
+}
+priv fn commit_row(cell: u64, style: u64) needs { guest.App } {
+    let v = parent_of(cell)
+    if v == 0 || kind_of(v) != TABLE { return }
+    let path = guest.tell(v, "indexPathForCell:", [cell])
+    if path != 0 { let _ = ask_if(k.r64(v + TB_SOURCE), "tableView:commitEditingStyle:forRowAtIndexPath:", [v, style, path]) }
+}
+
+// ---- opening and closing ----
+
+priv fn begin_swipe(v: u64, cell: u64, path: u64, config: u64, leads: bool) needs { guest.App } {
+    for (at, o) in [(SW_CELL, cell), (SW_LIST, v), (SW_PATH, path), (SW_CONFIG, config)] { k.w64(at, objc.retain(o)) }
+    k.w64(SW_LEADS, if leads { 1 } else { 0 })
+    k.wf64(SW_SHIFT, 0.0)
+    k.wf64(SW_FROM, 0.0)
+    let panel = new_view("UIView", geo.ZERO)
+    k.w64(SW_PANEL, panel)
+    layer.flag(record_of(panel), layer.CLIP, true)
+    if kind_of(v) == TABLE { let _ = ask_if(k.r64(v + SC_DELEGATE), "tableView:willBeginEditingRowAtIndexPath:", [v, path]) }
+    for a in foundation.items(k.r64(config + SA_ACTIONS)) { swipe_button(panel, a) }
+    add_view(v, panel)
+    place_swipe(cell, 0.0)
+}
+/// Shows the buttons of a row without a swipe, as its red circle does.
+priv fn show_swipes(cell: u64, leads: bool) needs { guest.App } {
+    let v = list_around(cell)
+    if v == 0 { return }
+    let path = guest.tell(v, "indexPathForCell:", [cell])
+    let c = if path == 0 { 0 } else { swipe_config(v, path, leads) }
+    if c == 0 || seq_len_of(k.r64(c + SA_ACTIONS)) == 0 { return }
+    close_swipes(true)
+    begin_swipe(v, cell, path, c, leads)
+    settle_swipe(if leads { swipe_whole() } else { -swipe_whole() })
+}
+priv fn list_around(cell: u64) -> u64 needs { std.Unsafe } {
+    let v = parent_of(cell)
+    while v != 0 && kind_of(v) != TABLE && kind_of(v) != GRID { v = parent_of(v) }
+    v
+}
+
+priv fn swiped(v: u64, g: u64) needs { guest.App } {
+    let cell = k.r64(SW_CELL)
+    if cell == 0 || k.r64(SW_LIST) != v { return }
+    let state = k.r64(g + G_STATE)
+    let t = translation(g, v)
+    let leads = k.r64(SW_LEADS) != 0
+    if state == G_BEGAN {
+        k.wf64(SW_FROM, k.rf64(SW_SHIFT))
+        press_ends(v)
+        return
+    }
+    let to = k.rf64(SW_FROM) + t.x
+    if leads { to = std.num.max(to, 0.0) } else { to = std.num.min(to, 0.0) }
+    let whole = swipe_whole()
+    let far = goes_far(cell) && to.abs() > bounds_of(cell).w * SWIPE_FAR
+    if state == G_CHANGED {
+        // Past its buttons a row that does nothing there follows more slowly.
+        if !goes_far(cell) && to.abs() > whole { to = (whole + (to.abs() - whole) * 0.3) * if leads { 1.0 } else { -1.0 } }
+        place_swipe(cell, to)
+        return
+    }
+    if state != G_ENDED { return close_swipes(true) }
+    if far {
+        let actions = foundation.items(k.r64(k.r64(SW_CONFIG) + SA_ACTIONS))
+        let _ = animate_with(SWIPE_TIME, 0, 0, .EaseOut) { => place_swipe(cell, bounds_of(cell).w * if leads { 1.0 } else { -1.0 }) }
+        return push_swipe(cell, actions[0])
+    }
+    let speed = geo.read_point(g + G_SPEED).x * if leads { 1.0 } else { -1.0 }
+    if speed < -200.0 || to.abs() < whole / 2.0 && speed < 200.0 { close_swipes(true) } else { settle_swipe(if leads { whole } else { -whole }) }
+}
+/// The finger does not press the row it swipes.
+priv fn press_ends(v: u64) needs { guest.App } { if kind_of(v) == TABLE { release_row(v, false) } else { release_item(v, false) } }
+priv fn goes_far(cell: u64) -> bool needs { std.Unsafe } { k.r64(k.r64(SW_CONFIG) + SA_FAR) != 0 }
+
+priv fn settle_swipe(to: f64) needs { guest.App } { let _ = animate_with(SWIPE_TIME, 0, 0, .EaseOut) { => place_swipe(k.r64(SW_CELL), to) } }
+
+/// Puts the row back. The buttons go when it has got there.
+priv fn close_swipes(moving: bool) needs { guest.App } {
+    let cell = k.r64(SW_CELL)
+    if cell == 0 { return }
+    let panel = k.r64(SW_PANEL)
+    let v = k.r64(SW_LIST)
+    if moving && window_of(cell) != 0 {
+        settle_swipe(0.0)
+        remove_later(panel, SWIPE_TIME)
+    } else {
+        place_swipe(cell, 0.0)
+        remove_view(panel)
+    }
+    k.w64(SW_CELL, 0)
+    if kind_of(v) == TABLE { let _ = ask_if(k.r64(v + SC_DELEGATE), "tableView:didEndEditingRowAtIndexPath:", [v, k.r64(SW_PATH)]) }
+    for o in [cell, panel, v, k.r64(SW_PATH), k.r64(SW_CONFIG)] { objc.release(o) }
+    for at in [SW_LIST, SW_PATH, SW_CONFIG, SW_PANEL] { k.w64(at, 0) }
+}
+/// A finger comes down on a list: that closes a row which is open in it. True if there was one.
+priv fn touch_closes(v: u64) -> bool needs { guest.App } {
+    if k.r64(SW_CELL) == 0 || k.r64(SW_LIST) != v { return false }
+    close_swipes(true)
+    true
+}
+
+/// Shifts the row, and shares the room beside it among the buttons.
+priv fn place_swipe(cell: u64, shift: f64) needs { guest.App } {
+    k.wf64(SW_SHIFT, shift)
+    graphics.put(record_of(cell), layer.TX, shift)
+    let v = k.r64(SW_LIST)
+    let b = bounds_of(cell)
+    let r = between_views(cell, v).apply_rect(geo.rect(0.0, 0.0, b.w, b.h))
+    let w = shift.abs()
+    let leads = k.r64(SW_LEADS) != 0
+    let panel = k.r64(SW_PANEL)
+    set_frame(panel, if leads { geo.rect(r.x, r.y, w, r.h) } else { geo.rect(r.right() - w, r.y, w, r.h) })
+    let all = foundation.items(k.r64(k.r64(SW_CONFIG) + SA_ACTIONS))
+    let whole = swipe_whole()
+    let sum: f64 = 0.0
+    let alone = goes_far(cell) && w > b.w * SWIPE_FAR
+    for i in 0..all.len() {
+        let own = if alone { if i == 0 { w } else { 0.0 } } else { swipe_width(all[i], b.h) * w / whole }
+        // The first action stands at the edge of the list.
+        set_frame(seq.get(panel + V_SUBS, i), geo.rect(if leads { sum } else { w - sum - own }, 0.0, own, r.h))
+        sum += own
+    }
+}
+
+priv fn swipe_whole() -> f64 needs { guest.App } {
+    let h = bounds_of(k.r64(SW_CELL)).h
+    let w: f64 = 0.0
+    for a in foundation.items(k.r64(k.r64(SW_CONFIG) + SA_ACTIONS)) { w += swipe_width(a, h) }
+    std.num.max(w, 1.0)
+}
+/// A picture stands alone unless there is room for the text below it.
+priv fn swipe_says(a: u64, h: f64) -> bool needs { std.Unsafe } { k.r64(a + CA_TITLE) != 0 && (k.r64(a + CA_IMAGE) == 0 || h >= 91.0) }
+priv fn swipe_width(a: u64, h: f64) -> f64 needs { guest.App } {
+    if !swipe_says(a, h) { return SWIPE_WIDE }
+    std.num.max(SWIPE_WIDE, std.num.min(typeset.width(foundation.text(k.r64(a + CA_TITLE)), 15.0, 500), SWIPE_LONGEST) + SWIPE_BESIDE * 2.0)
+}
+
+priv fn swipe_button(panel: u64, a: u64) needs { guest.App } {
+    let b = give_view(panel, new_button(part.class("UIButton"), TYPE_CUSTOM))
+    layer.flag(record_of(b), layer.CLIP, true)
+    let color = k.r64(a + CA_COLOR)
+    let red = k.r64(a + CA_STYLE) == 1
+    set_back(b, if color != 0 { color } else { named(if red { "systemRed" } else { "systemGray3" }) })
+    set_button_font(b, 15.0, 500)
+    k.w64(k.r64(b + BT_LABEL) + LB_LINES, 2)
+    k.w64(k.r64(b + BT_LABEL) + LB_BREAK, 0)
+    let h = bounds_of(k.r64(SW_CELL)).h
+    if swipe_says(a, h) { set_face(b, 0, FACE_TITLE, k.r64(a + CA_TITLE)) }
+    if k.r64(a + CA_IMAGE) != 0 {
+        set_face(b, 0, FACE_IMAGE, k.r64(a + CA_IMAGE))
+        let _ = guest.tell(b, "setTintColor:", [named("white")])
+    }
+    let _ = guest.tell(b, "setAccessibilityLabel:", [k.r64(a + CA_TITLE)])
+    let act = new_item("UIAction", 0, 0, 0)
+    k.w64(act + AC_HANDLER, new_block(part.address(api.SWIPES, SWIPE_TABLE, SwipeFn.Pushed), part.address(api.SWIPES, SWIPE_TABLE, SwipeFn.PushEnds), k.r64(SW_CELL), objc.retain(a)))
+    add_action(b, act, PRIMARY)
+    objc.release(act)
+}
+
+/// Runs an action. The row closes when the app says that it is done.
+priv fn push_swipe(cell: u64, a: u64) needs { guest.App } {
+    let v = k.r64(SW_LIST)
+    if k.r64(SW_CELL) != cell { return }
+    if k.r64(a + CA_COMMITS) != 0 {
+        let _ = guest.tell(k.r64(v + TB_SOURCE), "tableView:commitEditingStyle:forRowAtIndexPath:", [v, 1, k.r64(SW_PATH)])
+        return close_swipes(true)
+    }
+    if k.r64(a + CA_RUN) == 0 { return close_swipes(true) }
+    let done = new_block(part.address(api.SWIPES, SWIPE_TABLE, SwipeFn.Finish), part.address(api.SWIPES, SWIPE_TABLE, SwipeFn.PushEnds), 0, 0)
+    let _ = guest.run_block(k.r64(a + CA_RUN), a, k.r64(SW_PANEL), done)
+    objc.release(done)
+}
+
+// ---- tables that are edited ----
+
+/// The controls at the ends of a table's row while the table is edited.
+priv fn edit_ends(v: u64, cell: u64, path: u64) needs { guest.App } {
+    let on = k.r64(v + TB_EDITING) != 0
+    let all: Vec<u64> = []
+    let edits = on && can_edit(v, path)
+    if edits {
+        let way = if k.r64(v + TB_SELECTS_MANY_EDITING) != 0 { 3 } else { edit_style(v, path) }
+        match way {
+            1 => all.push(objc.autorelease(new_end("Delete")))
+            2 => all.push(objc.autorelease(new_end("Insert")))
+            3 => all.push(objc.autorelease(new_end("Multiselect")))
+            _ => {}
+        }
+    }
+    if on && can_move(v, path) && k.r64(cell + CL_SHOWS_REORDER) != 0 { all.push(objc.autorelease(new_end("Reorder"))) }
+    let _ = graphics.keep(cell + CL_ACCESSORIES, if all.len() == 0 { 0 } else { foundation.array(all) })
+    if (k.r64(cell + CL_EDITING) != 0) != edits { let _ = guest.tell(cell, "setEditing:animated:", [if edits { 1 } else { 0 }, 0]) }
+    needs_layout(cell)
+}
+priv fn can_move(v: u64, path: u64) -> bool needs { guest.App } {
+    let source = k.r64(v + TB_SOURCE)
+    if !objc.responds(source, objc.sel("tableView:moveRowAtIndexPath:toIndexPath:")) { return false }
+    let ask = "tableView:canMoveRowAtIndexPath:"
+    !objc.responds(source, objc.sel(ask)) || flagged(guest.tell(source, ask, [v, path]))
+}
+priv fn edit_table(v: u64, on: bool, moving: bool) needs { guest.App } {
+    if (k.r64(v + TB_EDITING) != 0) == on { return }
+    close_swipes(moving)
+    k.w64(v + TB_EDITING, if on { 1 } else { 0 })
+    for i in 0..(seq.len(v + TB_SHOWN) / 3) { edit_ends(v, seq.get(v + TB_SHOWN, i * 3 + 2), index_path(seq.get(v + TB_SHOWN, i * 3), seq.get(v + TB_SHOWN, i * 3 + 1))) }
+    needs_layout(v)
+    if moving && window_of(v) != 0 {
+        let _ = animate_with(300_000_000, 0, 0, .EaseInOut) { => for i in 0..(seq.len(v + TB_SHOWN) / 3) { let _ = guest.tell(seq.get(v + TB_SHOWN, i * 3 + 2), "layoutIfNeeded", []) } }
+    }
+}
