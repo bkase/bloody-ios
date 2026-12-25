@@ -160,7 +160,7 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
         }
         .Relative | .Bound0 | .Bound1 | .ContainsBound | .RangeIsEmpty | .Clamped | .Overlaps | .OverlapsOther | .HashSelf | .HashValue | .HashSeeded | .Describe
             | .DescribeQuoted | .Field => values(what, c, mut a)
-        .MakeIterator | .Least | .NilBool | .ToContiguous | .CopyContents | .WithStorage | .WrapBase | .WrapCount | .WrapDropWhile | .PrefixWhileList | .SuffixList
+        .MakeIterator | .Least | .NilBool | .ToContiguous | .CopyContents | .WithStorage | .WrapBase | .WrapCount | .WrapDropWhile | .TakeFewer | .DropMore | .DropWhileMore | .PrefixWhileList | .SuffixList
             | .DropLastList | .SplitSequence | .SplitWhere | .SplitBy | .Contains | .ContainsWhere | .All | .FirstWhere | .Reduce | .ReduceInto | .Each | .Map
             | .CompactMap | .FlatMap | .FilterList | .FilterSelf | .MinBy | .MaxBy | .Min | .Max | .Sorted | .SortedBy | .ReversedList | .Shuffled | .ShuffledUsing | .StartsWith
             | .StartsWithBy | .ElementsEqual | .ElementsEqualBy | .Precedes | .PrecedesBy | .JoinTexts | .JoinWith | .LazyBase | .LazyMap | .LazyFilter
@@ -181,9 +181,11 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
     c.done()
 }
 
+priv fn check_count(n: i64) needs { std.Unsafe, k.Sys } { if n < 0 { swift.stops.fatal("Can't take or drop a negative number of elements of a sequence") } }
+
 /// `DropFirstSequence` and `PrefixSequence` are the sequence and a number.
 pub fn count_off(to: u64, s: swift.items.Facts, p: u64, n: i64) needs { guest.App } {
-    if n < 0 { swift.stops.fatal("Can't take or drop a negative number of elements of a sequence") }
+    check_count(n)
     let t = s.type_()
     swift.values.copy(to, p, t)
     k.w64(to + swift.abi.align_up(swift.abi.size(t), 7), n.to_u64())
@@ -196,16 +198,23 @@ pub fn drop_while(to: u64, s: swift.items.Facts, p: u64, run: swift.args.Closure
     let maybe = swift.meta.optional(s.element())
     let kept = to + swift.abi.align_up(swift.abi.size(s.iterator()), swift.abi.align_mask(maybe))
     s.iterate(to, p)
-    let found = false
-    while !found && next.next(kept, to) {
-        let good = run.test(kept) catch { x => {
-            swift.values.destroy(kept, s.element())
-            swift.values.destroy(to, s.iterator())
-            fail x
-        } }
-        if good { swift.values.destroy(kept, s.element()) } else { found = true }
+    swift.values.set_case(kept, if next.next(kept, to) { 0 } else { 1 }, maybe)
+    go_over(to, s, kept, run) catch { x => {
+        swift.values.destroy(kept, maybe)
+        swift.values.destroy(to, s.iterator())
+        fail x
+    } }
+}
+
+/// Goes on with an iterator at `at` of `s` as long as the element at `kept`, which is optional,
+/// passes the test. That element stays valid when the test fails.
+priv fn go_over(at: u64, s: swift.items.Facts, kept: u64, run: swift.args.Closure) needs { guest.App } fails { swift.args.Thrown } {
+    let next = facts(s.iterator())
+    let maybe = swift.meta.optional(s.element())
+    while swift.values.case_of(kept, maybe) == 0 && run.test(kept)? {
+        swift.values.destroy(kept, s.element())
+        swift.values.set_case(kept, if next.next(kept, at) { 0 } else { 1 }, maybe)
     }
-    swift.values.set_case(kept, if found { 0 } else { 1 }, maybe)
 }
 
 /// Frees a closure's record whether the work went well or not.
@@ -286,6 +295,25 @@ priv fn sequence(what: swift.collections.Fn, c: swift.receiver.Call, mut a: swif
         } else { swift.values.copy(f.x(8), p, c.t) }
         .WrapCount => {
             count_off(f.x(8), s, p, a.int())
+        }
+        // What is cut off again is one wrapper, not two.
+        .TakeFewer | .DropMore => {
+            let more = a.int()
+            check_count(more)
+            let count = f.x(8) + swift.items.offset(c.t, 1)
+            swift.values.copy(f.x(8), p, c.t)
+            let have = k.r64(count).to_i64()
+            k.w64(count, (if what == .DropMore { have + more } else { std.num.min(have, more) }).to_u64())
+        }
+        .DropWhileMore => {
+            let run = a.closure()
+            swift.values.copy(f.x(8), p, c.t)
+            go_over(f.x(8), facts(swift.abi.argument(c.t, 0)), f.x(8) + swift.items.offset(c.t, 1), run) catch { x => {
+                swift.values.destroy(f.x(8), c.t)
+                run.done()
+                fail x
+            } }
+            run.done()
         }
         .WrapDropWhile => {
             let run = a.closure()
@@ -534,7 +562,14 @@ priv fn collection(what: swift.collections.Fn, c: swift.receiver.Call, mut a: sw
             let _ = swift.sequences.end_element(c.home(maybe), s, p, if what == .First { .First } else { .Last })
             c.hand(maybe)
         }
-        .Indices => indices(f.x(8), s, p)
+        .Indices => {
+            let t = swift.witness.member(c.t, swift.types.find("Sl"), "Indices")
+            // Where indices are in registers, a few of them are as well.
+            let small = c.direct && swift.abi.size(t) <= 32
+            let to = if small { swift.receiver.scratch(f, 3) } else { f.x(8) }
+            indices(to, t, s, p)
+            if small { swift.receiver.load(f, to, t) }
+        }
         .ReadElement => {
             // The app looks at a copy, which ends when it is done.
             let at = f.x(0)
@@ -666,12 +701,13 @@ priv fn open_bounds(c: swift.receiver.Call, s: swift.items.Facts, r: u64) -> (u6
     (from, to)
 }
 
-priv fn indices(to: u64, s: swift.items.Facts, p: u64) needs { guest.App } {
-    let t = swift.witness.member(s.type_(), swift.types.find("Sl"), "Indices")
-    let index = s.index()
+/// Writes the indices of the collection at `p`, a value of type `t`.
+priv fn indices(to: u64, t: u64, s: swift.items.Facts, p: u64) needs { guest.App } {
     match swift.types.kind(swift.abi.descriptor(t)) {
         swift.kind.INDICES => {
-            swift.values.copy(to, p, s.type_())
+            // A view of a part of a text has those of the whole text's view, which it ends with.
+            let base = swift.abi.argument(t, 0)
+            swift.values.copy(to, if base == s.type_() { p } else { p + swift.items.offset(s.type_(), 2) }, base)
             s.start(to + swift.items.offset(t, 1), p)
             s.end(to + swift.items.offset(t, 2), p)
         }
@@ -679,7 +715,7 @@ priv fn indices(to: u64, s: swift.items.Facts, p: u64) needs { guest.App } {
             s.start(to, p)
             s.end(to + swift.items.offset(t, 1), p)
         }
-        _ => k.die("no indices for ${swift.show.type_path(s.type_())} of ${swift.show.type_path(index)}")
+        _ => k.die("no indices for ${swift.show.type_path(s.type_())} of ${swift.show.type_path(s.index())}")
     }
 }
 
@@ -882,6 +918,8 @@ priv fn construct(what: swift.collections.Fn, f: frame.Frame, number: u64, name:
                 0 => f.ret(swift.boxes.around(swift.boxes.kind_for(t), first, other))
                 1 => f.ret(first)
                 2 => f.ret(if swift.types.kind(swift.abi.descriptor(t)) == swift.kind.ANY_ITERATOR { by_closure(swift.boxes.ITERATOR, swift.abi.argument(t, 0), first, a.next()) } else { by_closure(swift.boxes.SEQUENCE, other, first, a.next()) })
+                // What the initializer that was chosen knows of the collection, its box can do.
+                swift.boxes.BIDIRECTIONAL | swift.boxes.RANDOM_ACCESS => f.ret(swift.boxes.around(n >> 16, first, other))
                 // Only if what is in the box can do what is asked of it now.
                 _ => if swift.boxes.suits(first, t) { f.ret(first) } else {
                     objc.release(first)
