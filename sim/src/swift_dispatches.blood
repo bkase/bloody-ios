@@ -1,35 +1,671 @@
-/// The Swift side of Dispatch.
+/// The Swift side of Dispatch, and queues, run loops and operation queues as Combine's schedulers.
+///
+/// The work itself is done in [[dispatch]]; here is only what Swift adds to the C functions. The
+/// module is resilient, so its structs and enums come by address, but for `DispatchTimeoutResult`,
+/// which is frozen. Names and types are in `swift_dispatches_names.blood`.
 namespace swift.dispatches
 
-@derive(Copy, Eq, Show)
-pub enum Fn { Nothing }
-
-const PROTOCOLS: [swift.types.Protocol; 0] = []
-/// With each type goes its kind: `KIND + i` for one that means something here, or one of the
-/// constants in [[swift.show]].
-const TYPES: [(u64, swift.types.Type); 0] = []
-const CONFORMANCES: [swift.witness.Conformance; 0] = []
-/// Names without `_$s`; see [[swift.parts]].
-const TABLE: [(str, Fn, u64); 1] = [("", .Nothing, 0)]
-
 pub const KIND: u64 = api.DISPATCHES * 64
+/// `DispatchSource.MemoryPressureEvent`, whose single flags print as words.
+const PRESSURE: u64 = KIND + 1
+/// `DispatchData`, a collection of bytes: `KIND + 2`, spelled out to be a pattern.
+pub const DATA: u64 = 7042
+
 /// This part's words in the world.
 const ROOT: u64 = world.PART_ROOTS + (api.DISPATCHES - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// The class of what `schedule(after:interval:)` repeats.
+const TICKS: u64 = ROOT
+
+// The sorts of schedulers.
+const QUEUE: u64 = 0
+const LOOP: u64 = 1
+const OPERATIONS: u64 = 2
+/// Called as a requirement of `Scheduler`: with the address of the scheduler.
+const WITNESS: u64 = 8
+
+const SECOND: u64 = 1_000_000_000
 
 pub fn name(i: u64) -> str { TABLE[i].0.clone() }
-pub fn protocols(mut out: Vec<swift.types.Protocol>) { for p in PROTOCOLS { out.push(p.clone()) } }
+pub fn protocols(mut out: Vec<swift.types.Protocol>) { let _ = out }
 pub fn types(mut out: Vec<(u64, swift.types.Type)>) { for t in TYPES { out.push(t.clone()) } }
+fn code(run: Fn) -> u64 { swift.parts.address(api.DISPATCHES, TABLE, run) }
+
 /// Runs once, before the app is loaded, when everybody's types are declared.
 pub fn create() needs { std.Unsafe, k.Sys } {
     swift.parts.witnesses(api.DISPATCHES, TABLE)
     for c in CONFORMANCES { let _ = swift.witness.declare(c) }
+    k.w64(TICKS, swift.classes.define("Dispatch.Ticks", k.r64(swift.classes.ROOT), TICKS_BYTES, code(.EndTicks), 0))
 }
+
 pub fn symbols(mut out: Map<str, u64>) needs { guest.App } { swift.parts.export(mut out, api.DISPATCHES, "", TABLE) }
+
+/// How a type of this part is printed, if not by its fields.
+pub fn describe(kind: u64, p: u64) -> Option<str> needs { std.Unsafe } {
+    if kind != PRESSURE { return .None }
+    match k.r64(p) {
+        1 => .Some("normal")
+        2 => .Some("warning")
+        4 => .Some("critical")
+        _ => .None
+    }
+}
+
+// ---- times ----
+
+// The cases of `DispatchTimeInterval`.
+const UNITS: [i64; 4] = [1_000_000_000, 1_000_000, 1_000, 1]
+const NANOSECONDS: u64 = 3
+const NEVER: u64 = 4
+/// The case of an enum with payloads of eight bytes is in the ninth.
+const CASE: u64 = 8
+
+/// `a * b`, or the nearest there is.
+pub fn times(a: i64, b: i64) -> i64 { a.saturating_mul(b) }
+
+/// The nanoseconds of a `DispatchTimeInterval`.
+priv fn nanoseconds(p: u64) -> i64 needs { std.Unsafe } {
+    let unit = k.r8(p + CASE).to_u64()
+    if unit >= NEVER { i64.MAX } else { times(k.r64(p).to_i64(), UNITS[unit]) }
+}
+
+priv fn put_interval(to: u64, ns: i64) needs { std.Unsafe } {
+    k.w64(to, ns.to_u64())
+    k.w8(to + CASE, NANOSECONDS.to_u8())
+}
+
+/// Seconds in nanoseconds; what is no number or has no end is forever.
+pub fn of_seconds(s: f64) -> i64 {
+    let ns = s * 1e9
+    if ns != ns || ns >= 9.2e18 { i64.MAX } else if ns <= -9.2e18 { i64.MIN } else { ns.to_i64() }
+}
+
+/// A `dispatch_time_t` moved by `by`: wall-clock times are negative, and so run backwards.
+pub fn moved(t: u64, by: i64) -> u64 {
+    if t == world.FOREVER { return t }
+    if (t >> 63) == 0 {
+        if by == i64.MAX { return world.FOREVER }
+        let to = t.to_i64().saturating_add(by)
+        return if to == i64.MAX { world.FOREVER } else if to < 1 { 1 } else { to.to_u64() }
+    }
+    if by == i64.MAX { return world.FOREVER }
+    let to = t.to_i64().saturating_sub(by)
+    // -1 is forever; a time in front of 1970 does not exist.
+    if to >= -1 { world.FOREVER - 1 } else { to.to_u64() }
+}
+
+/// Is one time before another? Forever comes last.
+pub fn before(a: u64, b: u64, wall: bool) -> bool {
+    if !wall || a == world.FOREVER || b == world.FOREVER { return a < b }
+    a.to_i64() > b.to_i64()
+}
+
+priv fn wall_now() -> u64 needs { std.Unsafe } { (world.WALL + sched.now()).wrapping_neg() }
+
+/// The virtual time a `DispatchTime` or `DispatchWallTime` at `p` stands for.
+priv fn due(p: u64) -> u64 needs { std.Unsafe } { dispatch.moment(k.r64(p)) }
+
+// ---- classes of service ----
+
+/// The cases of `DispatchQoS.QoSClass` as `qos_class_t`.
+const LEVELS: [u64; 6] = [0x09, 0x11, 0x15, 0x19, 0x21, 0]
+const UNSPECIFIED: u64 = 5
+
+priv fn quality_of(level: u64) -> u64 {
+    for i in 0..LEVELS.len() { if LEVELS[i] == level { return i } }
+    UNSPECIFIED
+}
+
+priv fn put_quality(to: u64, case: u64, priority: u64) needs { std.Unsafe } {
+    k.w64(to, case)
+    k.w64(to + 8, priority)
+}
+
+// ---- work ----
+
+const BARRIER: u64 = 1
+
+/// Work that runs a block, with the flags at `flags`.
+priv fn work(block: u64, flags: u64) -> u64 needs { guest.App } {
+    let w = dispatch.block_work(block)
+    if (k.r64(flags) & BARRIER) != 0 { dispatch.alone(w) } else { w }
+}
+
+// A `DispatchWorkItem`: its block, as `dispatch_block_create` makes them.
+const ITEM_BLOCK: u64 = 16
+const ITEM_BYTES: u64 = 24
+
+priv fn block_of(item: u64) -> u64 needs { std.Unsafe } { k.r64(item + ITEM_BLOCK) }
+
+/// Waits for a group, and says whether it took too long.
+priv fn timed_out(g: u64, forever: bool, p: u64) -> u64 needs { guest.App } { if dispatch.wait(g, if forever { world.FOREVER } else { due(p) }) == 0 { 0 } else { 1 } }
+
+/// `sync`: calls a closure in the queue's turn and passes on what it returns or throws.
+priv fn sync(f: frame.Frame, flags: u64, i: u64) needs { guest.App } {
+    let r = heap.alloc(32)
+    k.w64(r, f.x(i))
+    k.w64(r + 8, f.x(i + 1))
+    k.w64(r + 16, f.x(8))
+    k.w64(r + 24, 0)
+    dispatch.sync(f.x20(), code(.InTurn), r, (flags & BARRIER) != 0)
+    f.set_x21(k.r64(r + 24))
+    heap.free(r)
+}
+
+priv fn in_turn(r: u64) needs { guest.App } {
+    let c = swift.code.Call.to(k.r64(r))
+    c.result_at(k.r64(r + 16))
+    c.self_(k.r64(r + 8))
+    c.run()
+    k.w64(r + 24, c.thrown())
+    c.done()
+}
+
+priv fn perform(times: u64, run: u64, me: u64) needs { guest.App } {
+    // With threads that take turns, one after the other is as fast as it gets.
+    for i in 0..times {
+        let c = swift.code.Call.to(run)
+        c.x(0, i)
+        c.self_(me)
+        c.run()
+        c.done()
+    }
+}
+
+/// `setSpecific`: what a queue keeps under a key is a record of the type and the value.
+priv fn set_specific(q: u64, key: u64, p: u64) needs { guest.App } {
+    let t = swift.abi.argument(k.r64(key), 0)
+    let maybe = swift.meta.optional(t)
+    let r: u64 = 0
+    if swift.values.case_of(p, maybe) == 0 {
+        r = heap.alloc(16)
+        k.w64(r, t)
+        let whole = swift.values.room(maybe)
+        swift.values.copy(whole, p, maybe)
+        swift.values.project(whole, maybe)
+        k.w64(r + 8, whole)
+    }
+    dispatch.set_specific(q, key, r, code(.DropSpecific))
+}
+
+priv fn get_specific(to: u64, q: u64, key: u64) needs { guest.App } {
+    let t = swift.abi.argument(k.r64(key), 0)
+    let maybe = swift.meta.optional(t)
+    let r = if q == 0 { 0 } else { dispatch.specific(q, key) }
+    if r != 0 { swift.values.copy(to, k.r64(r + 8), t) }
+    swift.values.set_case(to, if r != 0 { 0 } else { 1 }, maybe)
+}
+
+/// The queue's name as a Swift string.
+priv fn put_label(f: frame.Frame, q: u64) needs { guest.App } {
+    let label = dispatch.label(q)
+    swift.text.ret(f, if label == 0 { "" } else { k.cstr(label) })
+}
+
+/// `DispatchQueue(label:qos:attributes:autoreleaseFrequency:target:)`.
+priv fn new_queue(f: frame.Frame) needs { guest.App } {
+    let label = swift.text.read(f.x(0), f.x(1))
+    let at = heap.alloc(label.len() + 1)
+    k.put_cstr(at, label)
+    let flags = k.r64(f.x(3))
+    let q = dispatch.new_queue(at, dispatch.attributes((flags & CONCURRENT) != 0, (flags & INACTIVE) != 0))
+    heap.free(at)
+    dispatch.set_level(q, LEVELS[k.r8(f.x(2)).to_u64()])
+    if f.x(5) != 0 { dispatch.set_target(q, f.x(5)) }
+    objc.release(f.x(5))
+    swift.text.drop(f.x(1))
+    f.ret(q)
+}
+
+const CONCURRENT: u64 = 2
+const INACTIVE: u64 = 4
+
+/// `dispatchPrecondition`: whether what it demands is so.
+priv fn holds(p: u64) -> bool needs { std.Unsafe } {
+    let t = k.r8(p + CASE)
+    let q = k.r64(p)
+    if t == 2 { !dispatch.is_on(q) } else { dispatch.is_on(q) }
+}
+
+// ---- schedulers ----
+
+/// The scheduler a function was called for.
+priv fn scheduler(f: frame.Frame, n: u64) -> u64 needs { std.Unsafe } { if (n & WITNESS) != 0 { k.r64(f.x20()) } else { f.x20() } }
+
+/// The time of a scheduler: nanoseconds of virtual time, or the seconds of a `Date`.
+priv fn put_now(to: u64, sort: u64) needs { guest.App } { if sort == QUEUE { k.w64(to, sched.now()) } else { k.wf64(to, swift.overlay.seconds_now()) } }
+
+/// How long it is until a time at `p`.
+priv fn wait_for(sort: u64, p: u64) -> u64 needs { guest.App } {
+    if sort == QUEUE {
+        let at = due(p)
+        return if at == world.FOREVER { at } else { at.saturating_sub(sched.now()) }
+    }
+    let s = k.rf64(p) - swift.overlay.seconds_now()
+    if s <= 0.0 { 0 } else { of_seconds(s).to_u64() }
+}
+
+/// The length of a stride at `p`.
+priv fn length(sort: u64, p: u64) -> u64 needs { std.Unsafe } {
+    let ns = if sort == QUEUE { k.r64(p).to_i64() } else { of_seconds(k.rf64(p)) }
+    if ns < 1 { 1 } else { ns.to_u64() }
+}
+
+// A piece of work for a scheduler: a closure, and where to run it if not here.
+const P_RUN: u64 = 0
+const P_SELF: u64 = 8
+const P_QUEUE: u64 = 16
+
+/// Has a closure called once, `delay` nanoseconds from now.
+priv fn once(sort: u64, o: u64, delay: u64, run: u64, me: u64, barrier: bool, group: u64) needs { guest.App } {
+    let r = heap.zalloc(24)
+    k.w64(r + P_RUN, run)
+    k.w64(r + P_SELF, objc.retain(me))
+    match sort {
+        QUEUE => {
+            let w = dispatch.new_work(dispatch.FUNCTION, code(.RunPiece), r)
+            if barrier { w = dispatch.alone(w) }
+            if group != 0 { dispatch.send_in_group(group, o, w) } else if delay == 0 { dispatch.send(o, w) } else { dispatch.send_after(sched.now().saturating_add(delay), o, w) }
+        }
+        LOOP => { let _ = runloop.after_on(loop_thread(o), delay, runloop.FUNCTION, code(.RunPiece), r, 0) }
+        _ => {
+            if delay != 0 {
+                k.w64(r + P_QUEUE, objc.retain(o))
+                let _ = runloop.after_on(dispatch.clock_thread(), delay, runloop.FUNCTION, code(.RunPiece), r, 0)
+            } else { add_operation(o, r) }
+        }
+    }
+}
+
+/// The thread of an `NSRunLoop`.
+priv fn loop_thread(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + 8) }
+
+/// Gives an operation queue a piece of work.
+priv fn add_operation(o: u64, r: u64) needs { guest.App } {
+    let b = swift.flow.block(code(.RunBlock), r)
+    let _ = guest.send(o, objc.sel("addOperationWithBlock:"), b, 0)
+    objc_api.block_release(b)
+}
+
+/// Runs a piece of work, or hands it to the operation queue it is for.
+priv fn run_piece(r: u64) needs { guest.App } {
+    let o = k.r64(r + P_QUEUE)
+    if o != 0 {
+        k.w64(r + P_QUEUE, 0)
+        add_operation(o, r)
+        objc.release(o)
+        return
+    }
+    let (run, me) = (k.r64(r + P_RUN), k.r64(r + P_SELF))
+    heap.free(r)
+    swift.code.run_closure(run, me)
+    objc.release(me)
+}
+
+// What `schedule(after:interval:)` repeats, until its `AnyCancellable` is cancelled or gone. The
+// clock holds a reference while it runs.
+const T_RUN: u64 = 16
+const T_SELF: u64 = 24
+const T_SCHEDULER: u64 = 32
+const T_SORT: u64 = 40
+/// The timer in the run loop, or 0 when it was stopped.
+const T_TIMER: u64 = 48
+const TICKS_BYTES: u64 = 56
+
+priv fn every(f: frame.Frame, sort: u64, o: u64) needs { guest.App } {
+    let t = swift.classes.create(k.r64(TICKS))
+    k.w64(t + T_RUN, f.x(4))
+    k.w64(t + T_SELF, objc.retain(f.x(5)))
+    k.w64(t + T_SCHEDULER, objc.retain(o))
+    k.w64(t + T_SORT, sort)
+    let thread = if sort == LOOP { loop_thread(o) } else { dispatch.clock_thread() }
+    k.w64(t + T_TIMER, runloop.after_on(thread, wait_for(sort, f.x(0)), runloop.FUNCTION, code(.Tick), objc.retain(t), length(sort, f.x(1))))
+    let link = swift.combine.new_cancellable(code(.StopTicks), t)
+    swift.flow.put_cancellable(f.x(8), link)
+    objc.release(link)
+}
+
+/// The time has come: runs the closure where it belongs.
+priv fn tick(t: u64) needs { guest.App } {
+    if k.r64(t + T_TIMER) == 0 { return }
+    let (run, me, o) = (k.r64(t + T_RUN), k.r64(t + T_SELF), k.r64(t + T_SCHEDULER))
+    if k.r64(t + T_SORT) == LOOP {
+        let _ = objc.retain(t)
+        swift.code.run_closure(run, me)
+        objc.release(t)
+    } else { once(k.r64(t + T_SORT), o, 0, run, me, false, 0) }
+}
+
+priv fn stop_ticks(t: u64) needs { guest.App } {
+    let timer = k.r64(t + T_TIMER)
+    if timer == 0 { return }
+    k.w64(t + T_TIMER, 0)
+    runloop.cancel(timer)
+    // The clock's own reference.
+    objc.release(t)
+}
+
+/// The `Double` or the nanoseconds of a time or stride moved by those of another.
+priv fn move_by(sort: u64, to: u64, at: u64, by: u64) needs { std.Unsafe } {
+    if sort == QUEUE { k.w64(to, moved(k.r64(at), k.r64(by).to_i64())) } else { k.wf64(to, k.rf64(at) + k.rf64(by)) }
+}
+
+/// The product of two strides of a queue, as seconds times seconds.
+pub fn product(a: i64, b: i64) -> i64 {
+    let whole = a.saturating_mul(b)
+    if whole != i64.MAX && whole != i64.MIN { whole / 1_000_000_000 } else { of_seconds(a.to_f64() / 1e9 * (b.to_f64() / 1e9)) }
+}
+
+/// What `+`, `-` and `*` make of two strides, by the number of the operator.
+priv fn combined(a: u64, b: u64, op: u64) -> u64 {
+    if (op & 4) != 0 {
+        let (x, y) = (f64.from_bits(a), f64.from_bits(b))
+        return (match op & 3 { 0 => x + y, 1 => x - y, _ => x * y }).to_bits()
+    }
+    let (x, y) = (a.to_i64(), b.to_i64())
+    (match op & 3 { 0 => x + y, 1 => x - y, _ => product(x, y) }).to_u64()
+}
+
+/// `<`, `<=`, `>`, `>=` and `==` of two strides; 8 is added for those with a `Double`.
+priv fn compared(a: u64, b: u64, op: u64) -> bool {
+    let (less, same) = if (op & 8) != 0 { (f64.from_bits(a) < f64.from_bits(b), f64.from_bits(a) == f64.from_bits(b)) } else { (a.to_i64() < b.to_i64(), a == b) }
+    match op & 7 {
+        0 => less
+        1 => less || same
+        2 => !less && !same
+        3 => !less
+        _ => same
+    }
+}
+
+/// The nanoseconds of what `seconds`, `milliseconds`, `microseconds` and `nanoseconds` count; the
+/// second is `seconds` with a `Double`.
+const PARTS: [i64; 5] = [1_000_000_000, 1_000_000_000, 1_000_000, 1_000, 1]
+
+// ---- `DispatchData` ----
+
+priv fn data_bytes(f: frame.Frame) -> u64 needs { std.Unsafe } { k.r64(f.x20()) }
+
+/// The bytes of an `UnsafeRawBufferPointer`.
+priv fn buffer(from: u64, to: u64) -> Vec<u8> needs { std.Unsafe, k.Sys } { if from == 0 { Vec.new() } else { k.bytes(from, to - from) } }
 
 pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
     let (_, run, n) = TABLE[i]
-    let _ = n
+    let me = f.x20()
     match run {
-        .Nothing => f.ret(0)
+        // ---- values ----
+        .Flag => k.w64(f.x(8), n)
+        .Word | .HashWord => f.ret(if run == Fn.Word { k.r64(me) } else { swift.hasher.of_word(0, k.r64(me)) })
+        .WordAt => k.w64(f.x(8), k.r64(me))
+        .Keep => k.w64(f.x(8), f.x(0))
+        .KeepAt => k.w64(f.x(8), k.r64(f.x(0)))
+        .Double => f.ret_d(k.rf64(me))
+        .KeepDouble => k.wf64(f.x(8), f.d(0))
+        .Zero => if n == 0 { f.ret(0) } else { k.w64(f.x(8), 0) }
+        .SameWord => f.ret_bool(k.r64(f.x(0)) == k.r64(f.x(1)))
+        .SameByte => f.ret_bool(k.r8(f.x(0)) == k.r8(f.x(1)))
+        .SameDirect => f.ret_bool(((f.x(0) ^ f.x(1)) & 0xff) == 0)
+        .HashByte => f.ret(swift.hasher.of_word(0, k.r8(me).to_u64()))
+        .HashByteInto => swift.hasher.word(f.x(0), k.r8(me).to_u64())
+
+        // ---- times ----
+        .Now => k.w64(f.x(8), if (n & 1) != 0 { world.FOREVER } else if n == 0 { sched.now() } else { wall_now() })
+        .Before => {
+            let (a, b) = (k.r64(f.x(0)), k.r64(f.x(1)))
+            let wall = (n & 4) != 0
+            f.ret_bool(match n & 3 {
+                0 => before(a, b, wall)
+                1 => !before(b, a, wall)
+                2 => before(b, a, wall)
+                _ => !before(a, b, wall)
+            })
+        }
+        .Between => put_interval(f.x(8), k.r64(f.x(0)).to_i64().saturating_sub(k.r64(me).to_i64()))
+        .Advance => k.w64(f.x(8), moved(k.r64(me), nanoseconds(f.x(0))))
+        .WallFrom => k.w64(f.x(8), (f.x(0).to_i64() * 1_000_000_000 + f.x(1).to_i64()).to_u64().wrapping_neg())
+        .Shift => {
+            let by = if (n & 2) != 0 { of_seconds(f.d(0)) } else { nanoseconds(f.x(1)) }
+            k.w64(f.x(8), moved(k.r64(f.x(0)), if (n & 1) == 0 { by } else if by == i64.MAX { i64.MIN } else { -by }))
+        }
+        .SameInterval => {
+            let (a, b) = (k.r8(f.x(0) + CASE) >= 4, k.r8(f.x(1) + CASE) >= 4)
+            f.ret_bool(if a || b { a && b } else { nanoseconds(f.x(0)) == nanoseconds(f.x(1)) })
+        }
+
+        // ---- classes of service ----
+        .Quality => put_quality(f.x(8), n, 0)
+        .NewQuality => put_quality(f.x(8), k.r8(f.x(0)).to_u64(), f.x(1))
+        .ClassOf => k.w8(f.x(8), k.r8(me))
+        .PriorityOf => f.ret(k.r64(me + 8))
+        .SameQuality => f.ret_bool(k.r8(f.x(0)) == k.r8(f.x(1)) && k.r64(f.x(0) + 8) == k.r64(f.x(1) + 8))
+        .ClassRaw => f.ret(LEVELS[k.r8(me).to_u64()])
+        .ClassFromRaw => {
+            let level = f.x(0) & 0xffff_ffff
+            let known = quality_of(level)
+            // One more than the last case is none at all.
+            k.w8(f.x(8), if known == UNSPECIFIED && level != 0 { 6 } else { known.to_u8() })
+        }
+
+        // ---- queues ----
+        .Main => f.ret(objc.retain(dispatch.main_queue()))
+        .Global => f.ret(objc.retain(dispatch.global(LEVELS[k.r8(f.x(0)).to_u64()])))
+        .GlobalOld => f.ret(objc.retain(dispatch.global(match k.r8(f.x(0)) {
+            0 => 0x19
+            1 => 0x15
+            2 => 0x11
+            _ => 0x09
+        })))
+        .NewQueue => new_queue(f)
+        .Label => put_label(f, me)
+        .QualityOf => put_quality(f.x(8), quality_of(dispatch.level(me)), 0)
+        .Async => {
+            let w = work(f.x(3), f.x(2))
+            if f.x(0) != 0 { dispatch.send_in_group(f.x(0), me, w) } else { dispatch.send(me, w) }
+        }
+        .AsyncItem => if n == 0 { dispatch.send(me, dispatch.block_work(block_of(f.x(0)))) } else { dispatch.send_in_group(f.x(0), me, dispatch.block_work(block_of(f.x(1)))) }
+        .AsyncAfter => dispatch.send_after(due(f.x(0)), me, work(f.x(3), f.x(2)))
+        .AsyncItemAfter => dispatch.send_after(due(f.x(0)), me, dispatch.block_work(block_of(f.x(1))))
+        .Sync => sync(f, if n == 0 { 0 } else { k.r64(f.x(0)) }, n)
+        .InTurn => in_turn(f.x(0))
+        .SyncItem => {
+            let b = block_of(f.x(0))
+            dispatch.sync(me, k.r64(b + 16), b, false)
+        }
+        .Perform => perform(f.x(0), f.x(1), f.x(2))
+        .GetSpecific => get_specific(f.x(8), if n == 0 { me } else { dispatch.current_queue() }, f.x(0))
+        .SetSpecific => set_specific(me, f.x(0), f.x(1))
+        .DropSpecific => {
+            swift.values.drop(k.r64(f.x(0) + 8), k.r64(f.x(0)))
+            heap.free(f.x(0))
+        }
+        .NewKey => f.ret(if n == 1 { swift.classes.create(me) } else { me })
+        .Precondition => f.ret_bool(holds(f.x(0)))
+
+        // ---- groups, semaphores, work items ----
+        .GroupWait => f.ret(timed_out(me, n == 0, f.x(0)))
+        .GroupNotify => dispatch.notify(me, f.x(2), work(f.x(3), f.x(1)))
+        .GroupNotifyItem => dispatch.notify(me, f.x(0), dispatch.block_work(block_of(f.x(1))))
+        .SemaphoreWait => f.ret(if libsystem.semaphore_wait(me, if n == 0 { world.FOREVER } else { due(f.x(0)) }) == 0 { 0 } else { 1 })
+        .SemaphoreSignal => f.ret(libsystem.semaphore_signal(me))
+        .NewItem => {
+            let o = if (n & 1) != 0 { swift.classes.create(me) } else { me }
+            let block = f.x(if n < 2 { 1 } else { 2 })
+            k.w64(o + ITEM_BLOCK, dispatch.wrap(block))
+            objc_api.block_release(block)
+            f.ret(o)
+        }
+        .EndItem => {
+            objc_api.block_release(block_of(me))
+            objc.free(me)
+        }
+        .ItemPerform => {
+            let b = block_of(me)
+            let _ = objc.retain(me)
+            let _ = guest.call(k.r64(b + 16), b, 0, 0, 0)
+            objc.release(me)
+        }
+        .ItemWait => f.ret(timed_out(dispatch.end_of(block_of(me)), n == 0, f.x(0)))
+        .ItemNotify => dispatch.notify(dispatch.end_of(block_of(me)), f.x(2), work(f.x(3), f.x(1)))
+        .ItemNotifyItem => dispatch.notify(dispatch.end_of(block_of(me)), f.x(0), dispatch.block_work(block_of(f.x(1))))
+        .ItemCancel => dispatch.cancel_block(block_of(me))
+        .ItemIsCancelled => f.ret_bool(dispatch.is_cancelled_block(block_of(me)))
+
+        // ---- sources ----
+        .NewSource => {
+            let (q, on, mask) = ((n >> 4 & 15) - 1, n >> 8 & 15, n >> 12 & 15)
+            f.ret(dispatch.new_source(n & 15, if on == 0 { 0 } else { f.x(on - 1) }, if mask == 0 { 0 } else { k.r64(f.x(mask - 1)) }, f.x(q)))
+        }
+        .OnSource => dispatch.on(me, n, f.x(2))
+        .OnSourceItem => dispatch.on(me, n, block_of(f.x(0)))
+        .SourceWord => {
+            let word = match n & 3 {
+                0 => dispatch.data(me)
+                1 => dispatch.mask(me)
+                _ => dispatch.handle_of(me)
+            }
+            if n >= 4 { k.w64(f.x(8), word) } else { f.ret(word) }
+        }
+        .SourceIsCancelled => f.ret_bool(dispatch.is_cancelled(me))
+        .SourceDo => match n {
+            0 => dispatch.resume(me, true)
+            1 => dispatch.suspend(me)
+            2 => dispatch.resume(me, false)
+            _ => dispatch.cancel(me)
+        }
+        .SourceMerge => dispatch.merge(me, f.x(0))
+        .TimerInterval => {
+            let every = nanoseconds(f.x(1))
+            dispatch.set_timer(me, due(f.x(0)), if every == i64.MAX { world.FOREVER } else { std.num.max(every, 1).to_u64() })
+        }
+        .TimerSeconds => {
+            let every = of_seconds(f.d(0))
+            dispatch.set_timer(me, due(f.x(0)), if every == i64.MAX { world.FOREVER } else { std.num.max(every, 1).to_u64() })
+        }
+
+        // ---- data ----
+        .DataEmpty => k.w64(f.x(8), foundation.new_data([]))
+        .DataFrom => k.w64(f.x(8), foundation.new_data(buffer(f.x(0), f.x(1))))
+        .DataCount => f.ret(foundation.data_length(data_bytes(f)))
+        .DataAppend => {
+            let old = data_bytes(f)
+            let b = foundation.data_bytes(old)
+            let more = if n == 0 { foundation.data_bytes(k.r64(f.x(0))) } else { buffer(f.x(0), f.x(1)) }
+            b.append_copy(more)
+            k.w64(me, foundation.new_data(b))
+            objc.release(old)
+        }
+        .DataByte => f.ret(k.r8(foundation.data_at(data_bytes(f)) + f.x(0)).to_u64())
+        .DataPart => k.w64(f.x(8), foundation.new_data(k.bytes(foundation.data_at(data_bytes(f)) + f.x(0), f.x(1) - f.x(0))))
+        // Walked like Foundation's `Data`.
+        .DataIterate => {
+            let o = data_bytes(f)
+            let (a, b) = swift.data.make(foundation.data_at(o), foundation.data_length(o))
+            swift.data.iterate(f.x(8), a, b, swift.data.range(a, b).0)
+            objc.release(o)
+        }
+        .DataNext => f.ret(if swift.data.next(me) is .Some(b) { b.to_u64() } else { 0x100 })
+        // All of it is in one piece here, however it came together.
+        .DataRegions => {
+            let piece = swift.meta.apply("8Dispatch12DispatchDataV10FoundationE6RegionV", [])
+            let some = foundation.data_length(data_bytes(f)) != 0
+            let list = swift.arrays.make(piece, if some { 1 } else { 0 })
+            if some { k.w64(swift.arrays.element(list, piece, 0), objc.retain(data_bytes(f))) }
+            if n == 1 { k.w64(f.x(8), list) } else { f.ret(list) }
+        }
+        .DataWith => {
+            let c = swift.args.Closure.of(f.x(0), f.x(1))
+            try { c.into(f.x(8), foundation.data_at(data_bytes(f)))? } catch { t => swift.args.leave(f, t) }
+            c.done()
+        }
+        .DataCopy => {
+            let o = data_bytes(f)
+            let (from, to) = if n == 0 { (0u64, std.num.min(f.x(1), foundation.data_length(o))) } else { (f.x(1), f.x(2)) }
+            if to > foundation.data_length(o) || from > to { swift.stops.fatal("Range out of bounds") }
+            k.put_bytes(f.x(0), k.bytes(foundation.data_at(o) + from, to - from))
+        }
+        .DataEach => {
+            let (at, stop) = (heap.zalloc(8), foundation.data_length(data_bytes(f)))
+            if stop != 0 {
+                let c = swift.code.Call.to(f.x(0))
+                c.x(0, foundation.data_at(data_bytes(f)))
+                c.x(1, stop)
+                c.x(2, 0)
+                c.x(3, at)
+                c.self_(f.x(1))
+                c.run()
+                c.done()
+            }
+            heap.free(at)
+        }
+
+        .Constant => f.ret(n)
+
+        // ---- schedulers ----
+        .ClockNow => put_now(f.x(8), n)
+        .Moved => move_by(n, f.x(8), me, f.x(0))
+        .Distance => if n == QUEUE { k.w64(f.x(8), k.r64(f.x(0)).wrapping_sub(k.r64(me))) } else { k.wf64(f.x(8), k.rf64(f.x(0)) - k.rf64(me)) }
+        // One step of `stride(from:to:by:)`: x0 and x1 are the index so far, x2 the value.
+        .Step => {
+            move_by(n, f.x(0), f.x(3), f.x(5))
+            f.set(0, 0)
+            f.set(1, 1)
+        }
+        .Stride => {
+            let unit = n >> 4
+            let to = f.x(8)
+            if unit == 1 {
+                if (n & 1) == 0 { k.w64(to, of_seconds(f.d(0)).to_u64()) } else { k.wf64(to, f.d(0)) }
+            } else if (n & 1) == 0 { k.w64(to, times(f.x(0).to_i64(), PARTS[unit]).to_u64()) } else { k.wf64(to, f.x(0).to_i64().to_f64() / (1_000_000_000 / PARTS[unit]).to_f64()) }
+        }
+        .StrideLiteral => k.w64(f.x(8), times(k.r64(f.x(0)).to_i64(), 1_000_000_000).to_u64())
+        .StrideExactly => {
+            let kind = swift.numbers.kind_of(f.x(1))
+            let v = swift.numbers.load(f.x(0), kind)
+            k.w64(f.x(8), times(v.to_i64(), 1_000_000_000).to_u64())
+            k.w8(f.x(8) + 8, if kind.signed || (v >> 63) == 0 { 0 } else { 1 })
+        }
+        .StrideTimes => if n == 0 { k.w64(f.x(8), combined(k.r64(f.x(0)), k.r64(f.x(1)), 2)) } else { k.w64(f.x(0), combined(k.r64(f.x(0)), k.r64(f.x(1)), 2)) }
+        .IntervalOf => put_interval(f.x(8), k.r64(me).to_i64())
+        .StrideOf => k.w64(f.x(8), nanoseconds(f.x(0)).to_u64())
+        .Combine => k.w64(f.x(8), combined(k.r64(f.x(0)), k.r64(f.x(1)), n))
+        .CombineInto => k.w64(f.x(0), combined(k.r64(f.x(0)), k.r64(f.x(1)), n))
+        // Of seconds: from the first argument, or `self` in place.
+        .Negate => { if n == 0 { k.wf64(f.x(8), -k.rf64(f.x(0))) } else { k.wf64(me, -k.rf64(me)) } }
+        .Compare => f.ret_bool(compared(k.r64(f.x(0)), k.r64(f.x(1)), n))
+        .NewOptions => {
+            let to = f.x(8)
+            put_quality(to, k.r8(f.x(0)).to_u64(), k.r64(f.x(0) + 8))
+            k.w64(to + 16, k.r64(f.x(1)))
+            k.w64(to + 24, f.x(2))
+        }
+        .OptionQuality => put_quality(f.x(8), k.r8(me).to_u64(), k.r64(me + 8))
+        .OptionFlags => k.w64(f.x(8), k.r64(me + 16))
+        .OptionGroup => f.ret(objc.retain(k.r64(me + 24)))
+        .Soon => {
+            let o = scheduler(f, n)
+            let (barrier, group) = asked(n & 3, f.x(0))
+            once(n & 3, o, 0, f.x(1), f.x(2), barrier, group)
+        }
+        .After => {
+            let (barrier, _) = asked(n & 3, f.x(2))
+            once(n & 3, scheduler(f, n), wait_for(n & 3, f.x(0)), f.x(3), f.x(4), barrier, 0)
+        }
+        .Every => every(f, n & 3, scheduler(f, n))
+        .RunPiece => run_piece(f.x(0))
+        .RunBlock => run_piece(swift.flow.about(f.x(0)))
+        .Tick => tick(f.x(0))
+        .StopTicks => stop_ticks(me)
+        .EndTicks => {
+            objc.release(k.r64(me + T_SELF))
+            objc.release(k.r64(me + T_SCHEDULER))
+            objc.free(me)
+        }
     }
+}
+
+/// What the optional `SchedulerOptions` at `p` ask for: a barrier, and a group to be counted in.
+priv fn asked(sort: u64, p: u64) -> (bool, u64) needs { guest.App } {
+    if sort != QUEUE { return (false, 0) }
+    let t = swift.meta.apply("So17OS_dispatch_queueC8DispatchE16SchedulerOptionsV", [])
+    if swift.values.case_of(p, swift.meta.optional(t)) != 0 { return (false, 0) }
+    ((k.r64(p + 16) & BARRIER) != 0, k.r64(p + 24))
 }

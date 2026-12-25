@@ -12,7 +12,7 @@ pub enum Fn {
     Sprintf, SprintfChk, Asprintf, Vasprintf, Fputs, Fputc, Fwrite, Fflush, Fopen, Fclose, Fread,
     Fseek, Ftell, Rewind, Fgets, Write, Writev, Read, Open, Close, Fcntl, Fstat, Stat, Dup,
     Getcwd, Opendir, ReaddirR, Closedir, Dirfd, Mmap, Munmap, Mprotect, Error, StrerrorR,
-    Strerror, Getenv, Setenv, Sysconf, Getpid, Getpagesize, Signal, Sigaction, Exit, ExitNow,
+    Strerror, Getenv, Setenv, Sysconf, Getpid, Getpagesize, Signal, Sigaction, Kill, Raise, PthreadKill, Exit, ExitNow,
     Abort, AssertRtn, StackChkFail, Atexit, CxaAtexit, TlvAtexit, ClockGettime, ClockGettimeNsec,
     Gettimeofday, Time, MachAbsoluteTime, MachContinuousTime, MachTimebaseInfo, Nanosleep, Usleep,
     Sleep, SchedYield, Arc4random, Arc4randomUniform, Arc4randomBuf, RandomBytes, Getentropy,
@@ -39,7 +39,7 @@ priv struct Entry {
 }
 
 /// Names as the linker spells them; an empty one is only reached by number.
-const TABLE: [Entry; 176] = [
+const TABLE: [Entry; 179] = [
     Entry { name: "", run: .YieldNow }
     Entry { name: "", run: .Startup }
     Entry { name: "", run: .Exited }
@@ -109,6 +109,9 @@ const TABLE: [Entry; 176] = [
     Entry { name: "_getpagesize", run: .Getpagesize }
     Entry { name: "_signal", run: .Signal }
     Entry { name: "_sigaction", run: .Sigaction }
+    Entry { name: "_kill", run: .Kill }
+    Entry { name: "_raise", run: .Raise }
+    Entry { name: "_pthread_kill", run: .PthreadKill }
     Entry { name: "_exit", run: .Exit }
     Entry { name: "__exit", run: .ExitNow }
     Entry { name: "_abort", run: .Abort }
@@ -244,6 +247,7 @@ const CALENDAR: [(str, str); 6] = [
 
 const EPERM: u32 = 1
 const ENOENT: u32 = 2
+const ESRCH: u32 = 3
 const EBADF: u32 = 9
 const EDEADLK: u64 = 11
 const EBUSY: u64 = 16
@@ -251,6 +255,8 @@ const EINVAL: u64 = 22
 const EAGAIN: u64 = 35
 const ETIMEDOUT: u64 = 60
 const PAGE: u64 = 16384
+/// The number of the app's process, the only one it knows.
+const PROCESS: u64 = 4242
 
 /// For traces. Functions the app cannot name itself show what they are.
 pub fn name(i: u64) -> str { if TABLE[i].name.is_empty() { "${TABLE[i].run}" } else { TABLE[i].name.clone() } }
@@ -313,6 +319,16 @@ priv fn scan(text: u64, format: u64, args: u64) -> u64 needs { std.Unsafe, k.Sys
 priv fn fail_with(f: frame.Frame, code: u32) needs { std.Unsafe } {
     k.w32(sched.current() + sched.ERRNO, code)
     f.ret(world.FOREVER)
+}
+
+/// The app sends itself signal `n`; 0 only asks whether it could.
+priv fn send_signal(f: frame.Frame, n: u64) needs { guest.App } {
+    if n != 0 && !signals.is_signal(n) { return fail_with(f, EINVAL.to_u32()) }
+    if n != 0 && !signals.send(n) {
+        emit_bytes(2, "the app ended itself with signal $n\n")
+        sched.exit(128 + n)
+    }
+    f.ret(0)
 }
 
 /// Text the app prints. Straight out, or kept for the host to read.
@@ -519,7 +535,14 @@ priv fn random_bytes(at: u64, n: u64) needs { std.Unsafe } {
     for i in 0..n { k.w8(at + i, (world.random() >> 24).to_u8()) }
 }
 
-priv fn semaphore_wait(s: u64, deadline: u64) -> u64 needs { std.Unsafe, k.Call } {
+/// Lets one waiter go on, and gives how many there were (0 or 1).
+pub fn semaphore_signal(s: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    k.w64(s + 8, k.r64(s + 8).wrapping_add(1))
+    sched.wake(s, 1)
+}
+
+/// `deadline` is virtual time. 0, or 49 (KERN_OPERATION_TIMED_OUT) when it took too long.
+pub fn semaphore_wait(s: u64, deadline: u64) -> u64 needs { std.Unsafe, k.Call } {
     while k.r64(s + 8).to_i64() <= 0 {
         if !sched.block(s, deadline) { return 49 }
     }
@@ -639,9 +662,16 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
             57 | 58 => 4
             _ => world.FOREVER
         })
-        .Getpid => f.ret(4242)
+        .Getpid => f.ret(PROCESS)
         .Getpagesize => f.ret(PAGE)
-        .Signal | .Sigaction => f.ret(0)
+        .Signal => { if signals.is_signal(f.x(0)) { f.ret(signals.handle(f.x(0), f.x(1))) } else { fail_with(f, EINVAL.to_u32()) } }
+        .Sigaction => { if signals.is_signal(f.x(0)) {
+            signals.exchange(f.x(0), f.x(1), f.x(2))
+            f.ret(0)
+        } else { fail_with(f, EINVAL.to_u32()) } }
+        .Kill => { if (f.x(0) & 0xffff_ffff) == PROCESS || (f.x(0) & 0xffff_ffff) == 0 { send_signal(f, f.x(1) & 0xffff_ffff) } else { fail_with(f, ESRCH) } }
+        .Raise => send_signal(f, f.x(0) & 0xffff_ffff)
+        .PthreadKill => send_signal(f, f.x(1) & 0xffff_ffff)
         .Exit | .ExitNow => sched.exit(f.x(0) & 0xff)
         .Abort => {
             emit_bytes(2, "the app called abort()\n")
@@ -884,11 +914,8 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
             k.w64(s + 8, f.x(0))
             f.ret(s)
         }
-        .SemaphoreWait => f.ret(semaphore_wait(f.x(0), f.x(1)))
-        .SemaphoreSignal => {
-            k.w64(f.x(0) + 8, k.r64(f.x(0) + 8).wrapping_add(1))
-            f.ret(sched.wake(f.x(0), 1))
-        }
+        .SemaphoreWait => f.ret(semaphore_wait(f.x(0), dispatch.moment(f.x(1))))
+        .SemaphoreSignal => f.ret(semaphore_signal(f.x(0)))
         .DispatchRelease => objc.release(f.x(0))
         .DispatchRetain => { let _ = objc.retain(f.x(0)) }
         .DispatchTime => {
