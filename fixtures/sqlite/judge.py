@@ -6,13 +6,13 @@ errors, changes() and last_insert_rowid().
     python3 -I fixtures/sqlite/judge.py show FILE.sql          what the real one says, as it is compared
     python3 -I fixtures/sqlite/judge.py lines FILE.sql...      the statements as `bloody sql` and fixtures/swift/DbfSql read them
     python3 -I fixtures/sqlite/judge.py lines --from N --count N    the same of random ones
-    python3 -I fixtures/sqlite/judge.py apple FILE.txt...      against what DbfSql wrote on Apple's simulator, see apple/
+    python3 -I fixtures/sqlite/judge.py apple [FILE.txt...]    against what Apple's 3.43.2 said, see apple/
 
 The real one is the system's libsqlite3, called as an app would call it. Ours is `bloody sql`. When
 random statements differ, those that do not matter are left out, and the rest is printed: the same
 seed makes the same statements again.
 """
-import argparse, ctypes, os, random, signal, struct, subprocess, sys, tempfile, time
+import argparse, ctypes, gzip, os, random, signal, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -253,7 +253,8 @@ def run_apple(a, path, bad):
     """A transcript: `> ` and the statements, then the answer, as far as the next one."""
     ours = Ours(a.bloody)
     count, name = 0, os.path.basename(path)
-    for part in open(path).read().split("\n> ")[1:]:
+    text = (gzip.open if path.endswith(".gz") else open)(path, "rt").read()
+    for part in ("\n" + text).split("\n> ")[1:]:
         s, *want = part.rstrip("\n").split("\n")
         if s.startswith("."):
             ours.close()
