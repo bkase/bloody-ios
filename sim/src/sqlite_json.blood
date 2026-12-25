@@ -1,0 +1,1315 @@
+/// JSON in SQL: reading it, finding something in it by a path, changing it, and tables made of it.
+///
+/// A text is read into a flat list of [[Tree]] nodes in the order in which they stand in it: an array
+/// or object, then all that is inside, so that what does not matter is stepped over in one go. A node
+/// says where its piece of the text is; values are only made of the few that are asked for, and a text
+/// that needs no cleaning is answered as it is. What JSON5 allows is read as well and written as JSON.
+///
+///     a node (24 bytes)
+///     +0   kind (1), flags (1)
+///     +4   where its piece begins (4), +8 where that ends (4), quotes and brackets included
+///     +12  how many nodes are inside (4)
+///     +16  the node it is in (4)
+///
+/// Changes ([[change]]) are made in the text, one path after the other, and never in the list.
+namespace sqlite.json
+
+const N_FLAGS: u64 = 1
+const N_FROM: u64 = 4
+const N_TO: u64 = 8
+const N_INSIDE: u64 = 12
+const N_UP: u64 = 16
+const NODE: u64 = 24
+
+// Kinds.
+const NULL: u8 = 0
+const TRUE: u8 = 1
+const FALSE: u8 = 2
+const INTEGER: u8 = 3
+const REAL: u8 = 4
+const TEXT: u8 = 5
+const ARRAY: u8 = 6
+const OBJECT: u8 = 7
+const KINDS: [str; 8] = ["null", "true", "false", "integer", "real", "text", "array", "object"]
+
+// Flags of a node: a text with backslashes; one that JSON writes differently; the name of a member.
+const ESCAPED: u8 = 1
+const FOREIGN: u8 = 2
+const NAME: u8 = 4
+
+/// How deep brackets may stand in each other.
+const DEEPEST: u64 = 2000
+
+/// What a list of nodes belongs to and where it is.
+@derive(Copy)
+pub struct Tree {
+    pub text: u64
+    pub bytes: u64
+    pub nodes: u64
+    pub count: u64
+    room: u64
+    /// Nothing in it that only JSON5 has.
+    pub strict: bool
+    /// No spaces and nothing foreign: every piece can be answered as it is.
+    pub clean: bool
+}
+/// Where a text stops being JSON.
+pub struct Broken { pub at: u64 }
+
+pub fn Tree.free(t: Tree) needs { std.Unsafe, k.Sys } { if t.nodes != 0 { heap.free(t.nodes) } }
+@inline
+fn Tree.node(t: Tree, i: u64) -> u64 { t.nodes + i * NODE }
+@inline
+fn Tree.kind(t: Tree, i: u64) -> u8 needs { std.Unsafe } { k.r8(t.node(i)) }
+@inline
+fn Tree.flags(t: Tree, i: u64) -> u8 needs { std.Unsafe } { k.r8(t.node(i) + N_FLAGS) }
+@inline
+fn Tree.from(t: Tree, i: u64) -> u64 needs { std.Unsafe } { k.r32(t.node(i) + N_FROM).to_u64() }
+@inline
+fn Tree.to(t: Tree, i: u64) -> u64 needs { std.Unsafe } { k.r32(t.node(i) + N_TO).to_u64() }
+@inline
+fn Tree.inside(t: Tree, i: u64) -> u64 needs { std.Unsafe } { k.r32(t.node(i) + N_INSIDE).to_u64() }
+@inline
+fn Tree.up(t: Tree, i: u64) -> u64 needs { std.Unsafe } { k.r32(t.node(i) + N_UP).to_u64() }
+/// The node behind this one and all that is inside it.
+@inline
+fn Tree.after(t: Tree, i: u64) -> u64 needs { std.Unsafe } { i + 1 + t.inside(i) }
+
+priv fn Tree.add(mut t: Tree, kind: u8, flags: u8, from: u64, to: u64, up: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if t.count == t.room {
+        let room = t.room * 2
+        let new = heap.alloc(room * NODE)
+        let _ = k.Sys.memcpy(new, t.nodes, t.count * NODE)
+        heap.free(t.nodes)
+        t.nodes = new
+        t.room = room
+    }
+    let at = t.node(t.count)
+    k.w32(at, kind.to_u32() | flags.to_u32() << 8)
+    k.w32(at + N_FROM, from.to_u32())
+    k.w32(at + N_TO, to.to_u32())
+    k.w32(at + N_INSIDE, 0)
+    k.w32(at + N_UP, up.to_u32())
+    if (flags & FOREIGN) != 0 {
+        t.strict = false
+        t.clean = false
+    }
+    t.count += 1
+    t.count - 1
+}
+
+// ---- Reading ------------------------------------------------------------------------------------------
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 16 }
+}
+/// Do `count` hexadecimal digits begin at p?
+priv fn are_hex(p: u64, end: u64, count: u64) -> bool needs { std.Unsafe } {
+    if p + count > end { return false }
+    for i in 0..count { if hex(k.r8(p + i)) > 15 { return false } }
+    true
+}
+
+/// How many bytes the space at p has that only JSON5 knows; comments are spaces too.
+priv fn strange_space(p: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let c = k.r8(p)
+    let next = if p + 1 < end { k.r8(p + 1) } else { 0 }
+    let third = if p + 2 < end { k.r8(p + 2) } else { 0 }
+    match c {
+        0x0b | 0x0c => 1
+        '/' => {
+            if next == '/' {
+                let q = p + 2
+                while q < end && k.r8(q) != 10 && k.r8(q) != 13 && !is_line_end(q, end) { q += 1 }
+                return q - p
+            }
+            if next != '*' { return 0 }
+            let q = p + 2
+            while q + 1 < end { if k.r8(q) == '*' && k.r8(q + 1) == '/' { return q + 2 - p } else { q += 1 } }
+            0
+        }
+        0xc2 => if next == 0xa0 { 2 } else { 0 }
+        0xe1 => if next == 0x9a && third == 0x80 { 3 } else { 0 }
+        0xe2 => if next == 0x80 && (third >= 0x80 && third <= 0x8a || third == 0xa8 || third == 0xa9 || third == 0xaf) || next == 0x81 && third == 0x9f { 3 } else { 0 }
+        0xe3 => if next == 0x80 && third == 0x80 { 3 } else { 0 }
+        0xef => if next == 0xbb && third == 0xbf { 3 } else { 0 }
+        _ => 0
+    }
+}
+/// U+2028 or U+2029.
+priv fn is_line_end(p: u64, end: u64) -> bool needs { std.Unsafe } { p + 2 < end && k.r8(p) == 0xe2 && k.r8(p + 1) == 0x80 && (k.r8(p + 2) == 0xa8 || k.r8(p + 2) == 0xa9) }
+
+priv fn Tree.skip_spaces(mut t: Tree, from: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let p = from
+    while p < end {
+        let c = k.r8(p)
+        if c > ' ' && c < 0x80 && c != '/' { break }
+        if c == ' ' || c == 10 || c == 13 || c == 9 { p += 1 } else {
+            let n = strange_space(p, end)
+            if n == 0 { break }
+            t.strict = false
+            p += n
+        }
+        t.clean = false
+    }
+    p
+}
+
+/// Reads a string that begins with the quote at p: where it ends and its flags, or where it breaks.
+priv fn read_string(p: u64, end: u64) -> (u64, u8) needs { std.Unsafe } fails { Broken } {
+    let quote = k.r8(p)
+    let flags: u8 = if quote == '"' { 0 } else { FOREIGN }
+    let q = p + 1
+    while q < end {
+        let c = k.r8(q)
+        if c == quote { return (q + 1, flags) }
+        if c < ' ' { fail Broken { at: q } }
+        if c != '\\' {
+            q += 1
+            continue
+        }
+        flags = flags | ESCAPED
+        q += 1
+        if q >= end { fail Broken { at: q } }
+        let e = k.r8(q)
+        match e {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => q += 1
+            'u' => {
+                if !are_hex(q + 1, end, 4) { fail Broken { at: q } }
+                q += 5
+            }
+            'x' => {
+                if !are_hex(q + 1, end, 2) { fail Broken { at: q } }
+                flags = flags | FOREIGN
+                q += 3
+            }
+            '\'' | '0' | 'v' | 10 | 13 => {
+                flags = flags | FOREIGN
+                q += 1
+            }
+            _ => {
+                if !is_line_end(q, end) { fail Broken { at: q } }
+                flags = flags | FOREIGN
+                q += 3
+            }
+        }
+    }
+    fail Broken { at: q }
+}
+
+/// Is `word` at p, in letters of any size if `loose`? A letter or digit behind it makes it another word.
+priv fn is_word(p: u64, end: u64, word: str, loose: bool) -> bool needs { std.Unsafe } {
+    let n = word.len()
+    if p + n > end { return false }
+    for i in 0..n {
+        let c = k.r8(p + i)
+        if c != word.byte(i) && !(loose && c >= 'A' && c <= 'Z' && c + 32 == word.byte(i)) { return false }
+    }
+    if p + n == end { return true }
+    let c = k.r8(p + n)
+    !(is_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')
+}
+
+/// Reads a number that begins at p: kind, flags, end.
+priv fn read_number(p: u64, end: u64) -> (u8, u8, u64) needs { std.Unsafe } fails { Broken } {
+    let flags: u8 = 0
+    let q = p
+    if k.r8(q) == '+' {
+        flags = FOREIGN
+        q += 1
+    } else if k.r8(q) == '-' { q += 1 }
+    if q >= end { fail Broken { at: p } }
+    if is_word(q, end, "infinity", true) { return (REAL, FOREIGN, q + 8) }
+    if is_word(q, end, "inf", true) { return (REAL, FOREIGN, q + 3) }
+    let c = k.r8(q)
+    if c == '0' && q + 1 < end {
+        let x = k.r8(q + 1)
+        if x == 'x' || x == 'X' {
+            let h = q + 2
+            while h < end && hex(k.r8(h)) < 16 { h += 1 }
+            if h == q + 2 { fail Broken { at: p } }
+            return (INTEGER, FOREIGN, h)
+        }
+        if is_digit(x) { fail Broken { at: q + 1 } }
+    }
+    let kind = INTEGER
+    let whole = q
+    while q < end && is_digit(k.r8(q)) { q += 1 }
+    let before = q - whole
+    if q < end && k.r8(q) == '.' {
+        let from = q + 1
+        q = from
+        while q < end && is_digit(k.r8(q)) { q += 1 }
+        if before == 0 && q == from { fail Broken { at: p } }
+        // `.5` and `5.` are not JSON's.
+        if before == 0 || q == from { flags = FOREIGN }
+        kind = REAL
+    } else if before == 0 { fail Broken { at: p } }
+    if q < end && (k.r8(q) == 'e' || k.r8(q) == 'E') {
+        q += 1
+        if q < end && (k.r8(q) == '+' || k.r8(q) == '-') { q += 1 }
+        let from = q
+        while q < end && is_digit(k.r8(q)) { q += 1 }
+        if q == from { fail Broken { at: q } }
+        kind = REAL
+    }
+    if q < end && k.r8(q) == '.' { fail Broken { at: q } }
+    (kind, flags, q)
+}
+
+/// Reads one value that is not an array or object.
+priv fn Tree.read_simple(mut t: Tree, p: u64, end: u64, up: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Broken } {
+    let c = k.r8(p)
+    let kind = NULL
+    let flags: u8 = 0
+    let q = p
+    if c == '"' || c == '\'' {
+        let got = read_string(p, end)?
+        kind = TEXT
+        q = got.0
+        flags = got.1
+    } else if c == '-' || c == '+' || c == '.' || is_digit(c) {
+        let got = read_number(p, end)?
+        kind = got.0
+        flags = got.1
+        q = got.2
+    } else if is_word(p, end, "null", false) { q = p + 4 } else if is_word(p, end, "true", false) {
+        kind = TRUE
+        q = p + 4
+    } else if is_word(p, end, "false", false) {
+        kind = FALSE
+        q = p + 5
+    } else if is_word(p, end, "nan", true) {
+        q = p + 3
+        flags = FOREIGN
+    } else if is_word(p, end, "qnan", true) || is_word(p, end, "snan", true) {
+        q = p + 4
+        flags = FOREIGN
+    } else if is_word(p, end, "infinity", true) || is_word(p, end, "inf", true) {
+        kind = REAL
+        q = p + (if is_word(p, end, "inf", true) { 3 } else { 8 })
+        flags = FOREIGN
+    } else { fail Broken { at: p } }
+    let _ = t.add(kind, flags, p - t.text, q - t.text, up)
+    q
+}
+
+/// Reads the name of a member: a string, or a bare word.
+priv fn Tree.read_name(mut t: Tree, p: u64, end: u64, up: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Broken } {
+    let c = k.r8(p)
+    if c == '"' || c == '\'' {
+        let (q, flags) = read_string(p, end)?
+        let _ = t.add(TEXT, flags | NAME, p - t.text, q - t.text, up)
+        return q
+    }
+    let q = p
+    while q < end {
+        let c = k.r8(q)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 0x80 && strange_space(q, end) == 0
+        if !letter && !(q > p && is_digit(c)) { break }
+        q += 1
+    }
+    if q == p { fail Broken { at: p } }
+    let _ = t.add(TEXT, FOREIGN | NAME, p - t.text, q - t.text, up)
+    q
+}
+
+/// Reads a text of `n` bytes. The list is the caller's, who gives it back with [[Tree.free]].
+pub fn read(at: u64, n: u64) -> Tree needs { std.Unsafe, k.Sys } fails { Broken } {
+    let room = n / 8 + 8
+    let t = Tree { text: at, bytes: n, nodes: heap.alloc(room * NODE), count: 0, room, strict: true, clean: true }
+    match try t.read_all() {
+        .Ok(_) => t
+        .Err(e) => {
+            t.free()
+            fail Broken { at: e.at - at }
+        }
+    }
+}
+
+priv fn Tree.read_all(mut t: Tree) needs { std.Unsafe, k.Sys } fails { Broken } {
+    let end = t.text + t.bytes
+    let p = t.skip_spaces(t.text, end)
+    if p >= end { fail Broken { at: p } }
+    // The array or object we are in, and how deep that is.
+    let in_node: u64 = 0
+    let depth: u64 = 0
+    loop {
+        // A value begins here.
+        let c = k.r8(p)
+        let ended = false
+        if c == '[' || c == '{' {
+            in_node = t.add(if c == '[' { ARRAY } else { OBJECT }, 0, p - t.text, 0, in_node)
+            depth += 1
+            if depth > DEEPEST { fail Broken { at: p } }
+            p = t.skip_spaces(p + 1, end)
+            if p >= end { fail Broken { at: p } }
+            ended = k.r8(p) == c + 2
+        } else {
+            p = t.read_simple(p, end, in_node)?
+            if depth > 0 {
+                p = t.skip_spaces(p, end)
+                if p >= end { fail Broken { at: p } }
+            }
+        }
+        // Behind a value: brackets that close, then a comma or the end.
+        loop {
+            if depth == 0 { break }
+            let close: u8 = if t.kind(in_node) == ARRAY { ']' } else { '}' }
+            if !ended {
+                if t.count - 1 == in_node { break }
+                if k.r8(p) == ',' {
+                    p = t.skip_spaces(p + 1, end)
+                    if p >= end { fail Broken { at: p } }
+                    if k.r8(p) != close { break }
+                    // A comma behind the last one.
+                    t.strict = false
+                    t.clean = false
+                } else if k.r8(p) != close { fail Broken { at: p } }
+            }
+            ended = false
+            p += 1
+            k.w32(t.node(in_node) + N_TO, (p - t.text).to_u32())
+            k.w32(t.node(in_node) + N_INSIDE, (t.count - 1 - in_node).to_u32())
+            in_node = t.up(in_node)
+            depth -= 1
+            if depth > 0 {
+                p = t.skip_spaces(p, end)
+                if p >= end { fail Broken { at: p } }
+            }
+        }
+        if depth == 0 { break }
+        if t.kind(in_node) == OBJECT {
+            p = t.read_name(p, end, in_node)?
+            p = t.skip_spaces(p, end)
+            if p >= end || k.r8(p) != ':' { fail Broken { at: p } }
+            p = t.skip_spaces(p + 1, end)
+            if p >= end { fail Broken { at: p } }
+        }
+    }
+    p = t.skip_spaces(p, end)
+    if p < end { fail Broken { at: p } }
+}
+
+// ---- Texts --------------------------------------------------------------------------------------------
+
+/// Writes the text that a string of JSON stands for, without quotes, and says how many bytes; there must
+/// be room for as many as the string has.
+priv fn unescape(to: u64, from: u64, end: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = from
+    let q = to
+    while p < end {
+        let c = k.r8(p)
+        if c != '\\' {
+            k.w8(q, c)
+            p += 1
+            q += 1
+            continue
+        }
+        let e = k.r8(p + 1)
+        p += 2
+        match e {
+            'u' => {
+                let u = four(p)
+                p += 4
+                // Two of them can make one character.
+                if (u & 0xfc00) == 0xd800 && p + 6 <= end && k.r8(p) == '\\' && k.r8(p + 1) == 'u' && (four(p + 2) & 0xfc00) == 0xdc00 {
+                    u = 0x1_0000 + ((u & 0x3ff) << 10 | four(p + 2) & 0x3ff)
+                    p += 6
+                }
+                q += put_character(q, u)
+            }
+            'x' => {
+                q += put_character(q, hex(k.r8(p)) << 4 | hex(k.r8(p + 1)))
+                p += 2
+            }
+            10 => {}
+            13 => if p < end && k.r8(p) == 10 { p += 1 }
+            0xe2 => p += 2
+            _ => {
+                k.w8(q, match e {
+                    'b' => 8
+                    'f' => 12
+                    'n' => 10
+                    'r' => 13
+                    't' => 9
+                    'v' => 11
+                    '0' => 0
+                    _ => e
+                })
+                q += 1
+            }
+        }
+    }
+    q - to
+}
+priv fn four(p: u64) -> u32 needs { std.Unsafe } { hex(k.r8(p)) << 12 | hex(k.r8(p + 1)) << 8 | hex(k.r8(p + 2)) << 4 | hex(k.r8(p + 3)) }
+priv fn put_character(to: u64, c: u32) -> u64 needs { std.Unsafe } {
+    if c < 0x80 {
+        k.w8(to, c.to_u8())
+        return 1
+    }
+    if c < 0x800 {
+        k.w8(to, (0xc0 | c >> 6).to_u8())
+        k.w8(to + 1, (0x80 | c & 0x3f).to_u8())
+        return 2
+    }
+    if c < 0x1_0000 {
+        k.w8(to, (0xe0 | c >> 12).to_u8())
+        k.w8(to + 1, (0x80 | c >> 6 & 0x3f).to_u8())
+        k.w8(to + 2, (0x80 | c & 0x3f).to_u8())
+        return 3
+    }
+    k.w8(to, (0xf0 | c >> 18).to_u8())
+    k.w8(to + 1, (0x80 | c >> 12 & 0x3f).to_u8())
+    k.w8(to + 2, (0x80 | c >> 6 & 0x3f).to_u8())
+    k.w8(to + 3, (0x80 | c & 0x3f).to_u8())
+    4
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// Writes a text as a string of JSON, with quotes.
+pub fn quote(mut out: sqlite.Text, at: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    out.want(n + 2)
+    out.push('"')
+    let from = at
+    for p in at..at + n {
+        let c = k.r8(p)
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        out.add(from, p - from)
+        from = p + 1
+        out.push('\\')
+        match c {
+            '"' | '\\' => out.push(c)
+            8 => out.push('b')
+            9 => out.push('t')
+            10 => out.push('n')
+            12 => out.push('f')
+            13 => out.push('r')
+            _ => {
+                out.say("u00")
+                out.push(HEX.byte((c >> 4).to_u64()))
+                out.push(HEX.byte((c & 15).to_u64()))
+            }
+        }
+    }
+    out.add(from, at + n - from)
+    out.push('"')
+}
+
+// ---- Writing nodes ---------------------------------------------------------------------------------------
+
+/// Writes the piece of one node that is not an array or object as JSON has it.
+priv fn Tree.write_simple(t: Tree, mut out: sqlite.Text, i: u64) needs { std.Unsafe, k.Sys } {
+    let from = t.text + t.from(i)
+    let to = t.text + t.to(i)
+    if (t.flags(i) & FOREIGN) == 0 { return out.add(from, to - from) }
+    match t.kind(i) {
+        NULL => out.say("null")
+        TEXT => write_foreign_string(mut out, from, to)
+        INTEGER => {
+            if k.r8(from) == '+' { from += 1 }
+            let minus = k.r8(from) == '-'
+            if to - from < 3 || (k.r8(from + (if minus { 1 } else { 0 }) + 1) | 32) != 'x' { return out.add(from, to - from) }
+            let (value, large) = hexadecimal(from + (if minus { 3 } else { 2 }), to)
+            if minus { out.push('-') }
+            if large { out.say("9.0e999") } else {
+                // As a number without a sign.
+                if value >= 10 { out.int((value / 10).to_i64()) }
+                out.push('0' + (value % 10).to_u8())
+            }
+        }
+        _ => {
+            let c = k.r8(from)
+            if c == '+' { from += 1 }
+            if c == '-' {
+                out.push('-')
+                from += 1
+            }
+            if (k.r8(from) | 32) == 'i' { return out.say("9.0e999") }
+            // A point needs a digit on both sides.
+            if k.r8(from) == '.' { out.push('0') }
+            let p = from
+            while p < to && k.r8(p) != '.' { p += 1 }
+            if p < to { p += 1 }
+            out.add(from, p - from)
+            if p == to || !is_digit(k.r8(p)) { if k.r8(p - 1) == '.' { out.push('0') } }
+            out.add(p, to - p)
+        }
+    }
+}
+/// The number that hexadecimal digits are; does it need more than 64 bits?
+priv fn hexadecimal(from: u64, to: u64) -> (u64, bool) needs { std.Unsafe } {
+    let p = from
+    while p < to && k.r8(p) == '0' { p += 1 }
+    let value: u64 = 0
+    if to - p > 16 { return (0, true) }
+    while p < to {
+        value = value << 4 | hex(k.r8(p)).to_u64()
+        p += 1
+    }
+    (value, false)
+}
+/// A string or bare word of JSON5 between double quotes, with the escapes that JSON has.
+priv fn write_foreign_string(mut out: sqlite.Text, from: u64, end: u64) needs { std.Unsafe, k.Sys } {
+    let bare = k.r8(from) != '"' && k.r8(from) != '\''
+    let p = if bare { from } else { from + 1 }
+    let to = if bare { end } else { end - 1 }
+    out.push('"')
+    while p < to {
+        let c = k.r8(p)
+        p += 1
+        if c == '"' {
+            out.say("\\\"")
+            continue
+        }
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        let e = k.r8(p)
+        p += 1
+        match e {
+            '\'' => out.push('\'')
+            'v' => out.say("\\u0009")
+            '0' => out.say("\\u0000")
+            'x' => {
+                out.say("\\u00")
+                out.add(p, 2)
+                p += 2
+            }
+            10 => {}
+            13 => if p < to && k.r8(p) == 10 { p += 1 }
+            0xe2 => p += 2
+            _ => {
+                out.push('\\')
+                out.push(e)
+            }
+        }
+    }
+    out.push('"')
+}
+
+/// Writes a node and all that is inside it as JSON without spaces.
+pub fn Tree.write(t: Tree, mut out: sqlite.Text, i: u64) needs { std.Unsafe, k.Sys } {
+    if t.clean { return out.add(t.text + t.from(i), t.to(i) - t.from(i)) }
+    let last = i + t.inside(i)
+    let at = i
+    loop {
+        let kind = t.kind(at)
+        let inside = t.inside(at)
+        if kind >= ARRAY { out.push(if kind == ARRAY { '[' } else { '{' }) } else { t.write_simple(mut out, at) }
+        if inside == 0 {
+            if kind >= ARRAY { out.push(if kind == ARRAY { ']' } else { '}' }) }
+            // All that end here, from the inside out.
+            let done = at
+            while done != i && at == t.up(done) + t.inside(t.up(done)) {
+                done = t.up(done)
+                out.push(if t.kind(done) == ARRAY { ']' } else { '}' })
+            }
+            if at == last { return }
+            out.push(if (t.flags(at) & NAME) != 0 { ':' } else { ',' })
+        }
+        at += 1
+    }
+}
+
+/// Puts what a node is for SQL into a register: JSON for arrays and objects.
+fn Tree.value(t: Tree, i: u64, to: u64) needs { std.Unsafe, k.Sys } fails { Broken } {
+    let from = t.text + t.from(i)
+    let end = t.text + t.to(i)
+    match t.kind(i) {
+        NULL => cell.set_null(to)
+        TRUE => cell.set_int(to, 1)
+        FALSE => cell.set_int(to, 0)
+        INTEGER => {
+            let p = from
+            let minus = k.r8(p) == '-'
+            if minus || k.r8(p) == '+' { p += 1 }
+            if end - p > 2 && (k.r8(p + 1) | 32) == 'x' {
+                let (value, large) = hexadecimal(p + 2, end)
+                if large { fail Broken { at: t.from(i) } }
+                cell.set_int(to, if minus { (~value).wrapping_add(1).to_i64() } else { value.to_i64() })
+                return
+            }
+            if k.r8(from) == '+' { from += 1 }
+            let n = cell.read_number(from, end - from)
+            if n.kind == 1 { cell.set_int(to, n.i) } else { cell.set_real(to, n.r) }
+        }
+        REAL => {
+            let minus = k.r8(from) == '-'
+            let p = if minus || k.r8(from) == '+' { from + 1 } else { from }
+            if (k.r8(p) | 32) == 'i' {
+                cell.set_real(to, if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+                return
+            }
+            let r = cell.read_real(p, end - p)
+            cell.set_real(to, if minus { -r } else { r })
+        }
+        TEXT => {
+            let first = k.r8(from)
+            if first == '"' || first == '\'' {
+                from += 1
+                end -= 1
+            }
+            if (t.flags(i) & ESCAPED) == 0 { cell.set_bytes(to, cell.TEXT, from, end - from) } else {
+                let at = cell.room(to, end - from)
+                let n = unescape(at, from, end)
+                k.w8(at + n, 0)
+                cell.done(to, cell.TEXT, n)
+            }
+        }
+        _ => {
+            let out = sqlite.Text.new()
+            t.write(mut out, i)
+            answer(to, mut out)
+        }
+    }
+}
+
+/// `sqlite3_result_subtype` of what is JSON already and need not be quoted again.
+const SUBTYPE: u8 = 74
+
+priv fn mark(to: u64) needs { std.Unsafe } {
+    k.w8(to + cell.V_SUBTYPE, SUBTYPE)
+    k.w8(to + cell.V_FLAGS, k.r8(to + cell.V_FLAGS) | cell.F_SUBTYPE)
+}
+priv fn is_marked(v: u64) -> bool needs { std.Unsafe } { (k.r8(v + cell.V_FLAGS) & cell.F_SUBTYPE) != 0 && k.r8(v + cell.V_SUBTYPE) == SUBTYPE }
+
+/// Puts a finished text into a register, whose block it becomes, and says that it is JSON.
+priv fn answer(to: u64, mut out: sqlite.Text) needs { std.Unsafe, k.Sys } {
+    let old = k.r64(to + cell.V_ROOM)
+    let n = out.n
+    let at = out.ended()
+    if old != 0 { heap.free(old) }
+    k.w64(to + cell.V_ROOM, at)
+    k.w32(to + cell.V_ROOM_BYTES, std.num.min(out.room, 0xffff_ffff).to_u32())
+    cell.done(to, cell.TEXT, n)
+    mark(to)
+}
+
+/// Writes a value of SQL as JSON.
+fn write_value(x: sqlite.Call, mut out: sqlite.Text, v: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    match cell.kind(v) {
+        cell.NULL => out.say("null")
+        cell.INTEGER => out.int(cell.int(v))
+        cell.REAL => {
+            let r = cell.real(v)
+            if r.is_infinite() { return out.say(if r < 0.0 { "-9.0e+999" } else { "9.0e+999" }) }
+            let (at, n) = cell.text(v)
+            out.add(at, n)
+        }
+        cell.TEXT => {
+            let (at, n) = cell.text(v)
+            if is_marked(v) { out.add(at, n) } else { quote(mut out, at, n) }
+        }
+        _ => {
+            out.free()
+            sqlite.raise(x.db, "JSON cannot hold BLOB values")?
+        }
+    }
+}
+
+// ---- Paths ------------------------------------------------------------------------------------------------
+
+/// Where a path leads.
+@derive(Copy)
+struct Place {
+    /// The node, if there is one.
+    found: bool
+    node: u64
+    /// If not: the last node on the way, and the step of the path that leads nowhere; `none` if nothing
+    /// could be added there either.
+    none: bool
+    step: u64
+}
+/// A path that is none, and from where on.
+struct Wrong { at: u64 }
+
+/// One step of a path.
+@derive(Copy)
+struct Step {
+    /// A name from here to there, or a number if `name` is 0.
+    name: u64
+    bytes: u64
+    escaped: bool
+    index: i64
+    /// Counted from the end.
+    from_end: bool
+    next: u64
+}
+
+/// Reads the step at p.
+priv fn read_step(p: u64, end: u64) -> Step needs { std.Unsafe } fails { Wrong } {
+    if k.r8(p) == '.' {
+        let from = p + 1
+        if from < end && k.r8(from) == '"' {
+            let q = from + 1
+            let escaped = false
+            while q < end && k.r8(q) != '"' {
+                if k.r8(q) == '\\' {
+                    escaped = true
+                    q += 1
+                }
+                q += 1
+            }
+            if q >= end { fail Wrong { at: from } }
+            return Step { name: from + 1, bytes: q - from - 1, escaped, index: 0, from_end: false, next: q + 1 }
+        }
+        let q = from
+        while q < end && k.r8(q) != '.' && k.r8(q) != '[' { q += 1 }
+        if q == from { fail Wrong { at: from } }
+        return Step { name: from, bytes: q - from, escaped: false, index: 0, from_end: false, next: q }
+    }
+    if k.r8(p) != '[' { fail Wrong { at: p } }
+    let q = p + 1
+    let from_end = q < end && k.r8(q) == '#'
+    let index: i64 = 0
+    if from_end {
+        q += 1
+        if q + 1 < end && k.r8(q) == '-' && is_digit(k.r8(q + 1)) { q += 1 } else if q < end && k.r8(q) != ']' { fail Wrong { at: p } }
+    } else if q >= end || !is_digit(k.r8(q)) { fail Wrong { at: p } }
+    while q < end && is_digit(k.r8(q)) {
+        // Larger than any array is large enough.
+        if index < 0xffff_ffff { index = index * 10 + (k.r8(q) - '0').to_i64() }
+        q += 1
+    }
+    if q >= end || k.r8(q) != ']' { fail Wrong { at: p } }
+    Step { name: 0, bytes: 0, escaped: false, index, from_end, next: q + 1 }
+}
+
+/// Is the node, the name of a member, the one of the step?
+priv fn Tree.is_named(t: Tree, i: u64, step: Step) -> bool needs { std.Unsafe, k.Sys } {
+    let from = t.text + t.from(i)
+    let to = t.text + t.to(i)
+    let first = k.r8(from)
+    if first == '"' || first == '\'' {
+        from += 1
+        to -= 1
+    }
+    if (t.flags(i) & ESCAPED) == 0 && !step.escaped { return to - from == step.bytes && (step.bytes == 0 || k.Sys.memcmp(from, step.name, step.bytes) == 0) }
+    let a = heap.alloc(to - from + step.bytes + 1)
+    let n = unescape(a, from, to)
+    let b = a + n
+    let m = step.bytes
+    if step.escaped { m = unescape(b, step.name, step.name + step.bytes) } else { let _ = k.Sys.memcpy(b, step.name, m) }
+    let same = n == m && (n == 0 || k.Sys.memcmp(a, b, n) == 0)
+    heap.free(a)
+    same
+}
+
+/// Follows a path of `n` bytes.
+fn Tree.find(t: Tree, path: u64, n: u64) -> Place needs { std.Unsafe, k.Sys } fails { Wrong } {
+    let end = path + n
+    if n == 0 || k.r8(path) != '$' { fail Wrong { at: path } }
+    let node: u64 = 0
+    let p = path + 1
+    while p < end {
+        let kind = t.kind(node)
+        if k.r8(p) == '.' && kind != OBJECT { return Place { found: false, node, none: true, step: p } }
+        let step = read_step(p, end)?
+        if step.name != 0 {
+            let i = node + 1
+            let last = t.after(node)
+            while i < last && !t.is_named(i, step) { i = t.after(i + 1) }
+            if i >= last { return Place { found: false, node, none: false, step: p } }
+            node = i + 1
+        } else {
+            if kind != ARRAY { return Place { found: false, node, none: true, step: p } }
+            let index = step.index
+            let i = node + 1
+            let last = t.after(node)
+            if step.from_end {
+                let have: i64 = 0
+                while i < last {
+                    have += 1
+                    i = t.after(i)
+                }
+                index = have - index
+                if index < 0 { return Place { found: false, node, none: true, step: p } }
+                i = node + 1
+            }
+            while i < last && index > 0 {
+                index -= 1
+                i = t.after(i)
+            }
+            if i >= last { return Place { found: false, node, none: index > 0, step: p } }
+            node = i
+        }
+        p = step.next
+    }
+    Place { found: true, node, none: false, step: end }
+}
+
+/// The path of an argument, which `->` and `->>` allow to be shorter: a name or a number.
+fn path_of(v: u64, short: bool) -> sqlite.Text needs { std.Unsafe, k.Sys } {
+    let (at, n) = cell.text(v)
+    let out = sqlite.Text.new()
+    if short && !(n > 0 && k.r8(at) == '$') {
+        if cell.kind(v) == cell.INTEGER || n > 0 && is_digit(k.r8(at)) {
+            out.say(if n > 0 && k.r8(at) == '-' { "$[#" } else { "$[" })
+            out.add(at, n)
+            out.push(']')
+            return out
+        }
+        out.push('$')
+        if !(n > 0 && k.r8(at) == '[') { out.push('.') }
+    }
+    out.add(at, n)
+    out
+}
+
+fn wrong_path(x: sqlite.Call, at: u64, end: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let said = k.text(at, end - at).replace("'", "''")
+    sqlite.raise(x.db, "JSON path error near '$said'")?
+}
+fn malformed(x: sqlite.Call) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } { sqlite.raise(x.db, "malformed JSON")? }
+
+/// Reads the JSON in an argument.
+fn read_argument(x: sqlite.Call, v: u64) -> Tree needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let (at, n) = cell.text(v)
+    match try read(at, n) {
+        .Ok(t) => t
+        .Err(_) => {
+            malformed(x)?
+            Tree { text: 0, bytes: 0, nodes: 0, count: 0, room: 0, strict: false, clean: false }
+        }
+    }
+}
+
+/// Follows the path of argument `i`; nothing to be found is no node.
+fn follow(x: sqlite.Call, t: Tree, i: u64, short: bool) -> Option<u64> needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let path = path_of(x.arg(i), short)
+    match try t.find(path.at, path.n) {
+        .Ok(place) => {
+            path.free()
+            if place.found { .Some(place.node) } else { .None }
+        }
+        .Err(e) => {
+            t.free()
+            let said = try wrong_path(x, e.at, path.at + path.n)
+            path.free()
+            said?
+            .None
+        }
+    }
+}
+
+// ---- Functions -----------------------------------------------------------------------------------------------
+
+pub fn run(x: sqlite.Call, id: u32) needs { guest.App } fails { sqlite.store.Fault } {
+    let out = x.out
+    match id {
+        sqlite.DO_JSON => {
+            if cell.is_null(x.arg(0)) { return cell.set_null(out) }
+            let t = read_argument(x, x.arg(0))?
+            let text = sqlite.Text.new()
+            t.write(mut text, 0)
+            t.free()
+            answer(out, mut text)
+        }
+        sqlite.DO_JSON_VALID => {
+            if cell.is_null(x.arg(0)) { return cell.set_null(out) }
+            let (at, n) = cell.text(x.arg(0))
+            match try read(at, n) {
+                .Ok(t) => {
+                    cell.set_bool(out, t.strict)
+                    t.free()
+                }
+                .Err(_) => cell.set_int(out, 0)
+            }
+        }
+        sqlite.DO_JSON_ERROR_POSITION => {
+            if cell.is_null(x.arg(0)) { return cell.set_null(out) }
+            let (at, n) = cell.text(x.arg(0))
+            match try read(at, n) {
+                .Ok(t) => {
+                    cell.set_int(out, 0)
+                    t.free()
+                }
+                .Err(e) => {
+                    // In characters, from 1 on.
+                    let place: i64 = 1
+                    for i in 0..e.at { if (k.r8(at + i) & 0xc0) != 0x80 { place += 1 } }
+                    cell.set_int(out, place)
+                }
+            }
+        }
+        sqlite.DO_JSON_ARRAY => {
+            let text = sqlite.Text.new()
+            text.push('[')
+            for i in 0..x.n {
+                if i > 0 { text.push(',') }
+                write_value(x, mut text, x.arg(i))?
+            }
+            text.push(']')
+            answer(out, mut text)
+        }
+        sqlite.DO_JSON_OBJECT => {
+            if x.n % 2 != 0 { sqlite.raise(x.db, "json_object() requires an even number of arguments")? }
+            let text = sqlite.Text.new()
+            text.push('{')
+            for i in 0..x.n / 2 {
+                if cell.kind(x.arg(i * 2)) != cell.TEXT {
+                    text.free()
+                    sqlite.raise(x.db, "json_object() labels must be TEXT")?
+                }
+                if i > 0 { text.push(',') }
+                let (at, n) = cell.text(x.arg(i * 2))
+                quote(mut text, at, n)
+                text.push(':')
+                write_value(x, mut text, x.arg(i * 2 + 1))?
+            }
+            text.push('}')
+            answer(out, mut text)
+        }
+        sqlite.DO_JSON_QUOTE => {
+            let text = sqlite.Text.new()
+            write_value(x, mut text, x.arg(0))?
+            answer(out, mut text)
+        }
+        sqlite.DO_JSON_EXTRACT => extract(x)?
+        sqlite.DO_JSON_ARROW | sqlite.DO_JSON_ARROW_TEXT => {
+            if cell.is_null(x.arg(0)) || cell.is_null(x.arg(1)) { return cell.set_null(out) }
+            let t = read_argument(x, x.arg(0))?
+            if follow(x, t, 1, true)? is .Some(node) {
+                if id == sqlite.DO_JSON_ARROW {
+                    let text = sqlite.Text.new()
+                    t.write(mut text, node)
+                    answer(out, mut text)
+                } else {
+                    node_value(x, t, node, out)?
+                    k.w8(out + cell.V_FLAGS, k.r8(out + cell.V_FLAGS) & ~cell.F_SUBTYPE)
+                }
+            } else { cell.set_null(out) }
+            t.free()
+        }
+        sqlite.DO_JSON_TYPE | sqlite.DO_JSON_ARRAY_LENGTH => {
+            for i in 0..x.n { if cell.is_null(x.arg(i)) { return cell.set_null(out) } }
+            let t = read_argument(x, x.arg(0))?
+            let node = if x.n > 1 { follow(x, t, 1, false)? } else { Option.Some(0u64) }
+            match node {
+                .None => cell.set_null(out)
+                .Some(node) => {
+                    if id == sqlite.DO_JSON_TYPE { cell.set_text(out, KINDS[t.kind(node).to_u64()]) } else {
+                        let have: i64 = 0
+                        if t.kind(node) == ARRAY {
+                            let i = node + 1
+                            while i < t.after(node) {
+                                have += 1
+                                i = t.after(i)
+                            }
+                        }
+                        cell.set_int(out, have)
+                    }
+                }
+            }
+            t.free()
+        }
+        sqlite.DO_JSON_INSERT | sqlite.DO_JSON_REPLACE | sqlite.DO_JSON_SET => {
+            if x.n % 2 == 0 {
+                let name = if id == sqlite.DO_JSON_INSERT { "insert" } else if id == sqlite.DO_JSON_SET { "set" } else { "replace" }
+                sqlite.raise(x.db, "json_$name() needs an odd number of arguments")?
+            }
+            change(x, id)?
+        }
+        sqlite.DO_JSON_REMOVE => change(x, id)?
+        _ => patch(x)?
+    }
+}
+
+/// [[Tree.value]], loud when a number is too large to be one.
+fn node_value(x: sqlite.Call, t: Tree, node: u64, to: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    if (try t.value(node, to)) is .Err(_) {
+        t.free()
+        malformed(x)?
+    }
+}
+
+/// `json_extract`: one path gives a value, more than one an array.
+priv fn extract(x: sqlite.Call) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let out = x.out
+    if x.n < 2 { return cell.set_null(out) }
+    for i in 0..x.n { if cell.is_null(x.arg(i)) { return cell.set_null(out) } }
+    let t = read_argument(x, x.arg(0))?
+    if x.n == 2 {
+        if follow(x, t, 1, false)? is .Some(node) { node_value(x, t, node, out)? } else { cell.set_null(out) }
+        t.free()
+        return
+    }
+    let text = sqlite.Text.new()
+    text.push('[')
+    for i in 1..x.n {
+        if i > 1 { text.push(',') }
+        match try follow(x, t, i, false) {
+            .Ok(.Some(node)) => t.write(mut text, node)
+            .Ok(.None) => text.say("null")
+            .Err(e) => {
+                text.free()
+                fail e
+            }
+        }
+    }
+    text.push(']')
+    t.free()
+    answer(out, mut text)
+}
+
+/// The text with the bytes from `from` to `to` replaced.
+priv fn splice(mut text: sqlite.Text, from: u64, to: u64, by: sqlite.Text) needs { std.Unsafe, k.Sys } {
+    text.want(by.n)
+    let rest = text.n - to
+    let _ = k.Sys.memmove(text.at + from + by.n, text.at + to, rest)
+    if by.n > 0 { let _ = k.Sys.memcpy(text.at + from, by.at, by.n) }
+    text.n = from + by.n + rest
+}
+
+/// `json_insert`, `json_replace`, `json_set` and `json_remove`: one path after the other in the clean text.
+priv fn change(x: sqlite.Call, id: u32) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let removes = id == sqlite.DO_JSON_REMOVE
+    if cell.is_null(x.arg(0)) { return cell.set_null(x.out) }
+    let first = read_argument(x, x.arg(0))?
+    let text = sqlite.Text.new()
+    first.write(mut text, 0)
+    first.free()
+    let i: u64 = 1
+    while i < x.n {
+        if cell.is_null(x.arg(i)) {
+            text.free()
+            return cell.set_null(x.out)
+        }
+        // What we wrote ourselves can be read.
+        let t = match try read(text.at, text.n) {
+            .Ok(t) => t
+            .Err(_) => {
+                text.free()
+                return malformed(x)?
+            }
+        }
+        let (path, n) = cell.text(x.arg(i))
+        let place = match try t.find(path, n) {
+            .Ok(place) => place
+            .Err(e) => {
+                t.free()
+                text.free()
+                return wrong_path(x, e.at, path + n)?
+            }
+        }
+        if removes {
+            if place.found {
+                if place.node == 0 {
+                    t.free()
+                    text.free()
+                    return cell.set_null(x.out)
+                }
+                let from = t.from(if t.kind(t.up(place.node)) == OBJECT { place.node - 1 } else { place.node })
+                let to = t.to(place.node)
+                // One of the commas goes too.
+                if k.r8(text.at + to) == ',' { to += 1 } else if k.r8(text.at + from - 1) == ',' { from -= 1 }
+                splice(mut text, from, to, sqlite.Text.new())
+            }
+            i += 1
+        } else {
+            let new = sqlite.Text.new()
+            if place.found {
+                if id != sqlite.DO_JSON_INSERT {
+                    write_value(x, mut new, x.arg(i + 1))?
+                    splice(mut text, t.from(place.node), t.to(place.node), new)
+                }
+            } else if !place.none && id != sqlite.DO_JSON_REPLACE {
+                if t.inside(place.node) > 0 { new.push(',') }
+                if write_way(x, mut new, place.step, path + n, x.arg(i + 1))? {
+                    let at = t.to(place.node) - 1
+                    splice(mut text, at, at, new)
+                }
+            }
+            new.free()
+            i += 2
+        }
+        t.free()
+    }
+    answer(x.out, mut text)
+}
+
+/// Writes what has to be added so that the rest of a path leads to a value: `.a[0].b` is
+/// `"a":[{"b":value}]`. False if there can be no such thing.
+priv fn write_way(x: sqlite.Call, mut out: sqlite.Text, from: u64, end: u64, v: u64) -> bool needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let p = from
+    let closing = sqlite.Text.new()
+    let first = true
+    while p < end {
+        let step = match try read_step(p, end) {
+            .Ok(step) => step
+            .Err(e) => {
+                closing.free()
+                wrong_path(x, e.at, end)?
+                return false
+            }
+        }
+        if step.name != 0 {
+            if !first {
+                out.push('{')
+                closing.push('}')
+            }
+            out.push('"')
+            out.add(step.name, step.bytes)
+            out.say("\":")
+        } else if !first {
+            // A new array has only a first place.
+            if step.index != 0 {
+                closing.free()
+                return false
+            }
+            out.push('[')
+            closing.push(']')
+        }
+        first = false
+        p = step.next
+    }
+    write_value(x, mut out, v)?
+    for i in 0..closing.n { out.push(k.r8(closing.at + closing.n - 1 - i)) }
+    closing.free()
+    true
+}
+
+/// `json_patch`: RFC 7396.
+priv fn patch(x: sqlite.Call) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    if cell.is_null(x.arg(0)) || cell.is_null(x.arg(1)) { return cell.set_null(x.out) }
+    let a = read_argument(x, x.arg(0))?
+    let b = match try read_argument(x, x.arg(1)) {
+        .Ok(b) => b
+        .Err(e) => {
+            a.free()
+            fail e
+        }
+    }
+    let out = sqlite.Text.new()
+    merge(mut out, a, .Some(0), b, 0)
+    a.free()
+    b.free()
+    answer(x.out, mut out)
+}
+
+/// Writes node `i` of a, if there is one, with the changes of node `j` of b.
+priv fn merge(mut out: sqlite.Text, a: Tree, i: Option<u64>, b: Tree, j: u64) needs { std.Unsafe, k.Sys } {
+    if b.kind(j) != OBJECT { return b.write(mut out, j) }
+    let base = match i {
+        .Some(i) => if a.kind(i) == OBJECT { i } else { std.u64.MAX }
+        .None => std.u64.MAX
+    }
+    out.push('{')
+    let first = true
+    if base != std.u64.MAX {
+        let m = base + 1
+        while m < a.after(base) {
+            let new = same_member(b, j, a, m)
+            if new == 0 || b.kind(new) != NULL {
+                if !first { out.push(',') }
+                first = false
+                a.write_simple(mut out, m)
+                out.push(':')
+                if new == 0 { a.write(mut out, m + 1) } else { merge(mut out, a, .Some(m + 1), b, new) }
+            }
+            m = a.after(m + 1)
+        }
+    }
+    let m = j + 1
+    while m < b.after(j) {
+        if b.kind(m + 1) != NULL && (base == std.u64.MAX || same_member(a, base, b, m) == 0) {
+            if !first { out.push(',') }
+            first = false
+            b.write_simple(mut out, m)
+            out.push(':')
+            merge(mut out, a, .None, b, m + 1)
+        }
+        m = b.after(m + 1)
+    }
+    out.push('}')
+}
+/// The value in object `i` of t that has the name `m` of another tree, or 0.
+priv fn same_member(t: Tree, i: u64, other: Tree, m: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let from = other.text + other.from(m)
+    let bytes = other.to(m) - other.from(m)
+    if k.r8(from) == '"' || k.r8(from) == '\'' {
+        from += 1
+        bytes -= 2
+    }
+    let step = Step { name: from, bytes, escaped: (other.flags(m) & ESCAPED) != 0, index: 0, from_end: false, next: 0 }
+    let at = i + 1
+    while at < t.after(i) {
+        if t.is_named(at, step) { return at + 1 }
+        at = t.after(at + 1)
+    }
+    0
+}
+
+// ---- Adding up rows ---------------------------------------------------------------------------------------------
+//
+// The register keeps the text so far, without its last bracket, as a blob.
+
+/// `json_group_array` and `json_group_object`.
+pub fn step(x: sqlite.Call) needs { guest.App } fails { sqlite.store.Fault } {
+    let out = x.out
+    let object = x.n == 2
+    let text = sqlite.Text.new()
+    if cell.kind(out) == cell.BLOB {
+        // Its block becomes ours and goes back at the end.
+        text.at = k.r64(out + cell.V_ROOM)
+        text.n = cell.length(out)
+        text.room = k.r32(out + cell.V_ROOM_BYTES).to_u64()
+        k.w64(out + cell.V_ROOM, 0)
+        cell.set_null(out)
+        if text.n > 1 { text.push(',') }
+    } else { text.push(if object { '{' } else { '[' }) }
+    if object {
+        let (at, n) = cell.text(x.arg(0))
+        quote(mut text, at, n)
+        text.push(':')
+    }
+    write_value(x, mut text, x.arg(x.n - 1))?
+    keep(out, text)
+}
+priv fn keep(out: u64, text: sqlite.Text) needs { std.Unsafe, k.Sys } {
+    let old = k.r64(out + cell.V_ROOM)
+    if old != 0 { heap.free(old) }
+    k.w64(out + cell.V_ROOM, text.at)
+    k.w32(out + cell.V_ROOM_BYTES, std.num.min(text.room, 0xffff_ffff).to_u32())
+    cell.done(out, cell.BLOB, text.n)
+}
+
+/// Takes the first one away again, for windows.
+pub fn inverse(x: sqlite.Call) needs { guest.App } {
+    let out = x.out
+    if cell.kind(out) != cell.BLOB { return }
+    let at = k.r64(out + cell.V_ROOM)
+    let n = cell.length(out)
+    let depth: u64 = 0
+    let quoted = false
+    let p: u64 = 1
+    while p < n {
+        let c = k.r8(at + p)
+        if quoted {
+            if c == '\\' { p += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true } else if c == '[' || c == '{' { depth += 1 } else if c == ']' || c == '}' { depth -= 1 } else if c == ',' && depth == 0 { break }
+        p += 1
+    }
+    if p >= n {
+        cell.done(out, cell.BLOB, 1)
+        return
+    }
+    let _ = k.Sys.memmove(at + 1, at + p + 1, n - p - 1)
+    cell.done(out, cell.BLOB, n - p)
+}
+
+/// The answer from what register `x.args` has gathered, which stays.
+pub fn gathered(x: sqlite.Call) needs { guest.App } {
+    let object = k.r32(x.site + sqlite.CL_ID) == sqlite.DO_JSON_GROUP_OBJECT
+    let text = sqlite.Text.new()
+    if cell.kind(x.args) == cell.BLOB { text.add(k.r64(x.args + cell.V_ROOM), cell.length(x.args)) } else { text.push(if object { '{' } else { '[' }) }
+    text.push(if object { '}' } else { ']' })
+    answer(x.out, mut text)
+}
