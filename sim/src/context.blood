@@ -30,13 +30,23 @@ const X_DASHES: u64 = X_STATE + 136
 const X_PHASE: u64 = X_STATE + 144
 const X_DASH: u64 = X_STATE + 152
 const MAX_DASHES: u64 = 8
-/// Lines have round ends.
-const X_ROUND: u64 = X_STATE + 216
-const STATE_BYTES: u64 = 224
+/// Ends and corners of lines, with CoreGraphics' numbers.
+const X_CAP: u64 = X_STATE + 216
+const X_JOIN: u64 = X_STATE + 220
+const X_MITER: u64 = X_STATE + 224
+/// A CGBlendMode.
+const X_BLEND: u64 = X_STATE + 232
+const STATE_BYTES: u64 = 240
 const CONTEXT_BYTES: u64 = X_STATE + STATE_BYTES
 
 /// The header `draw.List.encode` puts before the operations.
 const LIST_HEADER: u64 = 16
+
+/// How many pixels a point gets in the image that the context draws; 0 means as many as on the
+/// screen.
+pub fn set_scale(c: u64, scale: f64) needs { std.Unsafe } { k.wf64(c + X_SCALE, if scale > 0.0 { scale } else { ui.SCALE }) }
+
+pub fn scale_of(c: u64) -> f64 needs { std.Unsafe } { k.rf64(c + X_SCALE) }
 
 /// A context that draws into an area of this size. The caller owns it.
 pub fn new_context(s: geo.Size) -> u64 needs { std.Unsafe, k.Sys } {
@@ -48,6 +58,7 @@ pub fn new_context(s: geo.Size) -> u64 needs { std.Unsafe, k.Sys } {
     k.w32(c + X_STROKE, 0xff)
     k.wf64(c + X_ALPHA, 1.0)
     k.wf64(c + X_WIDTH, 1.0)
+    k.wf64(c + X_MITER, draw.MITER_LIMIT.to_f64())
     geo.write_rect(c + X_CLIP, geo.rect(0.0, 0.0, s.w, s.h))
     k.w64(c + X_PATH, new_path())
     c
@@ -143,43 +154,92 @@ pub fn stroke(c: u64) needs { std.Unsafe, k.Sys } {
     clear_path(k.r64(c + X_PATH))
 }
 
-/// Fills a CGPath object whose points are already in outer coordinates.
-pub fn fill_path(c: u64, p: u64, even_odd: bool) needs { std.Unsafe, k.Sys } {
-    let word = fill_word(c)
-    if k.r64(p + P_SHAPE) == ROUND_RECT {
-        let r = geo.read_rect(p + P_RECT)
-        fill_round(c, r, k.rf64(p + P_RADIUS), word)
+/// Adds an operation with the shadow and the blend mode now in force.
+priv fn lay(c: u64, op: draw.Op) needs { std.Unsafe, k.Sys } {
+    let shade = k.r32(c + X_SHADE)
+    let blend = k.r64(c + X_BLEND).to_u32()
+    if (shade & 0xff) == 0 && blend == draw.NORMAL {
+        emit(c, op)
         return
     }
-    let q = path_of(p)
-    if q.is_empty() || (word & 0xff) == 0 { return }
-    emit(c, (if even_odd { q.for_even_odd() } else { q }).filled(word))
+    let filters: Vec<draw.Filter> = []
+    if (shade & 0xff) != 0 { filters.push(.Shadow { x: k.rf64(c + X_SHADE_X).to_f32(), y: k.rf64(c + X_SHADE_Y).to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade }) }
+    emit(c, .Group { opacity: 1.0, blend, filters })
+    emit(c, op)
+    emit(c, .Pop)
+}
+
+/// Everything until the matching [[end_layer]] is one thing for shadow, opacity and blend mode.
+pub fn begin_layer(c: u64) needs { std.Unsafe, k.Sys } {
+    let shade = k.r32(c + X_SHADE)
+    let filters: Vec<draw.Filter> = []
+    if (shade & 0xff) != 0 { filters.push(.Shadow { x: k.rf64(c + X_SHADE_X).to_f32(), y: k.rf64(c + X_SHADE_Y).to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade }) }
+    let opacity = k.rf64(c + X_ALPHA).to_f32()
+    save(c)
+    emit(c, .Group { opacity, blend: k.r64(c + X_BLEND).to_u32(), filters })
+    k.w32(c + X_CLIPS, 1)
+    k.w32(c + X_SHADE, 0)
+    k.w64(c + X_BLEND, draw.NORMAL.to_u64())
+    k.wf64(c + X_ALPHA, 1.0)
+}
+pub fn end_layer(c: u64) needs { std.Unsafe, k.Sys } { restore(c) }
+
+/// The rounded rectangle a CGPath object is and the radius lists give it, where they have one:
+/// for iOS' own corners, sharp ones and circles.
+pub fn as_rounded(p: u64) -> Option<(geo.Rect, f64)> needs { std.Unsafe } {
+    let r = geo.read_rect(p + P_RECT)
+    let radius = k.rf64(p + P_RADIUS)
+    match k.r64(p + P_SHAPE) {
+        ROUND_RECT => {
+            if radius == 0.0 { return .Some((r, 0.0)) }
+            // Larger than half a side means circles to a list.
+            if radius >= std.num.min(r.w, r.h) / 2.0 { .Some((r, radius * 1.01)) } else { .None }
+        }
+        EASED_RECT => .Some((r, radius))
+        _ => .None
+    }
+}
+
+/// Fills a CGPath object whose points are already in outer coordinates.
+pub fn fill_path(c: u64, p: u64, even_odd: bool) needs { std.Unsafe, k.Sys } { fill_outline(c, path_of(p), as_rounded(p), even_odd) }
+
+/// The same for a path of the app's, in its coordinates.
+pub fn fill_own(c: u64, p: u64, even_odd: bool) needs { std.Unsafe, k.Sys } { fill_outline(c, path_of(p).transformed(ctm(c)), moved_round(p, ctm(c)), even_odd) }
+
+/// The rounded rectangle that `p` becomes under `t`, if it still is one.
+priv fn moved_round(p: u64, t: geo.Affine) -> Option<(geo.Rect, f64)> needs { std.Unsafe } {
+    let (r, radius) = as_rounded(p)?
+    if t.b != 0.0 || t.c != 0.0 || (radius != 0.0 && t.a.abs() != t.d.abs()) { return .None }
+    .Some((t.apply_rect(r), radius * t.scale()))
+}
+
+priv fn fill_outline(c: u64, q: path.Path, known: Option<(geo.Rect, f64)>, even_odd: bool) needs { std.Unsafe, k.Sys } {
+    let word = fill_word(c)
+    if (word & 0xff) == 0 { return }
+    if known is .Some((r, radius)) {
+        fill_round(c, r, radius, word)
+        return
+    }
+    if !q.is_empty() { lay(c, .Fill { path: q.points(false), even_odd, paint: .Color { color: word } }) }
 }
 
 priv fn fill_round(c: u64, r: geo.Rect, radius: f64, word: u32) needs { std.Unsafe, k.Sys } {
-    let shade = k.r32(c + X_SHADE)
-    let x = r.x.to_f32()
-    let y = r.y.to_f32()
-    let w = r.w.to_f32()
-    let h = r.h.to_f32()
-    if (shade & 0xff) != 0 {
-        emit(c, .Shadow { x: x + k.rf64(c + X_SHADE_X).to_f32(), y: y + k.rf64(c + X_SHADE_Y).to_f32(), w, h, radius: radius.to_f32(), blur: k.rf64(c + X_SHADE_BLUR).to_f32(), color: shade })
-    }
-    if (word & 0xff) != 0 { emit(c, .Rect { x, y, w, h, radius: radius.to_f32(), color: word }) }
+    if (word & 0xff) != 0 { lay(c, .Rect { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), radius: radius.to_f32(), color: word }) }
+}
+
+/// The line the state describes, in outer coordinates.
+priv fn line(c: u64) -> draw.Line needs { std.Unsafe } {
+    let dashes: Vec<f32> = []
+    for i in 0..k.r64(c + X_DASHES) { dashes.push(k.rf64(c + X_DASH + i * 8).to_f32()) }
+    let l = draw.Line { width: k.rf64(c + X_WIDTH).to_f32(), cap: k.r32(c + X_CAP), join: k.r32(c + X_JOIN), miter: k.rf64(c + X_MITER).to_f32(), dashes, phase: k.rf64(c + X_PHASE).to_f32() }
+    l.scaled(ctm(c).scale().to_f32())
 }
 
 pub fn stroke_path(c: u64, p: u64) needs { std.Unsafe, k.Sys } {
     let word = stroke_word(c)
     let q = path_of(p)
     if q.is_empty() || (word & 0xff) == 0 { return }
-    let scale = ctm(c).scale()
-    let n = k.r64(c + X_DASHES)
-    if n > 0 {
-        let pattern: Vec<f64> = []
-        for i in 0..n { pattern.push(k.rf64(c + X_DASH + i * 8) * scale) }
-        q = q.dashed(pattern, k.rf64(c + X_PHASE) * scale)
-    }
-    emit(c, q.stroked(k.rf64(c + X_WIDTH) * scale, k.r64(c + X_ROUND) != 0, word))
+    lay(c, q.drawn_along(line(c), .Color { color: word }))
 }
 
 /// Fills a rectangle given in the app's coordinates.
@@ -191,27 +251,30 @@ pub fn fill_rect(c: u64, r: geo.Rect) needs { std.Unsafe, k.Sys } {
     }
     let p = path.new()
     p.add_rect(r)
-    emit(c, p.transformed(t).filled(fill_word(c)))
+    lay(c, .Fill { path: p.transformed(t).points(false), even_odd: false, paint: .Color { color: fill_word(c) } })
 }
 
-/// Limits drawing to an outline until the state is restored. Lists can clip to round rectangles
-/// only; anything else is cut to its box.
-pub fn clip(c: u64) needs { std.Unsafe, k.Sys } {
+/// Limits drawing to the current outline until the state is restored, and starts a new one.
+pub fn clip(c: u64, even_odd: bool) needs { std.Unsafe, k.Sys } {
     let p = k.r64(c + X_PATH)
-    let known = k.r64(p + P_SHAPE) == ROUND_RECT
-    let r = if known { geo.read_rect(p + P_RECT) } else { path_of(p).bounds(false) }
-    clip_to(c, r, if known { k.rf64(p + P_RADIUS) } else { 0.0 })
+    clip_shape(c, path_of(p), as_rounded(p), even_odd)
     clear_path(p)
 }
 
 /// The same for a path of the app's, in its coordinates, which stays as it is.
-pub fn clip_path(c: u64, p: u64) needs { std.Unsafe, k.Sys } {
-    let known = k.r64(p + P_SHAPE) == ROUND_RECT
-    let r = if known { geo.read_rect(p + P_RECT) } else { path_of(p).bounds(false) }
-    clip_to(c, ctm(c).apply_rect(r), if known { k.rf64(p + P_RADIUS) * ctm(c).scale() } else { 0.0 })
+pub fn clip_path(c: u64, p: u64, even_odd: bool) needs { std.Unsafe, k.Sys } { clip_shape(c, path_of(p).transformed(ctm(c)), moved_round(p, ctm(c)), even_odd) }
+
+priv fn clip_shape(c: u64, p: path.Path, known: Option<(geo.Rect, f64)>, even_odd: bool) needs { std.Unsafe, k.Sys } {
+    if known is .Some((r, radius)) {
+        clip_to(c, r, radius)
+        return
+    }
+    emit(c, .Clip { path: p.points(false), even_odd })
+    k.w32(c + X_CLIPS, k.r32(c + X_CLIPS) + 1)
+    limit(c, p.bounds(false))
 }
 
-/// The same for a rectangle in outer coordinates.
+/// Limits drawing to a rectangle in outer coordinates.
 pub fn clip_to(c: u64, r: geo.Rect, radius: f64) needs { std.Unsafe, k.Sys } {
     if r.is_null() { return }
     let s = geo.read_size(c + X_SIZE)
@@ -219,21 +282,16 @@ pub fn clip_to(c: u64, r: geo.Rect, radius: f64) needs { std.Unsafe, k.Sys } {
     emit(c, .Push { id: 0, x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: true, radius: radius.to_f32() })
     emit(c, .Push { id: 0, x: (-r.x).to_f32(), y: (-r.y).to_f32(), w: s.w.to_f32(), h: s.h.to_f32(), a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: false, radius: 0.0 })
     k.w32(c + X_CLIPS, k.r32(c + X_CLIPS) + 2)
+    limit(c, r)
+}
+
+/// Remembers that nothing outside of `r` shows any more.
+priv fn limit(c: u64, r: geo.Rect) needs { std.Unsafe } {
     let now = geo.read_rect(c + X_CLIP).intersect(r)
     geo.write_rect(c + X_CLIP, if now.is_null() { geo.ZERO } else { now })
 }
 
-/// Fills the clip area with a gradient between two points in the app's coordinates.
-pub fn linear_gradient(c: u64, stops: Vec<Stop>, from: geo.Point, to: geo.Point) needs { std.Unsafe, k.Sys } {
-    let area = geo.read_rect(c + X_CLIP)
-    if area.is_empty() { return }
-    let t = ctm(c)
-    let a = t.apply(from)
-    let b = t.apply(to)
-    let faded: Vec<Stop> = []
-    for s in stops { faded.push(Stop { at: s.at, word: color.fade(s.word, k.rf64(c + X_ALPHA)) }) }
-    for op in gradient_ops(area, 0.0, faded, geo.point((a.x - area.x) / area.w, (a.y - area.y) / area.h), geo.point((b.x - area.x) / area.w, (b.y - area.y) / area.h)) { emit(c, op) }
-}
+// ---- gradients ----
 
 @derive(Copy)
 pub struct Stop {
@@ -241,49 +299,83 @@ pub struct Stop {
     pub word: u32
 }
 
-/// A gradient with any number of colors, from operations that know two. Along an edge of the
-/// rectangle each pair gets its own strip; at an angle only the first and last color are used.
-pub fn gradient_ops(r: geo.Rect, radius: f64, stops: Vec<Stop>, from: geo.Point, to: geo.Point) -> Vec<draw.Op> {
-    let out: Vec<draw.Op> = []
-    let n = stops.len()
-    if n == 0 || r.w <= 0.0 || r.h <= 0.0 { return out }
-    let first = stops[0]
-    let last = stops[n - 1]
-    let plain = n == 1 || (n == 2 && first.at == 0.0 && last.at == 1.0)
-    let down = from.x == to.x
-    let across = from.y == to.y
-    if plain || (!down && !across) || (down && across) {
-        out.push(.Gradient { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), radius: radius.to_f32(), x0: from.x.to_f32(), y0: from.y.to_f32(), x1: to.x.to_f32(), y1: to.y.to_f32(), from: first.word, to: last.word })
-        return out
-    }
-    // Positions along the rectangle, low to high, whichever way the gradient runs.
-    let lo = if down { from.y } else { from.x }
-    let hi = if down { to.y } else { to.x }
-    let marks: Vec<Stop> = []
-    for s in stops { marks.push(Stop { at: lo + (hi - lo) * s.at, word: s.word }) }
-    if hi < lo { marks.reverse() }
-    if marks[0].at > 0.0 { let _ = try marks.insert(0, Stop { at: 0.0, word: marks[0].word }) }
-    if marks[marks.len() - 1].at < 1.0 { marks.push(Stop { at: 1.0, word: marks[marks.len() - 1].word }) }
-    for i in 1..marks.len() {
-        let a = marks[i - 1]
-        let b = marks[i]
-        if b.at <= a.at { continue }
-        let strip = if down { geo.rect(r.x, r.y + r.h * a.at, r.w, r.h * (b.at - a.at)) } else { geo.rect(r.x + r.w * a.at, r.y, r.w * (b.at - a.at), r.h) }
-        out.push(.Gradient {
-            x: strip.x.to_f32()
-            y: strip.y.to_f32()
-            w: strip.w.to_f32()
-            h: strip.h.to_f32()
-            radius: 0.0
-            x0: 0.0
-            y0: 0.0
-            x1: if down { 0.0 } else { 1.0 }
-            y1: if down { 1.0 } else { 0.0 }
-            from: a.word
-            to: b.word
-        })
-    }
+priv fn draw_stops(stops: [Stop], alpha: f64) -> Vec<draw.Stop> {
+    let out: Vec<draw.Stop> = []
+    for s in stops { out.push(draw.Stop { at: s.at.to_f32(), color: color.fade(s.word, alpha) }) }
     out
+}
+
+/// A paint for colors that change from one point to another.
+pub fn linear_paint(stops: [draw.Stop], from: geo.Point, to: geo.Point) -> draw.Paint {
+    let x = to.x - from.x
+    let y = to.y - from.y
+    .Gradient { kind: draw.LINEAR, spread: draw.PAD, mixing: draw.DEVICE, place: matrix(geo.Affine { a: x, b: y, c: -y, d: x, tx: from.x, ty: from.y }), from: 0.0, to: 1.0, stops: stops.to_vec() }
+}
+
+pub fn matrix(t: geo.Affine) -> draw.Matrix { draw.Matrix { a: t.a.to_f32(), b: t.b.to_f32(), c: t.c.to_f32(), d: t.d.to_f32(), x: t.tx.to_f32(), y: t.ty.to_f32() } }
+
+/// Fills the clip area with a paint, or only the part of it inside `within`.
+priv fn flood(c: u64, move paint: draw.Paint, within: path.Path) needs { std.Unsafe, k.Sys } {
+    let area = geo.read_rect(c + X_CLIP)
+    if area.is_empty() { return }
+    let p = path.new()
+    p.add_rect(area)
+    if within.is_empty() {
+        lay(c, .Fill { path: p.points(false), even_odd: false, paint })
+        return
+    }
+    emit(c, .Clip { path: within.points(false), even_odd: false })
+    lay(c, .Fill { path: p.points(false), even_odd: false, paint })
+    emit(c, .Pop)
+}
+
+/// A gradient between two points in the app's coordinates. `beyond` has bit 0 if the first color
+/// goes on before the start, and bit 1 if the last goes on after the end.
+pub fn linear_gradient(c: u64, stops: [Stop], from: geo.Point, to: geo.Point, beyond: u64) needs { std.Unsafe, k.Sys } {
+    let t = ctm(c)
+    if stops.len() == 0 { return }
+    // The colors stay the same across the way they change, in the app's coordinates.
+    let x = to.x - from.x
+    let y = to.y - from.y
+    let place = (geo.Affine { a: x, b: y, c: -y, d: x, tx: from.x, ty: from.y }).then(t)
+    let within = path.new()
+    if (beyond & 3) != 3 && (x != 0.0 || y != 0.0) {
+        let far: f64 = 1.0e4
+        let lo = if (beyond & 1) != 0 { -far } else { 0.0 }
+        let hi = if (beyond & 2) != 0 { far } else { 1.0 }
+        within.add_rect(geo.rect(lo, -far, hi - lo, far * 2.0))
+        within = within.transformed(place)
+    }
+    flood(c, move .Gradient { kind: draw.LINEAR, spread: draw.PAD, mixing: draw.DEVICE, place: matrix(place), from: 0.0, to: 1.0, stops: draw_stops(stops, k.rf64(c + X_ALPHA)) }, within)
+}
+
+/// A gradient between two circles around one point; if the points differ, around the second.
+pub fn radial_gradient(c: u64, stops: [Stop], center: geo.Point, from: f64, to: f64, beyond: u64) needs { std.Unsafe, k.Sys } {
+    if stops.len() == 0 || from == to { return }
+    let t = ctm(c)
+    let place = geo.translation(center.x, center.y).then(t)
+    let within = path.new()
+    let outer = std.num.max(from, to)
+    // The larger circle is the end of the colors, or their start.
+    if (beyond & (if to > from { 2 } else { 1 })) == 0 {
+        within.add_oval(geo.rect(center.x - outer, center.y - outer, outer * 2.0, outer * 2.0))
+        within = within.transformed(t)
+    }
+    flood(c, move .Gradient { kind: draw.RADIAL, spread: draw.PAD, mixing: draw.DEVICE, place: matrix(place), from: from.to_f32(), to: to.to_f32(), stops: draw_stops(stops, k.rf64(c + X_ALPHA)) }, within)
+}
+
+/// A gradient across a rounded rectangle, between points given as fractions of it.
+pub fn gradient_ops(r: geo.Rect, radius: f64, stops: [Stop], from: geo.Point, to: geo.Point) -> Vec<draw.Op> {
+    if stops.len() == 0 || r.w <= 0.0 || r.h <= 0.0 { return [] }
+    let n = stops.len()
+    if n == 1 || (n == 2 && stops[0].at == 0.0 && stops[1].at == 1.0) {
+        return [.Gradient { x: r.x.to_f32(), y: r.y.to_f32(), w: r.w.to_f32(), h: r.h.to_f32(), radius: radius.to_f32(), x0: from.x.to_f32(), y0: from.y.to_f32(), x1: to.x.to_f32(), y1: to.y.to_f32(), from: stops[0].word, to: stops[n - 1].word }]
+    }
+    // The colors stay the same across the diagonal of the rectangle, however long its sides are.
+    let place = matrix((geo.Affine { a: to.x - from.x, b: to.y - from.y, c: from.y - to.y, d: to.x - from.x, tx: from.x, ty: from.y }).then(geo.Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, tx: r.x, ty: r.y }))
+    let edge: Vec<f32> = []
+    draw.add_rounded(mut edge, r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(), radius.to_f32(), false)
+    [.Fill { path: edge, even_odd: false, paint: .Gradient { kind: draw.LINEAR, spread: draw.PAD, mixing: draw.DEVICE, place, from: 0.0, to: 1.0, stops: draw_stops(stops, 1.0) } }]
 }
 
 /// Draws finished operations made for an area of `s` into a rectangle, stretched to fit.
@@ -316,15 +408,9 @@ pub fn show_text(c: u64, text: str, at: geo.Point, size: f64, weight: u32, word:
     emit(c, .Text { x: p.x.to_f32(), y: p.y.to_f32(), size: (size * t.scale()).to_f32(), weight, color: color.fade(word, k.rf64(c + X_ALPHA)), text: text.clone() })
 }
 
-/// Strokes a path with a line of its own, leaving the context's as it was.
-pub fn stroke_with(c: u64, p: u64, width: f64, round: bool, dash: Vec<f64>, phase: f64) needs { std.Unsafe, k.Sys } {
-    save(c)
-    k.w64(c + X_ROUND, if round { 1 } else { 0 })
-    k.wf64(c + X_WIDTH, width)
-    let n = std.num.min(dash.len(), MAX_DASHES)
-    k.w64(c + X_DASHES, n)
-    k.wf64(c + X_PHASE, phase)
-    for i in 0..n { k.wf64(c + X_DASH + i * 8, dash[i]) }
-    stroke_path(c, p)
-    restore(c)
+/// Strokes a path of the app's, in its coordinates, with a line of its own.
+pub fn stroke_own(c: u64, p: u64, l: draw.Line) needs { std.Unsafe, k.Sys } {
+    let word = stroke_word(c)
+    let q = path_of(p).transformed(ctm(c))
+    if !q.is_empty() && (word & 0xff) != 0 { lay(c, q.drawn_along(l.scaled(ctm(c).scale().to_f32()), .Color { color: word })) }
 }

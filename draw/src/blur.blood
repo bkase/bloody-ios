@@ -113,14 +113,14 @@ priv fn blur_and_turn(from: [f32], w: u64, h: u64, weights: [f32], mut to: [f32]
 priv fn enlarge(small: [f32], small_w: u64, f: u64, mut to: [u8], w: u64, h: u64) {
     let line: Vec<f32> = Vec.filled(small_w, 0.0)
     for y in 0..h {
-        let (iy, ty) = between(y, f)
+        let (iy, ty) = small_pixel(y, f)
         let next = if ty == 0.0 { iy } else { iy + 1 }
         for x in 0..small_w {
             let a = small[iy * small_w + x]
             line[x] = a + (small[next * small_w + x] - a) * ty
         }
         for x in 0..w {
-            let (ix, tx) = between(x, f)
+            let (ix, tx) = small_pixel(x, f)
             let a = line[ix]
             let v = if tx == 0.0 { a } else { a + (line[ix + 1] - a) * tx }
             to[y * w + x] = (v + 0.5).to_u8()
@@ -130,7 +130,7 @@ priv fn enlarge(small: [f32], small_w: u64, f: u64, mut to: [u8], w: u64, h: u64
 
 /// Which small pixel a large one follows, and how far it is on the way to the next.
 @inline
-priv fn between(x: u64, f: u64) -> (u64, f32) {
+priv fn small_pixel(x: u64, f: u64) -> (u64, f32) {
     let at = (x.to_f32() + 0.5) / f.to_f32() - 0.5
     if at <= 0.0 { return (0, 0.0) }
     let i = at.floor()
@@ -156,22 +156,47 @@ pub struct Backdrop {
 
 pub fn Backdrop.new() -> Backdrop { Backdrop { x0: 0, y0: 0, shrink: 1, w: 0, h: 0, colors: [], turned: [], line: [] } }
 
-/// Takes the part of `px` from (x0, y0) to (x1, y1), blurs it and lays `tint` over it.
+/// What glass does to the colors behind it. Each color is split into its brightness and how far
+/// it is from a gray of that brightness. The difference is multiplied by `vivid`; the brightness
+/// is looked up in `curve`, which holds the new one for 0, 1/4, 1/2, 3/4 and 1.
+///
+/// iOS's materials follow this rule to within 2 of 255, and change the colors before they blur.
+@derive(Copy)
+pub struct Look {
+    pub vivid: f32
+    pub curve: [f32; 5]
+}
+
 @overflow(wrap)
-pub fn Backdrop.take(mut b: Backdrop, px: [u8], area: Area, x0: i32, y0: i32, x1: i32, y1: i32, sigma: f32, tint: u32) {
+priv fn Look.color(l: Look, c: simd<f32, 4>) -> simd<f32, 4> {
+    let v = std.simd.f32x4.to_array(c)
+    let y = v[0] * 0.2126 + v[1] * 0.7152 + v[2] * 0.0722
+    let at = std.num.min(y / 63.75, 4.0)
+    let k = std.num.min(at.to_u64(), 3)
+    let gray = (l.curve[k] + (l.curve[k + 1] - l.curve[k]) * (at - k.to_f32())) * 255.0
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 255.0]
+    for i in 0..3u64 { out[i] = std.num.clamp(gray + (v[i] - y) * l.vivid, 0.0, 255.0) }
+    std.simd.f32x4.from_array(out)
+}
+
+/// Takes the part of `px` from (x0, y0) to (x1, y1), changes its colors, lays the pixel `tint`
+/// over it and blurs it. What lies outside of the part does not count: at its border a color is
+/// the mean of what there is on this side, as on iOS.
+@overflow(wrap)
+pub fn Backdrop.take(mut b: Backdrop, px: [u8], area: Area, x0: i32, y0: i32, x1: i32, y1: i32, sigma: f32, look: Option<Look>, tint: u32) {
     // More than sixteen by sixteen pixels do not fit the sums below.
     let f = shrink_for(sigma, 16).to_i32()
-    // What lies just outside shines in, as far as there is a picture.
-    let reach = (shadow_reach(sigma) + f - 1) / f * f
-    b.x0 = std.num.max(x0 - reach, area.x)
-    b.y0 = std.num.max(y0 - reach, area.y)
-    let right = std.num.min(x1 + reach, area.x + area.w)
-    let bottom = std.num.min(y1 + reach, area.y + area.h)
+    b.x0 = std.num.max(x0, area.x)
+    b.y0 = std.num.max(y0, area.y)
+    let right = std.num.min(x1, area.x + area.w)
+    let bottom = std.num.min(y1, area.y + area.h)
     b.shrink = f
     b.w = (std.num.max(right - b.x0, 1).to_u64() + f.to_u64() - 1) / f.to_u64()
     b.h = (std.num.max(bottom - b.y0, 1).to_u64() + f.to_u64() - 1) / f.to_u64()
     resize_f32(mut b.colors, b.w * b.h * 4)
     resize_f32(mut b.turned, b.w * b.h * 4)
+    let over_it = std.simd.f32x4.from_array(floats(tint))
+    let keep = 1.0 - (tint >> 24).to_f32() / 255.0
     for y in 0..b.h {
         let top = b.y0 + y.to_i32() * f
         let rows = std.num.min(f, bottom - top)
@@ -180,16 +205,15 @@ pub fn Backdrop.take(mut b: Backdrop, px: [u8], area: Area, x0: i32, y0: i32, x1
             let columns = std.num.min(f, right - left)
             let at = (top - area.y).to_u64() * area.w.to_u64() + (left - area.x).to_u64()
             let mean = average(px, at, area.w.to_u64(), columns.to_u64(), rows.to_u64())
-            std.simd.f32x4.store_slice(mean, mut b.colors, (y * b.w + x) * 4)
+            let color = if look is .Some(l) { l.color(mean) } else { mean }
+            std.simd.f32x4.store_slice(color * keep + over_it, mut b.colors, (y * b.w + x) * 4)
         }
     }
     let own = sigma / f.to_f32()
     let weights = gaussian(if f > 1 { (own * own - 0.25).sqrt() } else { own })
-    blur_colors(b.colors, b.w, b.h, weights, mut b.turned)
-    blur_colors(b.turned, b.h, b.w, weights, mut b.colors)
-    let over_it = std.simd.f32x4.from_array([(tint & 255).to_f32(), ((tint >> 8) & 255).to_f32(), ((tint >> 16) & 255).to_f32(), (tint >> 24).to_f32()])
-    let keep = 1.0 - (tint >> 24).to_f32() / 255.0
-    for i in 0..b.w * b.h { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(b.colors, i * 4) * keep + over_it, mut b.colors, i * 4) }
+    // The last small pixel each way stands for fewer than the others.
+    blur_colors(b.colors, b.w, b.h, weights, (right - b.x0 - (b.w.to_i32() - 1) * f).to_f32() / f.to_f32(), mut b.turned)
+    blur_colors(b.turned, b.h, b.w, weights, (bottom - b.y0 - (b.h.to_i32() - 1) * f).to_f32() / f.to_f32(), mut b.colors)
 }
 
 priv fn resize_f32(mut v: Vec<f32>, n: u64) {
@@ -228,20 +252,27 @@ priv fn average(px: [u8], at: u64, stride: u64, columns: u64, rows: u64) -> simd
     std.simd.f32x4.from_array([r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()]) * (1.0 / (columns * rows).to_f32())
 }
 
-/// Blurs rows of colors, turning the picture on its side. Past the edge its last color goes on.
+/// Blurs rows of colors, turning the picture on its side. Past its edges there is nothing: near
+/// them the weights of what is there are made to add up to 1 again. The last of a row counts
+/// `last` as much as the others.
 @overflow(wrap)
-priv fn blur_colors(from: [f32], w: u64, h: u64, weights: [f32], mut to: [f32]) {
+priv fn blur_colors(from: [f32], w: u64, h: u64, weights: [f32], last: f32, mut to: [f32]) {
     let reach = weights.len() - 1
+    // How much more the pixels count at the edges.
+    let more: Vec<f32> = []
+    for x in 0..w {
+        let sum: f32 = 0.0
+        for j in (if x > reach { x - reach } else { 0 })..std.num.min(x + reach + 1, w) { sum += weights[if j < x { x - j } else { j - x }] * (if j + 1 == w { last } else { 1.0 }) }
+        more.push(1.0 / sum)
+    }
     let row: Vec<f32> = Vec.filled((w + 2 * reach) * 4, 0.0)
     for y in 0..h {
-        for x in 0..w + 2 * reach {
-            let i = std.num.min(if x < reach { 0 } else { x - reach }, w - 1)
-            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(from, (y * w + i) * 4), mut row, x * 4)
-        }
+        for x in 0..w { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(from, (y * w + x) * 4), mut row, (x + reach) * 4) }
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(row, (w - 1 + reach) * 4) * last, mut row, (w - 1 + reach) * 4)
         for x in 0..w {
             let sum = std.simd.f32x4.load_slice(row, (reach + x) * 4) * weights[0]
             for i in 1..reach + 1 { sum = sum + (std.simd.f32x4.load_slice(row, (reach + x - i) * 4) + std.simd.f32x4.load_slice(row, (reach + x + i) * 4)) * weights[i] }
-            std.simd.f32x4.store_slice(sum, mut to, (x * h + y) * 4)
+            std.simd.f32x4.store_slice(sum * more[x], mut to, (x * h + y) * 4)
         }
     }
 }

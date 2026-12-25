@@ -1,0 +1,275 @@
+/// Strings as collections: of characters, of scalars, of UTF-8 and UTF-16 units, all over the same
+/// bytes of UTF-8.
+///
+/// An index is the number of a byte, shifted by 16; for the second half of a UTF-16 pair there is a
+/// one two bits below. The lowest bits say what kind of place it is; they do not count when
+/// indices are compared.
+namespace swift.views
+
+/// At the start of a character, which is also that of a scalar and of a unit of UTF-8.
+const ON_CHARACTER: u64 = 7
+/// At the start of a scalar.
+const ON_SCALAR: u64 = 5
+const HALF: u64 = 1u64 << 14
+
+const SMALL: u64 = 0x2000_0000_0000_0000
+const BRIDGED: u64 = 0x4000_0000_0000_0000
+
+/// Where the bytes of the string at `p` are, and how many. Short ones are in the string itself, so
+/// `p` must stay as it is while they are read.
+pub fn utf8(p: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let b = k.r64(p + 8)
+    if (b & SMALL) != 0 { return (p, b >> 56 & 15) }
+    if (b & BRIDGED) != 0 { k.die("a string that is still an NSString") }
+    ((b & 0x0fff_ffff_ffff_ffff) + 32, k.r64(p) & 0xffff_ffff_ffff)
+}
+
+pub fn index(byte: u64) -> u64 { byte << 16 | ON_CHARACTER }
+pub fn byte(i: u64) -> u64 { i >> 16 }
+
+priv fn is_slice(kind: u64) -> bool { kind == swift.kind.SUBSTRING || (kind >= swift.kind.SUB_UTF8 && kind <= swift.kind.SUB_SCALARS) }
+
+/// The part of a string that a view shows: where the bytes are, and from which to which.
+@derive(Copy)
+pub struct Text {
+    pub at: u64
+    pub from: u64
+    pub to: u64
+}
+
+pub fn text(p: u64, kind: u64) -> Text needs { std.Unsafe, k.Sys } {
+    if is_slice(kind) { return Text { at: utf8(p + 16).0, from: byte(k.r64(p)), to: byte(k.r64(p + 8)) } }
+    let (at, n) = utf8(p)
+    Text { at, from: 0, to: n }
+}
+
+/// The string or slice of one at `p` as bytes.
+pub fn bytes(p: u64, kind: u64) -> Vec<u8> needs { std.Unsafe, k.Sys } {
+    let t = text(p, kind)
+    k.bytes(t.at + t.from, t.to - t.from)
+}
+
+// Which unit a view is made of.
+const BY_CHARACTER: u64 = 0
+const BY_BYTE: u64 = 1
+const BY_HALF: u64 = 2
+const BY_SCALAR: u64 = 3
+
+priv fn unit(kind: u64) -> u64 needs { k.Sys } {
+    match kind {
+        swift.show.STRING | swift.kind.SUBSTRING | swift.kind.STRING_ITERATOR => BY_CHARACTER
+        swift.kind.UTF8 | swift.kind.SUB_UTF8 => BY_BYTE
+        swift.kind.UTF16 | swift.kind.SUB_UTF16 | swift.kind.UTF16_ITERATOR => BY_HALF
+        swift.kind.SCALARS | swift.kind.SUB_SCALARS | swift.kind.SCALARS_ITERATOR => BY_SCALAR
+        _ => {
+            k.die("no collection of kind $kind")
+            BY_CHARACTER
+        }
+    }
+}
+
+// ---- steps through UTF-8 in memory ----
+
+/// Bytes of the scalar that starts at `at`.
+pub fn scalar_width(at: u64) -> u64 needs { std.Unsafe } {
+    let c = k.r8(at)
+    if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+}
+
+priv fn six(at: u64) -> u32 needs { std.Unsafe } { k.r8(at).to_u32() & 0x3f }
+
+pub fn scalar(at: u64) -> u32 needs { std.Unsafe } {
+    let c = k.r8(at).to_u32()
+    if c < 0x80 { return c }
+    if c < 0xe0 { (c & 0x1f) << 6 | six(at + 1) } else if c < 0xf0 { (c & 15) << 12 | six(at + 1) << 6 | six(at + 2) } else { (c & 7) << 18 | six(at + 1) << 12 | six(at + 2) << 6 | six(at + 3) }
+}
+
+/// Start of the scalar that byte `i` belongs to.
+pub fn scalar_start(at: u64, i: u64) -> u64 needs { std.Unsafe } {
+    let j = i
+    while j > 0 && (k.r8(at + j) & 0xc0) == 0x80 { j -= 1 }
+    j
+}
+
+/// Between two ASCII characters there is always a boundary, except in a line end of two.
+priv fn sure(a: u8, b: u8) -> bool { a < 0x80 && b < 0x80 && !(a == 13 && b == 10) }
+
+/// Where the character that starts at byte `i` ends.
+pub fn next_character(at: u64, i: u64, end: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if i + 1 >= end { return end }
+    if sure(k.r8(at + i), k.r8(at + i + 1)) { return i + 1 }
+    let have: u64 = 64
+    while true {
+        let n = std.num.min(end - i, have)
+        let j = std.text.next_grapheme_bytes(k.bytes(at + i, n), 0)
+        // What is cut off could still belong to it.
+        if n == end - i || j + 8 <= n { return i + j }
+        have = have * 4
+    }
+    end
+}
+
+/// Where the character that ends at byte `i` starts.
+pub fn previous_character(at: u64, i: u64, start: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if i <= start + 1 { return start }
+    if sure(k.r8(at + i - 2), k.r8(at + i - 1)) { return i - 1 }
+    // From a place that is a boundary whatever came before.
+    let from = i - 1
+    while from > start && !sure(k.r8(at + from - 1), k.r8(at + from)) { from -= 1 }
+    let b = k.bytes(at + from, i - from)
+    from + std.text.prev_grapheme_bytes(b, b.len())
+}
+
+/// How many characters there are between two bytes.
+pub fn count_characters(at: u64, from: u64, to: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n: u64 = 0
+    let i = from
+    while i < to {
+        i = next_character(at, i, to)
+        n += 1
+    }
+    n
+}
+
+// ---- a collection's functions ----
+
+pub fn start(to: u64, p: u64, kind: u64) needs { std.Unsafe, k.Sys } { k.w64(to, if is_slice(kind) { k.r64(p) } else { index(0) | 8 }) }
+pub fn end(to: u64, p: u64, kind: u64) needs { std.Unsafe, k.Sys } { k.w64(to, if is_slice(kind) { k.r64(p + 8) } else { index(utf8(p).1) }) }
+
+pub fn after(p: u64, i: u64, kind: u64) needs { std.Unsafe, k.Sys } { k.w64(i, next_index(text(p, kind), k.r64(i), unit(kind))) }
+pub fn before(p: u64, i: u64, kind: u64) needs { std.Unsafe, k.Sys } { k.w64(i, previous_index(text(p, kind), k.r64(i), unit(kind))) }
+
+priv fn next_index(t: Text, i: u64, by: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let b = byte(i)
+    // Units of UTF-8 may be asked for past the end, and nobody notices until they are read.
+    if by == BY_BYTE { return (b + 1) << 16 | 4 }
+    if b >= t.to { swift.stops.fatal("String index is out of bounds") }
+    match by {
+        BY_CHARACTER => index(next_character(t.at, b, t.to))
+        BY_SCALAR => (b + scalar_width(t.at + b)) << 16 | ON_SCALAR
+        _ => {
+            let n = scalar_width(t.at + b)
+            // The first half of a pair is followed by the second.
+            if n == 4 && (i & HALF) == 0 { b << 16 | HALF | 8 } else { (b + n) << 16 | ON_SCALAR }
+        }
+    }
+}
+
+priv fn previous_index(t: Text, i: u64, by: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let b = byte(i)
+    if by == BY_BYTE { return if b == 0 { swift.stops.fatal("String index is out of bounds"); i } else { (b - 1) << 16 | 4 } }
+    if by == BY_HALF && (i & HALF) != 0 { return b << 16 | ON_SCALAR }
+    if b <= t.from { swift.stops.fatal("String index is out of bounds") }
+    if by == BY_CHARACTER { return index(previous_character(t.at, b, t.from)) }
+    let s = scalar_start(t.at, b - 1)
+    if by == BY_HALF && b - s == 4 { s << 16 | HALF | 8 } else { s << 16 | ON_SCALAR }
+}
+
+pub fn read(to: u64, p: u64, i: u64, kind: u64) needs { std.Unsafe, k.Sys } {
+    let t = text(p, kind)
+    let b = byte(k.r64(i))
+    if b >= t.to || b < t.from { swift.stops.fatal("String index is out of bounds") }
+    match unit(kind) {
+        BY_CHARACTER => put(to, k.bytes(t.at + b, next_character(t.at, b, t.to) - b))
+        BY_BYTE => k.w8(to, k.r8(t.at + b))
+        BY_SCALAR => k.w32(to, scalar(t.at + b))
+        _ => k.w16(to, utf16_unit(scalar(t.at + b), if (k.r64(i) & HALF) != 0 { 1 } else { 0 }))
+    }
+}
+
+/// Makes a string of bytes that are UTF-8.
+pub fn put(to: u64, b: Vec<u8>) needs { std.Unsafe, k.Sys } { swift.text.put(to, std.text.from_utf8_lossy(b)) }
+
+pub fn distance(p: u64, i: u64, j: u64, kind: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    let a = k.r64(i)
+    let b = k.r64(j)
+    let back = (b >> 14) < (a >> 14)
+    let from = if back { b } else { a }
+    let to = if back { a } else { b }
+    let n = units(text(p, kind), from, to, unit(kind)).to_i64()
+    if back { -n } else { n }
+}
+
+/// How many units there are between two indices.
+priv fn units(t: Text, from: u64, to: u64, by: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let a = byte(from)
+    let b = byte(to)
+    match by {
+        BY_BYTE => b - a
+        BY_CHARACTER => {
+            let end = if b > a { b } else { a }
+            count_characters(t.at, a, end)
+        }
+        _ => {
+            let n: u64 = 0
+            let i = a
+            while i < b {
+                let w = scalar_width(t.at + i)
+                n += if by == BY_HALF && w == 4 { 2 } else { 1 }
+                i += w
+            }
+            if by == BY_HALF { n + (if (to & HALF) != 0 { 1 } else { 0 }) - (if (from & HALF) != 0 { 1 } else { 0 }) } else { n }
+        }
+    }
+}
+
+/// Number of characters, scalars or units a view has.
+pub fn count(p: u64, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = text(p, kind)
+    units(t, t.from << 16, t.to << 16, unit(kind))
+}
+
+// ---- iterators ----
+
+/// They have the string, the byte they are at and the one they stop at. One over UTF-16 may owe the
+/// second half of a pair.
+pub fn iterate(to: u64, p: u64, kind: u64) needs { guest.App } {
+    k.w64(to, k.r64(p))
+    k.w64(to + 8, k.r64(p + 8))
+    swift.values.retain_bridge(k.r64(p + 8))
+    k.w64(to + 16, 0)
+    k.w64(to + 24, utf8(p).1)
+    if kind == swift.kind.UTF16 {
+        k.w16(to + 32, 0)
+        k.w8(to + 34, 1)
+    }
+}
+
+pub fn next(to: u64, p: u64, kind: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let (at, _) = utf8(p)
+    let i = k.r64(p + 16)
+    let end = k.r64(p + 24)
+    let by = unit(kind)
+    if by == BY_HALF && k.r8(p + 34) == 0 {
+        k.w16(to, k.r16(p + 32))
+        k.w8(p + 34, 1)
+        return true
+    }
+    if i >= end { return false }
+    if by == BY_CHARACTER {
+        let j = next_character(at, i, end)
+        put(to, k.bytes(at + i, j - i))
+        k.w64(p + 16, j)
+        return true
+    }
+    let c = scalar(at + i)
+    k.w64(p + 16, i + scalar_width(at + i))
+    if by == BY_SCALAR { k.w32(to, c) } else {
+        k.w16(to, utf16_unit(c, 0))
+        if c > 0xffff {
+            k.w16(p + 32, utf16_unit(c, 1))
+            k.w8(p + 34, 0)
+        }
+    }
+    true
+}
+
+// ---- a scalar's own units ----
+
+pub fn utf8_width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+pub fn utf8_unit(c: u32, i: u64) -> u8 {
+    let out: Vec<u8> = []
+    swift.unicode.encode(mut out, c)
+    out[i]
+}
+pub fn utf16_unit(c: u32, i: u64) -> u16 { if c <= 0xffff { c.to_u16() } else if i == 0 { (0xd7c0 + (c >> 10)).to_u16() } else { (0xdc00 | c & 0x3ff).to_u16() } }

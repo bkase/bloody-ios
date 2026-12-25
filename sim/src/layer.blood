@@ -48,12 +48,23 @@ pub const ID: u64 = 224
 pub const LABEL: u64 = 232
 /// Free for the owner.
 pub const TAG: u64 = 240
+/// Operations that everything the layer shows is drawn inside of, such as a group with a filter:
+/// a block written by [[set_effect]].
+pub const EFFECT: u64 = 248
 const BYTES: u64 = 256
 
 pub const HIDDEN: u32 = 1
 pub const CLIP: u32 = 2
 /// Touches pass through to what is behind.
 pub const NO_TOUCH: u32 = 4
+/// The layer's effect goes around each drawing in it by itself, not around all of them together:
+/// a shadow then also falls on what else is in the layer.
+pub const EFFECT_EACH: u32 = 8
+/// The layer's opacity makes each drawing in it transparent by itself, so that they show through
+/// each other, as in SwiftUI; else all of them together, as in UIKit.
+pub const FADE_EACH: u32 = 16
+/// What it showed is gone: it only fades out, with everything in it that is marked the same way.
+pub const GOING: u32 = 32
 
 /// The layer the screen shows.
 pub fn root() -> u64 needs { std.Unsafe } { k.r64(world.ROOT_LAYER) }
@@ -87,6 +98,7 @@ pub fn free(l: u64) needs { std.Unsafe, k.Sys } {
     while k.r64(l + FIRST) != 0 { remove(k.r64(l + FIRST)) }
     stop(l)
     heap.free(k.r64(l + CONTENT))
+    heap.free(k.r64(l + EFFECT))
     heap.free(k.r64(l + LABEL))
     heap.free(l)
 }
@@ -169,20 +181,50 @@ pub fn set_label(l: u64, s: str) needs { std.Unsafe, k.Sys } {
 
 /// Replaces what the layer shows with these operations.
 pub fn set_content(l: u64, ops: Vec<draw.Op>) needs { std.Unsafe, k.Sys } {
+    if ops.is_empty() && k.r64(l + CONTENT) == 0 { return }
     heap.free(k.r64(l + CONTENT))
-    k.w64(l + CONTENT, 0)
-    if ops.len() > 0 {
-        let b = (draw.List { width: 0.0, height: 0.0, ops: ops.clone() }).encode()
-        let at = heap.alloc(b.len() + 8)
-        k.w64(at, b.len())
-        k.put_bytes(at + 8, b)
-        k.w64(l + CONTENT, at)
-    }
+    k.w64(l + CONTENT, block(ops))
     changed()
 }
 
-priv fn content(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
-    let at = k.r64(l + CONTENT)
+/// Draws everything the layer shows, with the layers in it, inside of `opens`: operations such as
+/// [[draw.Op.Group]] and [[draw.Op.Clip]], which begin something. Each is ended by itself. With
+/// `each`, every layer inside that draws something goes through them alone.
+pub fn set_effect(l: u64, opens: Vec<draw.Op>, each: bool) needs { std.Unsafe, k.Sys } {
+    flag(l, EFFECT_EACH, each)
+    if opens.is_empty() && k.r64(l + EFFECT) == 0 { return }
+    let new = block(opens)
+    let old = k.r64(l + EFFECT)
+    if same_block(old, new) { heap.free(new) } else { put_block(l, EFFECT, new) }
+}
+
+/// Puts a [[block]] into [[CONTENT]] or [[EFFECT]], which owns it from then on.
+pub fn put_block(l: u64, field: u64, b: u64) needs { std.Unsafe, k.Sys } {
+    heap.free(k.r64(l + field))
+    k.w64(l + field, b)
+    changed()
+}
+
+pub fn same_block(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } { a == b || a != 0 && b != 0 && k.r64(a) == k.r64(b) && k.bytes(a + 8, k.r64(a)) == k.bytes(b + 8, k.r64(b)) }
+
+pub fn copy_block(b: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if b == 0 { return 0 }
+    let at = heap.alloc(k.r64(b) + 8)
+    let _ = k.Sys.memcpy(at, b, k.r64(b) + 8)
+    at
+}
+
+/// Operations as they are kept: how many bytes, and those. 0 for none.
+pub fn block(ops: Vec<draw.Op>) -> u64 needs { std.Unsafe, k.Sys } {
+    if ops.is_empty() { return 0 }
+    let b = (draw.List { width: 0.0, height: 0.0, ops: ops.clone() }).encode()
+    let at = heap.alloc(b.len() + 8)
+    k.w64(at, b.len())
+    k.put_bytes(at + 8, b)
+    at
+}
+
+pub fn unblock(at: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
     if at == 0 { return [] }
     let list = draw.decode(k.bytes(at + 8, k.r64(at))) catch { _ => return [] }
     list.ops
@@ -195,7 +237,7 @@ pub fn picture() -> draw.List needs { std.Unsafe, k.Sys } {
     let l = root()
     if l == 0 { return draw.List { width: ui.WIDTH.to_f32(), height: ui.HEIGHT.to_f32(), ops: [] } }
     let out = draw.List { width: get(l, W).to_f32(), height: get(l, H).to_f32(), ops: [] }
-    paint(mut out.ops, l)
+    paint(mut out.ops, l, [])
     for op in move chrome.over() { out.ops.push(move op) }
     out
 }
@@ -203,13 +245,33 @@ pub fn picture() -> draw.List needs { std.Unsafe, k.Sys } {
 /// What draws one layer and everything in it, in its parent's coordinates.
 pub fn operations(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
     let out: Vec<draw.Op> = []
-    paint(mut out, l)
+    paint(mut out, l, [])
     out
 }
 
-priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
+/// What draws the layers in a layer, in its own coordinates.
+pub fn ops_inside(l: u64) -> Vec<draw.Op> needs { std.Unsafe, k.Sys } {
+    let out: Vec<draw.Op> = []
+    let child = k.r64(l + FIRST)
+    while child != 0 {
+        paint(mut out, child, [])
+        child = k.r64(child + NEXT)
+    }
+    out
+}
+
+/// `around` are the effects of the layers around that go around each drawing alone.
+priv fn paint(mut out: Vec<draw.Op>, l: u64, around: Vec<draw.Op>) needs { std.Unsafe, k.Sys } {
     let opacity = get(l, OPACITY)
     if is(l, HIDDEN) || opacity <= 0.0 { return }
+    if opacity < 1.0 && is(l, FADE_EACH) {
+        let more = around.clone()
+        more.push(.Group { opacity: opacity.to_f32(), blend: draw.NORMAL, filters: [] })
+        paint_inside(mut out, l, 1.0, more)
+    } else { paint_inside(mut out, l, opacity, around) }
+}
+
+priv fn paint_inside(mut out: Vec<draw.Op>, l: u64, opacity: f64, around: Vec<draw.Op>) needs { std.Unsafe, k.Sys } {
     let w = get(l, W).to_f32()
     let h = get(l, H).to_f32()
     let radius = get(l, RADIUS).to_f32()
@@ -218,6 +280,26 @@ priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
     let clip = is(l, CLIP)
     let opens = fn_push(l, false, opacity, w, h, radius)
     out.push(move opens)
+    let own = unblock(k.r64(l + EFFECT))
+    let effects = own.len()
+    let each: Vec<draw.Op> = []
+    // What is cut or filtered as a whole is one drawing for the effects around it.
+    let whole = clip || effects > 0 && !is(l, EFFECT_EACH)
+    if whole {
+        effects += around.len()
+        for op in around { out.push(op.clone()) }
+        if is(l, EFFECT_EACH) {
+            effects -= own.len()
+            for op in move own { each.push(move op) }
+        } else { for op in move own { out.push(move op) } }
+    } else {
+        effects = 0
+        for op in around { each.push(op.clone()) }
+        for op in move own { each.push(move op) }
+    }
+    let line = get(l, BORDER).to_f32()
+    let draws = !each.is_empty() && ((shade & 0xff) != 0 || (back & 0xff) != 0 || k.r64(l + CONTENT) != 0)
+    if draws { for op in each { out.push(op.clone()) } }
     // A clip must not cut off the layer's own shadow.
     if (shade & 0xff) != 0 {
         out.push(.Shadow { x: get(l, SHADOW_X).to_f32(), y: get(l, SHADOW_Y).to_f32(), w, h, radius, blur: get(l, SHADOW_BLUR).to_f32(), color: shade })
@@ -226,18 +308,24 @@ priv fn paint(mut out: Vec<draw.Op>, l: u64) needs { std.Unsafe, k.Sys } {
     let sx = get(l, SCROLL_X).to_f32()
     let sy = get(l, SCROLL_Y).to_f32()
     let inner = clip || sx != 0.0 || sy != 0.0
+    let content = unblock(k.r64(l + CONTENT))
+    // The effects end before the views inside, so they must not have been begun around the clip.
+    if draws && inner { for _ in each { out.push(.Pop) } }
     if inner { out.push(.Push { id: 0, x: 0.0, y: 0.0, w, h, a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip, radius }) }
     if sx != 0.0 || sy != 0.0 { out.push(.Push { id: 0, x: -sx, y: -sy, w, h, a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: false, radius: 0.0 }) }
-    for op in move content(l) { out.push(move op) }
+    if draws && inner && !content.is_empty() { for op in each { out.push(op.clone()) } }
+    let ends = draws && (!inner || !content.is_empty())
+    for op in move content { out.push(move op) }
+    if ends { for _ in each { out.push(.Pop) } }
     let child = k.r64(l + FIRST)
     while child != 0 {
-        paint(mut out, child)
+        paint(mut out, child, each)
         child = k.r64(child + NEXT)
     }
     if sx != 0.0 || sy != 0.0 { out.push(.Pop) }
     if inner { out.push(.Pop) }
-    let line = get(l, BORDER).to_f32()
     if line > 0.0 { out.push(.Border { x: 0.0, y: 0.0, w, h, radius, width: line, color: k.r32(l + BORDER_COLOR) }) }
+    for _ in 0..effects { out.push(.Pop) }
     out.push(.Pop)
 }
 
@@ -385,12 +473,15 @@ pub fn find_id(l: u64, id: u64) -> u64 needs { std.Unsafe } {
 
 // ---- animation ----
 //
-// One record per animated number: layer, field, from, to, start, length, curve and its two
-// numbers, next, and whether it starts over (1) or turns back (2) at the end.
+// One record per animated number: layer, field, from, to, start, length, curve and its first two
+// numbers, next, whether it starts over (1) or turns back (2) at the end, the curve's other two
+// numbers, how many more times it runs, or 0 if that never ends, and whether a color is mixed as
+// the eye sees it and not as the screen does.
 // `tick` moves every number to where it should be at the current virtual time.
 
-/// Straight, ease-in-out, ease-in and ease-out, and a spring that has no fixed end.
-pub enum Curve { Linear, EaseInOut, EaseIn, EaseOut, Spring { response: f64, damping: f64 } }
+/// Straight, ease-in-out, ease-in and ease-out, a curve with control points, and a spring that has
+/// no fixed end.
+pub enum Curve { Linear, EaseInOut, EaseIn, EaseOut, Cubic { x1: f64, y1: f64, x2: f64, y2: f64 }, Spring { response: f64, damping: f64 } }
 
 priv fn is_color(field: u64) -> bool { field >= BACKGROUND && field < FLAGS }
 
@@ -403,7 +494,7 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
     let from = read(l, field)
     end_animation(l, field)
     if from == to { return }
-    let n = heap.zalloc(88)
+    let n = heap.zalloc(120)
     k.w64(n, l)
     k.w64(n + 8, field)
     k.wf64(n + 16, from)
@@ -413,6 +504,7 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
     let kind: u64 = 1
     let a: f64 = 0.0
     let b: f64 = 1.0
+    k.wf64(n + 96, 1.0)
     match curve {
         .Linear => { kind = 0 }
         .EaseInOut => {
@@ -421,6 +513,12 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
         }
         .EaseIn => { a = 0.42 }
         .EaseOut => { b = 0.58 }
+        .Cubic { x1, y1, x2, y2 } => {
+            a = x1
+            b = x2
+            k.wf64(n + 88, y1)
+            k.wf64(n + 96, y2)
+        }
         .Spring { response, damping } => {
             kind = 2
             a = response
@@ -436,9 +534,22 @@ pub fn animate(l: u64, field: u64, to: f64, delay: u64, length: u64, curve: Curv
 }
 
 /// Makes the animation just added for a field start over at its end, or run back and forth.
-pub fn repeat(l: u64, field: u64, back: bool) needs { std.Unsafe } {
+pub fn repeat(l: u64, field: u64, back: bool) needs { std.Unsafe } { repeat_times(l, field, back, 0) }
+
+/// The same for so many runs altogether, each way counting as one; 0 never ends. It stays where
+/// the last run ends.
+pub fn repeat_times(l: u64, field: u64, back: bool, times: u64) needs { std.Unsafe } {
     let n = k.r64(world.ANIMATIONS)
-    if n != 0 && k.r64(n) == l && k.r64(n + 8) == field { k.w64(n + 80, if back { 2 } else { 1 }) }
+    if times == 1 || n == 0 || k.r64(n) != l || k.r64(n + 8) != field { return }
+    k.w64(n + 80, if back { 2 } else { 1 })
+    k.w64(n + 104, times)
+}
+
+/// Mixes the color that was just set in motion as SwiftUI does; Core Animation takes the mean of
+/// what the screen gets.
+pub fn mix_as_seen(l: u64, field: u64) needs { std.Unsafe } {
+    let n = k.r64(world.ANIMATIONS)
+    if is_color(field) && n != 0 && k.r64(n) == l && k.r64(n + 8) == field { k.w64(n + 112, 1) }
 }
 
 /// Nanoseconds until the last animation under way ends, except springs, which end by themselves.
@@ -454,6 +565,13 @@ pub fn time_left() -> u64 needs { std.Unsafe } {
 }
 
 pub fn animating() -> bool needs { std.Unsafe } { k.r64(world.ANIMATIONS) != 0 }
+
+/// Is an animation of this number under way?
+pub fn is_moving(l: u64, field: u64) -> bool needs { std.Unsafe } {
+    let n = k.r64(world.ANIMATIONS)
+    while n != 0 && !(k.r64(n) == l && k.r64(n + 8) == field) { n = k.r64(n + 72) }
+    n != 0
+}
 
 /// Where a number is headed: its animation's end, or its value.
 pub fn target(l: u64, field: u64) -> f64 needs { std.Unsafe } {
@@ -512,14 +630,15 @@ pub fn tick() -> bool needs { std.Unsafe, k.Sys } {
             let (v, rested) = spring(seconds, k.rf64(n + 56), k.rf64(n + 64))
             value = v
             done = rested
-        } else if !done { value = if kind == 0 { part } else { bezier(part, k.rf64(n + 56), k.rf64(n + 64)) } }
+        } else if !done { value = if kind == 0 { part } else { cubic(part, k.rf64(n + 56), k.rf64(n + 88), k.rf64(n + 64), k.rf64(n + 96)) } }
         let at_field = k.r64(n) + k.r64(n + 8)
         if is_color(k.r64(n + 8)) {
-            k.w32(at_field, if done { to.to_u32() } else { color.mix(from.to_u32(), to.to_u32(), std.num.clamp(value, 0.0, 1.0)) })
+            k.w32(at_field, if done { to.to_u32() } else if k.r64(n + 112) != 0 { draw.color_between(from.to_u32(), to.to_u32(), value.to_f32()) } else { color.mix(from.to_u32(), to.to_u32(), std.num.clamp(value, 0.0, 1.0)) })
         } else { k.wf64(at_field, if done { to } else { from + (to - from) * value }) }
         changed()
-        if done && k.r64(n + 80) != 0 {
+        if done && k.r64(n + 80) != 0 && k.r64(n + 104) != 1 {
             k.w64(n + 32, now)
+            if k.r64(n + 104) != 0 { k.w64(n + 104, k.r64(n + 104) - 1) }
             if k.r64(n + 80) == 2 {
                 k.wf64(n + 16, to)
                 k.wf64(n + 24, from)
@@ -545,8 +664,8 @@ pub fn spring(t: f64, response: f64, damping: f64) -> (f64, bool) {
     (1.0 - decay * ((wd * t).cos() + z * w / wd * (wd * t).sin()), false)
 }
 
-/// A cubic timing curve with control points (x1, y1) and (x2, y2), y1 = 0 and y2 = 1.
-pub fn bezier(x: f64, x1: f64, x2: f64) -> f64 {
+/// A cubic timing curve with control points (x1, y1) and (x2, y2).
+pub fn cubic(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     let lo: f64 = 0.0
     let hi: f64 = 1.0
     for _ in 0..24 {
@@ -555,5 +674,6 @@ pub fn bezier(x: f64, x1: f64, x2: f64) -> f64 {
         if 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t < x { lo = t } else { hi = t }
     }
     let t = (lo + hi) / 2.0
-    3.0 * (1.0 - t) * t * t + t * t * t
+    let u = 1.0 - t
+    3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
 }

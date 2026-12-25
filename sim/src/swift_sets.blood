@@ -1,0 +1,308 @@
+/// The storage of `Set` and `Dictionary`: one counted object with a bitmap of the places in use,
+/// the keys and, for a dictionary, the values. Code the compiler inlined into the app reads all of
+/// it, so the layout and the way a key's place is found are those of the Swift repository's
+/// HashTable.swift, SetStorage.swift and DictionaryStorage.swift.
+///
+/// A key goes to the place its hash says, or the next free one after it. The hash starts from the
+/// logarithm of the table's size, so that two tables of different sizes have different orders.
+namespace swift.sets
+
+const COUNT: u64 = 16
+const CAPACITY: u64 = 24
+const SCALE: u64 = 32
+const AGE: u64 = 36
+const SEED: u64 = 40
+const KEYS: u64 = 48
+/// Only in a dictionary: a set's bitmap starts here.
+const VALUES: u64 = 56
+
+/// The storage of every empty set, and of every empty dictionary. The app links against both.
+pub const EMPTY_SET: u64 = ROOT
+pub const EMPTY_DICTIONARY: u64 = ROOT + 8
+const ROOT: u64 = world.PART_ROOTS + (api.COLLECTIONS - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+
+/// No bucket.
+pub const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A table as our functions use it: the object, and what it holds.
+@derive(Copy)
+pub struct Table {
+    pub o: u64
+    pub key: u64
+    /// The type of the values, or 0 in a set.
+    pub value: u64
+    keys: u64
+    values: u64
+    key_step: u64
+    value_step: u64
+    bits: u64
+    pub mask: u64
+}
+
+pub fn create() needs { std.Unsafe, k.Sys } {
+    for (at, name, bitmap) in [(EMPTY_SET, "Swift.__EmptySetSingleton", 56u64), (EMPTY_DICTIONARY, "Swift.__EmptyDictionarySingleton", 64u64)] {
+        let o = world.statics(80)
+        k.w64(o, swift.classes.define(name, k.r64(swift.classes.ROOT), 72, stubs.import(swift.number(.DestroyPlain)), 0))
+        k.w64(o + 8, 3)
+        for i in 0..((bitmap - KEYS) / 8) { k.w64(o + KEYS + i * 8, 1) }
+        // One place, and it stays free; the bits of the places there are not are set.
+        k.w64(o + bitmap, ~1u64)
+        k.w64(at, o)
+    }
+}
+
+pub fn count(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + COUNT) }
+pub fn capacity(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + CAPACITY) }
+pub fn age(o: u64) -> u32 needs { std.Unsafe } { k.r32(o + AGE) }
+pub fn buckets(o: u64) -> u64 needs { std.Unsafe } { 1u64 << k.r8(o + SCALE) }
+pub fn seed(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + SEED) }
+
+/// Where a table's bitmap is.
+pub fn bitmap(o: u64, value: u64) -> u64 { if value == 0 { o + VALUES } else { o + VALUES + 8 } }
+
+/// Makes all indices into the table invalid.
+pub fn grow_older(o: u64) needs { std.Unsafe } { k.w32(o + AGE, age(o).wrapping_add(1)) }
+
+/// Three quarters of the places may be used.
+pub fn room(scale: u64) -> u64 { (1u64 << scale) * 3 / 4 }
+
+/// The logarithm of the number of places that `capacity` keys need.
+pub fn scale_for(capacity: u64) -> u64 {
+    let n = std.num.max(capacity, 1)
+    let least = std.num.max((n * 4 + 2) / 3, n + 1)
+    64 - (std.num.max(least, 2) - 1).leading_zeros()
+}
+
+pub fn open(o: u64, key: u64, value: u64) -> Table needs { std.Unsafe } {
+    Table {
+        o, key, value
+        keys: k.r64(o + KEYS)
+        values: if value == 0 { 0 } else { k.r64(o + VALUES) }
+        key_step: swift.abi.stride(key)
+        value_step: if value == 0 { 0 } else { swift.abi.stride(value) }
+        bits: bitmap(o, value)
+        mask: buckets(o) - 1
+    }
+}
+
+/// The class of storage objects for these types.
+priv fn class_for(key: u64, value: u64) -> u64 needs { guest.App } {
+    let keys = [key, value]
+    let have = swift.table.get(swift.table.STORAGE, keys)
+    if have != 0 { return have }
+    let made = if value == 0 { swift.meta.apply("s11_SetStorageC", [key]) } else { swift.meta.apply("s18_DictionaryStorageC", [key, value]) }
+    let _ = swift.table.add(swift.table.STORAGE, keys, made)
+    made
+}
+
+/// A new empty table with 2^`scale` places.
+pub fn with_scale(key: u64, value: u64, scale: u64) -> u64 needs { guest.App } {
+    let n = 1u64 << scale
+    let words = (n + 63) / 64
+    let first = swift.abi.align_up(bitmap(0, value) + words * 8, swift.abi.align_mask(key))
+    let second = if value == 0 { first } else { swift.abi.align_up(first + n * swift.abi.stride(key), swift.abi.align_mask(value)) }
+    let end = if value == 0 { first + n * swift.abi.stride(key) } else { second + n * swift.abi.stride(value) }
+    let align = swift.abi.align_mask(key) | (if value == 0 { 0 } else { swift.abi.align_mask(value) }) | 15
+    let o = swift.classes.alloc(class_for(key, value), end, align)
+    k.w64(o + COUNT, 0)
+    k.w64(o + CAPACITY, room(scale))
+    k.w64(o + SCALE, scale | scale << 8)
+    k.w32(o + AGE, swift.hasher.of_word(0, o).to_u32())
+    k.w64(o + SEED, scale)
+    k.w64(o + KEYS, o + first)
+    if value != 0 { k.w64(o + VALUES, o + second) }
+    for i in 0..words { k.w64(bitmap(o, value) + i * 8, 0) }
+    if n < 64 { k.w64(bitmap(o, value), ~0u64 << n) }
+    o
+}
+
+pub fn with_capacity(key: u64, value: u64, capacity: u64) -> u64 needs { guest.App } {
+    if capacity == 0 { return k.r64(if value == 0 { EMPTY_SET } else { EMPTY_DICTIONARY }) }
+    with_scale(key, value, scale_for(capacity))
+}
+
+pub fn Table.count(t: Table) -> u64 needs { std.Unsafe } { count(t.o) }
+@inline
+pub fn Table.key_at(t: Table, b: u64) -> u64 { t.keys + b * t.key_step }
+@inline
+pub fn Table.value_at(t: Table, b: u64) -> u64 { t.values + b * t.value_step }
+@inline
+pub fn Table.used(t: Table, b: u64) -> bool needs { std.Unsafe } { b <= t.mask && (k.r64(t.bits + b / 64 * 8) >> (b % 64) & 1) != 0 }
+
+priv fn Table.mark(t: Table, b: u64, used: bool) needs { std.Unsafe } {
+    let at = t.bits + b / 64 * 8
+    let bit = 1u64 << (b % 64)
+    k.w64(at, if used { k.r64(at) | bit } else { k.r64(at) & ~bit })
+}
+
+/// The first place in use at `b` or after it; the number of places if there is none.
+pub fn Table.next(t: Table, b: u64) -> u64 needs { std.Unsafe } { next_bit(t.bits, t.mask + 1, b) }
+
+pub fn next_bit(bits: u64, n: u64, from: u64) -> u64 needs { std.Unsafe } {
+    let b = from
+    while b < n {
+        let w = k.r64(bits + b / 64 * 8) >> (b % 64)
+        if w != 0 { return std.num.min(b + w.trailing_zeros(), n) }
+        b = (b / 64 + 1) * 64
+    }
+    n
+}
+
+priv fn Table.home(t: Table, key: u64) -> u64 needs { guest.App } { swift.hashing.hash(key, t.key, seed(t.o)) & t.mask }
+
+/// Where a key is, or where it would go, and whether it is there.
+pub fn Table.find(t: Table, key: u64) -> (u64, bool) needs { guest.App } {
+    let b = t.home(key)
+    while t.used(b) {
+        if swift.hashing.equal(t.key_at(b), key, t.key) { return (b, true) }
+        b = (b + 1) & t.mask
+    }
+    (b, false)
+}
+
+/// A place for a key that is not in the table.
+pub fn Table.place(t: Table, key: u64) -> u64 needs { guest.App } {
+    let b = t.home(key)
+    while t.used(b) { b = (b + 1) & t.mask }
+    b
+}
+
+/// Says that place `b` now has a key.
+pub fn Table.filled(t: Table, b: u64) needs { std.Unsafe } {
+    t.mark(b, true)
+    k.w64(t.o + COUNT, count(t.o) + 1)
+}
+
+/// Moves a key and its value into the table, which has room and does not have the key.
+pub fn Table.add(t: Table, key: u64, value: u64) needs { guest.App } {
+    let b = t.place(key)
+    swift.values.take(t.key_at(b), key, t.key)
+    if t.value != 0 { swift.values.take(t.value_at(b), value, t.value) }
+    t.filled(b)
+}
+
+/// The last free place before `b`. Every table has one.
+pub fn hole_before(bits: u64, mask: u64, b: u64) -> u64 needs { std.Unsafe } {
+    let at = b.wrapping_sub(1) & mask
+    while (k.r64(bits + at / 64 * 8) >> (at % 64) & 1) != 0 { at = at.wrapping_sub(1) & mask }
+    at
+}
+
+/// The first free place at `b` or after it.
+pub fn hole_from(bits: u64, mask: u64, b: u64) -> u64 needs { std.Unsafe } {
+    let at = b & mask
+    while (k.r64(bits + at / 64 * 8) >> (at % 64) & 1) != 0 { at = (at + 1) & mask }
+    at
+}
+
+/// Closes the gap that a key leaves at `b`, whose contents are garbage: later keys that would have
+/// liked to be there move up.
+pub fn Table.close(t: Table, b: u64) needs { guest.App } {
+    k.w64(t.o + COUNT, count(t.o) - 1)
+    grow_older(t.o)
+    let hole = b
+    let start = (hole_before(t.bits, t.mask, b) + 1) & t.mask
+    let at = (hole + 1) & t.mask
+    while t.used(at) {
+        let home = t.home(t.key_at(at))
+        // May the key at `at` move to the hole? Only if its home is not between the two.
+        let c0 = home >= start
+        let c1 = home <= hole
+        if if start <= hole { c0 && c1 } else { c0 || c1 } {
+            swift.values.take(t.key_at(hole), t.key_at(at), t.key)
+            if t.value != 0 { swift.values.take(t.value_at(hole), t.value_at(at), t.value) }
+            hole = at
+        }
+        at = (at + 1) & t.mask
+    }
+    t.mark(hole, false)
+}
+
+/// Fills a new table with copies of what is in this one, or moves everything there.
+priv fn Table.refill(t: Table, to: u64, moving: bool) needs { guest.App } {
+    let n = open(to, t.key, t.value)
+    let same = n.mask == t.mask && seed(t.o) == seed(to)
+    let b = t.next(0)
+    while b <= t.mask {
+        // A table of the same size has everything in the same place.
+        let at = if same { b } else { n.place(t.key_at(b)) }
+        if moving {
+            swift.values.take(n.key_at(at), t.key_at(b), t.key)
+            if t.value != 0 { swift.values.take(n.value_at(at), t.value_at(b), t.value) }
+        } else {
+            swift.values.copy(n.key_at(at), t.key_at(b), t.key)
+            if t.value != 0 { swift.values.copy(n.value_at(at), t.value_at(b), t.value) }
+        }
+        n.filled(at)
+        b = t.next(b + 1)
+    }
+}
+
+/// A copy of the same size.
+pub fn copy(o: u64, key: u64, value: u64) -> u64 needs { guest.App } {
+    if count(o) == 0 && capacity(o) == 0 { return o }
+    let to = like(o, key, value)
+    open(o, key, value).refill(to, false)
+    to
+}
+
+/// A new empty table with the places of `o`: whoever asks for it fills them itself, in the order
+/// `o` has them, so what decides that order must be the same.
+pub fn like(o: u64, key: u64, value: u64) -> u64 needs { guest.App } {
+    let to = with_scale(key, value, k.r8(o + SCALE).to_u64())
+    k.w32(to + AGE, age(o))
+    k.w64(to + SEED, seed(o))
+    to
+}
+
+/// A table for `capacity` keys with everything that is in `o`, which is empty afterwards if
+/// `moving`.
+pub fn resized(o: u64, key: u64, value: u64, capacity: u64, moving: bool) -> u64 needs { guest.App } {
+    let to = with_scale(key, value, scale_for(std.num.max(capacity, count(o))))
+    let t = open(o, key, value)
+    t.refill(to, moving)
+    if moving { t.forget() }
+    to
+}
+
+/// Marks everything as gone without destroying it.
+priv fn Table.forget(t: Table) needs { std.Unsafe } {
+    if capacity(t.o) == 0 { return }
+    for i in 0..((t.mask + 64) / 64) { k.w64(t.bits + i * 8, 0) }
+    if t.mask < 63 { k.w64(t.bits, ~0u64 << (t.mask + 1)) }
+    k.w64(t.o + COUNT, 0)
+}
+
+/// Destroys everything in the table.
+pub fn Table.clear(t: Table) needs { guest.App } {
+    let keys = (swift.abi.flags(t.key) & swift.abi.NON_POD) != 0
+    let values = t.value != 0 && (swift.abi.flags(t.value) & swift.abi.NON_POD) != 0
+    if keys || values {
+        let b = t.next(0)
+        while b <= t.mask {
+            if keys { swift.values.destroy(t.key_at(b), t.key) }
+            if values { swift.values.destroy(t.value_at(b), t.value) }
+            b = t.next(b + 1)
+        }
+    }
+    t.forget()
+}
+
+/// Ends a table whose last user is gone.
+pub fn destroy(o: u64, dictionary: bool) needs { guest.App } {
+    open(o, swift.abi.argument(k.r64(o), 0), if dictionary { swift.abi.argument(k.r64(o), 1) } else { 0 }).clear()
+    objc.free(o)
+}
+
+/// Makes the table that a set or dictionary at `at` holds its own, with room for `more` keys than
+/// it has, before it is changed.
+pub fn writable(at: u64, key: u64, value: u64, more: u64) -> Table needs { guest.App } {
+    let o = k.r64(at)
+    let need = count(o) + more
+    let alone = heap.owns(o) && objc.references(o) == 1
+    if alone && need <= capacity(o) { return open(o, key, value) }
+    let fresh = if need <= capacity(o) { copy(o, key, value) } else { resized(o, key, value, std.num.max(need, count(o) * 2), alone) }
+    k.w64(at, fresh)
+    objc.release(o)
+    open(fresh, key, value)
+}

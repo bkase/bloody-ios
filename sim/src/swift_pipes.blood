@@ -1,0 +1,666 @@
+/// How the operators on async sequences work: `map`, `filter`, `prefix` and the others, and the
+/// functions that consume a whole sequence, such as `reduce`.
+///
+/// Each asks another iterator for its next element, perhaps calls a closure of the app with it,
+/// and goes on from there; every one of these is an async call, so a `next()` is cut into steps.
+/// [[next]] and [[consume]] are where they start; [[pulled]], [[answered]] and the others go on
+/// after such a call. What must be remembered in between is in words of the function's context.
+namespace swift.pipes
+
+// ---- operators ----
+
+// Which operator a type belongs to. Those that may throw are the same and one bit.
+pub const MAP: u64 = 2
+pub const COMPACT_MAP: u64 = 4
+pub const FLAT_MAP: u64 = 6
+pub const FILTER: u64 = 8
+pub const PREFIX_WHILE: u64 = 10
+pub const DROP_WHILE: u64 = 12
+pub const PREFIX: u64 = 14
+pub const DROP_FIRST: u64 = 16
+/// No operator but `AsyncStream`; no type of ours at all.
+pub const STREAM: u64 = 18
+pub const FOREIGN: u64 = 0
+pub const THROWS: u64 = 1
+pub const MOST: u64 = 20
+/// Added to the number of an operator for its sequence, whose iterator has the number itself.
+pub const SEQUENCE: u64 = 32
+
+// Entries of the witness tables of `AsyncIteratorProtocol` and `AsyncSequence`.
+pub const NEXT: u64 = 4
+pub const MAKE: u64 = 5
+
+// ---- what is worked out once about a type ----
+
+// How to ask an iterator for elements; the first words of what is known about a sequence or one of
+// our iterators.
+const ITERATOR: u64 = 0
+const TABLE: u64 = 8
+const RECORD: u64 = 16
+const ELEMENT: u64 = 24
+/// How much memory an optional element needs, wherever it may start.
+const ROOM: u64 = 32
+const OP: u64 = 40
+/// Where the fields are: the base, the closure or the count, a flag, and one more.
+const BASE_AT: u64 = 48
+const RUN_AT: u64 = 56
+const FLAG_AT: u64 = 64
+const MORE_AT: u64 = 72
+// For a sequence: its type, its function that makes iterators, and what is known of its base.
+const TYPE: u64 = 80
+const MAKES: u64 = 88
+const MAKES_TABLE: u64 = 96
+const BASE: u64 = 104
+/// For an iterator of ours: the type of its elements, and for `flatMap` what is known of the
+/// sequences the closure returns.
+const OUT: u64 = 112
+const SEGMENT: u64 = 120
+const FACTS_BYTES: u64 = 128
+
+priv fn room(t: u64) -> u64 needs { std.Unsafe } { swift.abi.size(t) + swift.abi.align_mask(t) + 1 }
+
+/// Fills in how elements come out of an iterator of type `t`.
+priv fn know_iterator(at: u64, t: u64) needs { guest.App } {
+    let p = swift.types.find("ScI")
+    let w = swift.witness.find(t, p)
+    if w == 0 { k.die("${swift.show.type_name(t)} is no AsyncIteratorProtocol") }
+    let e = swift.witness.member(t, p, "Element")
+    k.w64(at + ITERATOR, t)
+    k.w64(at + TABLE, w)
+    k.w64(at + RECORD, k.r64(w + NEXT * 8))
+    k.w64(at + ELEMENT, e)
+    k.w64(at + ROOM, room(swift.meta.optional(e)))
+}
+
+priv fn know_fields(at: u64, t: u64, op: u64) needs { guest.App } {
+    k.w64(at + OP, op)
+    if op == FOREIGN || op >= STREAM { return }
+    let block = swift.meta.fields(t)
+    for i in 0..k.r64(block) {
+        let f = swift.meta.field(block, i)
+        let place = match k.cstr(f.name) {
+            "base" | "baseIterator" => BASE_AT
+            "transform" | "isIncluded" | "predicate" | "count" | "remaining" => RUN_AT
+            "finished" | "predicateHasFailed" => FLAG_AT
+            _ => MORE_AT
+        }
+        k.w64(at + place, f.offset)
+    }
+}
+
+priv fn op_of(t: u64) -> u64 needs { std.Unsafe } {
+    let d = swift.abi.descriptor(t)
+    if d == 0 || !swift.types.ours(d) { return FOREIGN }
+    let kind = swift.types.kind(d)
+    if kind >= swift.streams.KIND && kind < swift.streams.KIND + SEQUENCE + MOST { kind - swift.streams.KIND } else { FOREIGN }
+}
+
+/// What is known about an async sequence.
+pub fn sequence(t: u64) -> u64 needs { guest.App } {
+    // A type can be both, a sequence and its own iterator.
+    let have = swift.table.get(swift.table.ASYNC_FACTS, [t, SEQUENCE])
+    if have != 0 { return have }
+    let at = heap.zalloc(FACTS_BYTES)
+    let p = swift.types.find("Sci")
+    let w = swift.witness.find(t, p)
+    if w == 0 { k.die("${swift.show.type_name(t)} is no AsyncSequence") }
+    know_iterator(at, swift.witness.member(t, p, "AsyncIterator"))
+    let op = op_of(t)
+    know_fields(at, t, if op == FOREIGN { op } else { op - SEQUENCE })
+    k.w64(at + TYPE, t)
+    k.w64(at + MAKES, k.r64(w + MAKE * 8))
+    k.w64(at + MAKES_TABLE, w)
+    if k.r64(at + OP) != FOREIGN && k.r64(at + OP) < STREAM { k.w64(at + BASE, sequence(swift.abi.argument(t, 0))) }
+    let _ = swift.table.add(swift.table.ASYNC_FACTS, [t, SEQUENCE], at)
+    at
+}
+
+/// What is known about an iterator whose `next()` is ours: how its base gives elements, and its
+/// own fields. For one that is not ours, it is its own base.
+pub fn iterator(t: u64) -> u64 needs { guest.App } {
+    let have = swift.table.get(swift.table.ASYNC_FACTS, [t])
+    if have != 0 { return have }
+    let at = heap.zalloc(FACTS_BYTES)
+    let op = op_of(t)
+    know_fields(at, t, op)
+    if op == STREAM || op == STREAM | THROWS {
+        // Not always the type's argument: Combine's is given a publisher.
+        let element = swift.witness.member(t, swift.types.find("ScI"), "Element")
+        k.w64(at + ELEMENT, element)
+        k.w64(at + OUT, element)
+    } else if op == FOREIGN {
+        know_iterator(at, t)
+        k.w64(at + OUT, k.r64(at + ELEMENT))
+    } else {
+        know_iterator(at, swift.meta.field_named(t, "baseIterator").type_)
+        match op & ~THROWS {
+            MAP | COMPACT_MAP => k.w64(at + OUT, swift.abi.argument(t, 1))
+            FLAT_MAP => {
+                k.w64(at + SEGMENT, sequence(swift.abi.argument(t, 1)))
+                k.w64(at + OUT, k.r64(k.r64(at + SEGMENT) + ELEMENT))
+            }
+            _ => k.w64(at + OUT, k.r64(at + ELEMENT))
+        }
+    }
+    let _ = swift.table.add(swift.table.ASYNC_FACTS, [t], at)
+    at
+}
+
+// ---- making sequences and iterators ----
+
+/// `makeAsyncIterator()` of the sequence at `me`, which it uses up.
+pub fn make_iterator(s: u64, to: u64, me: u64) needs { guest.App } {
+    let c = swift.code.Call.to(k.r64(s + MAKES))
+    c.x(0, k.r64(s + TYPE))
+    c.x(1, k.r64(s + MAKES_TABLE))
+    c.self_(me)
+    c.result_at(to)
+    c.run()
+    c.done()
+}
+
+/// The same for a sequence of ours, when somebody calls it.
+pub fn make_ours(t: u64, to: u64, me: u64) needs { guest.App } {
+    let s = sequence(t)
+    let op = k.r64(s + OP)
+    if op >= STREAM {
+        k.w64(to, k.r64(me))
+        return
+    }
+    if op == FOREIGN { k.die("makeAsyncIterator of ${swift.show.type_name(t)}") }
+    let i = iterator(k.r64(s + ITERATOR))
+    make_iterator(k.r64(s + BASE), to + k.r64(i + BASE_AT), me + k.r64(s + BASE_AT))
+    let (run, from) = (to + k.r64(i + RUN_AT), me + k.r64(s + RUN_AT))
+    k.w64(run, k.r64(from))
+    if op < PREFIX { k.w64(run + 8, k.r64(from + 8)) }
+    begin_fields(i, to)
+}
+
+/// The fields every new iterator starts with.
+pub fn begin_fields(i: u64, to: u64) needs { guest.App } {
+    if k.r64(i + FLAG_AT) != 0 || k.r64(i + OP) & ~THROWS == PREFIX_WHILE { k.w8(to + k.r64(i + FLAG_AT), 0) }
+    if k.r64(i + OP) & ~THROWS == FLAT_MAP { swift.values.store_tag(to + k.r64(i + MORE_AT), 1, 1, k.r64(k.r64(i + SEGMENT) + ITERATOR)) }
+    if k.r64(i + OP) == DROP_WHILE | THROWS { k.w8(to + k.r64(i + MORE_AT), 0) }
+}
+
+/// Where a sequence or an iterator of ours keeps its base, and its closure or count.
+pub fn places(facts: u64) -> (u64, u64) needs { std.Unsafe } { (k.r64(facts + BASE_AT), k.r64(facts + RUN_AT)) }
+pub fn iterator_type(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + ITERATOR) }
+pub fn operator(facts: u64) -> u64 needs { std.Unsafe } { k.r64(facts + OP) }
+
+// ---- words of a `next()` in its context ----
+
+const ME: u64 = 0
+const FACTS: u64 = 1
+/// Where the caller wants the element.
+const TO: u64 = 2
+/// Where it wants an error, if not in x20.
+const FAILS_AT: u64 = 3
+/// The executor of the actor it is isolated to, if it says that it is.
+const ACTOR: u64 = 4
+const ACTOR_TABLE: u64 = 5
+const ISOLATED: u64 = 6
+/// Memory for an element of the base, as it was allocated, and where the element is.
+const HELD: u64 = 7
+const AT: u64 = 8
+/// The same for a sequence that `flatMap`'s closure returns.
+const SEGMENT_HELD: u64 = 9
+const SEGMENT_AT: u64 = 10
+/// How many `dropFirst` has yet to drop.
+const LEFT: u64 = 11
+const TYPE_OF_ME: u64 = 12
+const ERROR: u64 = 13
+/// What a stream left to pick up after waiting: a reader, or the record of a closure's call and
+/// the closure's `self`.
+const READER: u64 = 14
+const CLOSURE: u64 = 15
+
+priv fn get(f: frame.Frame, i: u64) -> u64 needs { std.Unsafe } { swift.async.get(f, i) }
+priv fn put(f: frame.Frame, i: u64, v: u64) needs { std.Unsafe } { swift.async.put(f, i, v) }
+
+/// Asks for the next element of the iterator at `me`, which `source` knows about.
+pub fn pull(f: frame.Frame, source: u64, me: u64, to: u64, then: u64) needs { std.Unsafe, k.Sys } {
+    f.set(0, to)
+    f.set(1, k.r64(source + ITERATOR))
+    f.set(2, k.r64(source + TABLE))
+    swift.async.call(f, k.r64(source + RECORD), me, then)
+}
+
+/// `next()` of an iterator of type `t` at `me`. The caller has set [[FAILS_AT]] and its executor.
+pub fn next(f: frame.Frame, t: u64, me: u64, to: u64, fails_at: u64, actor: u64) needs { guest.App } {
+    let i = iterator(t)
+    for w in [(ME, me), (FACTS, i), (TO, to), (FAILS_AT, fails_at), (HELD, 0), (SEGMENT_HELD, 0), (TYPE_OF_ME, t), (ISOLATED, 0)] { put(f, w.0, w.1) }
+    if actor != 0 {
+        let (who, table) = swift.executor.current()
+        put(f, ACTOR, who)
+        put(f, ACTOR_TABLE, table)
+        put(f, ISOLATED, 1)
+    }
+    let op = k.r64(i + OP)
+    if op != FOREIGN && op < STREAM && (k.r64(i + FLAG_AT) != 0 || op & ~THROWS == PREFIX_WHILE) && k.r8(me + k.r64(i + FLAG_AT)) != 0 {
+        nothing(f)
+        return
+    }
+    match op & ~THROWS {
+        STREAM => {
+            from_stream(f, k.r64(me), to)
+            return
+        }
+        MAP | COMPACT_MAP | FLAT_MAP => {
+            hold(f, HELD, k.r64(i + ROOM), swift.abi.align_mask(k.r64(i + ELEMENT)))
+            if op & ~THROWS == FLAT_MAP {
+                let s = k.r64(k.r64(i + SEGMENT) + TYPE)
+                hold(f, SEGMENT_HELD, room(s), swift.abi.align_mask(s))
+                flat(f)
+                return
+            }
+        }
+        PREFIX => {
+            let remaining = me + k.r64(i + RUN_AT)
+            if k.r64(remaining) == 0 {
+                nothing(f)
+                return
+            }
+            k.w64(remaining, k.r64(remaining) - 1)
+        }
+        DROP_FIRST => put(f, LEFT, k.r64(me + k.r64(i + RUN_AT)))
+        _ => {}
+    }
+    pull_base(f)
+}
+
+/// Memory that lasts until [[done]].
+priv fn hold(f: frame.Frame, i: u64, bytes: u64, mask: u64) needs { std.Unsafe, k.Sys } {
+    let at = swift.task.alloc(bytes)
+    put(f, i, at)
+    put(f, i + 1, swift.abi.align_up(at, mask))
+}
+
+priv fn pull_base(f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    let i = get(f, FACTS)
+    pull(f, i, get(f, ME) + k.r64(i + BASE_AT), if get(f, HELD) != 0 { get(f, AT) } else { get(f, TO) }, swift.streams.code(.Pulled))
+}
+
+/// The base has answered.
+pub fn pulled(f: frame.Frame) needs { guest.App } {
+    let error = swift.async.back(f)
+    let i = get(f, FACTS)
+    let me = get(f, ME)
+    let op = k.r64(i + OP)
+    let e = k.r64(i + ELEMENT)
+    let flat = op & ~THROWS == FLAT_MAP
+    if error != 0 {
+        if flat { finished(f) }
+        done(f, error)
+        return
+    }
+    let at = if get(f, HELD) != 0 { get(f, AT) } else { get(f, TO) }
+    if op == FOREIGN {
+        done(f, 0)
+        return
+    }
+    if swift.values.tag(at, 1, e) != 0 {
+        if flat || op == COMPACT_MAP | THROWS { finished(f) }
+        if op == DROP_FIRST { k.w64(me + k.r64(i + RUN_AT), 0) }
+        nothing(f)
+        return
+    }
+    // Does `drop(while:)` still drop? The closure is gone when it does not, or a flag is set.
+    let drops = if op == DROP_WHILE { k.r64(me + k.r64(i + RUN_AT)) != 0 } else { op == DROP_WHILE | THROWS && k.r8(me + k.r64(i + MORE_AT)) == 0 }
+    match op {
+        PREFIX => done(f, 0)
+        DROP_FIRST => {
+            if get(f, LEFT) == 0 {
+                k.w64(me + k.r64(i + RUN_AT), 0)
+                done(f, 0)
+            } else {
+                put(f, LEFT, get(f, LEFT) - 1)
+                swift.values.destroy(at, e)
+                pull_base(f)
+            }
+        }
+        n if n & ~THROWS == DROP_WHILE && !drops => done(f, 0)
+        _ => {
+            let to = if flat { get(f, SEGMENT_AT) } else { get(f, TO) }
+            // A test only takes the element, the others also say where the result goes.
+            let maps = op & ~THROWS <= FLAT_MAP
+            f.set(0, if maps { to } else { at })
+            f.set(1, at)
+            let run = me + k.r64(i + RUN_AT)
+            swift.async.call(f, k.r64(run), k.r64(run + 8), swift.streams.code(.Answered))
+        }
+    }
+}
+
+/// The app's closure has answered.
+pub fn answered(f: frame.Frame) needs { guest.App } {
+    let thrown = swift.async.back(f)
+    let i = get(f, FACTS)
+    let me = get(f, ME)
+    let op = k.r64(i + OP)
+    // A closure that cannot throw leaves anything it likes in the register for errors.
+    let error = if (op & THROWS) != 0 { thrown } else { 0 }
+    let e = k.r64(i + ELEMENT)
+    let to = get(f, TO)
+    if get(f, HELD) != 0 { swift.values.destroy(get(f, AT), e) } else if error != 0 || (f.x(0) & 1) == 0 {
+        // The element did not pass, unless it is the first that is not dropped.
+        if error != 0 || op & ~THROWS != DROP_WHILE { swift.values.destroy(to, e) }
+    } else if op & ~THROWS == DROP_WHILE { swift.values.destroy(to, e) }
+    if error != 0 {
+        finished(f)
+        done(f, error)
+        return
+    }
+    let yes = (f.x(0) & 1) != 0
+    match op & ~THROWS {
+        MAP => {
+            swift.values.store_tag(to, 0, 1, k.r64(i + OUT))
+            done(f, 0)
+        }
+        COMPACT_MAP => if swift.values.tag(to, 1, k.r64(i + OUT)) != 0 { pull_base(f) } else { done(f, 0) }
+        FLAT_MAP => {
+            let s = k.r64(i + SEGMENT)
+            let current = me + k.r64(i + MORE_AT)
+            make_iterator(s, current, get(f, SEGMENT_AT))
+            swift.values.store_tag(current, 0, 1, k.r64(s + ITERATOR))
+            flat(f)
+        }
+        FILTER => if yes { done(f, 0) } else { pull_base(f) }
+        PREFIX_WHILE => if yes { done(f, 0) } else {
+            finished(f)
+            nothing(f)
+        }
+        _ => if yes { pull_base(f) } else {
+            if op == DROP_WHILE {
+                let run = me + k.r64(i + RUN_AT)
+                let closure = k.r64(run + 8)
+                k.w64(run, 0)
+                k.w64(run + 8, 0)
+                objc.release(closure)
+            } else { k.w8(me + k.r64(i + MORE_AT), 1) }
+            done(f, 0)
+        }
+    }
+}
+
+/// `flatMap`: the next element of the current sequence, or if there is none the next sequence.
+priv fn flat(f: frame.Frame) needs { guest.App } {
+    let i = get(f, FACTS)
+    let s = k.r64(i + SEGMENT)
+    let current = get(f, ME) + k.r64(i + MORE_AT)
+    if swift.values.tag(current, 1, k.r64(s + ITERATOR)) != 0 { pull_base(f) } else { pull(f, s, current, get(f, TO), swift.streams.code(.SegmentPulled)) }
+}
+
+pub fn segment_pulled(f: frame.Frame) needs { guest.App } {
+    let error = swift.async.back(f)
+    let i = get(f, FACTS)
+    let s = k.r64(i + SEGMENT)
+    if error != 0 {
+        finished(f)
+        done(f, error)
+        return
+    }
+    if swift.values.tag(get(f, TO), 1, k.r64(s + ELEMENT)) == 0 {
+        done(f, 0)
+        return
+    }
+    end_segment(f)
+    flat(f)
+}
+
+priv fn end_segment(f: frame.Frame) needs { guest.App } {
+    let i = get(f, FACTS)
+    let t = k.r64(k.r64(i + SEGMENT) + ITERATOR)
+    let current = get(f, ME) + k.r64(i + MORE_AT)
+    if swift.values.tag(current, 1, t) != 0 { return }
+    swift.values.destroy(current, t)
+    swift.values.store_tag(current, 1, 1, t)
+}
+
+/// Nothing comes after this. Operators without a flag may be asked again.
+priv fn finished(f: frame.Frame) needs { guest.App } {
+    let i = get(f, FACTS)
+    let op = k.r64(i + OP)
+    if op & ~THROWS == FLAT_MAP { end_segment(f) }
+    if (op & THROWS) != 0 || op == FLAT_MAP || op == PREFIX_WHILE { k.w8(get(f, ME) + k.r64(i + FLAG_AT), 1) }
+}
+
+/// Answers nil.
+priv fn nothing(f: frame.Frame) needs { guest.App } {
+    swift.values.store_tag(get(f, TO), 1, 1, k.r64(get(f, FACTS) + OUT))
+    done(f, 0)
+}
+
+/// Answers what is at [[TO]], or throws.
+priv fn done(f: frame.Frame, error: u64) needs { guest.App } {
+    if get(f, SEGMENT_HELD) != 0 { swift.task.dealloc(get(f, SEGMENT_HELD)) }
+    if get(f, HELD) != 0 { swift.task.dealloc(get(f, HELD)) }
+    put(f, ERROR, error)
+    // The app's code may have gone to another actor; a caller who told us its own does not look.
+    if get(f, ISOLATED) != 0 {
+        let (who, table) = swift.executor.current()
+        if who != get(f, ACTOR) || table != get(f, ACTOR_TABLE) {
+            swift.executor.switch(f, swift.streams.code(.BackHome), get(f, ACTOR), get(f, ACTOR_TABLE))
+            return
+        }
+    }
+    home(f)
+}
+
+/// The last step, on the right executor.
+pub fn home(f: frame.Frame) needs { guest.App } {
+    let error = get(f, ERROR)
+    if get(f, FAILS_AT) == 0 { swift.async.leave(f, error) } else {
+        swift.tasks.fail_typed(f, error, get(f, FAILS_AT), if error == 0 { 0 } else { swift.witness.member(get(f, TYPE_OF_ME), swift.types.find("ScI"), "Failure") })
+    }
+}
+
+// ---- streams ----
+
+/// The next element of a stream: from its store, or from the closure it was made with.
+priv fn from_stream(f: frame.Frame, c: u64, to: u64) needs { guest.App } {
+    let store = swift.stream.store_of(c)
+    if store == 0 {
+        let (make, closure, record) = swift.stream.ask(c)
+        put(f, READER, record)
+        put(f, CLOSURE, closure)
+        if make == 0 {
+            swift.task.remove_record(record)
+            nothing(f)
+            return
+        }
+        f.set(0, to)
+        swift.async.call(f, make, closure, swift.streams.code(.Produced))
+        return
+    }
+    match swift.stream.read(store, to, swift.streams.code(.StreamRead), f.x22()) {
+        .Done(error) => done(f, error)
+        .Waits(reader) => put(f, READER, reader)
+    }
+}
+
+pub fn stream_read(f: frame.Frame) needs { guest.App } { done(f, swift.stream.outcome(get(f, READER))) }
+
+/// The closure behind a stream has answered.
+pub fn produced(f: frame.Frame) needs { guest.App } {
+    let thrown = swift.async.back(f)
+    let error = if (k.r64(get(f, FACTS) + OP) & THROWS) != 0 { thrown } else { 0 }
+    swift.task.remove_record(get(f, READER))
+    objc.release(get(f, CLOSURE))
+    if error != 0 || swift.values.tag(get(f, TO), 1, k.r64(get(f, FACTS) + OUT)) != 0 { swift.stream.exhausted(k.r64(get(f, ME))) }
+    done(f, error)
+}
+
+// ---- consuming a sequence ----
+
+pub const REDUCE: u64 = 0
+pub const REDUCE_INTO: u64 = 1
+pub const CONTAINS: u64 = 2
+pub const LEAST: u64 = 3
+pub const GREATEST: u64 = 4
+pub const LEAST_BY: u64 = 5
+pub const GREATEST_BY: u64 = 6
+pub const FIRST: u64 = 7
+pub const CONTAINS_WHERE: u64 = 8
+pub const ALL: u64 = 9
+
+// Words of these functions in their context; [[ME]], [[FACTS]], [[TO]], [[HELD]] and [[AT]] mean
+// the same as above, the iterator being one of our own making.
+const WHAT: u64 = 16
+const ITERATOR_HELD: u64 = 17
+const RUN: u64 = 18
+const RUN_SELF: u64 = 19
+/// Memory for the next result of `reduce`, and the type of results.
+const SPARE_HELD: u64 = 20
+const SPARE: u64 = 21
+const RESULT: u64 = 22
+/// The element `contains` looks for; whether there is a least or greatest one yet.
+const WANTED: u64 = 23
+const HAVE: u64 = 24
+
+/// What such a function is asked for.
+pub struct Wants {
+    pub what: u64
+    pub to: u64 = 0
+    /// The value it starts with, or looks for.
+    pub value: u64 = 0
+    pub run: u64 = 0
+    pub closure: u64 = 0
+    pub t: u64
+    pub result: u64 = 0
+}
+
+/// Starts to consume the sequence at `me`, which stays the caller's.
+pub fn consume(f: frame.Frame, w: Wants, me: u64) needs { guest.App } {
+    let s = sequence(w.t)
+    for p in [(FACTS, s), (TO, w.to), (WHAT, w.what), (RUN, w.run), (RUN_SELF, w.closure), (RESULT, w.result), (WANTED, w.value), (HAVE, 0), (SPARE_HELD, 0)] { put(f, p.0, p.1) }
+    let t = k.r64(s + ITERATOR)
+    hold(f, ITERATOR_HELD, room(t), 0)
+    put(f, ME, swift.abi.align_up(get(f, ITERATOR_HELD), swift.abi.align_mask(t)))
+    put(f, RUN, w.run)
+    hold(f, HELD, k.r64(s + ROOM), swift.abi.align_mask(k.r64(s + ELEMENT)))
+    let copy = swift.values.room(w.t)
+    swift.values.copy(copy, me, w.t)
+    make_iterator(s, get(f, ME), copy)
+    heap.free(copy)
+    match w.what {
+        REDUCE => {
+            swift.values.copy(w.to, w.value, w.result)
+            hold(f, SPARE_HELD, room(w.result), swift.abi.align_mask(w.result))
+        }
+        REDUCE_INTO => swift.values.take(w.to, w.value, w.result)
+        _ => {}
+    }
+    more(f)
+}
+
+priv fn more(f: frame.Frame) needs { std.Unsafe, k.Sys } { pull(f, get(f, FACTS), get(f, ME), get(f, AT), swift.streams.code(.Consumed)) }
+
+/// The next element is there, or the end.
+pub fn consumed(f: frame.Frame) needs { guest.App } {
+    let error = swift.async.back(f)
+    let what = get(f, WHAT)
+    let e = k.r64(get(f, FACTS) + ELEMENT)
+    let (at, to) = (get(f, AT), get(f, TO))
+    if error != 0 {
+        abandon(f, error)
+        return
+    }
+    if swift.values.tag(at, 1, e) != 0 {
+        // Those that look for an element have not found one; `allSatisfy` has found none that fails.
+        if what >= LEAST && what <= FIRST && get(f, HAVE) == 0 { swift.values.store_tag(to, 1, 1, e) }
+        over(f, 0, what == ALL)
+        return
+    }
+    match what {
+        REDUCE => ask(f, get(f, SPARE), to, at)
+        REDUCE_INTO => ask(f, to, at, 0)
+        CONTAINS => {
+            let same = swift.hashing.equal(at, get(f, WANTED), e)
+            swift.values.destroy(at, e)
+            if same { over(f, 0, true) } else { more(f) }
+        }
+        LEAST | GREATEST | LEAST_BY | GREATEST_BY => {
+            if get(f, HAVE) == 0 {
+                keep(f)
+                more(f)
+                return
+            }
+            let (a, b) = if what == LEAST || what == LEAST_BY { (at, to) } else { (to, at) }
+            if what >= LEAST_BY {
+                ask(f, a, b, 0)
+                return
+            }
+            if swift.hashing.before(a, b, e) {
+                swift.values.destroy(to, e)
+                keep(f)
+            } else { swift.values.destroy(at, e) }
+            more(f)
+        }
+        _ => ask(f, at, 0, 0)
+    }
+}
+
+/// The element is the result so far.
+priv fn keep(f: frame.Frame) needs { guest.App } {
+    let e = k.r64(get(f, FACTS) + ELEMENT)
+    swift.values.take(get(f, TO), get(f, AT), e)
+    swift.values.store_tag(get(f, TO), 0, 1, e)
+    put(f, HAVE, 1)
+}
+
+priv fn ask(f: frame.Frame, a: u64, b: u64, c: u64) needs { std.Unsafe, k.Sys } {
+    f.set(0, a)
+    f.set(1, b)
+    f.set(2, c)
+    swift.async.call(f, get(f, RUN), get(f, RUN_SELF), swift.streams.code(.Judged))
+}
+
+/// The closure has said something about the element.
+pub fn judged(f: frame.Frame) needs { guest.App } {
+    let error = swift.async.back(f)
+    let yes = (f.x(0) & 1) != 0
+    let what = get(f, WHAT)
+    let e = k.r64(get(f, FACTS) + ELEMENT)
+    let (at, to) = (get(f, AT), get(f, TO))
+    if error != 0 {
+        swift.values.destroy(at, e)
+        abandon(f, error)
+        return
+    }
+    if yes && (what == LEAST_BY || what == GREATEST_BY || what == FIRST) {
+        if what != FIRST { swift.values.destroy(to, e) }
+        keep(f)
+        if what == FIRST { over(f, 0, true) } else { more(f) }
+        return
+    }
+    swift.values.destroy(at, e)
+    match what {
+        REDUCE => {
+            let r = get(f, RESULT)
+            swift.values.destroy(to, r)
+            swift.values.take(to, get(f, SPARE), r)
+            more(f)
+        }
+        CONTAINS_WHERE => if yes { over(f, 0, true) } else { more(f) }
+        ALL => if yes { more(f) } else { over(f, 0, false) }
+        _ => more(f)
+    }
+}
+
+/// Throws; a result so far is lost.
+priv fn abandon(f: frame.Frame, error: u64) needs { guest.App } {
+    let what = get(f, WHAT)
+    if what == REDUCE || what == REDUCE_INTO { swift.values.destroy(get(f, TO), get(f, RESULT)) }
+    if get(f, HAVE) != 0 { swift.values.destroy(get(f, TO), k.r64(get(f, FACTS) + ELEMENT)) }
+    over(f, error, false)
+}
+
+priv fn over(f: frame.Frame, error: u64, yes: bool) needs { guest.App } {
+    if get(f, SPARE_HELD) != 0 { swift.task.dealloc(get(f, SPARE_HELD)) }
+    swift.task.dealloc(get(f, HELD))
+    swift.values.destroy(get(f, ME), k.r64(get(f, FACTS) + ITERATOR))
+    swift.task.dealloc(get(f, ITERATOR_HELD))
+    f.ret_bool(yes)
+    swift.async.leave(f, error)
+}

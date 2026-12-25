@@ -1,0 +1,683 @@
+/// Combine's sources that send on their own account: subjects, `@Published`, futures, and what
+/// shares one subscription among many subscribers.
+///
+/// Whatever has several subscribers is a *hub*: an object with a list of conduits, one step for
+/// each subscriber, in the order they came. Apple keeps them in no particular order.
+namespace swift.flow
+
+// ---- hubs ----
+
+// The words of a hub behind the object's header: the block of conduits, how many there is room for
+// and how many there are; how many sends are going on, during which nobody moves in the list.
+const LIST: u64 = 16
+const ROOM: u64 = 24
+const COUNT_OF: u64 = 32
+const SENDING: u64 = 40
+/// Whether it is over, and with which failure, in room of its own.
+const ENDED: u64 = 48
+const END_ERROR: u64 = 56
+/// The latest value, in room of its own, or 0.
+const NOW: u64 = 64
+/// What is known about it as a publisher.
+const HUB_FACTS: u64 = 72
+/// For `@Published`: who hears about a change before it happens.
+const OWNER: u64 = 80
+/// Subscriptions the app gave to a subject, for as long as it lives.
+const FEEDS: u64 = 88
+const NFEEDS: u64 = 96
+// Timers: the interval in seconds, the thread whose loop they are on, their number there, and how
+// late they may be.
+const INTERVAL: u64 = 104
+const LOOP: u64 = 112
+const TICKING: u64 = 120
+const TOLERANCE: u64 = 128
+pub const HUB_BYTES: u64 = 136
+
+/// Prepares the memory of a new hub; `o` has nothing but its class.
+pub fn set_up_hub(o: u64) needs { guest.App } {
+    let _ = k.Sys.memset(o + 16, 0, HUB_BYTES - 16)
+    k.w64(o + HUB_FACTS, facts(k.r64(o)))
+}
+
+pub fn hub_facts(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + HUB_FACTS) }
+pub fn hub_failure(o: u64) -> u64 needs { std.Unsafe } { k.r64(hub_facts(o) + FAILURE_TYPE) }
+
+/// The end of a hub. Its conduits hold it, so there are none.
+pub fn destroy_hub(o: u64) needs { guest.App } {
+    let f = k.r64(o + HUB_FACTS)
+    heap.free(k.r64(o + LIST))
+    if k.r64(o + NOW) != 0 { swift.values.drop(k.r64(o + NOW), k.r64(f + OUTPUT_TYPE)) }
+    if k.r64(o + END_ERROR) != 0 { swift.values.drop(k.r64(o + END_ERROR), k.r64(f + FAILURE_TYPE)) }
+    objc.release(k.r64(o + OWNER))
+    for i in 0..k.r64(o + NFEEDS) {
+        cancel(k.r64(k.r64(o + FEEDS) + i * 8))
+        objc.release(k.r64(k.r64(o + FEEDS) + i * 8))
+    }
+    heap.free(k.r64(o + FEEDS))
+    objc.free(o)
+}
+
+/// Whether subscribers of this kind of hub first get its latest value.
+priv fn remembers(op: u64) -> bool { op == CURRENT || op == PUBLISHED || op == FUTURE }
+
+/// Adds a subscriber.
+fn join_hub(o: u64, down: u64) needs { guest.App } {
+    let f = hub_facts(o)
+    if k.r64(o + ENDED) != 0 && (k.r64(f + OP) != FUTURE || k.r64(o + NOW) == 0) { return over(down, k.r64(o + END_ERROR)) }
+    let c = step(CONDUIT, f, f, down)
+    k.w64(c + HELD, objc.retain(o))
+    k.w64(c + FLAG, if remembers(k.r64(f + OP)) { 1 } else { 0 })
+    let n = k.r64(o + COUNT_OF)
+    if n == k.r64(o + ROOM) {
+        let wide = std.num.max(n * 2, 4)
+        let list = heap.alloc(wide * 8)
+        for i in 0..n { k.w64(list + i * 8, k.r64(k.r64(o + LIST) + i * 8)) }
+        heap.free(k.r64(o + LIST))
+        k.w64(o + LIST, list)
+        k.w64(o + ROOM, wide)
+    }
+    k.w64(k.r64(o + LIST) + n * 8, objc.retain(c))
+    k.w64(o + COUNT_OF, n + 1)
+    start(c, down)
+}
+
+/// A conduit was cancelled, or the hub is through with it.
+fn unsubscribe(c: u64) needs { guest.App } {
+    let o = take(c + HELD)
+    if o == 0 { return }
+    for i in 0..k.r64(o + COUNT_OF) {
+        let at = k.r64(o + LIST) + i * 8
+        if k.r64(at) == c {
+            k.w64(at, 0)
+            objc.release(c)
+            break
+        }
+    }
+    if k.r64(o + SENDING) == 0 { close_ranks(o) }
+    objc.release(o)
+}
+
+priv fn close_ranks(o: u64) needs { std.Unsafe } {
+    let list = k.r64(o + LIST)
+    let left: u64 = 0
+    for i in 0..k.r64(o + COUNT_OF) {
+        let c = k.r64(list + i * 8)
+        if c == 0 { continue }
+        k.w64(list + left * 8, c)
+        left += 1
+    }
+    k.w64(o + COUNT_OF, left)
+}
+
+/// Sends the value at `p` to everybody who is there now.
+fn broadcast(o: u64, p: u64) needs { guest.App } {
+    k.w64(o + SENDING, k.r64(o + SENDING) + 1)
+    for i in 0..k.r64(o + COUNT_OF) {
+        let c = k.r64(k.r64(o + LIST) + i * 8)
+        if c == 0 || k.r64(c + STATE) != ACTIVE { continue }
+        if k.r64(c + DEMAND) == NONE {
+            // It gets the value of that moment when it asks.
+            k.w64(c + FLAG, 1)
+            continue
+        }
+        let _ = objc.retain(c)
+        hand(c, p)
+        objc.release(c)
+    }
+    k.w64(o + SENDING, k.r64(o + SENDING) - 1)
+    if k.r64(o + SENDING) == 0 { close_ranks(o) }
+}
+
+/// Sends a value to one subscriber.
+priv fn hand(c: u64, p: u64) needs { guest.App } {
+    k.w64(c + FLAG, 0)
+    k.w64(c + DEMAND, less(k.r64(c + DEMAND), 1))
+    k.w64(c + DEMAND, more(k.r64(c + DEMAND), send(c, p)))
+}
+
+/// `send(_:)` of a subject.
+pub fn send_from(o: u64, p: u64) needs { guest.App } {
+    if k.r64(o + ENDED) != 0 { return }
+    let _ = objc.retain(o)
+    let f = hub_facts(o)
+    if k.r64(f + OP) == CURRENT {
+        // The value may change again before everybody has heard of this one.
+        let t = k.r64(f + OUTPUT_TYPE)
+        let copy = swift.values.room(t)
+        swift.values.copy(copy, p, t)
+        swift.values.assign(k.r64(o + NOW), p, t)
+        broadcast(o, copy)
+        swift.values.drop(copy, t)
+    } else { broadcast(o, p) }
+    objc.release(o)
+}
+
+/// Ends a hub for everybody. `error` is the address of a failure, or 0.
+pub fn end_hub(o: u64, error: u64) needs { guest.App } {
+    if k.r64(o + ENDED) != 0 { return }
+    let _ = objc.retain(o)
+    k.w64(o + ENDED, 1)
+    let t = k.r64(hub_facts(o) + FAILURE_TYPE)
+    if error != 0 {
+        let at = swift.values.room(t)
+        swift.values.copy(at, error, t)
+        k.w64(o + END_ERROR, at)
+    }
+    tell_all(o)
+    objc.release(o)
+}
+
+/// Tells everybody that it is over.
+priv fn tell_all(o: u64) needs { guest.App } {
+    k.w64(o + SENDING, k.r64(o + SENDING) + 1)
+    for i in 0..k.r64(o + COUNT_OF) {
+        let c = k.r64(k.r64(o + LIST) + i * 8)
+        if c == 0 { continue }
+        let _ = objc.retain(c)
+        if k.r64(c + STATE) == ACTIVE { end(c, k.r64(o + END_ERROR)) }
+        unsubscribe(c)
+        objc.release(c)
+    }
+    k.w64(o + SENDING, k.r64(o + SENDING) - 1)
+    if k.r64(o + SENDING) == 0 { close_ranks(o) }
+}
+
+/// A subscriber of a hub asks for values.
+fn conduit_asked(c: u64, d: u64) needs { guest.App } {
+    k.w64(c + DEMAND, more(k.r64(c + DEMAND), d))
+    let o = k.r64(c + HELD)
+    if o == 0 || d == NONE { return }
+    let op = k.r64(hub_facts(o) + OP)
+    if k.r64(c + FLAG) == 0 || !remembers(op) || k.r64(o + NOW) == 0 { return }
+    let _ = objc.retain(o)
+    let t = k.r64(c + OUT)
+    let copy = swift.values.room(t)
+    swift.values.copy(copy, k.r64(o + NOW), t)
+    hand(c, copy)
+    swift.values.drop(copy, t)
+    if op == FUTURE && k.r64(c + STATE) == ACTIVE {
+        end(c, 0)
+        unsubscribe(c)
+    }
+    objc.release(o)
+}
+
+/// The latest value of a hub, or 0.
+pub fn value_of(o: u64) -> u64 needs { std.Unsafe } { k.r64(o + NOW) }
+
+/// Gives a new hub its first value, which is moved.
+pub fn begin_with(o: u64, p: u64) needs { guest.App } {
+    let t = k.r64(hub_facts(o) + OUTPUT_TYPE)
+    k.w64(o + NOW, swift.values.room(t))
+    swift.values.take(k.r64(o + NOW), p, t)
+}
+
+/// Has a hub keep a subscription that feeds it, whose reference is given away, until its own end.
+pub fn hold_feed(o: u64, sub: u64) needs { guest.App } {
+    let n = k.r64(o + NFEEDS)
+    let list = heap.alloc((n + 1) * 8)
+    for i in 0..n { k.w64(list + i * 8, k.r64(k.r64(o + FEEDS) + i * 8)) }
+    k.w64(list + n * 8, sub)
+    heap.free(k.r64(o + FEEDS))
+    k.w64(o + FEEDS, list)
+    k.w64(o + NFEEDS, n + 1)
+}
+
+/// `send(subscription:)`: the subject wants everything from it, and keeps it. The reference is
+/// given away.
+pub fn feed_from(o: u64, sub: u64) needs { guest.App } {
+    hold_feed(o, sub)
+    request(sub, UNLIMITED)
+}
+
+// ---- futures ----
+
+/// Settles a future with the `Result` at `p`; only the first counts.
+pub fn settle_future(o: u64, p: u64) needs { guest.App } {
+    if k.r64(o + ENDED) != 0 { return }
+    let f = hub_facts(o)
+    let t = swift.meta.apply("s6ResultO", [k.r64(f + OUTPUT_TYPE), k.r64(f + FAILURE_TYPE)])
+    let copy = swift.values.room(t)
+    swift.values.copy(copy, p, t)
+    let failed = swift.values.case_of(copy, t) != 0
+    swift.values.project(copy, t)
+    if failed {
+        end_hub(o, copy)
+        swift.values.drop(copy, k.r64(f + FAILURE_TYPE))
+        return
+    }
+    let _ = objc.retain(o)
+    begin_with(o, copy)
+    heap.free(copy)
+    k.w64(o + ENDED, 1)
+    k.w64(o + SENDING, k.r64(o + SENDING) + 1)
+    for i in 0..k.r64(o + COUNT_OF) {
+        let c = k.r64(k.r64(o + LIST) + i * 8)
+        if c == 0 { continue }
+        let _ = objc.retain(c)
+        // Whoever has not asked yet gets the value when it does.
+        if k.r64(c + STATE) == ACTIVE && k.r64(c + DEMAND) != NONE { conduit_asked(c, k.r64(c + DEMAND)) }
+        objc.release(c)
+    }
+    k.w64(o + SENDING, k.r64(o + SENDING) - 1)
+    if k.r64(o + SENDING) == 0 { close_ranks(o) }
+    objc.release(o)
+}
+
+// ---- subjects as subscribers ----
+
+/// Entries of the witness table of `Subject`.
+pub const SEND: u64 = 2
+const SEND_COMPLETION: u64 = 3
+const SEND_SUBSCRIPTION: u64 = 4
+
+/// A step through which a publisher feeds the subject `o` of type `t`.
+fn feeder(o: u64, t: u64, above: u64) -> u64 needs { guest.App } {
+    let n = listener(FEED, above)
+    k.w64(n + HELD, objc.retain(o))
+    k.w64(n + N, t)
+    if op_of(t) == FOREIGN { k.w64(n + LIMIT, swift.witness.find(t, swift.types.find("7Combine7SubjectP"))) }
+    n
+}
+
+/// Calls a method of the app's own subject with an address. Only classes can be subjects, so these
+/// methods get the object itself.
+priv fn tell_subject(n: u64, slot: u64, p: u64) needs { guest.App } {
+    let table = k.r64(n + LIMIT)
+    let c = swift.code.Call.to(k.r64(table + slot * 8))
+    c.x(0, p)
+    c.x(1, k.r64(n + N))
+    c.x(2, table)
+    c.self_(k.r64(n + HELD))
+    c.run()
+    c.done()
+}
+
+fn fed(n: u64, sub: u64) needs { guest.App } {
+    if k.r64(n + LIMIT) == 0 {
+        request(sub, UNLIMITED)
+        return
+    }
+    let cell = as_subscription(sub)
+    tell_subject(n, SEND_SUBSCRIPTION, cell)
+    swift.values.destroy(cell, any_subscription())
+    heap.free(cell)
+}
+
+fn send_any(n: u64, p: u64) needs { guest.App } { if k.r64(n + LIMIT) == 0 { send_from(k.r64(n + HELD), p) } else { tell_subject(n, SEND, p) } }
+
+fn feed_ended(n: u64, error: u64) needs { guest.App } {
+    k.w64(n + STATE, DONE)
+    if k.r64(n + LIMIT) == 0 { end_hub(k.r64(n + HELD), error) } else {
+        let c = completion(error, k.r64(n + IN_FAILURE))
+        tell_subject(n, SEND_COMPLETION, c)
+        drop_completion(c, k.r64(n + IN_FAILURE))
+    }
+    objc.release(take(n + HELD))
+    objc.release(take(n + UP))
+}
+
+// ---- `@Published` ----
+
+/// The hub of the `Published` struct of type `t` at `p`. Until somebody is interested in the
+/// property the struct holds nothing but the value.
+pub fn hub_of(p: u64, t: u64) -> u64 needs { guest.App } {
+    let storage = swift.values.part_type(t, 0)
+    if swift.values.case_of(p, storage) != 0 {
+        swift.values.project(p, storage)
+        let o = k.r64(p)
+        swift.values.set_case(p, 1, storage)
+        return o
+    }
+    let o = swift.classes.create(swift.meta.apply("7Combine16PublishedSubjectC", [swift.abi.argument(t, 0)]))
+    k.w64(o + HUB_FACTS, facts(swift.meta.apply("7Combine9PublishedV9PublisherV", [swift.abi.argument(t, 0)])))
+    swift.values.project(p, storage)
+    begin_with(o, p)
+    k.w64(p, o)
+    swift.values.set_case(p, 1, storage)
+    o
+}
+
+/// Whether anybody is interested in a `Published`; if so its hub.
+priv fn existing_hub(p: u64, t: u64) -> u64 needs { guest.App } {
+    if swift.values.case_of(p, swift.values.part_type(t, 0)) == 0 { 0 } else { hub_of(p, t) }
+}
+
+/// Writes a copy of the value of a `Published`.
+pub fn read_published(to: u64, p: u64, t: u64) needs { guest.App } {
+    let o = existing_hub(p, t)
+    let v = swift.abi.argument(t, 0)
+    if o != 0 { return swift.values.copy(to, k.r64(o + NOW), v) }
+    let storage = swift.values.part_type(t, 0)
+    let copy = swift.values.room(storage)
+    swift.values.copy(copy, p, storage)
+    swift.values.project(copy, storage)
+    swift.values.take(to, copy, v)
+    heap.free(copy)
+}
+
+/// Changes a `Published`; the value is used up.
+pub fn write_published(p: u64, t: u64, from: u64) needs { guest.App } {
+    let o = existing_hub(p, t)
+    let v = swift.abi.argument(t, 0)
+    if o != 0 {
+        publish(o, from)
+        swift.values.destroy(from, v)
+        return
+    }
+    let storage = swift.values.part_type(t, 0)
+    swift.values.project(p, storage)
+    swift.values.assign_take(p, from, v)
+    swift.values.set_case(p, 0, storage)
+}
+
+/// A property changes: whoever watches the object hears first, then the subscribers of the
+/// property get the new value, and only then it has it.
+pub fn publish(o: u64, p: u64) needs { guest.App } {
+    let _ = objc.retain(o)
+    if k.r64(o + OWNER) != 0 { announce(k.r64(o + OWNER)) }
+    broadcast(o, p)
+    swift.values.assign(k.r64(o + NOW), p, k.r64(hub_facts(o) + OUTPUT_TYPE))
+    objc.release(o)
+}
+
+/// `send()` of an `ObservableObjectPublisher`.
+pub fn announce(o: u64) needs { guest.App } {
+    let _ = objc.retain(o)
+    broadcast(o, o)
+    objc.release(o)
+}
+
+/// `objectWillChange` as every `ObservableObject` has it: one publisher that all `@Published`
+/// properties of the object announce their changes to. The caller owns the reference.
+pub fn will_change(object: u64) -> u64 needs { guest.App } {
+    let cls = k.r64(object)
+    let list = published_fields(cls)
+    let n = k.r64(list)
+    if n == 0 {
+        let have = objc.associated(object, WILL_CHANGE_KEY)
+        if have != 0 { return objc.retain(have) }
+        let o = new_announcer()
+        objc.set_associated(object, WILL_CHANGE_KEY, o, 1)
+        return o
+    }
+    let o: u64 = 0
+    for i in 0..n {
+        let h = existing_hub(object + k.r64(list + 8 + i * 16), k.r64(list + 16 + i * 16))
+        if h != 0 && k.r64(h + OWNER) != 0 { o = k.r64(h + OWNER) }
+    }
+    if o != 0 { let _ = objc.retain(o) } else { o = new_announcer() }
+    for i in 0..n {
+        let h = hub_of(object + k.r64(list + 8 + i * 16), k.r64(list + 16 + i * 16))
+        if k.r64(h + OWNER) == 0 { k.w64(h + OWNER, objc.retain(o)) }
+    }
+    o
+}
+
+/// The key under which an object without `@Published` properties keeps its publisher.
+const WILL_CHANGE_KEY: u64 = 0x7363_6d62
+
+priv fn new_announcer() -> u64 needs { guest.App } {
+    let o = swift.classes.create(swift.meta.apply("7Combine25ObservableObjectPublisherC", []))
+    set_up_hub(o)
+    o
+}
+
+/// Where the `@Published` properties of a class and its parents are: how many, then offset and
+/// type of each.
+priv fn published_fields(cls: u64) -> u64 needs { guest.App } {
+    let have = swift.table.get(swift.table.PUBLISHED_FIELDS, [cls])
+    if have != 0 { return have }
+    let found: Vec<(u64, u64)> = []
+    let want = swift.types.find("7Combine9PublishedV")
+    let c = cls
+    while c != 0 && swift.abi.is_swift_class(c) && k.r64(c + swift.abi.CLASS_DESCRIPTOR) != 0 {
+        let block = swift.meta.fields(c)
+        for i in 0..k.r64(block) {
+            let f = swift.meta.field(block, i)
+            if f.type_ != 0 && swift.abi.descriptor(f.type_) == want { found.push((f.offset, f.type_)) }
+        }
+        c = objc.superclass(c)
+    }
+    let at = world.statics(8 + found.len() * 16)
+    k.w64(at, found.len())
+    for i in 0..found.len() {
+        k.w64(at + 8 + i * 16, found[i].0)
+        k.w64(at + 16 + i * 16, found[i].1)
+    }
+    let _ = swift.table.add(swift.table.PUBLISHED_FIELDS, [cls], at)
+    at
+}
+
+// ---- telling our own code ----
+
+/// Has `code`, a function of ours, called with `me` and the address of every value of the
+/// publisher at `p`, whose type is `t`. The caller owns the step that is returned, and ends this
+/// with [[unwatch]].
+pub fn watch(t: u64, p: u64, code: u64, me: u64) -> u64 needs { guest.App } {
+    let f = facts(t)
+    let n = listener(WATCH, f)
+    k.w64(n + RUN, code)
+    k.w64(n + N, me)
+    attach(f, p, n)
+    n
+}
+
+/// The same for an `ObservableObject`: `code` is called before each change.
+pub fn watch_object(object: u64, code: u64, me: u64) -> u64 needs { guest.App } {
+    let t = k.r64(object)
+    let protocol = swift.types.find("7Combine16ObservableObjectP")
+    let table = swift.witness.find(t, protocol)
+    if table == 0 { k.die("${swift.show.type_name(t)} is no ObservableObject") }
+    let publisher = swift.witness.member(t, protocol, "ObjectWillChangePublisher")
+    let at = swift.values.room(publisher)
+    let c = swift.code.Call.to(k.r64(table + swift.types.slot(protocol, "16objectWillChange") * 8))
+    c.result_at(at)
+    c.x(0, t)
+    c.x(1, table)
+    // Only classes conform to it, so the object comes itself and not by address.
+    c.self_(object)
+    c.run()
+    c.done()
+    let n = watch(publisher, at, code, me)
+    swift.values.drop(at, publisher)
+    n
+}
+
+/// Ends what [[watch]] and [[watch_object]] began, and gives up the reference.
+pub fn unwatch(n: u64) needs { guest.App } {
+    cancel(n)
+    objc.release(n)
+}
+
+// ---- one subscription for many ----
+
+// A `Multicast`: its publisher in room of its own and what is known about it, the closure that
+// makes the subject, the subject with its facts, and the step that feeds it.
+const BASE: u64 = 16
+const BASE_FACTS: u64 = 24
+const MAKE: u64 = 32
+const MAKE_SELF: u64 = 40
+/// The subject; for an `Autoconnect` the connection, an `any Cancellable` in room of its own; for a
+/// `Share` the `Autoconnect` that does the work.
+const CENTRE: u64 = 48
+const LINK: u64 = 56
+/// For an `Autoconnect`: how many subscribers there are.
+const USERS: u64 = 64
+pub const SHARED_BYTES: u64 = 72
+
+pub fn destroy_shared(o: u64) needs { guest.App } {
+    let op = op_of(k.r64(o))
+    if op == AUTOCONNECT { hang_up(o) }
+    if k.r64(o + BASE) != 0 { swift.values.drop(k.r64(o + BASE), k.r64(k.r64(o + BASE_FACTS) + TYPE)) }
+    objc.release(k.r64(o + MAKE_SELF))
+    if op != AUTOCONNECT { objc.release(k.r64(o + CENTRE)) }
+    let link = take(o + LINK)
+    if link != 0 {
+        cancel(link)
+        objc.release(link)
+    }
+    objc.free(o)
+}
+
+/// Prepares a new `Multicast`, `Autoconnect` or `Share`, whose publisher at `p` is moved.
+pub fn set_up_shared(o: u64, above: u64, p: u64) needs { guest.App } {
+    let _ = k.Sys.memset(o + 16, 0, SHARED_BYTES - 16)
+    k.w64(o + BASE, swift.values.room(k.r64(above + TYPE)))
+    swift.values.take(k.r64(o + BASE), p, k.r64(above + TYPE))
+    k.w64(o + BASE_FACTS, above)
+}
+
+/// The closure that makes the subject of a `Multicast`, which is given away.
+pub fn set_maker(o: u64, make: u64, me: u64) needs { std.Unsafe } {
+    k.w64(o + MAKE, make)
+    k.w64(o + MAKE_SELF, me)
+}
+
+/// The subject of a `Multicast`, which is given away, if the app has one already.
+pub fn set_subject(o: u64, subject: u64) needs { std.Unsafe } { k.w64(o + CENTRE, subject) }
+
+/// A new object of the class for a publisher with facts `above`: `Multicast` with a
+/// `PassthroughSubject`, or `Autoconnect`. The publisher is moved.
+pub fn shared(name: str, arguments: [u64], above: u64, p: u64) -> u64 needs { guest.App } {
+    let o = swift.classes.create(swift.meta.apply(name, arguments))
+    set_up_shared(o, above, p)
+    o
+}
+
+/// A `Multicast` that makes a `PassthroughSubject` for itself; the publisher is moved.
+pub fn plain_multicast(above: u64, p: u64) -> u64 needs { guest.App } {
+    let subject = swift.meta.apply("7Combine18PassthroughSubjectC", [k.r64(above + OUTPUT_TYPE), k.r64(above + FAILURE_TYPE)])
+    shared("7Combine10PublishersO9MulticastC", [k.r64(above + TYPE), subject], above, p)
+}
+
+/// Gives a new `Share` what does its work.
+pub fn set_up_share(o: u64, above: u64, p: u64) needs { guest.App } {
+    let _ = k.Sys.memset(o + 16, 0, SHARED_BYTES - 16)
+    let cell = heap.alloc(8)
+    k.w64(cell, plain_multicast(above, p))
+    let t = k.r64(k.r64(cell))
+    k.w64(o + CENTRE, shared("7Combine10PublishersO11AutoconnectC", [t], facts(t), cell))
+    heap.free(cell)
+}
+
+/// The subject of a `Multicast`, which it makes for the first subscriber, and its type.
+priv fn subject(o: u64) -> (u64, u64) needs { guest.App } {
+    let t = swift.abi.argument(k.r64(o), 1)
+    if k.r64(o + CENTRE) == 0 {
+        if k.r64(o + MAKE) == 0 {
+            let s = swift.classes.create(t)
+            set_up_hub(s)
+            k.w64(o + CENTRE, s)
+        } else {
+            k.w64(o + CENTRE, ask(k.r64(o + MAKE), k.r64(o + MAKE_SELF), 0, 0, 0).x)
+        }
+    }
+    (k.r64(o + CENTRE), t)
+}
+
+/// `connect()` of the publisher at `p`: puts an `any Cancellable` at `to`.
+pub fn connect(f: u64, p: u64, to: u64) needs { guest.App } {
+    match k.r64(f + OP) {
+        MULTICAST => connect_multicast(k.r64(p), to)
+        MAKE_CONNECTABLE => connect_multicast(k.r64(p), to)
+        TIMER => connect_timer(k.r64(p), to)
+        _ => {
+            let t = k.r64(f + TYPE)
+            let protocol = swift.types.find("7Combine20ConnectablePublisherP")
+            let table = swift.witness.find(t, protocol)
+            let c = swift.code.Call.to(k.r64(table + swift.types.slot(protocol, "7connect") * 8))
+            c.result_at(to)
+            c.x(0, t)
+            c.x(1, table)
+            c.self_(p)
+            c.run()
+            c.done()
+        }
+    }
+}
+
+priv fn connect_multicast(o: u64, to: u64) needs { guest.App } {
+    if k.r64(o + LINK) == 0 || k.r64(k.r64(o + LINK) + STATE) == DONE {
+        objc.release(take(o + LINK))
+        let above = k.r64(o + BASE_FACTS)
+        let (s, t) = subject(o)
+        let n = feeder(s, t, above)
+        k.w64(o + LINK, objc.retain(n))
+        attach(above, k.r64(o + BASE), n)
+        objc.release(n)
+    }
+    put_cancellable(to, k.r64(o + LINK))
+}
+
+/// Writes an `any Cancellable` that holds a step.
+pub fn put_cancellable(to: u64, n: u64) needs { guest.App } {
+    k.w64(to, objc.retain(n))
+    k.w64(to + 24, k.r64(n))
+    k.w64(to + 32, swift.witness.find(k.r64(n), swift.types.find("7Combine11CancellableP")))
+}
+
+pub fn any_cancellable() -> u64 needs { guest.App } { swift.meta.existential([swift.types.find("7Combine11CancellableP")], false, 0) }
+
+/// Calls `cancel()` of the value of type `t` at `p`.
+pub fn cancel_value(p: u64, t: u64, table: u64) needs { guest.App } {
+    let c = swift.code.Call.to(k.r64(table + CANCEL * 8))
+    c.x(0, t)
+    c.x(1, table)
+    c.self_(p)
+    c.run()
+    c.done()
+}
+
+/// Cancels and destroys the connection of an `Autoconnect`.
+priv fn hang_up(o: u64) needs { guest.App } {
+    let link = take(o + CENTRE)
+    if link == 0 { return }
+    cancel_value(swift.values.any_value(link), k.r64(link + 24), k.r64(link + 32))
+    swift.values.drop(link, any_cancellable())
+}
+
+/// One of the subscribers of an `Autoconnect` is gone.
+fn leave(n: u64) needs { guest.App } {
+    let o = take(n + HELD)
+    if o == 0 { return }
+    k.w64(o + USERS, k.r64(o + USERS) - 1)
+    if k.r64(o + USERS) == 0 { hang_up(o) }
+    objc.release(o)
+}
+
+/// Subscribes to a source that is an object, or as good as one.
+fn attach_subject(op: u64, f: u64, p: u64, down: u64) needs { guest.App } {
+    let o = k.r64(p)
+    match op {
+        MULTICAST | MAKE_CONNECTABLE => {
+            let (s, t) = subject(o)
+            let cell = heap.alloc(8)
+            k.w64(cell, s)
+            attach(facts(t), cell, down)
+            heap.free(cell)
+        }
+        SHARE => {
+            let _ = objc.retain(o)
+            attach_subject(AUTOCONNECT, facts(k.r64(k.r64(o + CENTRE))), o + CENTRE, down)
+            objc.release(o)
+        }
+        AUTOCONNECT => {
+            let above = k.r64(o + BASE_FACTS)
+            let n = step(AUTOCONNECT, above, f, down)
+            k.w64(n + HELD, objc.retain(o))
+            k.w64(o + USERS, k.r64(o + USERS) + 1)
+            attach(above, k.r64(o + BASE), n)
+            if k.r64(o + CENTRE) == 0 && k.r64(n + STATE) != DONE {
+                let link = heap.zalloc(40)
+                k.w64(o + CENTRE, link)
+                connect(above, k.r64(o + BASE), link)
+                // Everybody may be gone by now, when what was connected ended at once.
+                if k.r64(o + USERS) == 0 { hang_up(o) }
+            }
+            objc.release(n)
+        }
+        NOTIFICATIONS | KEY_VALUE | DATA_TASK => attach_foundation(op, f, p, down)
+        _ => join_hub(o, down)
+    }
+}

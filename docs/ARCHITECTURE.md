@@ -155,6 +155,9 @@ protocols, conformances and functions, `call`, and 32 words of the world at its 
 protocols are declared first, then all types, then all conformances, so parts may refer to each
 other freely. Adding to a part touches no other file.
 
+[SWIFTUI.md](SWIFTUI.md) explains how a SwiftUI view becomes a picture, and how to add a view, a
+modifier, a control, a container and so on, with an example of each.
+
 `fixtures/swiftui/missing.sh APP.app` lists what an app imports that nobody has yet.
 `fixtures/swift/check.sh` runs small Swift programs and compares what they print with what they
 printed on Apple's simulator.
@@ -168,6 +171,7 @@ sh fixtures/guests/check.sh                            # run test apps with know
 printf 'tree\ntap Tap me\nexpect Count: 1\n' | timeout 20 ./build/bloody script APP
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
 BLOODY_TRACE=1 …    # print every call the app makes
+BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 ```
 

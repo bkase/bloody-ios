@@ -1,0 +1,509 @@
+/// The operators of Combine that need a clock: `debounce`, `throttle`, `delay`, `timeout`,
+/// `receive(on:)`, `subscribe(on:)`, `measureInterval` and `collect` by time.
+///
+/// All of them talk to their scheduler through its witness table, ours and the app's alike, so
+/// that a test scheduler of the app's decides about time as it would with Apple's library. What
+/// has to happen later is an *action*, the context of a closure that the scheduler gets.
+namespace swift.flow
+
+// ---- the scheduler of a step ----
+
+// What a step remembers about its scheduler. Values are in room of their own.
+const C_TYPE: u64 = 0
+const C_TABLE: u64 = 8
+const C_AT: u64 = 16
+/// The options, an optional, and its type.
+const C_OPTIONS: u64 = 24
+const C_OPTIONS_TYPE: u64 = 32
+const C_TIME: u64 = 40
+const C_STRIDE: u64 = 48
+/// How the time type is `Strideable`, and what that table has for `advanced(by:)` and
+/// `distance(to:)`.
+const C_TIMES: u64 = 56
+const C_ADVANCED: u64 = 64
+const C_DISTANCE: u64 = 72
+const C_TOLERANCE: u64 = 80
+/// How long to wait.
+const C_DELAY: u64 = 88
+/// When something was sent last, or 0.
+const C_LAST: u64 = 96
+/// The timer that runs, an `any Cancellable`, or 0.
+const C_LINK: u64 = 104
+const C_BYTES: u64 = 112
+
+const SCHEDULER: str = "7Combine9SchedulerP"
+// Entries of the witness table of `Scheduler`.
+const NOW_IS: u64 = 5
+const MINIMUM_TOLERANCE: u64 = 6
+const SOON: u64 = 7
+const AFTER: u64 = 8
+const EVERY: u64 = 9
+
+/// Remembers the scheduler of type `t` at `p`, its options at `options` or 0, and how long to wait.
+priv fn set_clock(n: u64, t: u64, p: u64, options: u64, delay: u64) needs { guest.App } {
+    let protocol = swift.types.find(SCHEDULER)
+    let c = heap.zalloc(C_BYTES)
+    k.w64(n + CLOCK, c)
+    k.w64(c + C_TYPE, t)
+    k.w64(c + C_TABLE, swift.witness.find(t, protocol))
+    k.w64(c + C_AT, own(p, t))
+    let time = swift.witness.member(t, protocol, "SchedulerTimeType")
+    let strideable = swift.types.find("Sx")
+    let times = swift.witness.find(time, strideable)
+    k.w64(c + C_TIME, time)
+    k.w64(c + C_TIMES, times)
+    k.w64(c + C_STRIDE, swift.witness.member(time, strideable, "Stride"))
+    k.w64(c + C_ADVANCED, k.r64(times + swift.types.slot(strideable, "8advanced2byx6StrideQz_tF") * 8))
+    k.w64(c + C_DISTANCE, k.r64(times + swift.types.slot(strideable, "8distance2to6StrideQzx_tF") * 8))
+    let maybe = swift.meta.optional(swift.witness.member(t, protocol, "SchedulerOptions"))
+    k.w64(c + C_OPTIONS_TYPE, maybe)
+    if options != 0 { k.w64(c + C_OPTIONS, own(options, maybe)) } else {
+        k.w64(c + C_OPTIONS, swift.values.room(maybe))
+        swift.values.set_case(k.r64(c + C_OPTIONS), 1, maybe)
+    }
+    if delay != 0 { k.w64(c + C_DELAY, own(delay, k.r64(c + C_STRIDE))) }
+}
+
+/// A copy of a value in room of its own.
+fn own(p: u64, t: u64) -> u64 needs { guest.App } {
+    let at = swift.values.room(t)
+    swift.values.copy(at, p, t)
+    at
+}
+
+/// The end of a step's clock.
+fn forget(c: u64) needs { guest.App } {
+    let drop = [(C_AT, C_TYPE), (C_OPTIONS, C_OPTIONS_TYPE), (C_TOLERANCE, C_STRIDE), (C_DELAY, C_STRIDE), (C_LAST, C_TIME)]
+    for (at, t) in drop { if k.r64(c + at) != 0 { swift.values.drop(k.r64(c + at), k.r64(c + t)) } }
+    if k.r64(c + C_LINK) != 0 { swift.values.drop(k.r64(c + C_LINK), any_cancellable()) }
+    heap.free(c)
+}
+
+/// A call of a method of the scheduler; its type and table go into register `reg` and the next.
+priv fn scheduler_call(c: u64, slot: u64, reg: u64) -> swift.code.Call needs { guest.App } {
+    let call = swift.code.Call.to(k.r64(k.r64(c + C_TABLE) + slot * 8))
+    call.x(reg, k.r64(c + C_TYPE))
+    call.x(reg + 1, k.r64(c + C_TABLE))
+    call.self_(k.r64(c + C_AT))
+    call
+}
+
+/// What time it is, in room that the caller drops.
+priv fn time_now(c: u64) -> u64 needs { guest.App } {
+    let at = swift.values.room(k.r64(c + C_TIME))
+    let call = scheduler_call(c, NOW_IS, 0)
+    call.result_at(at)
+    call.run()
+    call.done()
+    at
+}
+
+/// A method of the time type with one argument by address.
+priv fn time_call(c: u64, code: u64, me: u64, other: u64, result: u64) -> u64 needs { guest.App } {
+    let at = swift.values.room(result)
+    let call = swift.code.Call.to(code)
+    call.result_at(at)
+    call.x(0, other)
+    call.x(1, k.r64(c + C_TIME))
+    call.x(2, k.r64(c + C_TIMES))
+    call.self_(me)
+    call.run()
+    call.done()
+    at
+}
+
+/// The time that is the step's delay later than `time`.
+priv fn later(c: u64, time: u64) -> u64 needs { guest.App } { time_call(c, k.r64(c + C_ADVANCED), time, k.r64(c + C_DELAY), k.r64(c + C_TIME)) }
+
+/// The time the step's delay from now.
+priv fn due(c: u64) -> u64 needs { guest.App } {
+    let now = time_now(c)
+    let at = later(c, now)
+    swift.values.drop(now, k.r64(c + C_TIME))
+    at
+}
+
+/// How late things may happen: what the app said, or the least the scheduler can do.
+priv fn tolerance(c: u64) -> u64 needs { guest.App } {
+    if k.r64(c + C_TOLERANCE) == 0 {
+        k.w64(c + C_TOLERANCE, swift.values.room(k.r64(c + C_STRIDE)))
+        let call = scheduler_call(c, MINIMUM_TOLERANCE, 0)
+        call.result_at(k.r64(c + C_TOLERANCE))
+        call.run()
+        call.done()
+    }
+    k.r64(c + C_TOLERANCE)
+}
+
+// ---- actions ----
+
+// The words of an action behind the object's header.
+const A_STEP: u64 = 16
+const A_WHAT: u64 = 24
+const A_NUMBER: u64 = 32
+/// A value in room of its own, or 0.
+const A_VALUE: u64 = 40
+const A_TYPE: u64 = 48
+pub const ACTION_BYTES: u64 = 56
+
+// What an action does.
+const SEND_IT: u64 = 0
+/// The end, with the failure if there is a value.
+const END_IT: u64 = 1
+/// A timer; the number says whether it still counts.
+const TICK: u64 = 2
+const ASK_FOR: u64 = 3
+const SUBSCRIBE: u64 = 4
+/// Sends the array of what was collected.
+const FLUSH: u64 = 5
+const CANCEL_IT: u64 = 6
+
+/// A new action, which takes over the value.
+fn action(n: u64, what: u64, number: u64, value: u64, t: u64) -> u64 needs { guest.App } {
+    let a = swift.classes.create(k.r64(swift.combine.ACTION))
+    k.w64(a + A_STEP, objc.retain(n))
+    k.w64(a + A_WHAT, what)
+    k.w64(a + A_NUMBER, number)
+    k.w64(a + A_VALUE, value)
+    k.w64(a + A_TYPE, t)
+    a
+}
+
+pub fn destroy_action(a: u64) needs { guest.App } {
+    objc.release(k.r64(a + A_STEP))
+    if k.r64(a + A_VALUE) != 0 { swift.values.drop(k.r64(a + A_VALUE), k.r64(a + A_TYPE)) }
+    objc.free(a)
+}
+
+/// Has the scheduler do something as soon as it can. The action is given away.
+priv fn soon(n: u64, a: u64) needs { guest.App } {
+    let c = k.r64(n + CLOCK)
+    let call = scheduler_call(c, SOON, 3)
+    call.x(0, k.r64(c + C_OPTIONS))
+    call.x(1, swift.combine.code(.RunAction))
+    call.x(2, a)
+    call.run()
+    call.done()
+    objc.release(a)
+}
+
+/// The same at a certain time, which is given away too.
+priv fn at_time(n: u64, time: u64, a: u64) needs { guest.App } {
+    let c = k.r64(n + CLOCK)
+    let call = scheduler_call(c, AFTER, 5)
+    call.x(0, time)
+    call.x(1, tolerance(c))
+    call.x(2, k.r64(c + C_OPTIONS))
+    call.x(3, swift.combine.code(.RunAction))
+    call.x(4, a)
+    call.run()
+    call.done()
+    swift.values.drop(time, k.r64(c + C_TIME))
+    objc.release(a)
+}
+
+/// Starts a timer that ticks after the step's delay, and again and again until it is cancelled.
+/// Gives an `any Cancellable` in room of its own.
+priv fn timer(n: u64) -> u64 needs { guest.App } {
+    let c = k.r64(n + CLOCK)
+    k.w64(n + TURN, k.r64(n + TURN) + 1)
+    let a = action(n, TICK, k.r64(n + TURN), 0, 0)
+    let time = due(c)
+    let link = heap.zalloc(40)
+    let call = scheduler_call(c, EVERY, 6)
+    call.result_at(link)
+    call.x(0, time)
+    call.x(1, k.r64(c + C_DELAY))
+    call.x(2, tolerance(c))
+    call.x(3, k.r64(c + C_OPTIONS))
+    call.x(4, swift.combine.code(.RunAction))
+    call.x(5, a)
+    call.run()
+    call.done()
+    swift.values.drop(time, k.r64(c + C_TIME))
+    objc.release(a)
+    link
+}
+
+/// Cancels and destroys a timer.
+priv fn stop_timer(link: u64) needs { guest.App } {
+    if link == 0 { return }
+    cancel_value(swift.values.any_value(link), k.r64(link + 24), k.r64(link + 32))
+    swift.values.drop(link, any_cancellable())
+}
+
+/// Starts the step's timer anew. Apple starts the new one before it cancels the old one, but not
+/// when a value resets a `timeout`.
+priv fn restart(n: u64, old_first: bool) needs { guest.App } {
+    let c = k.r64(n + CLOCK)
+    let old = take(c + C_LINK)
+    if old_first { stop_timer(old) }
+    k.w64(c + C_LINK, timer(n))
+    if !old_first { stop_timer(old) }
+}
+
+/// The step needs no timer any more.
+fn stop(n: u64) needs { guest.App } {
+    stop_timer(take(k.r64(n + CLOCK) + C_LINK))
+    objc.release(take(n + HELD))
+}
+
+/// The scheduler runs an action.
+pub fn run_action(a: u64) needs { guest.App } {
+    let _ = objc.retain(a)
+    let n = k.r64(a + A_STEP)
+    if k.r64(n + STATE) != DONE {
+        match k.r64(a + A_WHAT) {
+            SEND_IT => match k.r64(n + STEP) {
+                THROTTLE => { let _ = count_out(n, k.r64(a + A_VALUE)) }
+                COLLECT_TIME => ask_for_arrays(n, count_out(n, k.r64(a + A_VALUE)))
+                _ => {
+                    let d = send(n, k.r64(a + A_VALUE))
+                    if d != NONE { request(k.r64(n + UP), d) }
+                }
+            }
+            END_IT => end(n, k.r64(a + A_VALUE))
+            // A `timeout` counts on the scheduler to forget what was cancelled.
+            TICK => if k.r64(a + A_NUMBER) == k.r64(n + TURN) || k.r64(n + STEP) == TIMEOUT { tick(n) }
+            ASK_FOR => request(k.r64(n + UP), k.r64(a + A_NUMBER))
+            FLUSH => flush(n)
+            CANCEL_IT => cancel(n)
+            _ => {
+                let above = facts(field_type(k.r64(n + FACTS), 0))
+                attach(above, spec(n, 0), n)
+            }
+        }
+    }
+    objc.release(a)
+}
+
+/// Sends what `collect` by time has, if there is anything.
+priv fn flush(n: u64) needs { guest.App } {
+    if queue(n, k.r64(n + IN)).count() == 0 { return }
+    k.w64(n + DEMAND, less(k.r64(n + DEMAND), 1))
+    let d = send_array(n)
+    k.w64(n + DEMAND, more(k.r64(n + DEMAND), d))
+    ask_for_arrays(n, d)
+}
+
+/// Asks for what `d` more arrays need. How many values come in a time nobody knows, so without a
+/// number of values Apple asks for one at a time.
+priv fn ask_for_arrays(n: u64, d: u64) needs { guest.App } {
+    if d == NONE { return }
+    let size = k.r64(n + LIMIT)
+    request(k.r64(n + UP), if d == UNLIMITED { UNLIMITED } else if size == world.FOREVER { 1 } else { d.wrapping_mul(size) })
+}
+
+/// The timer of a step has run out.
+priv fn tick(n: u64) needs { guest.App } {
+    match k.r64(n + STEP) {
+        COLLECT_TIME => if k.r64(n + DEMAND) != NONE { flush(n) }
+        TIMEOUT => {
+            stop(n)
+            let up = take(n + UP)
+            k.w64(n + STATE, DONE)
+            cancel(up)
+            objc.release(up)
+            let error: u64 = 0
+            // The closure for an error of the app's own is optional.
+            if k.r64(n + RUN) != 0 {
+                error = swift.values.room(k.r64(n + OUT_FAILURE))
+                let _ = ask_step(n, error, 0, 0)
+            }
+            end(n, error)
+            if error != 0 { swift.values.drop(error, k.r64(n + OUT_FAILURE)) }
+        }
+        DEBOUNCE => {
+            stop(n)
+            send_kept(n)
+        }
+        // `throttle`: the interval is over, and something came in the meantime.
+        _ => {
+            k.w64(n + FLAG, 0)
+            note_time(k.r64(n + CLOCK))
+            send_kept(n)
+            let last = take(n + HELD)
+            if last != 0 { run_action(last) }
+            objc.release(last)
+        }
+    }
+}
+
+/// Sends the value that was kept, if it is still wanted.
+priv fn send_kept(n: u64) needs { guest.App } {
+    let (p, t) = (take(n + VALUE), k.r64(n + VALUE_TYPE))
+    if p == 0 { return }
+    if k.r64(n + DEMAND) != NONE { let _ = count_out(n, p) }
+    swift.values.drop(p, t)
+}
+
+/// Remembers that something was sent just now.
+priv fn note_time(c: u64) needs { guest.App } {
+    let old = k.r64(c + C_LAST)
+    k.w64(c + C_LAST, time_now(c))
+    if old != 0 { swift.values.drop(old, k.r64(c + C_TIME)) }
+}
+
+// ---- the operators ----
+
+/// Takes from the publisher what such a step has to know.
+fn prepare_timed(n: u64, f: u64, p: u64) needs { guest.App } {
+    let at = [p + offset(f, 0), p + offset(f, 1), p + offset(f, 2), p + offset(f, 3), p + offset(f, 4)]
+    match k.r64(n + STEP) {
+        RECEIVE_ON => set_clock(n, field_type(f, 1), at[1], at[2], 0)
+        MEASURE => set_clock(n, field_type(f, 1), at[1], 0, 0)
+        THROTTLE => {
+            set_clock(n, field_type(f, 2), at[2], 0, at[1])
+            k.w64(n + LIMIT, k.r8(at[3]).to_u64() & 1)
+        }
+        DELAY => {
+            set_clock(n, field_type(f, 3), at[3], at[4], at[1])
+            let c = k.r64(n + CLOCK)
+            k.w64(c + C_TOLERANCE, own(at[2], k.r64(c + C_STRIDE)))
+        }
+        COLLECT_TIME => {
+            // The scheduler, the time and the number are the payload of an enum.
+            let t = field_type(f, 1)
+            let strategy = own(at[1], t)
+            let which = swift.values.case_of(strategy, t)
+            swift.values.project(strategy, t)
+            let row = swift.values.part_type(t, which)
+            set_clock(n, swift.meta.tuple_type(row, 0), strategy, at[2], strategy + swift.meta.tuple_offset(row, 1))
+            k.w64(n + LIMIT, if which == 0 { world.FOREVER } else { k.r64(strategy + swift.meta.tuple_offset(row, 2)) })
+            swift.values.drop(strategy, row)
+        }
+        op => {
+            set_clock(n, field_type(f, 2), at[2], at[3], at[1])
+            if op == TIMEOUT {
+                k.w64(n + RUN, k.r64(at[4]))
+                if k.r64(at[4]) != 0 { k.w64(n + RUN_SELF, objc.retain(k.r64(at[4] + 8))) }
+            }
+        }
+    }
+}
+
+/// The publisher above has accepted the step.
+fn begin_timed(n: u64, op: u64, sub: u64) needs { guest.App } {
+    match op {
+        MEASURE => note_time(k.r64(n + CLOCK))
+        TIMEOUT | COLLECT_TIME => restart(n, false)
+        _ => {}
+    }
+    subscribed(k.r64(n + DOWN), n)
+    // What keeps values back takes all there are.
+    if (op == DEBOUNCE || op == THROTTLE) && k.r64(n + STATE) == ACTIVE { request(sub, UNLIMITED) }
+}
+
+fn timed_arrived(n: u64, op: u64, p: u64) -> u64 needs { guest.App } {
+    let c = k.r64(n + CLOCK)
+    let t = k.r64(n + IN)
+    match op {
+        RECEIVE_ON => soon(n, action(n, SEND_IT, 0, own(p, t), t))
+        DELAY => at_time(n, due(c), action(n, SEND_IT, 0, own(p, t), t))
+        TIMEOUT => {
+            restart(n, true)
+            soon(n, action(n, SEND_IT, 0, own(p, t), t))
+        }
+        DEBOUNCE => {
+            keep(n, p, t)
+            restart(n, false)
+        }
+        THROTTLE => throttle(n, c, p)
+        MEASURE => {
+            let now = time_now(c)
+            let passed = time_call(c, k.r64(c + C_DISTANCE), k.r64(c + C_LAST), now, k.r64(c + C_STRIDE))
+            swift.values.assign_take(k.r64(c + C_LAST), now, k.r64(c + C_TIME))
+            heap.free(now)
+            let d = send(n, passed)
+            swift.values.drop(passed, k.r64(c + C_STRIDE))
+            return d
+        }
+        _ => {
+            let q = queue(n, t)
+            q.push(p)
+            if q.count() >= k.r64(n + LIMIT) {
+                let cell = heap.alloc(8)
+                k.w64(cell, q.to_array())
+                soon(n, action(n, SEND_IT, 0, cell, k.r64(n + OUT)))
+            }
+            return if k.r64(n + LIMIT) == world.FOREVER && k.r64(n + DEMAND) != UNLIMITED { 1 } else { NONE }
+        }
+    }
+    NONE
+}
+
+/// Sends a value at once if the last one is long enough ago; otherwise when the interval is over.
+priv fn throttle(n: u64, c: u64, p: u64) needs { guest.App } {
+    let t = k.r64(n + IN)
+    if k.r64(n + DEMAND) == NONE { return }
+    if k.r64(n + FLAG) != 0 {
+        if k.r64(n + LIMIT) != 0 { keep(n, p, t) }
+        return
+    }
+    if k.r64(c + C_LAST) == 0 {
+        note_time(c)
+        return soon(n, action(n, SEND_IT, 0, own(p, t), t))
+    }
+    let (now, open) = (time_now(c), later(c, k.r64(c + C_LAST)))
+    if swift.hashing.before(now, open, k.r64(c + C_TIME)) {
+        keep(n, p, t)
+        k.w64(n + FLAG, 1)
+        k.w64(n + TURN, k.r64(n + TURN) + 1)
+        at_time(n, open, action(n, TICK, k.r64(n + TURN), 0, 0))
+    } else {
+        swift.values.drop(open, k.r64(c + C_TIME))
+        note_time(c)
+        soon(n, action(n, SEND_IT, 0, own(p, t), t))
+    }
+    swift.values.drop(now, k.r64(c + C_TIME))
+}
+
+/// The publisher above is done.
+fn timed_ended(n: u64, op: u64, error: u64) needs { guest.App } {
+    if op == SUBSCRIBE_ON { return pass_end(n, error) }
+    objc.release(take(n + UP))
+    stop(n)
+    let t = k.r64(n + IN_FAILURE)
+    let last = action(n, END_IT, 0, if error == 0 { 0 } else { own(error, t) }, t)
+    match op {
+        // What a `throttle` still has comes at its time, and the end right behind it.
+        THROTTLE => if k.r64(n + FLAG) != 0 { k.w64(n + HELD, last) } else { soon(n, last) }
+        DELAY => at_time(n, due(k.r64(n + CLOCK)), last)
+        COLLECT_TIME => {
+            if error == 0 && queue(n, k.r64(n + IN)).count() != 0 { soon(n, action(n, FLUSH, 0, 0, 0)) }
+            soon(n, last)
+        }
+        _ => soon(n, last)
+    }
+}
+
+/// Whoever is below wants more.
+fn timed_asked(n: u64, op: u64, d: u64) needs { guest.App } {
+    match op {
+        SUBSCRIBE_ON => soon(n, action(n, ASK_FOR, d, 0, 0))
+        TIMEOUT => {
+            restart(n, false)
+            request(k.r64(n + UP), d)
+        }
+        _ => {
+            k.w64(n + DEMAND, more(k.r64(n + DEMAND), d))
+            if op == COLLECT_TIME { ask_for_arrays(n, d) }
+        }
+    }
+}
+
+/// `subscribe(on:)`: the subscription, demands and cancellation happen on the scheduler.
+fn subscribe_on(f: u64, p: u64, down: u64) needs { guest.App } {
+    let n = step(SUBSCRIBE_ON, facts(field_type(f, 0)), f, down)
+    keep_spec(n, f, p)
+    set_clock(n, field_type(f, 1), spec(n, 1), spec(n, 2), 0)
+    soon(n, action(n, SUBSCRIBE, 0, 0, 0))
+    objc.release(n)
+}
+
+/// Nobody below `subscribe(on:)` listens any more.
+fn cancel_later(n: u64) needs { guest.App } {
+    let up = take(n + UP)
+    if up != 0 { soon(n, action(up, CANCEL_IT, 0, 0, 0)) }
+    objc.release(up)
+}

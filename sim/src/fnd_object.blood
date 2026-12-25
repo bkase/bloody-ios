@@ -31,18 +31,46 @@ pub fn put_error(at: u64, domain: str, code: i64, message: str, path: str) needs
     objc.release(info)
 }
 
+/// What an error says under `key`: in its user info or, if it was an error of Swift's, by itself.
+/// The caller owns nothing; 0 if it says nothing.
+priv fn error_says(e: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let own = get_text(slot(e, 2), key)
+    if own != 0 { return own }
+    let swifts = swift.failures.says(e, key)
+    if swifts != 0 { return objc.autorelease(swifts) }
+    if key == "NSLocalizedFailureReason" && is_cocoa(e) && cocoa_reason(slot(e, 4).to_i64()) is .Some(s) { return string(s) }
+    0
+}
+priv fn is_cocoa(e: u64) -> bool needs { std.Unsafe, k.Sys } { text(slot(e, 1)) == "NSCocoaErrorDomain" }
+
+/// What Foundation says about one of its own errors; the file's name is in the user info.
+priv fn cocoa_text(e: u64) -> Option<str> needs { std.Unsafe, k.Sys, k.Call } {
+    if !is_cocoa(e) { return .None }
+    let path = get_text(slot(e, 2), "NSFilePath")
+    let url = get_text(slot(e, 2), "NSURL")
+    cocoa_message(slot(e, 4).to_i64(), last_component(if path != 0 { text(path) } else if url != 0 { url_path(url) } else { "" }))
+}
+
 priv fn error_message(e: u64) -> str needs { std.Unsafe, k.Sys, k.Call } {
-    let own = get_text(slot(e, 2), "NSLocalizedDescription")
+    let own = error_says(e, "NSLocalizedDescription")
     if own != 0 { return text(own) }
     if slot(e, 3) != 0 { return text(slot(e, 3)) }
-    let reason = get_text(slot(e, 2), "NSLocalizedFailureReason")
+    if cocoa_text(e) is .Some(s) { return s }
+    let reason = error_says(e, "NSLocalizedFailureReason")
     if reason != 0 { return "The operation couldn’t be completed. ${text(reason)}" }
     "The operation couldn’t be completed. (${text(slot(e, 1))} error ${slot(e, 4).to_i64()}.)"
 }
 
 priv fn describe_error(mut out: std.bytes.Bytes, e: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let own = swift.failures.original(e)
+    if own != 0 {
+        let v = swift.errors.value(own)
+        out.push_str(swift.show.describe(v.at, v.type_, true))
+        return
+    }
     let own = get_text(slot(e, 2), "NSLocalizedDescription")
-    let message = if own != 0 { text(own) } else if slot(e, 3) != 0 { text(slot(e, 3)) } else { "(null)" }
+    let debug = get_text(slot(e, 2), "NSDebugDescription")
+    let message = if own != 0 { text(own) } else if debug != 0 { text(debug) } else if slot(e, 3) != 0 { text(slot(e, 3)) } else { cocoa_text(e) ?? "(null)" }
     out.push_str("Error Domain=${text(slot(e, 1))} Code=${slot(e, 4).to_i64()} \"$message\"")
     let pairs = pairs_of(slot(e, 2))
     if pairs.is_empty() { return }
@@ -165,12 +193,6 @@ priv fn stop_listening(c: u64, who: u64, name: u64, object: u64) needs { std.Uns
 
 // ---- values by name ----
 
-/// Methods of our own classes that answer a plain number. The app's carry their types with them.
-const PLAIN_ANSWERS: [(str, u8); 14] = [
-    ("length", 'Q'), ("count", 'Q'), ("hash", 'Q'), ("integerValue", 'q'), ("longLongValue", 'q'), ("intValue", 'i'), ("unsignedIntegerValue", 'Q')
-    ("doubleValue", 'd'), ("floatValue", 'f'), ("boolValue", 'B'), ("timeIntervalSince1970", 'd'), ("timeIntervalSinceReferenceDate", 'd'), ("isFileURL", 'B'), ("code", 'q')
-]
-
 /// An NSNumber or object from the value a method with this return type left behind, or that lies
 /// at an address. 0 for types that have no object form here.
 priv fn box(letter: u8, bits: u64) -> u64 needs { std.Unsafe, k.Sys } {
@@ -191,20 +213,7 @@ priv fn box(letter: u8, bits: u64) -> u64 needs { std.Unsafe, k.Sys } {
     }
 }
 
-/// The type of a method's result: from its encoding, or what we know of our own.
-priv fn answer_type(o: u64, selector: u64) -> u8 needs { std.Unsafe, k.Sys } {
-    let types = objc.types_of(plain_class(o), selector)
-    if types != 0 {
-        let at = types
-        while k.r8(at) == 'r' || k.r8(at) == 'n' || k.r8(at) == 'V' { at += 1 }
-        return k.r8(at)
-    }
-    let name = k.cstr(selector)
-    for p in PLAIN_ANSWERS { if p.0 == name { return p.1 } }
-    '@'
-}
-
-priv fn capital(key: str) -> str { if key.is_empty() { "" } else { "${std.text.ascii_upper_str(key[0..1].clone())}${key[1..].clone()}" } }
+pub fn capital(key: str) -> str { if key.is_empty() { "" } else { "${std.text.ascii_upper_str(key[0..1].clone())}${key[1..].clone()}" } }
 
 /// The type that starts here, without the names of fields that types of variables carry.
 priv fn bare_type(at: u64) -> str needs { std.Unsafe, k.Sys } {
@@ -226,10 +235,17 @@ priv fn read_key(o: u64, key: str) -> Option<u64> needs { std.Unsafe, k.Sys, k.C
         let s = objc.sel(name)
         if !objc.responds(o, s) { continue }
         let t = answer_type(o, s)
-        // Structs come back in ways that differ by their make-up; the variable behind one is easier.
-        if t == '{' { break }
-        let bits = if t == 'd' || t == 'f' { answer_f64(o, s).to_bits() } else { guest.send(o, s, 0, 0) }
-        return .Some(box(t, bits))
+        if t.is_empty() { return .Some(guest.send(o, s, 0, 0)) }
+        if t.starts_with("{") {
+            let n = doubles_in(t)
+            // Others come back in ways that differ by their make-up; the variable is easier.
+            if n == 0 { break }
+            return .Some(objc.autorelease(new_value(t, guest.ask(o, s, [], []).d[0..n])))
+        }
+        let letter = t[0..1].clone()
+        let bits = if letter == "d" || letter == "f" { answer_f64(o, s).to_bits() } else { guest.send(o, s, 0, 0) }
+        let as_bytes: [u8] = t
+        return .Some(box(as_bytes[0], bits))
     }
     for name in ["_$key", "_is${capital(key)}", key.clone(), "is${capital(key)}"] {
         let .Some((offset, types)) = objc.variable(objc.isa(o), name) else { continue }
@@ -256,7 +272,10 @@ priv fn write_key(o: u64, key: str, value: u64) -> bool needs { std.Unsafe, k.Sy
     for name in ["set${capital(key)}:", "_set${capital(key)}:"] {
         let s = objc.sel(name)
         if !objc.responds(o, s) { continue }
-        let t = argument_type(objc.types_of(plain_class(o), s))
+        let types = objc.types_of(plain_class(o), s)
+        let own: str = if types == 0 { type_of_key(o, key) } else { "" }
+        let letters: [u8] = own
+        let t = if letters.len() > 0 { letters[0] } else { argument_type(types) }
         match t {
             '@' | '#' | 0 => { let _ = guest.send(o, s, value, 0) }
             'd' => { let _ = guest.send_f4(o, s, 0, 0, [as_double(value), 0.0, 0.0, 0.0]) }
@@ -429,7 +448,7 @@ priv enum ObjectFn {
     Assertion, AssertMethod, AssertFunction,
     CDefault, CAdd, CAddBlock, CRemove, CRemoveSome, CPost, CPostName, CPostInfo, NNew, NNewInfo, NInit, NName, NObject, NInfo, NDescribe, ODealloc,
     Log, LogV, FromClass, FromSelector, FromProtocol, ToClass, ToSelector, ToProtocol, FromRange, ToRange, FromPair, FromRect, FromAffine, FromInsets, ToPair, ToRect,
-    BlockCopy, BlockDealloc, Zone
+    BlockCopy, BlockDealloc, Zone, DescribeLike
 }
 
 const OBJECT_TABLE: [(str, ObjectFn); 111] = [
@@ -437,7 +456,7 @@ const OBJECT_TABLE: [(str, ObjectFn); 111] = [
     ("", .SendDelayed)
     ("", .BackgroundMain)
     ("-[NSObject description]", .Describe)
-    ("-[NSObject debugDescription]", .Describe)
+    ("-[NSObject debugDescription]", .DescribeLike)
     ("+[NSObject description]", .Describe)
     ("+[NSObject debugDescription]", .Describe)
     ("-[NSObject performSelector:withObject:afterDelay:]", .AfterDelay)
@@ -572,6 +591,8 @@ pub fn call_object(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
     match run {
         .None => f.ret(0)
         .Describe => f.ret(string(described(me)))
+        // A class that describes itself does so for debuggers too.
+        .DescribeLike => f.ret(guest.send(me, hot(S_DESCRIPTION), 0, 0))
         .SendDelayed => {
             // It must be out of the way before the message runs, which may cancel or repeat it.
             let _ = guest.send(slot(me, 1), slot(me, 3), slot(me, 2), 0)
@@ -598,7 +619,7 @@ pub fn call_object(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
         }
         .Implementation => f.ret(objc.method(objc.isa(me), f.x(2)))
         .ClassImplementation => f.ret(objc.method(me, f.x(2)))
-        .Unrecognized => raise("NSInvalidArgumentException", "-[${objc.name(objc.isa(me))} ${k.cstr(f.x(2))}]: unrecognized selector sent to instance 0x${hex(me)}")
+        .Unrecognized => raise("NSInvalidArgumentException", "-[${objc.shown(objc.isa(me))} ${k.cstr(f.x(2))}]: unrecognized selector sent to instance 0x${hex(me)}")
 
         .ValueFor => f.ret(if read_key(me, text(f.x(2))) is .Some(v) { v } else { guest.send(me, objc.sel("valueForUndefinedKey:"), f.x(2), 0) })
         .SetValueFor => { if !write_key(me, text(f.x(3)), f.x(2)) { let _ = guest.send(me, objc.sel("setValue:forUndefinedKey:"), f.x(2), f.x(3)) } }
@@ -634,8 +655,8 @@ pub fn call_object(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
         .ECode => f.ret(slot(me, 4))
         .EInfo | .XReason | .NObject => f.ret(slot(me, 2))
         .EMessage => f.ret(string(error_message(me)))
-        .EReason => f.ret(get_text(slot(me, 2), "NSLocalizedFailureReason"))
-        .ERecovery => f.ret(get_text(slot(me, 2), "NSLocalizedRecoverySuggestion"))
+        .EReason => f.ret(error_says(me, "NSLocalizedFailureReason"))
+        .ERecovery => f.ret(error_says(me, "NSLocalizedRecoverySuggestion"))
         .EOptions => f.ret(get_text(slot(me, 2), "NSLocalizedRecoveryOptions"))
         .EUnderlying => {
             let one = get_text(slot(me, 2), "NSUnderlyingError")
@@ -709,7 +730,7 @@ pub fn call_object(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
 
         .Log => log(me, f.stack())
         .LogV => log(me, f.x(1))
-        .FromClass => f.ret(if me == 0 { 0 } else { string(objc.name(me)) })
+        .FromClass => f.ret(if me == 0 { 0 } else { string(objc.shown(me)) })
         .FromSelector => f.ret(if me == 0 { 0 } else { string(k.cstr(me)) })
         // A protocol's name is its second word.
         .FromProtocol => f.ret(if me == 0 { 0 } else { string(k.cstr(k.r64(me + 8))) })

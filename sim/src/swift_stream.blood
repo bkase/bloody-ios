@@ -1,0 +1,364 @@
+/// What is behind an `AsyncStream` or `AsyncThrowingStream`: values that wait for a reader, or
+/// readers that wait for a value, never both.
+///
+/// A stream and its iterators share a source; a source made from a closure that builds the stream
+/// has a store, which the continuations share too. When the last stream and iterator is gone the
+/// store is closed, and says so to whoever fills it.
+namespace swift.stream
+
+// The words of a store behind the object's header.
+const TYPE: u64 = 16
+/// Readers, and values nobody has read, each in a list with the oldest first.
+const READERS: u64 = 24
+const VALUES: u64 = 32
+const COUNT: u64 = 40
+/// How many values may wait, and which ones go if there are more: one of the policies below.
+const POLICY: u64 = 48
+const LIMIT: u64 = 56
+/// `onTermination`.
+const HANDLER: u64 = 64
+const HANDLER_SELF: u64 = 72
+const STATE: u64 = 80
+/// The error it ended with, until a reader has seen it.
+const ERROR: u64 = 88
+/// A stream that throws has one reader at a time.
+const THROWS: u64 = 96
+/// A function of ours that is told when a reader begins to wait, and its argument, retained.
+const PULLER: u64 = 104
+const PULLER_SELF: u64 = 112
+const STORE_BYTES: u64 = 120
+
+// Cases of `BufferingPolicy`, those with a number first.
+const OLDEST: u64 = 0
+const NEWEST: u64 = 1
+const UNBOUNDED: u64 = 2
+
+const OPEN: u64 = 0
+const CLOSED: u64 = 1
+
+// Cases of `YieldResult` and of `Termination`.
+const ENQUEUED: u64 = 0
+const DROPPED: u64 = 1
+const TERMINATED: u64 = 2
+const FINISHED: u64 = 0
+const CANCELLED: u64 = 1
+
+// The words of a source: a store, or a closure to ask for each value and one to call when the
+// reader is cancelled.
+const STORE: u64 = 16
+const MAKE: u64 = 24
+const MAKE_SELF: u64 = 32
+const STOPPED: u64 = 40
+const STOPPED_SELF: u64 = 48
+const SOURCE_BYTES: u64 = 56
+
+// A reader that waits: the next one, its task, where the value goes, the error it gets, and the
+// record that hears of the task's cancellation.
+const NEXT: u64 = 0
+const TASK: u64 = 8
+const TO: u64 = 16
+const FAILED: u64 = 24
+const RECORD: u64 = 32
+const READER_BYTES: u64 = 40
+
+const ROOT: u64 = world.PART_ROOTS + (api.STREAMS - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+const STORE_CLASS: u64 = ROOT
+const SOURCE_CLASS: u64 = ROOT + 8
+/// Code that closes the store in x20, and that stops the source in x20.
+const CLOSE_CODE: u64 = ROOT + 16
+const STOP_CODE: u64 = ROOT + 24
+/// The first word [[swift.streams]] may use.
+pub const REST: u64 = ROOT + 32
+
+pub fn create(store_end: u64, source_end: u64, close: u64, stop: u64) needs { std.Unsafe, k.Sys } {
+    let object = k.r64(swift.classes.ROOT)
+    k.w64(STORE_CLASS, swift.classes.define("Swift.AsyncStream._Storage", object, STORE_BYTES, store_end, 0))
+    k.w64(SOURCE_CLASS, swift.classes.define("Swift.AsyncStream._Context", object, SOURCE_BYTES, source_end, 0))
+    k.w64(CLOSE_CODE, close)
+    k.w64(STOP_CODE, stop)
+}
+
+// ---- making them ----
+
+/// A new store for values of type `t`; `policy` is the address of a `BufferingPolicy`.
+pub fn store(t: u64, policy: u64, throws: bool) -> u64 needs { guest.App } {
+    let s = swift.classes.create(k.r64(STORE_CLASS))
+    let which = swift.values.case_of(policy, policy_type(t, throws))
+    k.w64(s + TYPE, t)
+    k.w64(s + POLICY, which)
+    k.w64(s + LIMIT, if which == UNBOUNDED { 0 } else { std.num.max(k.r64(policy).to_i64(), 0).to_u64() })
+    k.w64(s + THROWS, if throws { 1 } else { 0 })
+    s
+}
+
+/// A new store that keeps everything.
+pub fn unlimited_store(t: u64, throws: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = swift.classes.create(k.r64(STORE_CLASS))
+    k.w64(s + TYPE, t)
+    k.w64(s + POLICY, UNBOUNDED)
+    k.w64(s + THROWS, if throws { 1 } else { 0 })
+    s
+}
+
+/// Has `run` called with `me` whenever a reader begins to wait.
+pub fn set_puller(s: u64, run: u64, me: u64) needs { std.Unsafe } {
+    k.w64(s + PULLER, run)
+    k.w64(s + PULLER_SELF, objc.retain(me))
+}
+
+priv fn policy_type(t: u64, throws: bool) -> u64 needs { guest.App } { of_kind(t, throws, "15BufferingPolicyO") }
+
+/// A type inside `Continuation`, for streams of `t`.
+priv fn of_kind(t: u64, throws: bool, name: str) -> u64 needs { guest.App } {
+    if throws { swift.meta.apply("Scs12ContinuationV$name", [t, swift.meta.existential([swift.types.find("s5ErrorP")], false, 0)]) } else { swift.meta.apply("ScS12ContinuationV$name", [t]) }
+}
+
+/// A source that reads from a store, which it owns now.
+pub fn source(store: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = swift.classes.create(k.r64(SOURCE_CLASS))
+    k.w64(c + STORE, store)
+    c
+}
+
+/// A source that asks a closure for each value. It owns the closures.
+pub fn source_from(make: u64, make_self: u64, stopped: u64, stopped_self: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = swift.classes.create(k.r64(SOURCE_CLASS))
+    for w in [(MAKE, make), (MAKE_SELF, make_self), (STOPPED, stopped), (STOPPED_SELF, stopped_self)] { k.w64(c + w.0, w.1) }
+    c
+}
+
+/// The last stream and iterator are gone.
+pub fn end_source(c: u64) needs { guest.App } {
+    if k.r64(c + STORE) != 0 {
+        close(k.r64(c + STORE))
+        objc.release(k.r64(c + STORE))
+    }
+    objc.release(k.r64(c + MAKE_SELF))
+    objc.release(k.r64(c + STOPPED_SELF))
+    objc.free(c)
+}
+
+/// The last continuation is gone, and so is the source.
+pub fn end_store(s: u64) needs { guest.App } {
+    tell(s, CANCELLED, 0)
+    let v = k.r64(s + VALUES)
+    while v != 0 {
+        let next = k.r64(v)
+        swift.values.destroy(value_at(v, k.r64(s + TYPE)), k.r64(s + TYPE))
+        heap.free(v)
+        v = next
+    }
+    objc.release(k.r64(s + ERROR))
+    objc.release(k.r64(s + PULLER_SELF))
+    objc.free(s)
+}
+
+// ---- `onTermination` ----
+
+pub fn handler(s: u64) -> (u64, u64) needs { std.Unsafe } { (k.r64(s + HANDLER), k.r64(s + HANDLER_SELF)) }
+
+pub fn set_handler(s: u64, function: u64, me: u64) needs { guest.App } {
+    let old = k.r64(s + HANDLER_SELF)
+    k.w64(s + HANDLER, function)
+    k.w64(s + HANDLER_SELF, me)
+    objc.release(old)
+}
+
+/// Tells the handler, once, how the stream ended.
+priv fn tell(s: u64, how: u64, error: u64) needs { guest.App } {
+    let (function, me) = handler(s)
+    if function == 0 { return }
+    k.w64(s + HANDLER, 0)
+    k.w64(s + HANDLER_SELF, 0)
+    let t = of_kind(k.r64(s + TYPE), k.r64(s + THROWS) != 0, "11TerminationO")
+    let p = heap.zalloc(16)
+    if k.r64(s + THROWS) != 0 && how == FINISHED {
+        // `finished(Failure?)`; no error is nil, and an error pointer of 0 is just that.
+        k.w64(p, objc.retain(error))
+    }
+    swift.values.set_case(p, how, t)
+    let c = swift.code.Call.to(function)
+    c.x(0, p)
+    c.self_(me)
+    c.run()
+    c.done()
+    swift.values.destroy(p, t)
+    heap.free(p)
+    objc.release(me)
+}
+
+// ---- values ----
+
+priv fn value_at(v: u64, t: u64) -> u64 needs { std.Unsafe } { swift.abi.align_up(v + 8, swift.abi.align_mask(t)) }
+
+/// Adds a block at the end of a list.
+priv fn append(list: u64, block: u64) needs { std.Unsafe } {
+    let at = list
+    while k.r64(at) != 0 { at = k.r64(at) }
+    k.w64(at, block)
+    k.w64(block, 0)
+}
+
+/// Offers a value, which is moved from `from`, and writes the `YieldResult` to `to`.
+pub fn yield_(s: u64, from: u64, to: u64) needs { guest.App } {
+    let t = k.r64(s + TYPE)
+    let limit = k.r64(s + LIMIT)
+    let n = k.r64(s + COUNT)
+    let answers = of_kind(t, k.r64(s + THROWS) != 0, "11YieldResultO")
+    if k.r64(s + STATE) != OPEN {
+        swift.values.destroy(from, t)
+        swift.values.set_case(to, TERMINATED, answers)
+        return
+    }
+    let policy = k.r64(s + POLICY)
+    let remaining = if policy == UNBOUNDED { 0x7fff_ffff_ffff_ffff } else if limit > n { limit - n - 1 } else { 0 }
+    if k.r64(s + READERS) != 0 {
+        k.w64(to, if policy == UNBOUNDED { remaining } else { limit })
+        swift.values.set_case(to, ENQUEUED, answers)
+        serve(s, from, 0)
+        return
+    }
+    if policy != UNBOUNDED && n >= limit && (policy == OLDEST || n == 0) {
+        swift.values.take(to, from, t)
+        swift.values.set_case(to, DROPPED, answers)
+        return
+    }
+    let v = heap.alloc(8 + swift.abi.align_mask(t) + swift.abi.size(t))
+    swift.values.take(value_at(v, t), from, t)
+    if policy != UNBOUNDED && n >= limit {
+        take_value(s, to)
+        swift.values.set_case(to, DROPPED, answers)
+    } else {
+        k.w64(to, remaining)
+        swift.values.set_case(to, ENQUEUED, answers)
+    }
+    append(s + VALUES, v)
+    k.w64(s + COUNT, k.r64(s + COUNT) + 1)
+}
+
+/// Offers a value for which nobody wants the answer.
+pub fn offer(s: u64, from: u64) needs { guest.App } {
+    let answers = of_kind(k.r64(s + TYPE), k.r64(s + THROWS) != 0, "11YieldResultO")
+    let answer = swift.values.room(answers)
+    yield_(s, from, answer)
+    swift.values.drop(answer, answers)
+}
+
+/// Moves the oldest value out.
+priv fn take_value(s: u64, to: u64) needs { guest.App } {
+    let v = k.r64(s + VALUES)
+    let t = k.r64(s + TYPE)
+    k.w64(s + VALUES, k.r64(v))
+    k.w64(s + COUNT, k.r64(s + COUNT) - 1)
+    swift.values.take(to, value_at(v, t), t)
+    heap.free(v)
+}
+
+/// Gives the first reader a value, or with no value the end, or an error.
+priv fn serve(s: u64, from: u64, error: u64) needs { guest.App } {
+    let r = k.r64(s + READERS)
+    k.w64(s + READERS, k.r64(r))
+    let t = k.r64(s + TYPE)
+    if from != 0 { swift.values.take(k.r64(r + TO), from, t) }
+    if error == 0 { swift.values.store_tag(k.r64(r + TO), if from == 0 { 1 } else { 0 }, 1, t) }
+    k.w64(r + FAILED, error)
+    swift.task.wake(k.r64(r + TASK))
+}
+
+/// `finish`: no values come any more. The error, or 0, is moved.
+pub fn finish(s: u64, error: u64) needs { guest.App } {
+    if k.r64(s + STATE) == OPEN {
+        k.w64(s + STATE, CLOSED)
+        k.w64(s + ERROR, objc.retain(error))
+    }
+    tell(s, FINISHED, error)
+    objc.release(error)
+    while k.r64(s + READERS) != 0 {
+        let e = k.r64(s + ERROR)
+        k.w64(s + ERROR, 0)
+        serve(s, 0, e)
+    }
+}
+
+/// The reader does not want any more.
+pub fn close(s: u64) needs { guest.App } {
+    tell(s, CANCELLED, 0)
+    finish(s, 0)
+}
+
+// ---- reading ----
+
+/// How a read went: done, with an error or 0, or waiting as `reader`, for which [[outcome]] says
+/// more when the task goes on.
+@derive(Copy)
+pub enum Read { Done(u64), Waits(u64) }
+
+/// Puts the next value or nil at `to`, an optional, now or later. The task goes on at `resume`
+/// with `context` if it has to wait.
+pub fn read(s: u64, to: u64, resume: u64, context: u64) -> Read needs { guest.App } {
+    // `Task.cancel` before now counts as well.
+    if swift.task.is_cancelled(swift.task.current(), false) { close(s) }
+    let t = k.r64(s + TYPE)
+    if k.r64(s + VALUES) != 0 {
+        take_value(s, to)
+        swift.values.store_tag(to, 0, 1, t)
+        return .Done(0)
+    }
+    if k.r64(s + STATE) != OPEN {
+        let e = k.r64(s + ERROR)
+        k.w64(s + ERROR, 0)
+        if e == 0 { swift.values.store_tag(to, 1, 1, t) }
+        return .Done(e)
+    }
+    if k.r64(s + THROWS) != 0 && k.r64(s + READERS) != 0 { swift.tasks.crash("attempt to await next() on more than one task") }
+    let r = heap.zalloc(READER_BYTES)
+    k.w64(r + TO, to)
+    k.w64(r + RECORD, swift.task.add_record(swift.task.HANDLER, k.r64(CLOSE_CODE), s))
+    k.w64(r + TASK, swift.task.park(resume, context))
+    append(s + READERS, r)
+    if k.r64(s + PULLER) != 0 { let _ = guest.call(k.r64(s + PULLER), k.r64(s + PULLER_SELF), 0, 0, 0) }
+    .Waits(r)
+}
+
+/// The error a reader got, or 0. Call it once, as the task that waited.
+pub fn outcome(r: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let error = k.r64(r + FAILED)
+    swift.task.remove_record(k.r64(r + RECORD))
+    heap.free(r)
+    error
+}
+
+// ---- sources that ask a closure ----
+
+/// The store of a source, or 0 if it asks a closure.
+/// Its store when only the newest `n` values wait to be read.
+pub fn newest_store(t: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = unlimited_store(t, false)
+    k.w64(s + POLICY, NEWEST)
+    k.w64(s + LIMIT, n)
+    s
+}
+pub fn store_of(c: u64) -> u64 needs { std.Unsafe } { k.r64(c + STORE) }
+
+/// Begins to ask: the closure, which is 0 if there is nothing more to get, its `self` retained for
+/// as long as it runs, and the record that hears of the task's cancellation.
+pub fn ask(c: u64) -> (u64, u64, u64) needs { guest.App } {
+    let r = swift.task.add_record(swift.task.HANDLER, k.r64(STOP_CODE), c)
+    if swift.task.is_cancelled(swift.task.current(), false) { stop(c) }
+    (k.r64(c + MAKE), objc.retain(k.r64(c + MAKE_SELF)), r)
+}
+
+/// The closure said that this was all, or failed.
+pub fn exhausted(c: u64) needs { guest.App } {
+    let me = k.r64(c + MAKE_SELF)
+    k.w64(c + MAKE, 0)
+    k.w64(c + MAKE_SELF, 0)
+    objc.release(me)
+}
+
+/// The reader was cancelled.
+pub fn stop(c: u64) needs { guest.App } {
+    if k.r64(c + MAKE) == 0 { return }
+    exhausted(c)
+    if k.r64(c + STOPPED) != 0 { swift.code.run_closure(k.r64(c + STOPPED), k.r64(c + STOPPED_SELF)) }
+}

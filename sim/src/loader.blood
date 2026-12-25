@@ -72,19 +72,21 @@ priv fn name_is(at: u64, want: str) -> bool needs { std.Unsafe } {
 priv fn bad(path: str, why: str) -> LoadError { LoadError { path: path.clone(), why: why.clone() } }
 
 /// Loads the app's main binary and every library it brings along. Returns the number of images.
-pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
     map_image(mut l, path)?
     for i in 0..k.r64(world.NIMAGES) { fix(mut l, i)? }
+    k.w64(world.LINKED, k.r64(world.NIMAGES))
     layout_tlv()
     for i in 0..k.r64(world.NIMAGES) { objc.add_image(image_base(i)) }
 }
 
 /// Loads one more library into a running app. Returns its image number.
-pub fn load_more(mut l: Linker, path: str) -> u64 needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+pub fn load_more(mut l: Linker, path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
     let first = k.r64(world.NIMAGES)
     map_image(mut l, path)?
     for i in first..k.r64(world.NIMAGES) {
         fix(mut l, i)?
+        k.w64(world.LINKED, i + 1)
         objc.add_image(image_base(i))
     }
     first
@@ -97,7 +99,7 @@ priv fn already(path: str) -> bool needs { std.Unsafe, k.Sys } {
     false
 }
 
-priv fn map_image(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, std.os.Libc, std.sys.Fs } fails { LoadError } {
+priv fn map_image(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
     if already(path) { return }
     let map = std.os.mmap_ro(path) catch { e => fail bad(path, "cannot open: $e") }
     defer close(move map)
@@ -218,6 +220,59 @@ priv fn at_offset(m: binfmt.Mach64File, base: u64, text: u64, off: u64) -> u64 {
     0
 }
 
+/// The address an image exports under this name, or 0: follows the name down the tree of
+/// [[add_exports]].
+pub fn find_export(base: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    // The tree's place comes from its own load command, or in older files from the one for fixups.
+    let own = command(base, 0x33)
+    let info = command(base, 0x22)
+    let at = if own != 0 { own + 8 } else if info != 0 { info + 40 } else { return 0 }
+    if k.r32(at + 4) == 0 { return 0 }
+    let trie = layout(base).linkedit + k.r32(at).to_u64()
+    let want: [u8] = name
+    let done: u64 = 0
+    let node = trie
+    while true {
+        let r = Reader { at: node }
+        let bytes = uleb(mut r)
+        if done == want.len() {
+            if bytes == 0 { return 0 }
+            let flags = uleb(mut r)
+            if (flags & 0x8) != 0 { return 0 }
+            let v = uleb(mut r)
+            return if (flags & 3) == 2 { v } else { base + v }
+        }
+        let kids = r.at + bytes
+        let c = Reader { at: kids + 1 }
+        let next: u64 = 0
+        for _ in 0..k.r8(kids) {
+            let len = k.cstr_len(c.at)
+            let same = len > 0 && done + len <= want.len()
+            for i in 0..(if same { len } else { 0 }) { if k.r8(c.at + i) != want[done + i] { same = false } }
+            c.at += len + 1
+            let child = uleb(mut c)
+            if same {
+                next = trie + child
+                done += len
+                break
+            }
+        }
+        if next == 0 { return 0 }
+        node = next
+    }
+    0
+}
+
+/// The image an app means by a path such as `@rpath/Name.dylib`: its number, or none.
+pub fn image_named(path: str) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let name = path[((path.rfind("/") ?? 0) + (if path.contains("/") { 1 } else { 0 }))..].clone()
+    for i in 0..k.r64(world.NIMAGES) {
+        let have = k.cstr(image_path(i))
+        if have == path || have.ends_with("/$name") { return .Some(i) }
+    }
+    .None
+}
+
 priv struct Node {
     at: u64
     name: str
@@ -252,22 +307,44 @@ priv fn add_exports(mut l: Linker, m: binfmt.Mach64File, base: u64, text: u64) n
     }
 }
 
+/// What follows from the declaration of a type of ours: the number of an enum's case, or what the
+/// compiler writes for a type by itself. 0 for any other name.
+priv fn derived(name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    if !name.starts_with("_$$s") { return 0 }
+    if !name.ends_with("FWC") { return swift.derived.find(name[3..]) }
+    let .Some(n) = swift.types.case_number(name[3..]) else { return 0 }
+    let at = world.statics(8)
+    k.w64(at, n)
+    at
+}
+
 /// What an import binds to. A function nobody has gets a stub that names it when called.
-priv fn resolve(mut l: Linker, name: str, weak: bool) -> u64 needs { std.Unsafe, k.Sys } {
-    if l.names.get_view_str(name) is .Some(a) { return a.to_owned() }
-    if weak { return 0 }
-    let at: u64 = 0
+priv fn resolve(mut l: Linker, name: str, weak: bool) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if l.names.get_view_str(name) is .Some(a) { return swift.types.linked(a.to_owned()) }
+    let at = derived(name)
+    if at != 0 {
+        l.names.insert(name.clone(), at)
+        return swift.types.linked(at)
+    }
+    if weak {
+        l.missing.push("$name (optional)")
+        return 0
+    }
+    if (name.starts_with("_$$s") && name.ends_with("MV")) || name.starts_with("__swift_FORCE_LOAD_$$_") {
+        // How key paths reach a property of ours. Zeros say: by the accessors the app has listed
+        // itself; see `swift_keypaths.blood`. Or what makes a linker keep a library that is only
+        // there for its side effects; nobody looks at it.
+        at = world.statics(8)
+        l.names.insert(name.clone(), at)
+        return at
+    }
     if name.starts_with("_OBJC_CLASS_$$_") {
         at = objc.placeholder(name[14..])
     } else if name.starts_with("_OBJC_METACLASS_$$_") {
         at = k.r64(objc.placeholder(name[18..]))
     } else {
-        let n = k.r64(world.NMISSING)
-        if api.number(api.MISSING, n) == stubs.NUMBERS { k.die("the app needs too many functions nobody has") }
-        k.w64(world.NMISSING, n + 1)
-        k.w64(world.MISSING + n * 8, world.static_str(name))
         if k.r64(world.TRACE) != 0 { let _ = k.Sys.write_bytes(2, "[link] nobody has $name\n") }
-        at = stubs.import(api.number(api.MISSING, n))
+        at = api.stand_in(name)
     }
     l.missing.push(name.clone())
     l.names.insert(name.clone(), at)
@@ -312,7 +389,7 @@ priv fn layout(base: u64) -> Layout needs { std.Unsafe } {
     out
 }
 
-priv fn fix(mut l: Linker, index: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+priv fn fix(mut l: Linker, index: u64) needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
     let base = image_base(index)
     let map = layout(base)
     let chains = command(base, 0x34)
@@ -340,7 +417,7 @@ const PTR_64: u16 = 2
 const PTR_64_OFFSET: u16 = 6
 
 /// Modern fixups: each page's pointers form a linked list, every link says bind or rebase.
-priv fn chained(mut l: Linker, base: u64, at: u64, index: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+priv fn chained(mut l: Linker, base: u64, at: u64, index: u64) needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
     let starts = at + k.r32(at + 4).to_u64()
     let imports = at + k.r32(at + 8).to_u64()
     let names = at + k.r32(at + 12).to_u64()
@@ -437,7 +514,7 @@ priv fn rebase(map: Layout, from: u64, size: u64, slide: u64) needs { std.Unsafe
 
 /// The matching byte program for imports.
 @overflow(wrap)
-priv fn bind(mut l: Linker, map: Layout, from: u64, size: u64, weak_table: bool) needs { std.Unsafe, k.Sys } {
+priv fn bind(mut l: Linker, map: Layout, from: u64, size: u64, weak_table: bool) needs { std.Unsafe, k.Sys, k.Call } {
     let r = Reader { at: from }
     let at: u64 = 0
     let to: u64 = 0
