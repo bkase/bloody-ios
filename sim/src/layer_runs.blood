@@ -1,0 +1,696 @@
+/// Core Animation's animations under way.
+///
+/// A layer object holds what the app set, and a record of `layer.blood` what is drawn of it. While a
+/// layer has animations, a second object lies beside the first, a copy that only exists to be shown: with
+/// every picture it is copied anew, each animation writes into it what it says for that moment, one after
+/// the other, and a record of its own is made from it like that of any other layer. The app's object
+/// never changes, which is what Core Animation calls the model and the presentation.
+namespace graphics
+
+// ---- what the whole app has ----
+
+/// 64 words of library [[api.LATE]], the second half of which belongs to layers.
+const RUNS_ROOT: u64 = world.PART_ROOTS + (api.LATE - api.SWIFT_PARTS) * world.PART_ROOT_BYTES + 128
+/// The layers that have animations, not retained.
+const ANIMATED: u64 = RUNS_ROOT
+/// Not 0 while any of them moves, or waits to begin.
+pub const RUNNING: u64 = RUNS_ROOT + 8
+/// How often changes have been committed, from 1 on: a layer is on the screen, for its own changes to be
+/// animated, once it has been through one of these.
+const COMMITS: u64 = RUNS_ROOT + 16
+/// Layers that show several copies of what is in them.
+const COPIERS: u64 = RUNS_ROOT + 24
+/// A block of rare values as they are for a layer that has none: see [[rare]].
+const USUAL_RARE: u64 = RUNS_ROOT + 40
+
+// ---- an animation that a layer has ----
+
+const R_ANIMATION: u64 = 0
+const R_KEY: u64 = 8
+/// When it began in the layer's own time, once it has, and whether it was told so.
+const R_BEGIN: u64 = 16
+const R_STARTED: u64 = 24
+const R_TOLD: u64 = 32
+/// It is over but stays.
+const R_OVER: u64 = 40
+/// The transaction it was added in, or 0.
+const R_GROUP: u64 = 48
+/// For a transition what the layer showed before, as operations.
+const R_BEFORE: u64 = 56
+const R_BYTES: u64 = 64
+
+/// Seconds, as `CACurrentMediaTime` counts them.
+pub fn seconds_now() -> f64 needs { std.Unsafe } { sched.now().to_f64() / 1.0e9 }
+
+/// The time of a layer when it is `t` for the whole app: each layer around it, and itself, may be
+/// faster, later or held.
+pub fn time_in(l: u64, t: f64) -> f64 needs { std.Unsafe } {
+    if l == 0 { return t }
+    let around = time_in(k.r64(l + L_SUPER), t)
+    let r = k.r64(l + L_RARE)
+    if r == 0 { around } else { (around - k.rf64(r + K_BEGIN)) * k.rf64(r + K_SPEED) + k.rf64(r + K_OFFSET) }
+}
+/// The other way around. A layer that is held has no time to go back to.
+pub fn time_from(l: u64, t: f64) -> f64 needs { std.Unsafe } {
+    if l == 0 { return t }
+    let r = k.r64(l + L_RARE)
+    let around = if r == 0 { t } else { (if k.rf64(r + K_SPEED) == 0.0 { 0.0 } else { (t - k.rf64(r + K_OFFSET)) / k.rf64(r + K_SPEED) }) + k.rf64(r + K_BEGIN) }
+    time_from(k.r64(l + L_SUPER), around)
+}
+
+/// Is the layer in a tree that the screen shows?
+priv fn in_tree(l: u64) -> bool needs { std.Unsafe } {
+    let top = l
+    while k.r64(top + L_SUPER) != 0 { top = k.r64(top + L_SUPER) }
+    layer.is_in(record(top), layer.root())
+}
+
+/// Has the screen shown it, before the changes made now?
+priv fn is_committed(l: u64) -> bool needs { std.Unsafe } {
+    let now = k.r64(COMMITS)
+    let at = l
+    while k.r64(at + L_SUPER) != 0 {
+        if k.r64(at + L_SINCE) > now { return false }
+        at = k.r64(at + L_SUPER)
+    }
+    layer.is_in(record(at), layer.root())
+}
+
+// ---- adding and taking away ----
+
+/// Adds a copy of an animation to a layer, in place of the one with the same key.
+pub fn add_animation(l: u64, animation: u64, key: u64) needs { guest.App } {
+    if animation == 0 { return }
+    let name = foundation.text(key)
+    let copy = guest.tell(animation, "copyWithZone:", [0])
+    if key != 0 { remove_animation(l, name) }
+    let t = transaction_curve()
+    if k.rf64(copy + M_LENGTH) <= 0.0 && k.rf64(copy + M_REPEAT_LENGTH) <= 0.0 { k.wf64(copy + M_LENGTH, transaction_length()) }
+    if k.r64(copy + M_TIMING) == 0 && t != 0 { k.w64(copy + M_TIMING, objc.retain(t)) }
+    let r = heap.zalloc(R_BYTES)
+    k.w64(r + R_ANIMATION, copy)
+    k.w64(r + R_KEY, if key == 0 { 0 } else { foundation.new_string(name) })
+    if part.is(copy, "CATransition") { k.w64(r + R_BEFORE, layer.block(layer.operations(record(l)))) }
+    if seq.len(TRANSACTIONS) > 0 {
+        let x = seq.last(TRANSACTIONS)
+        k.w64(r + R_GROUP, x)
+        k.w64(x + X_OPEN, k.r64(x + X_OPEN) + 1)
+    }
+    if seq.len(l + L_RUNS) == 0 { seq.push(ANIMATED, l) }
+    seq.push(l + L_RUNS, r)
+    k.w64(RUNNING, 1)
+    layer.changed()
+}
+/// Where the last item of a list lies, as something to read words of: a transaction, or a place full of
+/// nothing.
+priv fn seq_last(at: u64) -> u64 needs { std.Unsafe } { if seq.len(at) == 0 { NO_TRANSACTION } else { seq.last(at) } }
+
+priv fn run_for(l: u64, key: str) -> u64 needs { std.Unsafe, k.Sys } {
+    for r in seq.items(l + L_RUNS) { if k.r64(r + R_KEY) != 0 && foundation.text(k.r64(r + R_KEY)) == key { return r } }
+    0
+}
+pub fn animation_for(l: u64, key: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let r = run_for(l, key)
+    if r == 0 { 0 } else { k.r64(r + R_ANIMATION) }
+}
+pub fn animation_keys(l: u64) -> Vec<u64> needs { std.Unsafe } { [k.r64(r + R_KEY) for r in seq.items(l + L_RUNS) if k.r64(r + R_KEY) != 0] }
+
+pub fn remove_animation(l: u64, key: str) needs { guest.App } {
+    let r = run_for(l, key)
+    if r != 0 { end_run(l, r, false) }
+}
+pub fn remove_animations(l: u64) needs { guest.App } {
+    for r in seq.items(l + L_RUNS) { end_run(l, r, false) }
+    if record(l) != 0 && k.r64(record(l) + layer.MOVES) != 0 {
+        layer.stop(record(l))
+        place(l)
+    }
+}
+
+/// Takes a run away and tells whoever wants to know.
+priv fn end_run(l: u64, r: u64, whole: bool) needs { guest.App } {
+    if !seq.remove(l + L_RUNS, r) { return }
+    if seq.len(l + L_RUNS) == 0 {
+        let _ = seq.remove(ANIMATED, l)
+        drop_shown(l)
+    }
+    layer.changed()
+    let a = k.r64(r + R_ANIMATION)
+    objc.release(k.r64(r + R_KEY))
+    layer.free_block(k.r64(r + R_BEFORE))
+    let x = k.r64(r + R_GROUP)
+    heap.free(r)
+    let d = k.r64(a + M_DELEGATE)
+    if objc.responds(d, objc.sel("animationDidStop:finished:")) { let _ = guest.tell(d, "animationDidStop:finished:", [a, if whole { 1 } else { 0 }]) }
+    objc.release(a)
+    if x != 0 {
+        k.w64(x + X_OPEN, k.r64(x + X_OPEN) - 1)
+        settle_transaction(x)
+    }
+}
+
+// ---- the copy that is shown ----
+
+/// The copy of a layer that is shown, or 0 if it is shown as it is.
+pub fn shown_copy(l: u64) -> u64 needs { std.Unsafe } { k.r64(l + L_SHOWN) }
+
+priv fn make_shown(l: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = heap.zalloc(objc.instance_size(objc.isa(l)))
+    k.w64(s + L_RECORD, layer.new(0, 0))
+    k.w64(l + L_SHOWN, s)
+    layer.show_as(record(l), record(s))
+    s
+}
+priv fn drop_shown(l: u64) needs { std.Unsafe, k.Sys } {
+    let s = k.r64(l + L_SHOWN)
+    if s == 0 { return }
+    k.w64(l + L_SHOWN, 0)
+    if record(l) != 0 { layer.show_as(record(l), 0) }
+    layer.free(record(s))
+    heap.free(k.r64(s + L_RARE))
+    heap.free(s)
+    layer.changed()
+}
+
+/// Words of an object that its copy must not have: they are lists and objects of its own.
+priv fn copy_values(l: u64, s: u64) needs { std.Unsafe, k.Sys } {
+    let own = record(s)
+    let more = k.r64(s + L_RARE)
+    let size = objc.instance_size(class_of_ours(l))
+    let _ = k.Sys.memcpy(s, l, size)
+    k.w64(s + L_RECORD, own)
+    for at in [L_SUBS, L_RUNS, L_SHOWN, L_DIRTY] { k.w64(s + at, 0) }
+    k.w64(s + L_RARE, more)
+    if k.r64(l + L_RARE) != 0 {
+        if more == 0 { k.w64(s + L_RARE, heap.alloc(K_BYTES)) }
+        let _ = k.Sys.memcpy(k.r64(s + L_RARE), k.r64(l + L_RARE), K_BYTES)
+    }
+    layer.copy_numbers(record(l), own)
+    // What UIKit moves right now is somewhere else than the app says.
+    if k.r64(record(l) + layer.MOVES) != 0 { read_back(s) }
+}
+/// The class of ours that a layer of the app's is made from.
+priv fn class_of_ours(l: u64) -> u64 needs { std.Unsafe } {
+    let c = objc.isa(l)
+    while c >= world.IMAGES { c = objc.superclass(c) }
+    c
+}
+
+/// Brings all layers with animations to where they are now: once in every turn, before the picture is
+/// taken.
+pub fn show_runs() needs { guest.App } {
+    if seq.len(ANIMATED) == 0 {
+        k.w64(RUNNING, 0)
+        return
+    }
+    let now = seconds_now()
+    let moving: u64 = 0
+    // The app hears of beginnings and ends once everything is in its place.
+    let begun: Vec<u64> = []
+    let over: Vec<(u64, u64, bool)> = []
+    for l in seq.items(ANIMATED) {
+        let there = in_tree(l)
+        let t = time_in(l, now)
+        for r in seq.items(l + L_RUNS) {
+            let a = k.r64(r + R_ANIMATION)
+            if !there {
+                if k.r64(a + M_REMOVED) != 0 { over.push((l, r, false)) }
+                continue
+            }
+            if k.r64(r + R_STARTED) == 0 {
+                k.w64(r + R_STARTED, 1)
+                k.wf64(r + R_BEGIN, if k.rf64(a + M_BEGIN) == 0.0 { t } else { k.rf64(a + M_BEGIN) })
+            }
+            let p = timing_of(a, k.rf64(r + R_BEGIN), 0.0).at(t)
+            if p.begun && k.r64(r + R_TOLD) == 0 {
+                k.w64(r + R_TOLD, 1)
+                if k.r64(a + M_DELEGATE) != 0 { begun.push(objc.retain(a)) }
+            }
+            if p.over && k.r64(r + R_OVER) == 0 {
+                k.w64(r + R_OVER, 1)
+                if k.r64(a + M_REMOVED) != 0 { over.push((l, r, true)) } else {
+                    let d = k.r64(a + M_DELEGATE)
+                    if objc.responds(d, objc.sel("animationDidStop:finished:")) { over.push((0, objc.retain(a), true)) }
+                    leave_transaction(r)
+                }
+            }
+            if !p.over && !is_held(l) { moving += 1 }
+        }
+        if there && (moving > 0 || k.r64(l + L_SHOWN) == 0 || k.r64(k.r64(l + L_SHOWN) + L_SHOWN) != layer.version()) { show(l, t) }
+    }
+    k.w64(RUNNING, moving)
+    for a in begun {
+        let d = k.r64(a + M_DELEGATE)
+        if objc.responds(d, objc.sel("animationDidStart:")) { let _ = guest.tell(d, "animationDidStart:", [a]) }
+        objc.release(a)
+    }
+    for (l, r, whole) in over {
+        if l != 0 { end_run(l, r, whole) } else {
+            let _ = guest.tell(k.r64(r + M_DELEGATE), "animationDidStop:finished:", [r, 1])
+            objc.release(r)
+        }
+    }
+}
+/// It stays, so its transaction does not wait for it.
+priv fn leave_transaction(r: u64) needs { guest.App } {
+    let x = k.r64(r + R_GROUP)
+    k.w64(r + R_GROUP, 0)
+    if x != 0 {
+        k.w64(x + X_OPEN, k.r64(x + X_OPEN) - 1)
+        settle_transaction(x)
+    }
+}
+
+/// Does time stand still for a layer?
+priv fn is_held(l: u64) -> bool needs { std.Unsafe } {
+    let at = l
+    while at != 0 {
+        if k.r64(at + L_RARE) != 0 && k.rf64(k.r64(at + L_RARE) + K_SPEED) == 0.0 { return true }
+        at = k.r64(at + L_SUPER)
+    }
+    false
+}
+
+/// Makes the copy of a layer what it is at `t` in its own time.
+priv fn show(l: u64, t: f64) needs { guest.App } {
+    let s = k.r64(l + L_SHOWN)
+    if s == 0 { s = make_shown(l) }
+    copy_values(l, s)
+    let asks: u64 = 0
+    let others: Vec<(str, u64)> = []
+    layer.end_before(record(s))
+    for r in seq.items(l + L_RUNS) {
+        if k.r64(r + R_STARTED) == 0 { continue }
+        apply(l, s, k.r64(r + R_ANIMATION), t, k.rf64(r + R_BEGIN), 0.0, r, mut asks, mut others)
+    }
+    // An animation of the app's block must not catch what is only shown.
+    begin(0, 0, .Linear)
+    place(s)
+    layer.color(record(s), layer.BACKGROUND, color_word(k.r64(s + L_BACK)))
+    layer.color(record(s), layer.BORDER_COLOR, color_word(k.r64(s + L_BORDER)))
+    shade(s)
+    let other = (asks & NEW_CONTENT) != 0 || !others.is_empty()
+    if !other && draws_itself(s) && (bounds(s).size() != bounds(l).size() || layer.get(record(s), layer.RADIUS) != layer.get(record(l), layer.RADIUS)) { other = true }
+    layer.own_content(record(s), other)
+    if other && others.is_empty() { refresh(s) }
+    let _ = end()
+    if !others.is_empty() { draw_custom(l, s, others) }
+    if (asks & NEW_PLACE) != 0 && (k.r64(l + L_RARE) != 0) { place_subs_as(l, s) }
+    k.w64(s + L_SHOWN, layer.version())
+}
+
+/// Shows a layer with properties of the app's own that are animated: a copy as the app knows them draws
+/// itself with what they are now.
+priv fn draw_custom(l: u64, s: u64, others: Vec<(str, u64)>) needs { guest.App } {
+    let p = presentation(l)
+    if p == 0 { return }
+    for (key, o) in others { let _ = guest.tell(p, "setValue:forKeyPath:", [o, foundation.string(key)]) }
+    let c = new_context(bounds(s).size())
+    let _ = guest.tell(p, "drawInContext:", [c])
+    layer.set_content(record(s), drawn(c))
+    objc.release(c)
+    objc.release(p)
+}
+
+/// A layer of the same class with the values that the screen shows of this one now, for the caller to
+/// release; 0 if the screen does not show it.
+pub fn presentation(l: u64) -> u64 needs { guest.App } {
+    if !is_committed(l) { return 0 }
+    let s = k.r64(l + L_SHOWN)
+    if seq.len(l + L_RUNS) != 0 {
+        let any = false
+        for r in seq.items(l + L_RUNS) { if k.r64(r + R_STARTED) != 0 { any = true } }
+        if any {
+            show(l, time_in(l, seconds_now()))
+            s = k.r64(l + L_SHOWN)
+        }
+    }
+    let made = s == 0
+    if made {
+        s = make_shown(l)
+        copy_values(l, s)
+    }
+    let p = guest.tell(objc.retain(guest.tell(objc.isa(l), "alloc", [])), "initWithLayer:", [l])
+    if p != 0 {
+        copy_layer(s, p)
+        k.w64(p + L_MODEL, l)
+    }
+    if made { drop_shown(l) }
+    p
+}
+
+// ---- what one animation says ----
+
+/// What an animation says of its time. `around` is how long what it is in takes, for one that does not
+/// say how long it is itself.
+priv fn timing_of(a: u64, begin: f64, around: f64) -> pace.Timing needs { std.Unsafe, k.Sys } {
+    let length = k.rf64(a + M_LENGTH)
+    let whole = k.rf64(a + M_REPEAT_LENGTH)
+    let fill = foundation.text(k.r64(a + M_FILL))
+    pace.Timing {
+        begin
+        speed: k.rf64(a + M_SPEED)
+        offset: k.rf64(a + M_OFFSET)
+        length: if length > 0.0 { length } else if around > 0.0 { around } else { 0.25 }
+        times: k.rf64(a + M_REPEAT)
+        whole
+        back: k.r64(a + M_REVERSES) != 0
+        before: fill == "backwards" || fill == "both"
+        after: fill == "forwards" || fill == "both"
+    }
+}
+
+/// Bends the time of one run by the animation's curve.
+priv fn bent_time(curve: u64, at: f64, length: f64) -> f64 needs { std.Unsafe } { if curve == 0 || length <= 0.0 { at } else { bend(curve, at / length) * length } }
+
+/// Writes what an animation says at `around`, in the time of what it is in, into the copy that is shown.
+priv fn apply(l: u64, s: u64, a: u64, around: f64, begin: f64, length: f64, r: u64, mut asks: u64, mut others: Vec<(str, u64)>) needs { guest.App } {
+    let t = timing_of(a, begin, length)
+    let p = t.at(around)
+    if !p.shows { return }
+    let at = bent_time(k.r64(a + M_TIMING), p.at, t.length)
+    if part.is(a, "CAAnimationGroup") {
+        for child in foundation.items(k.r64(a + M_GROUP)) { apply(l, s, child, at, k.rf64(child + M_BEGIN), t.length, r, mut asks, mut others) }
+        return
+    }
+    if part.is(a, "CATransition") {
+        cross(s, a, r, at / t.length)
+        return
+    }
+    let name = foundation.text(k.r64(a + M_PATH))
+    let x = at / t.length
+    if key_of(s, name) is .Some(found) {
+        let (key, rest) = found
+        let old = read_whole(s, key, true)
+        let shape = shape_of(key, rest)
+        if shape == NO_SHAPE { return }
+        let new = said(a, shape, part_of(old, rest), x, at, p.run)
+        if new.shape == NO_SHAPE { return }
+        write_whole(s, key, with_part(old, rest, new))
+        asks |= key.asks
+        if k.r64(a + M_MOTION_PATH) != 0 && key.at == L_POSITION && k.r64(a + M_TURNS) != 0 { turn_along(s, a, x) }
+        return
+    }
+    if name.is_empty() { return }
+    // A property the app has added to its layer.
+    let was: u64 = 0
+    for other in others { if other.0 == name { was = other.1 } }
+    if was == 0 { was = guest.tell(l, "valueForKeyPath:", [foundation.string(name)]) }
+    let shape = shape_in(was)
+    for at in [M_TO, M_FROM, M_BY] { if shape == NO_SHAPE { shape = shape_in(k.r64(a + at)) } }
+    let new = said(a, shape, value_from(was, shape), x, at, p.run)
+    if new.shape != NO_SHAPE { others.push((name, object_of(new))) }
+}
+
+/// The shape of an object that is a value.
+priv fn shape_in(o: u64) -> u64 needs { guest.App } {
+    if o == 0 { NO_SHAPE } else if part.is(o, "CGColor") { INK } else if part.is(o, "CGPath") { OUTLINE } else if foundation.is_number(o) { ONE } else if foundation.struct_in(o, MATRIX_TYPE) != 0 { SPACE } else if foundation.struct_in(o, foundation.RECT_TYPE) != 0 { FOUR } else if foundation.struct_in(o, foundation.POINT_TYPE) != 0 || foundation.struct_in(o, foundation.SIZE_TYPE) != 0 { TWO } else { THING }
+}
+
+/// What an animation of a property says: `under` is what there is without it, `x` how much of the run has
+/// gone, `at` the same in seconds, and `run` how many runs came before.
+priv fn said(a: u64, shape: u64, under: Value, x: f64, at: f64, run: f64) -> Value needs { guest.App } {
+    let adds = k.r64(a + M_ADDITIVE) != 0
+    let v = no_value()
+    let last = no_value()
+    if part.is(a, "CAKeyframeAnimation") {
+        if k.r64(a + M_MOTION_PATH) == 0 && seq_empty(k.r64(a + M_VALUES)) { return no_value() }
+        v = keyed(a, shape, x)
+        if k.r64(a + M_CUMULATIVE) != 0 && run > 0.0 { last = keyed(a, shape, 1.0) }
+    } else {
+        let (from, to, by) = (k.r64(a + M_FROM), k.r64(a + M_TO), k.r64(a + M_BY))
+        let rest = if adds { nothing_like(under) } else { some(under.shape, under.n.clone()) }
+        if under.shape == THING { rest.thing = under.thing }
+        let start = if from != 0 { end_of(a, from, shape) } else if to != 0 && by != 0 { added(end_of(a, to, shape), end_of(a, by, shape), -1.0) } else { some_of(rest) }
+        let end = if to != 0 { end_of(a, to, shape) } else if by != 0 { added(start, end_of(a, by, shape), 1.0) } else { rest }
+        let part = if part.is(a, "CASpringAnimation") { pace.sprung(k.rf64(a + M_MASS), k.rf64(a + M_STIFFNESS), k.rf64(a + M_DAMPING), k.rf64(a + M_VELOCITY), at) } else { x }
+        v = mixed(start, end, part)
+        last = end
+    }
+    if k.r64(a + M_CUMULATIVE) != 0 && run > 0.0 { v = added(v, last, run) }
+    if adds { added(under, v, 1.0) } else { v }
+}
+/// One end of an animation, or how far it goes, from what the app gave.
+priv fn end_of(a: u64, o: u64, shape: u64) -> Value needs { guest.App } {
+    let function = k.r64(a + M_FUNCTION)
+    if function != 0 && shape == SPACE { by_function(function, o) } else { value_from(o, shape) }
+}
+priv fn seq_empty(list: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { foundation.items(list).len() == 0 }
+
+/// What changes nothing when it is added to a value.
+priv fn nothing_like(v: Value) -> Value { if v.shape == SPACE { some(SPACE, [x for x in flat3(geo.IDENTITY)]) } else { some(v.shape, [0.0 for _ in v.n]) } }
+
+/// A transform from what a `CAValueFunction` is given: one number, or three.
+priv fn by_function(function: u64, o: u64) -> Value needs { guest.App } {
+    let name = foundation.text(k.r64(function + 8))
+    let n: Vec<f64> = []
+    if foundation.is_number(o) { n.push(uikit.number_of(o)) } else { for c in foundation.items(o) { n.push(uikit.number_of(c)) } }
+    while n.len() < 3 { n.push(if name.starts_with("scale") { 1.0 } else { 0.0 }) }
+    let m = match name {
+        "rotateX" => turn3(n[0], 1.0, 0.0, 0.0)
+        "rotateY" => turn3(n[0], 0.0, 1.0, 0.0)
+        "rotateZ" => turn3(n[0], 0.0, 0.0, 1.0)
+        "scale" => scale3(n[0], n[1], n[2])
+        "scaleX" => scale3(n[0], 1.0, 1.0)
+        "scaleY" => scale3(1.0, n[0], 1.0)
+        "scaleZ" => scale3(1.0, 1.0, n[0])
+        "translate" => move3(n[0], n[1], n[2])
+        "translateX" => move3(n[0], 0.0, 0.0)
+        "translateY" => move3(0.0, n[0], 0.0)
+        _ => move3(0.0, 0.0, n[0])
+    }
+    some(SPACE, [x for x in m])
+}
+
+/// Where an animation with keys is after `x` of its time.
+priv fn keyed(a: u64, shape: u64, x: f64) -> Value needs { guest.App } {
+    let mode = foundation.text(k.r64(a + M_MODE))
+    if k.r64(a + M_MOTION_PATH) != 0 {
+        let (p, _) = along(a, mode, x)
+        return some(TWO, [p.x, p.y])
+    }
+    let values = [value_from(o, shape) for o in foundation.items(k.r64(a + M_VALUES))]
+    let n = values.len()
+    let given = [uikit.number_of(o) for o in foundation.items(k.r64(a + M_TIMES))]
+    if mode == "discrete" {
+        // Each value stays for its part of the time.
+        let i: u64 = 0
+        for j in 1..n { if x >= (if given.len() > j { given[j] } else { j.to_f64() / n.to_f64() }) { i = j } }
+        return some_of(values[i])
+    }
+    if n == 1 { return some_of(values[0]) }
+    let evenly = mode == "paced" || mode == "cubicPaced"
+    let times = if evenly { pace.paced([distance(values[i], values[i + 1]) for i in 0..(n - 1)]) } else if given.len() == n { given } else { [even(i, n) for i in 0..n] }
+    let (i, part) = pace.between(times, x)
+    if !evenly { part = bent_part(a, i, part) }
+    if (mode == "cubic" || mode == "cubicPaced") && values[i].n.len() == values[i + 1].n.len() && (shape <= FOUR || shape == NUMBERS) {
+        let (before, after) = (values[if i == 0 { 0 } else { i - 1 }].n.clone(), values[std.num.min(i + 2, n - 1)].n.clone())
+        let (from, to) = (bend_at(a, i), bend_at(a, i + 1))
+        return some(shape, [pace.cubic(before[j], values[i].n[j], values[i + 1].n[j], after[j], from, to, part) for j in 0..values[i].n.len()])
+    }
+    mixed(values[i], values[i + 1], part)
+}
+priv fn some_of(v: Value) -> Value { Value { shape: v.shape, n: v.n.clone(), thing: v.thing } }
+/// The curve of one step between two keys.
+priv fn bent_part(a: u64, i: u64, part: f64) -> f64 needs { std.Unsafe, k.Sys, k.Call } {
+    let curves_ = foundation.items(k.r64(a + M_CURVES))
+    if i < curves_.len() { bend(curves_[i], part) } else { part }
+}
+priv fn bend_at(a: u64, i: u64) -> pace.Bend needs { guest.App } {
+    let n: [f64; 3] = [0.0, 0.0, 0.0]
+    for j in 0..3u64 {
+        let list = foundation.items(k.r64(a + M_TENSION + j * 8))
+        if i < list.len() { n[j] = uikit.number_of(list[i]) }
+    }
+    pace.Bend { tension: n[0], continuity: n[1], bias: n[2] }
+}
+
+/// Where one is on the path of an animation after `x` of its time, and which way it goes there.
+priv fn along(a: u64, mode: str, x: f64) -> (geo.Point, f64) needs { guest.App } {
+    let line = path_of(k.r64(a + M_MOTION_PATH))
+    // Every piece of the path as a curve with four points.
+    let pieces: Vec<[geo.Point; 4]> = []
+    let at = geo.point(0.0, 0.0)
+    let start = at
+    for p in line.pieces() {
+        if p.verb == path.MOVE {
+            start = p.a
+            at = p.a
+            continue
+        }
+        let c = p.as_cubic(at)
+        let end = if p.verb == path.CLOSE { start } else { p.end() }
+        if p.verb == path.LINE || p.verb == path.CLOSE { if at != end { pieces.push([at, between_points(at, end, 1.0 / 3.0), between_points(at, end, 2.0 / 3.0), end]) } } else { pieces.push([at, c.a, c.b, end]) }
+        at = end
+    }
+    let n = pieces.len()
+    if n == 0 { return (at, 0.0) }
+    let given = [uikit.number_of(o) for o in foundation.items(k.r64(a + M_TIMES))]
+    let evenly = mode == "paced" || mode == "cubicPaced"
+    if mode == "discrete" {
+        let i = std.num.min((x * (n + 1).to_f64()).to_u64(), n)
+        return if i == n { (pieces[n - 1][3], direction(pieces[n - 1], 1.0)) } else { (pieces[i][0], direction(pieces[i], 0.0)) }
+    }
+    let times = if evenly { pace.paced([curve_length(p, 1.0) for p in pieces]) } else if given.len() == n + 1 { given } else { [even(i, n + 1) for i in 0..(n + 1)] }
+    let (i, part) = pace.between(times, x)
+    if evenly { part = part_at_length(pieces[i], part) } else { part = bent_part(a, i, part) }
+    (on_curve(pieces[i], part), direction(pieces[i], part))
+}
+fn between_points(a: geo.Point, b: geo.Point, t: f64) -> geo.Point { geo.point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+fn on_curve(p: [geo.Point; 4], t: f64) -> geo.Point {
+    let u = 1.0 - t
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    geo.point(a * p[0].x + b * p[1].x + c * p[2].x + d * p[3].x, a * p[0].y + b * p[1].y + c * p[2].y + d * p[3].y)
+}
+/// The angle in which it goes on there.
+fn direction(p: [geo.Point; 4], t: f64) -> f64 {
+    let (a, b) = (on_curve(p, std.num.max(t - 0.001, 0.0)), on_curve(p, std.num.min(t + 0.001, 1.0)))
+    (b.y - a.y).atan2(b.x - a.x)
+}
+const CURVE_STEPS: u64 = 32
+fn curve_length(p: [geo.Point; 4], to: f64) -> f64 {
+    let sum = 0.0
+    let was = p[0]
+    for i in 1..(CURVE_STEPS + 1) {
+        let q = on_curve(p, to * i.to_f64() / CURVE_STEPS.to_f64())
+        sum += ((q.x - was.x) * (q.x - was.x) + (q.y - was.y) * (q.y - was.y)).sqrt()
+        was = q
+    }
+    sum
+}
+/// Where on a curve `part` of its length has gone.
+fn part_at_length(p: [geo.Point; 4], part: f64) -> f64 {
+    let all = curve_length(p, 1.0) * part
+    let gone = 0.0
+    let was = p[0]
+    for i in 1..(CURVE_STEPS + 1) {
+        let q = on_curve(p, i.to_f64() / CURVE_STEPS.to_f64())
+        let step = ((q.x - was.x) * (q.x - was.x) + (q.y - was.y) * (q.y - was.y)).sqrt()
+        if gone + step >= all && step > 0.0 { return ((i - 1).to_f64() + (all - gone) / step) / CURVE_STEPS.to_f64() }
+        gone += step
+        was = q
+    }
+    1.0
+}
+
+/// Turns a layer the way it goes along a path.
+priv fn turn_along(s: u64, a: u64, x: f64) needs { guest.App } {
+    let (_, angle) = along(a, foundation.text(k.r64(a + M_MODE)), x)
+    if foundation.text(k.r64(a + M_TURNS)) == "autoReverse" { angle += 3.141592653589793 }
+    write3(s + L_TRANSFORM, concat3(read3(s + L_TRANSFORM), turn3(angle, 0.0, 0.0, 1.0)))
+}
+
+/// One moment of a `CATransition`: what the layer showed before goes, and what it shows now comes.
+priv fn cross(s: u64, a: u64, r: u64, x: f64) needs { guest.App } {
+    let from = k.rf64(a + M_FIRST)
+    let t = from + (k.rf64(a + M_LAST) - from) * x
+    let kind = foundation.text(k.r64(a + M_KIND))
+    let b = bounds(s)
+    let far = match foundation.text(k.r64(a + M_SUBKIND)) {
+        "fromRight" => geo.point(b.w, 0.0)
+        "fromTop" => geo.point(0.0, -b.h)
+        "fromBottom" => geo.point(0.0, b.h)
+        _ => geo.point(-b.w, 0.0)
+    }
+    let here = record(s)
+    let alpha = layer.get(here, layer.OPACITY)
+    let off = geo.point(0.0, 0.0)
+    match kind {
+        "push" => {
+            layer.show_before(here, k.r64(r + R_BEFORE), geo.point(-far.x * t, -far.y * t), 1.0 - t, false)
+            off = geo.point(far.x * (1.0 - t), far.y * (1.0 - t))
+            layer.set(here, layer.OPACITY, alpha * t)
+        }
+        "moveIn" => {
+            layer.show_before(here, k.r64(r + R_BEFORE), off, 1.0, false)
+            off = geo.point(far.x * (1.0 - t), far.y * (1.0 - t))
+        }
+        "reveal" => layer.show_before(here, k.r64(r + R_BEFORE), geo.point(-far.x * t, -far.y * t), 1.0 - t, true)
+        _ => {
+            layer.show_before(here, k.r64(r + R_BEFORE), off, 1.0 - t, false)
+            layer.set(here, layer.OPACITY, alpha * t)
+        }
+    }
+    let p = position(s)
+    geo.write_point(s + L_POSITION, geo.point(p.x + off.x, p.y + off.y))
+}
+
+// ---- changes that animate by themselves ----
+
+/// Changes a property of a layer by `run`. If the layer belongs to no view and the screen has shown it,
+/// Core Animation asks for an action first, which is a short animation unless the app has another idea.
+/// So does a layer of the app's own class, or the layer of a view that has an opinion.
+pub fn changing(l: u64, key: str, run: () -> ()) needs { guest.App } {
+    let view = k.r64(l + L_VIEW)
+    if k.r64(l + L_SINCE) == 0 || !(if view == 0 { true } else { has_actions(l, view) }) {
+        run()
+        return
+    }
+    // A block of UIKit's moves views, not layers that the app has made.
+    let held = view == 0 && animating()
+    if held { begin(0, 0, .Linear) }
+    let action = if is_quiet() || !is_committed(l) { 0 } else { objc.retain(guest.tell(l, "actionForKey:", [foundation.string(key)])) }
+    run()
+    if action != 0 {
+        let _ = guest.tell(action, "runActionForKey:object:arguments:", [foundation.string(key), l, 0])
+        objc.release(action)
+    }
+    if held { let _ = end() }
+}
+
+/// Does the app say itself what happens when something of this view's layer changes?
+priv fn has_actions(l: u64, view: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if objc.isa(l) < world.IMAGES && objc.isa(view) < world.IMAGES { return false }
+    objc.method(objc.isa(l), objc.sel("actionForKey:")) != objc.method(part.class("CALayer"), objc.sel("actionForKey:"))
+        || objc.isa(view) >= world.IMAGES && objc.method(objc.isa(view), objc.sel("actionForLayer:forKey:")) != objc.method(part.class("UIView"), objc.sel("actionForLayer:forKey:"))
+}
+
+/// What `actionForKey:` answers: the delegate's, the layer's own, the class's, or a short animation from
+/// what is shown now.
+priv fn action_for(l: u64, key_object: u64) -> u64 needs { guest.App } {
+    let d = k.r64(l + L_DELEGATE)
+    if objc.responds(d, objc.sel("actionForLayer:forKey:")) {
+        let a = guest.tell(d, "actionForLayer:forKey:", [l, key_object])
+        if a == foundation.null() { return 0 }
+        if a != 0 { return a }
+    }
+    let all = guest.tell(l, "actions", [])
+    if all != 0 {
+        let a = foundation.dictionary_get(all, key_object)
+        if a == foundation.null() { return 0 }
+        if a != 0 { return a }
+    }
+    let a = guest.tell(objc.isa(l), "defaultActionForKey:", [key_object])
+    if a == foundation.null() { return 0 }
+    if a != 0 { return a }
+    usual_action(l, foundation.text(key_object))
+}
+
+/// The short animation that a layer has for a change of one of its own keys.
+priv fn usual_action(l: u64, key: str) -> u64 needs { guest.App } {
+    let was: u64 = 0
+    if key == "hidden" {
+        // One that is hidden is gone at once; one that comes back fades in.
+        if !layer.is(record(l), layer.HIDDEN) { return 0 }
+        was = uikit.new_number(0.0)
+    } else {
+        let (found, _) = key_of(l, key) ?? return 0
+        if found.asks == 0 { return 0 }
+        was = shown_value(l, key)
+    }
+    let a = new_animation("CABasicAnimation")
+    k.w64(a + M_PATH, foundation.new_string(if key == "hidden" { "opacity" } else { key }))
+    k.w64(a + M_FROM, objc.retain(was))
+    let t = transaction_curve()
+    k.w64(a + M_TIMING, if t != 0 { objc.retain(t) } else { new_curve([0.25, 0.1, 0.25, 1.0]) })
+    objc.autorelease(a)
+}
+
+/// What the screen shows for a key now.
+priv fn shown_value(l: u64, key: str) -> u64 needs { guest.App } {
+    let s = k.r64(l + L_SHOWN)
+    if s != 0 { show(l, time_in(l, seconds_now())) }
+    let from = if s == 0 { l } else { s }
+    let (found, _) = key_of(l, key) ?? return 0
+    object_of(read_whole(from, found, s != 0))
+}
