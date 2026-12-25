@@ -155,6 +155,9 @@ protocols, conformances and functions, `call`, and 32 words of the world at its 
 protocols are declared first, then all types, then all conformances, so parts may refer to each
 other freely. Adding to a part touches no other file.
 
+[SWIFTUI.md](SWIFTUI.md) explains how a SwiftUI view becomes a picture, and how to add a view, a
+modifier, a control, a container and so on, with an example of each.
+
 `fixtures/swiftui/missing.sh APP.app` lists what an app imports that nobody has yet.
 `fixtures/swift/check.sh` runs small Swift programs and compares what they print with what they
 printed on Apple's simulator.
