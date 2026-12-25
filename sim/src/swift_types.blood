@@ -59,9 +59,11 @@ pub struct Protocol {
 
 // Words in front of a descriptor of ours. For a protocol the first is the text of `wants`; the
 // others are the same for types and protocols, but for the last three, which only types have. What
-// is a type's metadata is a protocol's list of default methods.
+// is a type's metadata is a protocol's list of default methods; it is not here, but in a cell of its
+// own, with those of all others: it is written when the type is first used, and each page that is
+// written costs a copy of the app 4 KB.
 const KIND: u64 = 8
-const METADATA: u64 = 16
+const CELL: u64 = 16
 const PATH: u64 = 24
 const SYMBOL: u64 = 32
 const ABOVE: u64 = 40
@@ -76,6 +78,10 @@ const COUNT: u64 = world.ROOTS + 6 * 128 + 48
 const THUNKS: u64 = world.ROOTS + 6 * 128 + 56
 const NTHUNKS: u64 = world.ROOTS + 6 * 128 + 64
 const MOST: u64 = 4096
+// The next free cell, and the end of what there is for them.
+const NEXT_CELL: u64 = world.ROOTS + 8 * 133
+const CELLS_END: u64 = world.ROOTS + 8 * 134
+const CELL_CHUNK: u64 = 4096
 const MOST_THUNKS: u64 = 4096
 
 pub fn ours(d: u64) -> bool { (d >> 32) == (world.BASE >> 32) }
@@ -85,7 +91,7 @@ pub fn kind(d: u64) -> u64 needs { std.Unsafe } { if ours(d) { k.r64(d - KIND) }
 /// us: they only reach us through functions that take any type.
 pub fn is_resilient(d: u64) -> bool needs { std.Unsafe } { ours(d) && k.r64(d - RESILIENT) != 0 }
 /// Where the metadata of a type of ours without parameters is kept.
-pub fn metadata_slot(d: u64) -> u64 { d - METADATA }
+pub fn metadata_slot(d: u64) -> u64 needs { std.Unsafe } { k.r64(d - CELL) }
 
 /// The mangled name of the class a class of ours inherits from; 0 for the root class.
 pub fn above(d: u64) -> u64 needs { std.Unsafe } { k.r64(d - ABOVE) }
@@ -101,12 +107,49 @@ pub fn ending(d: u64) -> u64 needs { std.Unsafe, k.Sys } {
 
 /// Our type's associated type with this name, as a mangled name; 0 if the declaration has none.
 pub fn held(d: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
-    if k.r64(d - HOLDS) == 0 { return 0 }
-    for line in k.cstr(k.r64(d - HOLDS)).split(" ") {
-        let cut = line.find("=") ?? 0
-        if line[0..cut] == name { return world.static_str(line[(cut + 1)..]) }
+    let at = k.r64(d - HOLDS)
+    if at == 0 { return 0 }
+    let b: [u8] = name
+    while k.r8(at) != 0 {
+        while k.r8(at) == ' ' { at += 1 }
+        let same = true
+        for c in b {
+            if k.r8(at) != c {
+                same = false
+                break
+            }
+            at += 1
+        }
+        if same && k.r8(at) == '=' { return at + 1 }
+        while k.r8(at) != 0 { at += 1 }
+        at += 1
     }
     0
+}
+
+/// Keeps `Element=x Index=Si` so that each type's mangled name can be used where it is: with a zero
+/// behind it, and at an even address, as such a name's lowest bit says what it is.
+priv fn held_text(holds: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let out: str = ""
+    for line in holds.split(" ") {
+        if (out.len() + (line.find("=") ?? 0)) % 2 == 0 { out.push(" ") }
+        out.push(line)
+        out.push("\0")
+    }
+    world.static_str(out)
+}
+
+/// Memory for a descriptor with this many bytes, and what belongs in front of it.
+priv fn begin(bytes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let d = world.statics(HEAD + bytes) + HEAD
+    let at = k.r64(NEXT_CELL)
+    if at == k.r64(CELLS_END) {
+        at = world.statics(CELL_CHUNK)
+        k.w64(CELLS_END, at + CELL_CHUNK)
+    }
+    k.w64(NEXT_CELL, at + 8)
+    k.w64(d - CELL, at)
+    d
 }
 
 /// The descriptor with this mangled name, or 0.
@@ -394,11 +437,11 @@ pub fn declare(t: Type, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let parts = if t.has.is_empty() { [] } else { t.has.split(" ") }
     let fixed: u64 = if sort == swift.abi.CLASS_TYPE { 44 } else { 28 }
     let extra = if t.of.is_empty() { 0 } else { 8 + header_bytes(t.of) }
-    let d = world.statics(HEAD + fixed + extra) + HEAD
+    let d = begin(fixed + extra)
     k.w64(d - KIND, kind)
     if t.resilient || is_foundation(t.name) { k.w64(d - RESILIENT, 1) }
     remember(t.name, d)
-    if !t.holds.is_empty() { k.w64(d - HOLDS, world.static_str(t.holds)) }
+    if !t.holds.is_empty() { k.w64(d - HOLDS, held_text(t.holds)) }
     k.w64(d - SYMBOL, world.static_str(if t.symbol.is_empty() { abbreviated(t.name) } else { t.symbol.clone() }))
     let (own, cut) = if t.called.is_empty() { last_part(t.name) } else { (t.called.clone(), 0u64) }
     k.w32(d, sort | swift.abi.UNIQUE | (if t.of.is_empty() { 0 } else { swift.abi.GENERIC }))
@@ -462,7 +505,7 @@ pub fn declare(t: Type, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
 /// to conform to. Returns the descriptor.
 pub fn declare_opaque(of: str, type_: str, protocols: [str]) -> u64 needs { std.Unsafe, k.Sys } {
     let head = 8 + header_bytes(of)
-    let d = world.statics(HEAD + head + 4 + protocols.len() * 4) + HEAD
+    let d = begin(head + 4 + protocols.len() * 4)
     k.w32(d, swift.abi.OPAQUE_TYPE | swift.abi.UNIQUE | swift.abi.GENERIC | (protocols.len() + 1).to_u32() << 16)
     point(d + 4, module("7SwiftUI"))
     generic_header(d + 8, of)
@@ -476,7 +519,7 @@ const REQUIREMENT: u64 = 8
 /// Adds a protocol and returns its descriptor. Its requirements follow it, eight bytes each.
 pub fn declare_protocol(p: Protocol) -> u64 needs { std.Unsafe, k.Sys } {
     let wants = if p.wants.is_empty() { [] } else { p.wants.split(" ") }
-    let d = world.statics(HEAD + 24 + wants.len() * REQUIREMENT) + HEAD
+    let d = begin(24 + wants.len() * REQUIREMENT)
     remember(p.name, d)
     let (own, cut) = if p.called.is_empty() { last_part(p.name) } else { (p.called.clone(), 0u64) }
     k.w32(d, swift.abi.PROTOCOL | swift.abi.UNIQUE | 0x2_0000 | (if p.objects { 0 } else { 0x1_0000 }))
@@ -502,7 +545,8 @@ pub fn declare_protocol(p: Protocol) -> u64 needs { std.Unsafe, k.Sys } {
 /// method. One that nobody wrote says so when it is called. Worked out when the first table of the
 /// protocol is made.
 pub fn defaults(p: u64) -> u64 needs { std.Unsafe, k.Sys } {
-    if k.r64(p - METADATA) != 0 { return k.r64(p - METADATA) }
+    let slot = metadata_slot(p)
+    if k.r64(slot) != 0 { return k.r64(slot) }
     let wants = k.cstr(k.r64(p - KIND)).split(" ")
     let name = k.cstr(k.r64(p - PATH))
     let at = world.statics(wants.len() * 8 + 8)
@@ -513,7 +557,7 @@ pub fn defaults(p: u64) -> u64 needs { std.Unsafe, k.Sys } {
         let code = swift.table.get(swift.table.WITNESS_CODE, [swift.table.text_key("$name.$method")])
         k.w64(at + i * 8, if code != 0 { code } else { api.stand_in("$name.$method") })
     }
-    k.w64(p - METADATA, at)
+    k.w64(slot, at)
     at
 }
 
