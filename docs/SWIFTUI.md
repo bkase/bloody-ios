@@ -442,15 +442,15 @@ plus decorations. An item that depends on what part of it can be seen calls
 in front, and call `swiftui.life.show(node, on)` for each, so that `onAppear` and `onDisappear` run
 and preferences of hidden ones do not count.
 
-## 9. Example: something over everything (`fullScreenCover`)
+## 9. Example: something over everything (sheets, alerts, menus)
 
 A sheet belongs to the view that presents it: it is a part of that modifier's node, has its
 environment and ends with it. Only its item is lifted out of the page. In `swiftui_presentation`
-the modifier `COVER` shows its content (`EACH`) and, while the binding is true, one more part, a view
-`SCREEN` of ours around what the app's closure makes:
+a modifier of kind `PRESENTS` shows its content (`EACH`) and, while the binding is true, one more
+part, a view `CARD` of ours around what the app's closure makes:
 
 ```
-if kind == SCREEN {
+if kind == CARD {
     swiftui.nodes.add_field(mut c, CONTENT, "content")
     swiftui.nodes.raise(n, swiftui.nodes.APPEARED)       // so that `leave` runs
     swiftui.over.put(swiftui.items.own(n))               // over everything, offered the whole screen
@@ -458,23 +458,46 @@ if kind == SCREEN {
 }
 ```
 
-`SCREEN` sizes itself (`all_of`), draws its background, and places the content in
-`swiftui.over.safe()`. A sheet would add a dimmed layer and a rounded card; an alert would center
-one; a menu would look where its button is: `swiftui.screen.on_screen(item)`.
+`CARD` sizes itself (`all_of`), draws its background, and places the content where it can be seen.
 
 Three things make it behave like Apple's:
 
 - **Later than the page.** SwiftUI looks after what is presented when the page is done with a change.
   So `present` reads the binding, calls `swiftui.life.afterwards(n)`, and acts only when
-  `swiftui.life.is_due(n)`; until then it keeps the cover as it was with `swiftui.nodes.keep`.
+  `swiftui.life.is_due(n)`; until then it keeps the card as it was with `swiftui.nodes.keep`.
 - **`dismiss`** inside means this binding: `show` puts it into the environment before adding the part.
-- **Coming and going**: `swiftui.over.rise(l)` in the first `draw`; `swiftui.over.sink(i)` when the
-  binding turns off, then a timer after which the part is dropped and `onDismiss` runs. If the
-  presenting view itself ends, `leave` calls `swiftui.over.sink_last(i)`: the layers stay until they
-  are out of sight, the views are gone at once.
+- **Coming and going**: springs of `swiftui.over.calm()` in the first `draw`; `hide` when the binding
+  turns off, then a timer after which the part is dropped and `onDismiss` runs. If the presenting
+  view itself ends, `leave` lets the layers stay until they are out of sight; the views are gone at
+  once.
 
 What is over everything takes all touches; raise `swiftui.items.THROUGH` for something that does not.
 Preferences of what is in there do not reach the page.
+
+Only one thing is presented at a time at each level: whoever comes second waits (`is_free`,
+`call_next`), as on iOS.
+
+| file | what |
+|---|---|
+| `swiftui_presentation` | the modifiers and types, when something is shown, `dismiss`, `onDismiss`, what sheets are told (`presentationDetents` and so on, read as preferences of the content) |
+| `swiftui_sheets` | cards: detents, dragging, the darkness and the page stepping back behind them, covers, inspectors |
+| `swiftui_popovers` | a bubble with an arrow, which is a card of another form (`presentationCompactAdaptation(.popover)`) |
+| `swiftui_alerts` | alerts and dialogs; `plan` and `order` say where everything goes and are UIKit's too |
+| `swiftui_menus`, `swiftui_entries` | menus beside a button; every view in a menu becomes an entry |
+| `swiftui_lifts`, `swiftui_rowmenus` | `contextMenu`, for a view or for the rows of a list |
+| `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
+| `swiftui_dialogs` | files and photos: sheets that say they are not there and end with "Cancel" |
+
+For other parts:
+
+- A control that opens a menu ends its `evaluate` with `swiftui.menus.popup(mut c, "content", "selection")`
+  (`popup_view` for a view it makes itself) and calls `swiftui.menus.open(n, item)` when it is tapped.
+- `swiftui.presentation.leave_around(item)` is `dismiss()` for something drawn natively in a sheet, and
+  `cover(n, true)` darkens tints behind, as a sheet does.
+- `swiftui.modifiers.content_shape(node, kinds)` is what the app says with `contentShape`.
+- `swiftui.sheets.is_in_bubble(item)`: a bar in a popover is lower.
+- `symbols.said(name)` is what UIKit calls a symbol; menus have those names.
+- Glass (`swiftui.panels.glaze`) and its lines (`line_ops`) are the same for alerts, menus and bubbles.
 
 ## 10. Example: something that moves (`animation(_:value:)`)
 
@@ -622,7 +645,7 @@ Mistakes that cost time:
 
 ## 16. What is not there
 
-- `List`, `Form`, `Navigation…`, `TabView`, sheets other than `fullScreenCover`, alerts, menus,
+- `List`, `Form`, `Navigation…`, `TabView`,
   `TextField`, `Picker`, `Slider`, `Stepper`, `ProgressView`, gestures, transitions other than fading,
   matched geometry: their parts are empty or nearly so.
 - Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
@@ -634,3 +657,8 @@ Mistakes that cost time:
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
+- What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
+  "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
+  shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
+  as in a compact width; a popover of an iPad does not exist. UIKit's sheets have two detents and no
+  page that steps back.

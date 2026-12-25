@@ -1,0 +1,481 @@
+/// Small services an app talks to: what somebody is doing (NSUserActivity), values shared between
+/// his devices (NSUbiquitousKeyValueStore), values turned into others (NSValueTransformer), lists
+/// of pointers (NSPointerArray), notifications that wait (NSNotificationQueue), and files used by
+/// several (NSFileCoordinator). The functions of NSFileWrapper are in this table, too; what they
+/// do is in `fnd_packages.blood`.
+///
+///     NSUserActivity       see `KEPT_ROWS`
+///     the shared values    +8 dictionary
+///     NSPointerArray       +8 words   +16 how many   +24 room   +32 options
+///     a waiting note       an NSMutableArray of notification, style and mask in the queue's +16
+namespace foundation
+
+// ---- values shared between devices ----
+
+/// There is only this device, so the store is a dictionary that answers like the real one.
+priv fn cloud() -> u64 needs { std.Unsafe, k.Sys } {
+    if single(CLOUD) == 0 {
+        let s = set_single(CLOUD, new(CLOUD_STORE))
+        put(s, 1, new(DICTIONARY_M))
+    }
+    single(CLOUD)
+}
+
+// ---- transformers ----
+
+/// The transformer for a name: one the app has given it, or of the class that is called so.
+priv fn transformer_named(name: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if single(TRANSFORMERS) == 0 { let _ = set_single(TRANSFORMERS, new(DICTIONARY_M)) }
+    let have = table_get(single(TRANSFORMERS), name)
+    if have != 0 { return have }
+    let made: u64 = 0
+    if own_transformer(text(name)) is .Some(i) {
+        made = new(OWN_TRANSFORMER)
+        put(made, 1, i)
+    } else {
+        let class = objc.find(text(name))
+        if class == 0 || !objc.inherits(class, cls(TRANSFORMER)) { return 0 }
+        made = guest.send(guest.send(class, objc.sel("alloc"), 0, 0), objc.sel("init"), 0, 0)
+    }
+    put_copied(single(TRANSFORMERS), name, made)
+    objc.release(made)
+    made
+}
+const OWN_TRANSFORMERS: [str; 5] = ["NSNegateBoolean", "NSIsNil", "NSIsNotNil", "NSSecureUnarchiveFromData", "NSUnarchiveFromData"]
+priv fn own_transformer(name: str) -> Option<u64> {
+    for i in 0..OWN_TRANSFORMERS.len() { if OWN_TRANSFORMERS[i] == name { return .Some(i) } }
+    .None
+}
+const NEGATES: u64 = 0
+const IS_NIL: u64 = 1
+const IS_NOT_NIL: u64 = 2
+
+// ---- pointers ----
+
+/// Bits of `NSPointerFunctionsOptions`: how the memory of an object is held.
+const WEAK_POINTER: u64 = 5
+const PLAIN_POINTER: u64 = 2
+
+priv fn holds_strongly(a: u64) -> bool needs { std.Unsafe } { (slot(a, 4) & 0xff) == 0 }
+priv fn pointer_at(a: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let at = slot(a, 1) + i * 8
+    if (slot(a, 4) & 0xff) != WEAK_POINTER { return k.r64(at) }
+    objc.autorelease(objc.load_weak(at))
+}
+priv fn set_pointer(a: u64, i: u64, v: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let at = slot(a, 1) + i * 8
+    if (slot(a, 4) & 0xff) == WEAK_POINTER {
+        let _ = objc.store_weak(at, v)
+        return
+    }
+    let old = k.r64(at)
+    k.w64(at, if holds_strongly(a) { objc.retain(v) } else { v })
+    if holds_strongly(a) { objc.release(old) }
+}
+priv fn all_pointers(a: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } { [pointer_at(a, i) for i in 0..slot(a, 2)] }
+
+/// Writes the list anew; weak places belong to their addresses, so nothing is moved.
+priv fn set_pointers(a: u64, list: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
+    // What is on its way from one place to another must not die there.
+    for p in list { if holds_strongly(a) { let _ = objc.autorelease(objc.retain(p)) } }
+    for i in 0..slot(a, 2) { set_pointer(a, i, 0) }
+    if list.len() > slot(a, 3) {
+        if slot(a, 1) != 0 { heap.free(slot(a, 1)) }
+        let room = list.len() * 2
+        put(a, 1, heap.alloc(room * 8))
+        put(a, 3, room)
+    }
+    for i in 0..list.len() {
+        k.w64(slot(a, 1) + i * 8, 0)
+        set_pointer(a, i, list[i])
+    }
+    put(a, 2, list.len())
+}
+
+// ---- notifications that wait ----
+
+const POST_WHEN_IDLE: u64 = 1
+const POST_NOW: u64 = 3
+const SAME_NAME: u64 = 1
+const SAME_SENDER: u64 = 2
+/// A run loop is idle after everything else it has to do at once.
+const IDLE: u64 = 1_000_000
+
+priv fn matches_waiting(a: u64, b: u64, mask: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } { mask != 0 && ((mask & SAME_NAME) == 0 || equal(slot(a, 1), slot(b, 1))) && ((mask & SAME_SENDER) == 0 || slot(a, 2) == slot(b, 2)) }
+
+priv fn drop_waiting(q: u64, note: u64, mask: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let i: u64 = 0
+    while i < count_of(slot(q, 2)) { if matches_waiting(item(slot(q, 2), i), note, mask) { splice_array(slot(q, 2), i, 1, []) } else { i += 1 } }
+}
+
+priv fn enqueue(q: u64, note: u64, style: u64, mask: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(q, 2) == 0 { put(q, 2, new_mutable_array(2)) }
+    drop_waiting(q, note, mask)
+    let center = if slot(q, 1) == 0 { default_center() } else { slot(q, 1) }
+    if style == POST_NOW { return deliver(center, note) }
+    push(slot(q, 2), note)
+    let job = heap.alloc(16)
+    k.w64(job, objc.retain(q))
+    k.w64(job + 8, objc.retain(note))
+    let _ = runloop.after(if style == POST_WHEN_IDLE { IDLE } else { 0 }, runloop.FUNCTION, stubs.import(activity_number(.PostWaiting)), job, 0)
+}
+
+// ---- files used by several ----
+
+/// Nobody else touches the files of this phone, so whoever asks may begin at once.
+priv fn give_access(block: u64, first: u64, second: u64) needs { std.Unsafe, k.Sys, k.Call } { let _ = guest.call(k.r64(block + 16), block, first, second, 0) }
+
+@derive(Copy, Eq)
+priv enum ActivityFn {
+    Nothing, Tell, InitActivity, AddInfo, Current, Invalidate
+    Cloud, Get, Set, SetWord, SetReal, SetFlag, Word, Real, Flag, Remove, Everything, Yes
+    TransformerFor, SetTransformer, TransformerNames, ResultClass, Reverses, Transform, TransformBack, OwnTransform
+    Pointers, PointersInit, PointerDrop, Count, SetCount, At, Add, RemoveAt, InsertAt, ReplaceAt, Compact, Objects, CopyPointers
+    Queue, QueueInit, Enqueue, EnqueueLike, Dequeue, PostWaiting
+    Itself, ReadFile, ReadTwo, Intents, IntentNew, IntentUrl, Presenters
+    WrapUrl, WrapFolder, WrapFile, WrapLink, WrapFlat, IsKind, Children, AddChild, AddFile, RemoveChild, KeyOf, Contents, LinkTo, Matches, ReadWrapper, WriteWrapper, Flat, SetLiked
+}
+
+const ACTIVITY_TABLE: [(str, ActivityFn, u64); 103] = [
+    ("", .PostWaiting, 0)
+    ("-[NSUserActivity initWithActivityType:]", .InitActivity, 0)
+    ("-[NSUserActivity init]", .InitActivity, 1)
+    ("-[NSUserActivity addUserInfoEntriesFromDictionary:]", .AddInfo, 0)
+    ("-[NSUserActivity becomeCurrent]", .Current, 0)
+    ("-[NSUserActivity resignCurrent]", .Nothing, 0)
+    ("-[NSUserActivity invalidate]", .Invalidate, 0)
+    ("-[NSUserActivity getContinuationStreamsWithCompletionHandler:]", .Nothing, 0)
+    ("+[NSUserActivity deleteSavedUserActivitiesWithPersistentIdentifiers:completionHandler:]", .Tell, 3)
+    ("+[NSUserActivity deleteAllSavedUserActivitiesWithCompletionHandler:]", .Tell, 2)
+
+    ("+[NSUbiquitousKeyValueStore defaultStore]", .Cloud, 0)
+    ("-[NSUbiquitousKeyValueStore objectForKey:]", .Get, 0)
+    ("-[NSUbiquitousKeyValueStore stringForKey:]", .Get, STRING)
+    ("-[NSUbiquitousKeyValueStore arrayForKey:]", .Get, ARRAY)
+    ("-[NSUbiquitousKeyValueStore dictionaryForKey:]", .Get, DICTIONARY)
+    ("-[NSUbiquitousKeyValueStore dataForKey:]", .Get, DATA)
+    ("-[NSUbiquitousKeyValueStore longLongForKey:]", .Word, 0)
+    ("-[NSUbiquitousKeyValueStore doubleForKey:]", .Real, 0)
+    ("-[NSUbiquitousKeyValueStore boolForKey:]", .Flag, 0)
+    ("-[NSUbiquitousKeyValueStore setObject:forKey:]", .Set, 0)
+    ("-[NSUbiquitousKeyValueStore setString:forKey:]", .Set, 0)
+    ("-[NSUbiquitousKeyValueStore setData:forKey:]", .Set, 0)
+    ("-[NSUbiquitousKeyValueStore setArray:forKey:]", .Set, 0)
+    ("-[NSUbiquitousKeyValueStore setDictionary:forKey:]", .Set, 0)
+    ("-[NSUbiquitousKeyValueStore setLongLong:forKey:]", .SetWord, 0)
+    ("-[NSUbiquitousKeyValueStore setDouble:forKey:]", .SetReal, 0)
+    ("-[NSUbiquitousKeyValueStore setBool:forKey:]", .SetFlag, 0)
+    ("-[NSUbiquitousKeyValueStore removeObjectForKey:]", .Remove, 0)
+    ("-[NSUbiquitousKeyValueStore dictionaryRepresentation]", .Everything, 0)
+    ("-[NSUbiquitousKeyValueStore synchronize]", .Yes, 0)
+
+    ("+[NSValueTransformer valueTransformerForName:]", .TransformerFor, 0)
+    ("+[NSValueTransformer setValueTransformer:forName:]", .SetTransformer, 0)
+    ("+[NSValueTransformer valueTransformerNames]", .TransformerNames, 0)
+    ("+[NSValueTransformer transformedValueClass]", .ResultClass, 0)
+    ("+[NSValueTransformer allowsReverseTransformation]", .Reverses, 0)
+    ("-[NSValueTransformer transformedValue:]", .Transform, 0)
+    ("-[NSValueTransformer reverseTransformedValue:]", .TransformBack, 0)
+    ("-[__NSOwnTransformer transformedValue:]", .OwnTransform, 0)
+    ("-[__NSOwnTransformer reverseTransformedValue:]", .OwnTransform, 1)
+    ("+[NSSecureUnarchiveFromDataTransformer allowedTopLevelClasses]", .Everything, 1)
+    ("+[NSSecureUnarchiveFromDataTransformer allowsReverseTransformation]", .Yes, 0)
+    ("-[NSSecureUnarchiveFromDataTransformer transformedValue:]", .OwnTransform, 2)
+    ("-[NSSecureUnarchiveFromDataTransformer reverseTransformedValue:]", .OwnTransform, 3)
+
+    ("+[NSPointerArray weakObjectsPointerArray]", .Pointers, WEAK_POINTER)
+    ("+[NSPointerArray strongObjectsPointerArray]", .Pointers, 0)
+    ("+[NSPointerArray pointerArrayWithOptions:]", .Pointers, 1000)
+    ("-[NSPointerArray initWithOptions:]", .PointersInit, 1)
+    ("-[NSPointerArray init]", .PointersInit, 0)
+    ("-[NSPointerArray dealloc]", .PointerDrop, 0)
+    ("-[NSPointerArray count]", .Count, 0)
+    ("-[NSPointerArray setCount:]", .SetCount, 0)
+    ("-[NSPointerArray pointerAtIndex:]", .At, 0)
+    ("-[NSPointerArray addPointer:]", .Add, 0)
+    ("-[NSPointerArray removePointerAtIndex:]", .RemoveAt, 0)
+    ("-[NSPointerArray insertPointer:atIndex:]", .InsertAt, 0)
+    ("-[NSPointerArray replacePointerAtIndex:withPointer:]", .ReplaceAt, 0)
+    ("-[NSPointerArray compact]", .Compact, 0)
+    ("-[NSPointerArray allObjects]", .Objects, 0)
+    ("-[NSPointerArray copyWithZone:]", .CopyPointers, 0)
+
+    ("+[NSNotificationQueue defaultQueue]", .Queue, 0)
+    ("-[NSNotificationQueue initWithNotificationCenter:]", .QueueInit, 0)
+    ("-[NSNotificationQueue enqueueNotification:postingStyle:]", .Enqueue, 0)
+    ("-[NSNotificationQueue enqueueNotification:postingStyle:coalesceMask:forModes:]", .EnqueueLike, 0)
+    ("-[NSNotificationQueue dequeueNotificationsMatching:coalesceMask:]", .Dequeue, 0)
+
+    ("-[NSFileCoordinator init]", .Itself, 0)
+    ("-[NSFileCoordinator initWithFilePresenter:]", .Itself, 0)
+    ("-[NSFileCoordinator coordinateReadingItemAtURL:options:error:byAccessor:]", .ReadFile, 0)
+    ("-[NSFileCoordinator coordinateWritingItemAtURL:options:error:byAccessor:]", .ReadFile, 0)
+    ("-[NSFileCoordinator coordinateReadingItemAtURL:options:writingItemAtURL:options:error:byAccessor:]", .ReadTwo, 0)
+    ("-[NSFileCoordinator coordinateWritingItemAtURL:options:writingItemAtURL:options:error:byAccessor:]", .ReadTwo, 0)
+    ("-[NSFileCoordinator prepareForReadingItemsAtURLs:options:writingItemsAtURLs:options:error:byAccessor:]", .Tell, 7)
+    ("-[NSFileCoordinator coordinateAccessWithIntents:queue:byAccessor:]", .Intents, 0)
+    ("-[NSFileCoordinator itemAtURL:willMoveToURL:]", .Nothing, 0)
+    ("-[NSFileCoordinator itemAtURL:didMoveToURL:]", .Nothing, 0)
+    ("-[NSFileCoordinator cancel]", .Nothing, 0)
+    ("-[NSFileCoordinator purposeIdentifier]", .Get, 1)
+    ("-[NSFileCoordinator setPurposeIdentifier:]", .SetLiked, 1)
+    ("+[NSFileCoordinator addFilePresenter:]", .Nothing, 0)
+    ("+[NSFileCoordinator removeFilePresenter:]", .Nothing, 0)
+    ("+[NSFileCoordinator filePresenters]", .Presenters, 0)
+    ("+[NSFileAccessIntent readingIntentWithURL:options:]", .IntentNew, 0)
+    ("+[NSFileAccessIntent writingIntentWithURL:options:]", .IntentNew, 0)
+    ("-[NSFileAccessIntent URL]", .IntentUrl, 0)
+
+    ("-[NSFileWrapper initWithURL:options:error:]", .WrapUrl, 0)
+    ("-[NSFileWrapper initDirectoryWithFileWrappers:]", .WrapFolder, 0)
+    ("-[NSFileWrapper initRegularFileWithContents:]", .WrapFile, 0)
+    ("-[NSFileWrapper initSymbolicLinkWithDestinationURL:]", .WrapLink, 0)
+    ("-[NSFileWrapper initWithSerializedRepresentation:]", .WrapFlat, 0)
+    ("-[NSFileWrapper isRegularFile]", .IsKind, WRAPS_FILE)
+    ("-[NSFileWrapper isDirectory]", .IsKind, WRAPS_FOLDER)
+    ("-[NSFileWrapper isSymbolicLink]", .IsKind, WRAPS_LINK)
+    ("-[NSFileWrapper setPreferredFilename:]", .SetLiked, 0)
+    ("-[NSFileWrapper fileWrappers]", .Children, 0)
+    ("-[NSFileWrapper addFileWrapper:]", .AddChild, 0)
+    ("-[NSFileWrapper addRegularFileWithContents:preferredFilename:]", .AddFile, 0)
+    ("-[NSFileWrapper removeFileWrapper:]", .RemoveChild, 0)
+    ("-[NSFileWrapper keyForFileWrapper:]", .KeyOf, 0)
+    ("-[NSFileWrapper regularFileContents]", .Contents, 0)
+    ("-[NSFileWrapper symbolicLinkDestinationURL]", .LinkTo, 0)
+    ("-[NSFileWrapper matchesContentsOfURL:]", .Matches, 0)
+    ("-[NSFileWrapper readFromURL:options:error:]", .ReadWrapper, 0)
+    ("-[NSFileWrapper writeToURL:options:originalContentsURL:error:]", .WriteWrapper, 0)
+    ("-[NSFileWrapper serializedRepresentation]", .Flat, 0)
+]
+
+priv fn activity_name(i: u64) -> str { if ACTIVITY_TABLE[i].0.is_empty() { "NSNotificationQueue post" } else { ACTIVITY_TABLE[i].0.clone() } }
+priv fn activity_number(run: ActivityFn) -> u64 {
+    for i in 0..ACTIVITY_TABLE.len() { if ACTIVITY_TABLE[i].1 == run { return api.number(ACTIVITIES, i) } }
+    0
+}
+
+/// Answers `nil` from an initializer.
+priv fn no_object(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    objc.release(f.x(0))
+    f.ret(0)
+}
+
+priv fn call_activity(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let (name, run, n) = ACTIVITY_TABLE[index]
+    match run {
+        .Nothing => {}
+        .Itself => f.ret(me)
+        .Yes => f.ret_bool(true)
+        .Tell => if f.x(n) != 0 { give_access(f.x(n), if n == 7 { f.x(7) } else { 0 }, 0) }
+
+        .InitActivity => {
+            // Without a type it is the first one the app says it knows.
+            let type = if n == 0 { f.x(2) } else { guest.send(get_text(bundle_info(main_bundle()), "NSUserActivityTypes"), objc.sel("firstObject"), 0, 0) }
+            if type == 0 { return raise("NSInvalidArgumentException", "Caller did not provide an activityType, and this process does not have a NSUserActivityTypes in its Info.plist.") }
+            put(me, 1, copy_of(type))
+            put(me, 5, new_set([]))
+            put(me, 12, 1)
+        }
+        .AddInfo => {
+            let all = pairs_of(slot(me, 3))
+            let d = dictionary_for(cls(DICTIONARY_M), all)
+            for p in pairs_of(f.x(2)) { put_copied(d, p.0, p.1) }
+            objc.release(slot(me, 3))
+            put(me, 3, d)
+        }
+        // Before the system takes it over, the delegate may write down the newest state.
+        .Current => {
+            let save = objc.sel("userActivityWillSave:")
+            if slot(me, 16) != 0 && objc.responds(slot(me, 17), save) {
+                put(me, 16, 0)
+                let _ = guest.send(slot(me, 17), save, me, 0)
+            }
+        }
+        .Invalidate => put(me, 17, 0)
+
+        .Cloud => f.ret(cloud())
+        .Get => {
+            if n == 1 { return f.ret(slot(me, 1)) }
+            let v = table_get(slot(me, 1), f.x(2))
+            f.ret(if v == 0 || n == 0 || kind(v) == n { v } else { 0 })
+        }
+        .Word | .Real | .Flag => {
+            let v = table_get(slot(me, 1), f.x(2))
+            let fits = v != 0 && is_number(v)
+            match run {
+                .Word => f.ret_i(if fits { as_int(v) } else { 0 })
+                .Real => f.ret_d(if fits { as_double(v) } else { 0.0 })
+                _ => f.ret_bool(fits && as_double(v) != 0.0)
+            }
+        }
+        .Set => if f.x(2) == 0 { table_remove(slot(me, 1), f.x(3)) } else { put_copied(slot(me, 1), f.x(3), f.x(2)) }
+        .SetWord => put_copied(slot(me, 1), f.x(3), objc.autorelease(new_int(f.i(2))))
+        .SetReal => put_copied(slot(me, 1), f.x(2), objc.autorelease(new_double(f.d(0))))
+        .SetFlag => put_copied(slot(me, 1), f.x(3), boolean((f.x(2) & 1) != 0))
+        .Remove => table_remove(slot(me, 1), f.x(2))
+        .Everything => f.ret(if n == 1 { array([cls(i) for i in [ARRAY, DICTIONARY, SET, STRING, NUMBER, DATE, DATA, URL, UUID, NULL]]) } else { objc.autorelease(dictionary_for(cls(DICTIONARY), pairs_of(slot(me, 1)))) })
+
+        .TransformerFor => f.ret(transformer_named(f.x(2)))
+        .SetTransformer => {
+            let _ = transformer_named(f.x(3))
+            put_copied(single(TRANSFORMERS), f.x(3), f.x(2))
+        }
+        .TransformerNames => {
+            let names = [string(s) for s in OWN_TRANSFORMERS]
+            if single(TRANSFORMERS) != 0 { for key in keys_of(single(TRANSFORMERS)) { if own_transformer(text(key)) is .None { names.push(key) } } }
+            f.ret(array(names))
+        }
+        .ResultClass => f.ret(cls(STRING))
+        .Reverses => f.ret_bool(false)
+        .Transform => f.ret(f.x(2))
+        .TransformBack => {
+            if !yes(guest.send(objc.isa(me), objc.sel("allowsReverseTransformation"), 0, 0)) { return raise("NSInternalInconsistencyException", "-[NSValueTransformer reverseTransformedValue:]: ${objc.name(objc.isa(me))} does not allow it") }
+            f.ret(guest.send(me, objc.sel("transformedValue:"), f.x(2), 0))
+        }
+        .OwnTransform => {
+            let v = f.x(2)
+            let which = if n >= 2 { 3 } else { slot(me, 1) }
+            f.ret(match which {
+                NEGATES => boolean(v == 0 || !is_number(v) || as_double(v) == 0.0)
+                IS_NIL => boolean(v == 0)
+                IS_NOT_NIL => boolean(v != 0)
+                _ => if v == 0 { 0 } else if n % 2 == 1 { objc.autorelease(archive_root(v)) } else { unarchive_root(v, 0) }
+            })
+        }
+
+        .Pointers | .PointersInit => {
+            let a = if run == .Pointers { objc.autorelease(new(POINTER_ARRAY)) } else { me }
+            put(a, 4, if n == 1000 || (run == .PointersInit && n == 1) { f.x(2) } else { n })
+            f.ret(a)
+        }
+        .PointerDrop => {
+            set_pointers(me, [])
+            if slot(me, 1) != 0 { heap.free(slot(me, 1)) }
+            objc.dispose(me)
+        }
+        .Count => f.ret(slot(me, 2))
+        .SetCount => {
+            let all = all_pointers(me)
+            set_pointers(me, [if i < all.len() { all[i] } else { 0 } for i in 0..f.x(2)])
+        }
+        .At => {
+            if f.x(2) >= slot(me, 2) { return raise("NSInvalidArgumentException", "*** -[NSConcretePointerArray pointerAtIndex:]: attempt to access pointer at index ${f.x(2)} beyond bounds ${slot(me, 2)}") }
+            f.ret(pointer_at(me, f.x(2)))
+        }
+        .Add => {
+            let all = all_pointers(me)
+            all.push(f.x(2))
+            set_pointers(me, all)
+        }
+        .RemoveAt | .InsertAt | .ReplaceAt => {
+            let i = if run == .InsertAt { f.x(3) } else { f.x(2) }
+            if i >= slot(me, 2) + (if run == .InsertAt { 1 } else { 0 }) { return raise("NSInvalidArgumentException", "*** ${name}: attempt to use pointer at index $i beyond bounds ${slot(me, 2)}") }
+            if run == .ReplaceAt { return set_pointer(me, i, f.x(3)) }
+            let before = all_pointers(me)
+            let after = before[0..i].to_vec()
+            if run == .InsertAt { after.push(f.x(2)) }
+            for j in (if run == .RemoveAt { i + 1 } else { i })..before.len() { after.push(before[j]) }
+            set_pointers(me, after)
+        }
+        .Compact => set_pointers(me, [p for p in all_pointers(me) if p != 0])
+        .Objects => f.ret(array([p for p in all_pointers(me) if p != 0]))
+        .CopyPointers => {
+            let c = new(POINTER_ARRAY)
+            put(c, 4, slot(me, 4))
+            set_pointers(c, all_pointers(me))
+            f.ret(c)
+        }
+
+        .Queue => {
+            if single(NOTICE_QUEUES) == 0 { let _ = set_single(NOTICE_QUEUES, new(NOTICE_QUEUE)) }
+            f.ret(single(NOTICE_QUEUES))
+        }
+        .QueueInit => put(me, 1, objc.retain(f.x(2)))
+        .Enqueue => enqueue(me, f.x(2), f.x(3), SAME_NAME | SAME_SENDER)
+        .EnqueueLike => enqueue(me, f.x(2), f.x(3), f.x(4))
+        .Dequeue => if slot(me, 2) != 0 { drop_waiting(me, f.x(2), f.x(3)) }
+        .PostWaiting => {
+            let (q, note) = (k.r64(me), k.r64(me + 8))
+            heap.free(me)
+            let waiting = items(slot(q, 2))
+            for i in 0..waiting.len() {
+                if waiting[i] == note {
+                    splice_array(slot(q, 2), i, 1, [])
+                    deliver(if slot(q, 1) == 0 { default_center() } else { slot(q, 1) }, note)
+                    break
+                }
+            }
+            objc.release(note)
+            objc.release(q)
+        }
+
+        .ReadFile => give_access(f.x(5), f.x(2), 0)
+        .ReadTwo => give_access(f.x(7), f.x(2), f.x(4))
+        .Intents => {
+            let tell = f.x(4)
+            add_call(f.x(3), tell, 0, 0)
+        }
+        .IntentNew => {
+            let o = new(FILE_INTENT)
+            put(o, 1, objc.retain(f.x(2)))
+            answer_new(f, o)
+        }
+        .IntentUrl => f.ret(slot(me, 1))
+        .Presenters => f.ret(single(EMPTY_ARRAY))
+
+        .WrapUrl => if !read_wrapper(me, url_path(f.x(2)), f.x(4)) { no_object(f) }
+        .WrapFolder => {
+            let given = pairs_of(f.x(2))
+            fill_wrapper(me, WRAPS_FOLDER, 0)
+            for p in given {
+                if slot(p.1, 1) == 0 { put(p.1, 1, copy_of(p.0)) }
+                table_put(slot(me, 5), p.0, p.1)
+            }
+        }
+        .WrapFile => fill_wrapper(me, WRAPS_FILE, f.x(2))
+        .WrapLink => fill_wrapper(me, WRAPS_LINK, f.x(2))
+        .WrapFlat => {
+            let d = if f.x(2) == 0 { 0 } else { plist_object(data_bytes(f.x(2))) }
+            if d == 0 || kind(d) != DICTIONARY { no_object(f) } else { unflatten(me, d) }
+        }
+        .IsKind => f.ret_bool(slot(me, 6) == n)
+        .SetLiked => keep_copy(me, 1, f.x(2))
+        .Children => {
+            if slot(me, 6) != WRAPS_FOLDER { return raise("NSInternalInconsistencyException", "-[NSFileWrapper fileWrappers]: this method is only for directory type NSFileWrappers") }
+            f.ret(objc.autorelease(dictionary_for(cls(DICTIONARY), pairs_of(slot(me, 5)))))
+        }
+        .AddChild => f.ret(add_to_package(me, f.x(2)))
+        .AddFile => {
+            let c = new(FILE_WRAPPER)
+            fill_wrapper(c, WRAPS_FILE, f.x(2))
+            put(c, 1, copy_of(f.x(3)))
+            f.ret(add_to_package(me, c))
+            objc.release(c)
+        }
+        .RemoveChild => {
+            let key = key_of_child(me, f.x(2))
+            if key != 0 { table_remove(slot(me, 5), key) }
+        }
+        .KeyOf => f.ret(key_of_child(me, f.x(2)))
+        .Contents => f.ret(if slot(me, 6) == WRAPS_FILE { slot(me, 4) } else { 0 })
+        .LinkTo => f.ret(if slot(me, 6) == WRAPS_LINK { slot(me, 4) } else { 0 })
+        .Matches => f.ret_bool(is_as_on_disk(me, url_path(f.x(2))))
+        .ReadWrapper => {
+            for i in 1..6u64 { keep(me, i, 0) }
+            f.ret_bool(read_wrapper(me, url_path(f.x(2)), f.x(4)))
+        }
+        .WriteWrapper => {
+            let path = url_path(f.x(2))
+            // Written whole: nothing stays of what was there before.
+            if (f.x(3) & 1) != 0 { remove_quietly(real_path(path)) }
+            let ok = write_wrapper(me, path, f.x(5))
+            if ok && (f.x(3) & 2) != 0 { keep(me, 2, string(last_component(path))) }
+            f.ret_bool(ok)
+        }
+        .Flat => {
+            let b = write_binary_plist(tree_of(flat_wrapper(me), false) catch { _ => return f.ret(0) })
+            f.ret(objc.autorelease(new_data(b)))
+        }
+    }
+}
