@@ -1,0 +1,214 @@
+/// Finding things: which rows a context sees, with what it has changed but not saved, which of them
+/// a predicate wants, and in which order.
+///
+/// Predicates and sort descriptors look at the values where they are, in the blocks. The app gets
+/// objects only for what was found.
+namespace store.search
+
+/// A row as a context sees it. `block` is held by the table or the record.
+@derive(Copy)
+pub struct Row {
+    pub id: u64
+    pub block: u64
+}
+
+/// All rows of a kind, in the order in which they were saved, and behind them, if `pending`, those
+/// that were not saved yet.
+pub fn rows(x: u64, kind: u64, pending: bool) -> Vec<Row> needs { guest.App } {
+    let out: Vec<Row> = []
+    let parent = k.r64(x + store.context.X_PARENT)
+    if parent != 0 { out = rows(parent, kind, true) } else {
+        let t = store.tables.table_of(store.context.container(x), kind)
+        if t == 0 { return out }
+        let base = store.id(kind, 0)
+        for i in 0..store.tables.places(t) {
+            let b = store.tables.block_at(t, i)
+            if b != 0 { out.push(Row { id: base | store.tables.number_at(t, i), block: b }) }
+        }
+    }
+    if !pending { return out }
+    let changed: Map<u64, u64> = Map.new()
+    let fresh: Vec<Row> = []
+    for r in store.context.changes(x) {
+        if store.context.kind(r) != kind { continue }
+        if store.context.is(r, store.context.INSERTED) { fresh.push(Row { id: store.context.id(r), block: store.context.block(r) }) } else { changed.insert(store.context.id(r), r) }
+    }
+    if changed.len() != 0 {
+        let seen: Vec<Row> = []
+        for row in out {
+            let r = changed.get(row.id) ?? 0
+            if r == 0 { seen.push(row) } else if !store.context.is(r, store.context.DELETED) { seen.push(Row { id: row.id, block: store.context.block(r) }) }
+        }
+        out = seen
+    }
+    for row in fresh { out.push(row) }
+    out
+}
+
+// ---- a row for a predicate ----
+
+// Context, id and block: what a frame of [[predicates]] points at.
+const ROW_CONTEXT: u64 = 0
+const ROW_ID: u64 = 8
+const ROW_BLOCK: u64 = 16
+const ROW_BYTES: u64 = 24
+
+/// Those of the rows a predicate of type `t` at `p` wants.
+pub fn filter(x: u64, rows: Vec<Row>, p: u64, t: u64) -> Vec<Row> needs { guest.App } fails { swift.args.Thrown } {
+    let whole = predicates.open(p, t)
+    let at = heap.alloc(ROW_BYTES)
+    k.w64(at + ROW_CONTEXT, x)
+    let out: Vec<Row> = []
+    for row in rows {
+        k.w64(at + ROW_ID, row.id)
+        k.w64(at + ROW_BLOCK, row.block)
+        let good = predicates.passes_row(whole, at) catch { e => {
+            heap.free(at)
+            fail e
+        } }
+        if good { out.push(row) }
+    }
+    heap.free(at)
+    out
+}
+
+/// The thing a row is, as a value of type `t`.
+pub fn whole_row(row: u64, t: u64) -> predicates.Value needs { guest.App } {
+    let room = heap.alloc(8)
+    k.w64(room, store.context.thing_of_row(k.r64(row + ROW_CONTEXT), k.r64(row + ROW_ID), k.r64(row + ROW_BLOCK)))
+    predicates.Value { at: room, t, owned: true }
+}
+
+/// What a key path of a row leads to, as a value of type `t`; nothing if it is not one of the
+/// columns and somebody has to ask the thing itself.
+pub fn part_of_row(row: u64, path: u64, t: u64) -> Option<predicates.Value> needs { guest.App } {
+    let b = k.r64(row + ROW_BLOCK)
+    let c = store.at_path(store.block_kind(b), path)
+    if c == 0 || !store.is_set(b, c) { return .None }
+    if store.sort(c) == store.VALUE { return .Some(predicates.Value { at: store.at(b, c), t }) }
+    let x = k.r64(row + ROW_CONTEXT)
+    if store.sort(c) == store.TO_ONE {
+        let id = store.one(b, c)
+        return .Some(one_value(if id == 0 { 0 } else { store.context.need_thing_with(x, id) }, t))
+    }
+    let list = store.list(b, c)
+    .Some(many_value([store.context.need_thing_with(x, seq.get(list, i)) for i in 0..seq.len(list)], t))
+}
+/// The same for a thing.
+pub fn part_of_thing(thing: u64, path: u64, t: u64) -> Option<predicates.Value> needs { guest.App } {
+    let r = swiftdata.record_of(thing)
+    let c = store.at_path(store.context.kind(r), path)
+    let b = store.context.block(r)
+    if c == 0 || !store.is_set(b, c) { return .None }
+    match store.sort(c) {
+        // The thing may go before the value is used.
+        store.VALUE => .Some(predicates.Value { at: swift.values.copied(store.at(b, c), t), t, owned: true })
+        store.TO_ONE => .Some(one_value(store.links.get_one(r, c), t))
+        _ => .Some(many_value(store.links.get_many(r, c), t))
+    }
+}
+/// A thing that is held, or nothing, as an optional, or as itself.
+fn one_value(thing: u64, t: u64) -> predicates.Value needs { std.Unsafe, k.Sys } {
+    let room = heap.alloc(8)
+    k.w64(room, thing)
+    predicates.Value { at: room, t, owned: true }
+}
+/// An array of things that are held. An optional array looks the same.
+fn many_value(things: [u64], t: u64) -> predicates.Value needs { guest.App } {
+    let room = heap.alloc(8)
+    k.w64(room, array(things, t))
+    predicates.Value { at: room, t, owned: true }
+}
+/// An array, whose type or the optional of it is `t`, that takes over these things.
+pub fn array(things: [u64], t: u64) -> u64 needs { guest.App } {
+    let list = if swift.meta.is(t, "Sq") { swift.abi.argument(t, 0) } else { t }
+    if things.is_empty() { return swift.arrays.EMPTY }
+    let element = swift.abi.argument(list, 0)
+    let o = swift.arrays.make(element, things.len())
+    for i in 0..things.len() { k.w64(swift.arrays.element(o, element, i), things[i]) }
+    o
+}
+
+// ---- order ----
+
+/// What rows are ordered by: the values, one for each row, and who compares them.
+struct Key {
+    values: Vec<u64>
+    t: u64
+    by: u64
+    /// Whether the values are ours to end.
+    owned: bool
+}
+
+/// Puts rows in the order that sort descriptors ask for, whose addresses these are.
+pub fn sort(x: u64, given: Vec<Row>, by: [u64]) -> Vec<Row> needs { guest.App } {
+    if by.is_empty() || given.len() < 2 { return given.clone() }
+    let keys = [key(x, given, p) for p in by]
+    let order = sorted(given.len(), keys)
+    for one in keys { if one.owned { for v in one.values { swift.values.drop(v, one.t) } } }
+    [given[i] for i in order]
+}
+
+fn key(x: u64, rows: [Row], by: u64) -> Key needs { guest.App } {
+    let path = swift.orders.path_of(by).0
+    let t = swift.keypaths.value_type(path)
+    let c = store.at_path(store.block_kind(rows[0].block), path)
+    if c != 0 && store.sort(c) == store.VALUE { return Key { values: [store.at(row.block, c) for row in rows], t, by, owned: false } }
+    let out: Vec<u64> = []
+    for row in rows {
+        let slot = heap.alloc(8)
+        k.w64(slot, store.context.thing_of_row(x, row.id, row.block))
+        let room = swift.values.room(t)
+        swift.keypaths.read(path, slot, room)
+        objc.release(k.r64(slot))
+        heap.free(slot)
+        out.push(room)
+    }
+    Key { values: out, t, by, owned: true }
+}
+
+fn before(keys: [Key], a: u64, b: u64) -> bool needs { guest.App } {
+    for one in keys {
+        let c = swift.orders.compare_read(one.by, one.values[a], one.values[b], one.t)
+        if c != 0 { return c < 0 }
+    }
+    // Equal ones stay as they were.
+    a < b
+}
+
+/// The numbers from 0 to `n` in the order of the keys, by merging runs that get longer.
+fn sorted(n: u64, keys: [Key]) -> Vec<u64> needs { guest.App } {
+    let from = [i for i in 0..n]
+    let width: u64 = 1
+    while width < n {
+        let to: Vec<u64> = Vec.with_capacity(n)
+        let start: u64 = 0
+        while start < n {
+            let middle = std.num.min(start + width, n)
+            let end = std.num.min(middle + width, n)
+            let i = start
+            let j = middle
+            // Two runs that are in order already are copied.
+            if middle < end && !before(keys, from[middle], from[middle - 1]) {
+                for v in from[start..end] { to.push(v) }
+                start = end
+                continue
+            }
+            while i < middle && j < end {
+                if before(keys, from[j], from[i]) {
+                    to.push(from[j])
+                    j += 1
+                } else {
+                    to.push(from[i])
+                    i += 1
+                }
+            }
+            for v in from[i..middle] { to.push(v) }
+            for v in from[j..end] { to.push(v) }
+            start = end
+        }
+        from = to
+        width *= 2
+    }
+    from
+}
