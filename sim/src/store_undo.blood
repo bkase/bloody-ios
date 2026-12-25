@@ -1,0 +1,120 @@
+/// Taking changes back, for contexts that have an `UndoManager`.
+///
+/// Before a record changes for the first time in a turn, its values are put aside. At the end of the
+/// turn, when the context saves, or when the manager is about to do something, those of all records
+/// that have changed make one *step*, which the manager gets. Undoing a step gives the records the
+/// values they had, and what they had just then makes the next step, with which the manager can do it
+/// again.
+///
+///     a step    a Swift object: +16 a [[seq]] of three words for each record: the record, held; what it was
+///               ([[store.context]]'s states, GONE for one that was not there); its values, a block or 0
+namespace store.undo
+
+pub const STEP_TYPE: str = "9SwiftData8UndoStepC"
+pub const STEP_BYTES: u64 = 24
+const LIST: u64 = 16
+const STEP_CLASS: u64 = store.ROOT + 56
+/// A [[seq]] of the contexts that have a manager.
+const CONTEXTS: u64 = store.ROOT + 64
+
+const WORDS: u64 = 3
+const KNOWN: u64 = store.context.INSERTED | store.context.CHANGED | store.context.DELETED | store.context.GONE
+
+/// Gives a context a manager, which the framework in front holds, or none.
+pub fn set_manager(x: u64, manager: u64) needs { guest.App } {
+    let old = k.r64(x + store.context.X_UNDO)
+    if old == manager { return }
+    if old != 0 {
+        drop_batch(x)
+        foundation.forget_steps(old, x)
+    }
+    k.w64(x + store.context.X_UNDO, manager)
+    if old == 0 { seq.push(CONTEXTS, x) } else if manager == 0 { let _ = seq.remove(CONTEXTS, x) }
+}
+
+/// A record is about to change: what it is now belongs to the turn's step. `is_new` for one that was not
+/// in the context.
+pub fn before(x: u64, r: u64, is_new: bool) needs { guest.App } {
+    if k.r64(x + store.context.X_UNDO) == 0 || store.context.is(r, store.context.IN_STEP) { return }
+    let was = if is_new { store.context.GONE } else { store.context.state(r) & KNOWN }
+    // Values that have changed already are written over in place.
+    let b = if (was & store.context.GONE) != 0 { 0 } else if (was & (store.context.INSERTED | store.context.CHANGED)) != 0 { store.copy_block(store.context.block(r)) } else { store.hold(store.context.block(r)) }
+    store.context.set_state(r, store.context.IN_STEP, 0)
+    for word in [objc.retain(r), was, b] { seq.push(x + store.context.X_BATCH, word) }
+}
+pub fn has_batch(x: u64) -> bool needs { std.Unsafe } { seq.len(x + store.context.X_BATCH) != 0 }
+
+/// Forgets what was put aside in this turn.
+pub fn drop_batch(x: u64) needs { guest.App } {
+    let list = k.r64(x + store.context.X_BATCH)
+    k.w64(x + store.context.X_BATCH, 0)
+    if list != 0 { free(list, true) }
+}
+fn free(list: u64, open: bool) needs { guest.App } {
+    let at = heap.alloc(8)
+    k.w64(at, list)
+    let words = seq.items(at)
+    heap.free(at)
+    heap.free(list)
+    for i in 0..words.len() / WORDS {
+        if open { store.context.set_state(words[i * WORDS], 0, store.context.IN_STEP) }
+        store.let_go(words[i * WORDS + 2])
+        objc.release(words[i * WORDS])
+    }
+}
+
+/// Everything goes: what the context knew is no longer so.
+pub fn forget(x: u64) needs { guest.App } {
+    if k.r64(x + store.context.X_UNDO) == 0 { return }
+    drop_batch(x)
+    foundation.forget_steps(k.r64(x + store.context.X_UNDO), x)
+}
+
+/// Gives the manager what has changed since the last time, as one step.
+pub fn close(x: u64) needs { guest.App } {
+    if !has_batch(x) { return }
+    let list = k.r64(x + store.context.X_BATCH)
+    let worth = false
+    for i in 0..seq.len(x + store.context.X_BATCH) / WORDS {
+        let r = seq.get(x + store.context.X_BATCH, i * WORDS)
+        store.context.set_state(r, 0, store.context.IN_STEP)
+        // What came and went within a turn was never there.
+        if (seq.get(x + store.context.X_BATCH, i * WORDS + 1) & store.context.GONE) == 0 || !store.context.is(r, store.context.GONE) { worth = true }
+    }
+    k.w64(x + store.context.X_BATCH, 0)
+    if !worth { return free(list, false) }
+    if k.r64(STEP_CLASS) == 0 { k.w64(STEP_CLASS, swift.meta.of(swift.types.find(STEP_TYPE))) }
+    let step = swift.classes.alloc(k.r64(STEP_CLASS), STEP_BYTES, 15)
+    k.w64(step + LIST, list)
+    foundation.add_step(k.r64(x + store.context.X_UNDO), x, step)
+    objc.release(step)
+}
+pub fn end_step(step: u64) needs { guest.App } {
+    if k.r64(step + LIST) != 0 { free(k.r64(step + LIST), false) }
+    objc.free(step)
+}
+
+/// A manager is about to do something: whoever has changes for it hands them over now.
+pub fn collect(manager: u64) needs { guest.App } {
+    for x in seq.items(CONTEXTS) {
+        if k.r64(x + store.context.X_UNDO) != manager || !has_batch(x) { continue }
+        if store.flavor(store.context.kind(seq.get(x + store.context.X_BATCH, 0))) == store.MANAGED { coredata.contexts.process(store.context.owner(x)) } else { close(x) }
+    }
+}
+
+/// Undoes a step, or does it again.
+pub fn apply(x: u64, step: u64) needs { guest.App } {
+    let words = seq.items(step + LIST)
+    let managed = words.len() != 0 && store.flavor(store.context.kind(words[0])) == store.MANAGED
+    let events: Vec<(u64, u64)> = []
+    for i in 0..words.len() / WORDS {
+        let (r, was, b) = (words[i * WORDS], words[i * WORDS + 1], words[i * WORDS + 2])
+        if store.context.of(r) != x { continue }
+        before(x, r, false)
+        let there = !store.context.is(r, store.context.GONE | store.context.DELETED)
+        if managed { events.push((r, if (was & store.context.GONE) != 0 { coredata.contexts.UNDO_INSERTION } else if there { coredata.contexts.UNDO_UPDATE } else { coredata.contexts.UNDO_DELETION })) }
+        if (was & store.context.GONE) == 0 { store.context.give_back(x, r, b) } else if there { store.context.mark_deleted(r) }
+    }
+    for (r, event) in events { coredata.contexts.awake_again(r, event) }
+    if managed { coredata.contexts.process(store.context.owner(x)) } else { close(x) }
+}
