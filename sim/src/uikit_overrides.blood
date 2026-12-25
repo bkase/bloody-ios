@@ -5,6 +5,10 @@
 /// what is around them; [[traits_around]] puts all of that together. The style goes on through
 /// `overrideUserInterfaceStyle`, and the level through [[RAISED]], which every color looks at. Who
 /// wants to hear is told in the next [[update]], once for everything that has changed since then.
+///
+/// What an app says for a view in a window counts from the next update on, or as soon as `updateTraitsIfNeeded`
+/// asks for it; what it says for a controller, a presentation or the scene counts at once, and all of
+/// those who are no views hear of each change by itself. That is how Apple's does it.
 namespace uikit
 
 // This part's words.
@@ -21,13 +25,16 @@ const TRAITS_NOW: u64 = TRAIT_ROOT + 24
 const TRAITS_SET: u64 = TRAIT_ROOT + 40
 /// What the scene keeps for this; others have a word of their own for it: see [[traited]].
 const SCENE_TRAITED: u64 = TRAIT_ROOT + 32
+/// The views that say something else since the last update, not retained.
+const OVERRIDES_LATER: u64 = TRAIT_ROOT + 48
 
-// Behind that word: what is overridden, a `UITraitOverrides`; those who want to hear; and the
-// collection they know.
+// Behind that word: what is overridden, a `UITraitOverrides`; those who want to hear; the collection
+// they know; and what is overridden as far as it counts already.
 const TD_OVER: u64 = 0
 const TD_HEARS: u64 = 8
 const TD_KNOWN: u64 = 16
-const TD_BYTES: u64 = 24
+const TD_COUNTS: u64 = 24
+const TD_BYTES: u64 = 32
 
 /// `UITraitOverrides`: a collection that belongs to somebody, who changes with it.
 const T_OWNER: u64 = TRAITS_BYTES
@@ -69,6 +76,8 @@ priv fn end_traited(o: u64, at: u64) needs { guest.App } {
     if k.r64(b + TD_OVER) != 0 { k.w64(k.r64(b + TD_OVER) + T_OWNER, 0) }
     objc.release(k.r64(b + TD_OVER))
     objc.release(k.r64(b + TD_KNOWN))
+    objc.release(k.r64(b + TD_COUNTS))
+    let _ = seq.remove(OVERRIDES_LATER, o)
     seq.release_all(b + TD_HEARS)
     let _ = seq.remove(HEARERS, o)
     heap.free(b)
@@ -108,10 +117,10 @@ priv fn push_controller(mut all: Vec<u64>, c: u64) needs { std.Unsafe } {
 /// The blocks of the innermost come first, and win.
 priv fn write_overrides(all: [u64], to: u64) needs { guest.App } {
     let (style, level) = (k.r64(to + T_STYLE), k.r64(to + T_LEVEL))
-    if k.r64(SCENE_TRAITED) != 0 { write_traits(to, k.r64(k.r64(SCENE_TRAITED) + TD_OVER)) }
+    if k.r64(SCENE_TRAITED) != 0 { write_traits(to, k.r64(k.r64(SCENE_TRAITED) + TD_COUNTS)) }
     for i in 0..all.len() {
         let b = all[all.len() - 1 - i]
-        if b != 0 { write_traits(to, k.r64(b + TD_OVER)) }
+        if b != 0 { write_traits(to, k.r64(b + TD_COUNTS)) }
     }
     k.w64(to + T_STYLE, style)
     k.w64(to + T_LEVEL, level)
@@ -146,6 +155,42 @@ priv fn traits_in(v: u64, q: Tone) -> u64 needs { guest.App } {
     t
 }
 
+/// Does what is in a view go from the right to the left? A view can say so itself, or the traits do.
+priv fn flows_left(v: u64) -> bool needs { guest.App } {
+    match k.r64(v + V_SEMANTIC) {
+        0 => {}
+        said => return said == FORCE_LEFTWARD
+    }
+    let said = overrides_at(v)
+    said != 0 && k.r64(said + T_FIRST + DIRECTION_TRAIT * 8) == 2
+}
+/// `UISemanticContentAttribute.forceRightToLeft`; the others before it are for things that are the same
+/// everywhere.
+const FORCE_LEFTWARD: u64 = 4
+
+/// Only what is overridden around a view and by itself, autoreleased; 0 if nothing is anywhere.
+pub fn overrides_at(v: u64) -> u64 needs { guest.App } {
+    if k.r64(ANY_OVERRIDES) == 0 || v == 0 { return 0 }
+    let out = no_traits()
+    add_overrides(v, out)
+    out
+}
+/// All traits around a view if the app overrides any anywhere, or 0; `known` if they are the same.
+pub fn traits_there(v: u64, known: u64) -> u64 needs { guest.App } {
+    if k.r64(ANY_OVERRIDES) == 0 || v == 0 { return 0 }
+    let t = traits_around(v)
+    if known != 0 && same_traits(t, known, false) { known } else { t }
+}
+/// A view of ours overrides just what this collection says, from now on.
+pub fn override_with(v: u64, t: u64) needs { guest.App } {
+    if k.r64(v + V_TRAITED) == 0 && same_traits(t, no_traits(), false) { return }
+    let mine = overrides_of(v)
+    if same_traits(mine, t, false) { return }
+    clear_traits(mine)
+    write_traits(mine, t)
+    let_count(v)
+}
+
 /// The views at the top of what somebody rules.
 priv fn views_under(o: u64) -> Vec<u64> needs { guest.App } {
     let v = if part.is(o, "UIView") { o } else if part.is(o, "UIViewController") { k.r64(o + W_VIEW) } else if part.is(o, "UIPresentationController") { if k.r64(o + SH_OWNER) == 0 { 0 } else { k.r64(k.r64(o + SH_OWNER) + W_VIEW) } } else { return seq.items(WINDOWS) }
@@ -154,12 +199,25 @@ priv fn views_under(o: u64) -> Vec<u64> needs { guest.App } {
 
 /// Changes a collection, and with it whoever it belongs to.
 priv fn change_traits(o: u64, change: () -> ()) needs { guest.App } {
+    change()
     let owner = if part.is(o, "UITraitOverrides") { k.r64(o + T_OWNER) } else { 0 }
-    if owner == 0 {
-        change()
+    if owner == 0 { return }
+    if part.is(owner, "UIView") && window_of(owner) != 0 {
+        if !seq.contains(OVERRIDES_LATER, owner) { seq.push(OVERRIDES_LATER, owner) }
+        k.w64(TRAITS_STALE, 1)
+        events.wake()
         return
     }
-    let was = copy_traits(o)
+    let_count(owner)
+    for x in seq.items(HEARERS) { if !part.is(x, "UIView") && seq.contains(HEARERS, x) { tell_hearer(x) } }
+}
+/// What somebody overrides counts from now on.
+priv fn let_count(owner: u64) needs { guest.App } {
+    let b = traited_block(owner)
+    let o = k.r64(b + TD_OVER)
+    if o == 0 { return }
+    let was = if k.r64(b + TD_COUNTS) == 0 { no_traits() } else { objc.autorelease(objc.retain(k.r64(b + TD_COUNTS))) }
+    if same_traits(was, o, false) { return }
     let roots = views_under(owner)
     // Those who have a method of their own for it, with what they knew.
     let heard: Vec<(u64, u64)> = []
@@ -170,14 +228,15 @@ priv fn change_traits(o: u64, change: () -> ()) needs { guest.App } {
             if overrides(x, "UIView", CHANGED) { heard.push((objc.autorelease(objc.retain(x)), traits_around(x))) }
         }
     }
-    change()
-    if same_traits(was, o, false) { return }
+    let _ = graphics.keep(b + TD_COUNTS, copy_traits(o))
     k.w64(ANY_OVERRIDES, 1)
     let style = k.r64(o + T_STYLE)
-    if style != k.r64(was + T_STYLE) { set_style_of(owner, roots, if style > 0 { style - 1 } else { 0 }) }
+    if style != k.r64(was + T_STYLE) { set_style_of(owner, roots, style) }
     let level = k.r64(o + T_LEVEL)
     if level != k.r64(was + T_LEVEL) { for r in roots { if level == 2 { mark(r, RAISED) } else { unmark(r, RAISED) } } }
+    let turns = k.r64(o + T_FIRST + DIRECTION_TRAIT * 8) != k.r64(was + T_FIRST + DIRECTION_TRAIT * 8)
     for r in roots {
+        if turns { each_view(r) { x => turned_around(x) } }
         if k.r64(o + T_TEXT) != k.r64(was + T_TEXT) { each_view(r) { x => fit_fonts(x) } }
         restyle_quietly(r)
     }
@@ -239,11 +298,16 @@ priv fn end_registration(g: u64) needs { guest.App } {
 /// Something above somebody has changed, or somebody has gone elsewhere.
 priv fn traits_are_stale() needs { std.Unsafe } { if seq.len(HEARERS) != 0 { k.w64(TRAITS_STALE, 1) } }
 
-/// Tells those who want to hear what has changed since they were told last. That can change more.
+/// Lets everything count that views override, and tells those who want to hear what has changed since
+/// they were told last. That can change more.
 priv fn tell_hearers() needs { guest.App } {
     for _ in 0..MOST_CHANGES {
         if k.r64(TRAITS_STALE) == 0 { return }
         k.w64(TRAITS_STALE, 0)
+        for v in seq.items(OVERRIDES_LATER) {
+            let _ = seq.remove(OVERRIDES_LATER, v)
+            let_count(v)
+        }
         for o in seq.items(HEARERS) { if seq.contains(HEARERS, o) { tell_hearer(o) } }
     }
 }
