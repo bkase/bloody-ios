@@ -19,6 +19,12 @@ priv fn ret_optional_bool(f: frame.Frame, v: Option<bool>) needs { std.Unsafe } 
     })
 }
 
+/// Returns a `CollectionDifference`, whose size no app knows.
+priv fn give_changes(f: frame.Frame, both: (u64, u64)) needs { std.Unsafe } {
+    k.w64(f.x(8), both.0)
+    k.w64(f.x(8) + 8, both.1)
+}
+
 /// Bounds of a range expression such as `2...` or `..<4`, as indices of a collection.
 pub fn bounds(from: u64, to: u64, r: u64, t: u64, s: swift.items.Facts, p: u64) needs { guest.App } {
     let index = s.index()
@@ -86,8 +92,7 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
         .NextOfFirst => {
             // Closure of `sequence(first:next:)`: the state is the element before, and whether it is
             // the first, which nobody has seen yet.
-            let o = f.x20()
-            let holder = k.r64(k.r64(o) + 16)
+            let (holder, at) = swift.boxes.held(f.x20())
             let maybe = swift.meta.optional(swift.abi.argument(holder, 0))
             let state = f.x(0)
             let fresh = state + swift.abi.size(maybe)
@@ -100,12 +105,28 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
                 swift.values.set_case(f.x(8), 1, maybe)
                 return
             }
-            let at = o + swift.abi.boxed_at(holder)
             let next = swift.args.Closure.of(k.r64(at), k.r64(at + 8))
             next.into(f.x(8), state)?
             next.done()
             swift.values.destroy(state, maybe)
             swift.values.copy(state, f.x(8), maybe)
+            return
+        }
+        .MapTwice => {
+            let (first, second, middle) = both(f.x20())
+            let v = swift.values.room(middle)
+            first.into(v, f.x(0))?
+            second.into(f.x(8), v)?
+            first.done()
+            second.done()
+            swift.values.drop(v, middle)
+            return
+        }
+        .FilterTwice => {
+            let (first, second, _) = both(f.x20())
+            f.ret_bool(first.test(f.x(0))? && second.test(f.x(0))?)
+            first.done()
+            second.done()
             return
         }
         .AllocateLiteral | .Zip | .StrideTo | .StrideThrough | .RepeatElement | .SequenceFirst | .SequenceState | .RangeOf | .ClosedRangeOf | .BoundOnly | .ElementSlow | .ConsumeNew
@@ -115,7 +136,7 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
         }
         .AllocateArray | .FromLiteral | .MakeEmpty | .MakeRepeating | .MakeFrom | .MakeUninitialized | .AdoptStorage | .AllocateBuffer | .MakeRange
             | .Memberwise | .RangeFromOther | .EqualBoth | .LessBoth | .IndexIsLess | .IndexIsEqual | .Plus | .PlusFrom | .PlusAssign | .MatchBound | .MakeAny | .MakeSlice
-            | .IterateBase | .MakeWritten | .BufferIsArray => return construct(what, f, number, name, n)?
+            | .IterateBase | .MakeWritten | .BufferIsArray | .FromChanges => return construct(what, f, number, name, n)?
         .CreateBuffer | .CreateBufferShared | .MakeUnique | .MakeUniqueToAppend | .ReserveUnique | .ReserveForAppend | .AppendUnique | .EndMutation => {
             arrays(what, f, n)
             return
@@ -143,7 +164,7 @@ pub fn run(what: swift.collections.Fn, f: frame.Frame, number: u64, name: str, n
             | .DropLastList | .SplitSequence | .SplitWhere | .SplitBy | .Contains | .ContainsWhere | .All | .FirstWhere | .Reduce | .ReduceInto | .Each | .Map
             | .CompactMap | .FlatMap | .FilterList | .FilterSelf | .MinBy | .MaxBy | .Min | .Max | .Sorted | .SortedBy | .ReversedList | .Shuffled | .ShuffledUsing | .StartsWith
             | .StartsWithBy | .ElementsEqual | .ElementsEqualBy | .Precedes | .PrecedesBy | .JoinTexts | .JoinWith | .LazyBase | .LazyMap | .LazyFilter
-            | .LazyWhile | .LazyFlat | .LazyCompact | .AsIs => sequence(what, c, mut a) catch { x => {
+            | .LazyWhile | .LazyFlat | .LazyCompact | .LazyMapOn | .LazyFilterOn | .AsIs => sequence(what, c, mut a) catch { x => {
                 c.done()
                 fail x
             } }
@@ -323,6 +344,16 @@ priv fn sequence(what: swift.collections.Fn, c: swift.receiver.Call, mut a: swif
             let at = to + swift.abi.align_up(swift.abi.size(base), 7)
             k.w64(at, code)
             k.w64(at + 8, objc.retain(context))
+        }
+        .LazyMapOn | .LazyFilterOn => {
+            // `lazy.map(f).map(g)` is `lazy.map { g(f($$0)) }`, and filters are joined the same way.
+            let to = f.x(8)
+            let base = swift.values.part_type(c.t, 0)
+            swift.values.copy(to, p, base)
+            let own = p + swift.values.part_offset(c.t, 1)
+            let at = to + swift.values.part_offset(c.t, 1)
+            k.w64(at, swift.collections.resume(if what == .LazyMapOn { .MapTwice } else { .FilterTwice }))
+            k.w64(at + 8, capture_both(own, f.address_of(0), s.element()))
         }
         .LazyCompact => {
             // `base.map(transform).filter { $$0 != nil }.map { $$0! }`
@@ -589,6 +620,24 @@ priv fn collection(what: swift.collections.Fn, c: swift.receiver.Call, mut a: sw
             swift.sequences.random_element(f.x(8), s, p, swift.sequences.dice(g, c.other(0)))
         }
         .CheckNothing => {}
+        .Difference => give_changes(f, swift.differences.between(facts(c.other(0)), a.next(), s, p, .None)?)
+        .DifferenceBy => {
+            let old = a.next()
+            let run = a.closure()
+            let changes = swift.differences.between(facts(c.other(0)), old, s, p, .Some(run)) catch { x => {
+                run.done()
+                fail x
+            } }
+            run.done()
+            give_changes(f, changes)
+        }
+        .Applying => {
+            let changes = a.next()
+            let good = swift.differences.apply(f.x(8), s, p, k.r64(changes), k.r64(changes + 8))
+            swift.values.set_case(f.x(8), if good { 0 } else { 1 }, swift.meta.optional(c.t))
+        }
+        .InverseChanges => give_changes(f, swift.differences.inverse(k.r64(p), k.r64(p + 8), swift.abi.argument(c.t, 0)))
+        .MovedChanges => give_changes(f, swift.differences.with_moves(k.r64(p), k.r64(p + 8), swift.abi.argument(c.t, 0)))
         _ => k.die("not written: $what")
     }
 }
@@ -829,7 +878,7 @@ priv fn construct(what: swift.collections.Fn, f: frame.Frame, number: u64, name:
             match n >> 16 {
                 0 => f.ret(swift.boxes.around(swift.boxes.kind_for(t), first, other))
                 1 => f.ret(first)
-                2 => f.ret(by_closure(if swift.types.kind(swift.abi.descriptor(t)) == swift.kind.ANY_ITERATOR { swift.boxes.ITERATOR } else { swift.boxes.SEQUENCE }, other, first, a.next()))
+                2 => f.ret(if swift.types.kind(swift.abi.descriptor(t)) == swift.kind.ANY_ITERATOR { by_closure(swift.boxes.ITERATOR, swift.abi.argument(t, 0), first, a.next()) } else { by_closure(swift.boxes.SEQUENCE, other, first, a.next()) })
                 // Only if what is in the box can do what is asked of it now.
                 _ => if swift.boxes.suits(first, t) { f.ret(first) } else {
                     objc.release(first)
@@ -852,6 +901,13 @@ priv fn construct(what: swift.collections.Fn, f: frame.Frame, number: u64, name:
             facts(swift.values.part_type(t, 0)).start(to + swift.items.offset(t, 1), to)
         }
         .BufferIsArray => f.ret(f.x(0))
+        .FromChanges => {
+            let q = a.next()
+            let good = swift.differences.from_changes(facts(other), q, swift.abi.argument(t, 0))
+            swift.values.destroy(q, other)
+            if good is .Some(both) { give_changes(f, both) }
+            swift.values.set_case(f.x(8), if good is .Some(_) { 0 } else { 1 }, swift.meta.optional(t))
+        }
         .MakeWritten => {
             // The closure writes elements into the new array and says how many.
             let capacity = a.next()
@@ -1278,6 +1334,22 @@ priv fn capture(t: u64) -> u64 needs { guest.App } {
 }
 priv fn captured(context: u64) -> u64 needs { std.Unsafe } { k.r64(context + 16) }
 
+/// Two closures at two addresses, and the type of what goes from the first to the second.
+priv fn capture_both(first: u64, second: u64, middle: u64) -> u64 needs { guest.App } {
+    let closure = swift.meta.function(0, middle, [])
+    let t = swift.meta.tuple([closure, closure, swift.meta.builtin("Bp")], "")
+    let o = swift.classes.box(t)
+    let at = o + swift.abi.boxed_at(t)
+    swift.values.copy(at, first, closure)
+    swift.values.copy(at + 16, second, closure)
+    k.w64(at + 32, middle)
+    o
+}
+priv fn both(context: u64) -> (swift.args.Closure, swift.args.Closure, u64) needs { guest.App } {
+    let at = context + 16
+    (swift.args.Closure.of(k.r64(at), k.r64(at + 8)), swift.args.Closure.of(k.r64(at + 16), k.r64(at + 24)), k.r64(at + 32))
+}
+
 /// What functions such as `zip` and `stride` do: their type parameters come after the arguments.
 priv fn free_function(what: swift.collections.Fn, f: frame.Frame) needs { guest.App } {
     let to = f.x(8)
@@ -1357,7 +1429,7 @@ priv fn free_function(what: swift.collections.Fn, f: frame.Frame) needs { guest.
         .ConsumeNew => {
             let box = f.address_of(3)
             let o = k.r64(box)
-            let _ = swift.lists.own(box, stored_type(o), std.num.max(f.x(1), swift.arrays.count(o)), (f.x(2) & 1) != 0)
+            let _ = swift.lists.own(box, swift.lists.stored_type(o), std.num.max(f.x(1), swift.arrays.count(o)), (f.x(2) & 1) != 0)
             f.ret(k.r64(box))
         }
         .CopyContentsSlow => {
@@ -1375,18 +1447,11 @@ priv fn free_function(what: swift.collections.Fn, f: frame.Frame) needs { guest.
 
 // ---- pieces of arrays that the compiler inlines ----
 
-/// The type of an array's elements where only its storage says so: these functions were compiled
-/// once for all types that are references.
-priv fn stored_type(o: u64) -> u64 needs { guest.App } {
-    if o == k.r64(swift.arrays.EMPTY) || !heap.owns(o) { return swift.meta.existential([], true, 0) }
-    swift.abi.argument(k.r64(o), 0)
-}
-
 priv fn arrays(what: swift.collections.Fn, f: frame.Frame, n: u64) needs { guest.App } {
     let p = f.x20()
     // The number says whether the type is given and where.
     let at = n & 15
-    let t = if at == 15 { stored_type(k.r64(p)) } else { swift.abi.argument(swift.receiver.word(f, at), 0) }
+    let t = if at == 15 { swift.lists.stored_type(k.r64(p)) } else { swift.abi.argument(swift.receiver.word(f, at), 0) }
     let have = swift.arrays.count(k.r64(p))
     match what {
         .ReserveForAppend => { let _ = swift.lists.own(p, t, have + f.x(0), true) }
