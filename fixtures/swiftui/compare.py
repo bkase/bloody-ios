@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Plays an app's script here and compares every `shot` with Apple's simulator.
+
+    compare.py Tasks            the release build
+    compare.py Tasks debug
+    compare.py Tasks --shots F  look at the pictures already in folder F
+
+Apple's side is build/apple/NAME/SHOT.{json,png}: what accessibility says is where, and a picture.
+For each labelled thing there, the nearest one here with the same label must be in the same place.
+Pictures are compared by blocks of 6 points; the number is how many blocks differ visibly.
+"""
+import json, os, re, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Containers whose label repeats what is inside them, and what only the simulator has.
+SKIP = {"application", "window", "other", "statusBar", "scrollBar", "keyboard", "key"}
+
+
+def apple(path):
+    out = []
+    for e in json.load(open(path)):
+        label = e["label"] or ""
+        x, y, w, h = e["frame"]
+        if label and e["type"] not in SKIP and w > 0 and h > 0 and y < 874 and x < 402:
+            out.append((label.replace("\n", " "), x, y, w, h, e["type"]))
+    return out
+
+
+def ours(path):
+    out = []
+    for line in open(path):
+        x, y, w, h, label = line.rstrip("\n").split(" ", 4)
+        out.append((label, float(x), float(y), float(w), float(h)))
+    return out
+
+
+def places(name, a, b):
+    """Everything Apple shows, and how far off ours is: (label, distance or None)."""
+    found = []
+    for label, x, y, w, h, kind in a:
+        near = [abs(X - x) + abs(Y - y) + abs(W - w) + abs(H - h) for L, X, Y, W, H in b if L == label]
+        # A control's own frame may differ from its label's; its middle may not.
+        mid = [abs(X + W / 2 - x - w / 2) + abs(Y + H / 2 - y - h / 2) for L, X, Y, W, H in b if L == label]
+        found.append((label, kind, (x, y, w, h), min(near) if near else None, min(mid) if mid else None))
+    return found
+
+
+def picture(a, b):
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:
+        return None
+    p = Image.open(a).convert("RGB")
+    q = Image.open(b).convert("RGB")
+    if p.size != q.size:
+        return f"sizes {p.size} and {q.size}"
+    d = ImageChops.difference(p, q).convert("L").resize((67, 146), Image.BOX)
+    values = list(d.getdata())
+    return f"{sum(v > 12 for v in values)} of {len(values)} blocks differ, mean {sum(values) / len(values):.1f}"
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    name = args[0]
+    build = args[1] if len(args) > 1 and "--shots" not in sys.argv else "release"
+    here = f"{ROOT}/fixtures/swiftui/{name}"
+    if "--shots" in sys.argv:
+        shots, ok = args[-1], True
+    else:
+        shots = f"{ROOT}/build/shots/{name}-{build}"
+        os.makedirs(shots, exist_ok=True)
+        run = subprocess.run(
+            [f"{ROOT}/build/bloody", "script", f"{here}/{build}/{name}.app", f"{here}/{name}.script"],
+            env={**os.environ, "BLOODY_SHOTS": shots}, timeout=100, capture_output=True, text=True)
+        ok = run.returncode == 0
+        print("\n".join((run.stderr or "").splitlines()[-12:]))
+        print(f"script: {'ok' if ok else 'FAILED'}")
+    total = close = 0
+    for line in open(f"{here}/{name}.script"):
+        if not line.startswith("shot "):
+            continue
+        s = line.split()[1]
+        ref = f"{ROOT}/build/apple/{name}/{s}"
+        if not os.path.exists(ref + ".json"):
+            continue
+        if not os.path.exists(f"{shots}/{s}.frames"):
+            print(f"{s}: no picture of ours")
+            ok = False
+            continue
+        rows = places(s, apple(ref + ".json"), ours(f"{shots}/{s}.frames"))
+        bad = [r for r in rows if r[4] is None or r[4] > 1.5]
+        total += len(rows)
+        close += len(rows) - len(bad)
+        print(f"{s}: {len(rows) - len(bad)} of {len(rows)} in place; {picture(ref + '.png', f'{shots}/{s}.png')}")
+        for label, kind, (x, y, w, h), near, mid in bad[:12]:
+            what = "missing" if mid is None else f"off by {mid:.1f}"
+            print(f"    {what}: {kind} \"{label[:50]}\" at {x:.0f},{y:.0f} {w:.0f}x{h:.0f}")
+    print(f"{name}: {close} of {total} in place")
+    sys.exit(0 if ok and close == total else 1)
+
+
+main()
