@@ -33,3 +33,5 @@ Good to know:
   so such a picture is taken from the Mac.
 
 To clean up: `xcrun simctl delete bloody-ref`, and delete `work/`.
+
+The apps target iOS 17.0. A folder with an empty file `TARGET18` is built for iOS 18.0 instead.

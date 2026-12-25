@@ -1,0 +1,636 @@
+# SwiftUI: how it works and how to add to it
+
+SwiftUI apps are compiled against Apple's library: they contain mangled names, read our type
+descriptors and witness tables, and pass values the way Apple's compiler does. So every type and
+function here is declared with the name and layout the app expects, and what happens behind it is
+ours. Read the first two sections once; then take the example that is closest to what you add.
+
+1. [From a view to a picture](#1-from-a-view-to-a-picture)
+2. [Parts: where things go](#2-parts-where-things-go)
+3. [Declaring types](#3-declaring-types)
+4. [Example: a view (`Divider`)](#4-example-a-view-divider)
+5. [Example: a modifier (`opacity`), and rows that make modifiers](#5-example-a-modifier-opacity-and-rows-that-make-modifiers)
+6. [Example: an environment value (`dismiss`, `disabled`)](#6-example-an-environment-value-dismiss-disabled)
+7. [Example: a control (`Toggle`)](#7-example-a-control-toggle)
+8. [Example: a container (`VStack`, `LazyVStack`, a picker)](#8-example-a-container-vstack-lazyvstack-a-picker)
+9. [Example: something over everything (`fullScreenCover`)](#9-example-something-over-everything-fullscreencover)
+10. [Example: something that moves (`animation(_:value:)`)](#10-example-something-that-moves-animation_value)
+11. [Fingers, keys, wheels, scrolling](#11-fingers-keys-wheels-scrolling)
+12. [Views that tell the views around them](#12-views-that-tell-the-views-around-them)
+13. [State, bindings, objects](#13-state-bindings-objects)
+14. [When what runs](#14-when-what-runs)
+15. [Finding names, testing, comparing with Apple](#15-finding-names-testing-comparing-with-apple)
+16. [What is not there](#16-what-is-not-there)
+
+## 1. From a view to a picture
+
+There are three trees, each kept from one update to the next:
+
+| Tree | File | One for | Remembers |
+|---|---|---|---|
+| **nodes** `n` | `swiftui_nodes` | every view value and every modifier | the value, state, environment, what it read |
+| **items** `i` | `swiftui_items` | everything that is laid out | sizes it answered, its place, its layers |
+| **layers** `l` | `layer` | everything that is drawn | position, color, drawing, running animations |
+
+An update (`swiftui_app`) goes through them in this order, and each step only visits what is marked:
+
+1. **evaluate**: a node asks its view what it consists of. For a view of the app that is its
+   `body`; for one of ours a hook in its part. A child with the same type and key as last time is
+   the same view and keeps its state; it is only evaluated again if its value changed, or
+   something it read (a state, an object, an environment value).
+2. **gather**: a node *stands for* a list of items. A `Group`, an `if`, a `ForEach` are no items
+   themselves; a modifier on three views is three items.
+3. **layout**: a parent proposes a size, the child answers, the parent places it.
+4. **draw**: items write what changed into their layers.
+5. **life**: `onAppear`, `onChange`, `onPreferenceChange`, `task` … run. If they change something,
+   it all starts again; when nothing changes any more, views that are gone get their `onDisappear`.
+
+All of it lives in guest memory, because an app is forked thousands of times. **Never keep anything
+about an app in a Blood value between two calls**: use the four words of `MEMORY` a node and an item
+each have, `heap.alloc` for more, and your part's `ROOT` for what exists once.
+
+A node's **shape** says what it is to the layout. `evaluate` returns it:
+
+| Shape | The node is |
+|---|---|
+| `GROUP` | nothing itself: all views in its content, one after the other |
+| `LEAF` | one item with nothing inside |
+| `CONTAINER` | one item, with all views of its content inside |
+| `EACH` | an item around each view of its content: every modifier |
+| `ROWS` | one item that makes the views of its content when it wants them |
+
+## 2. Parts: where things go
+
+SwiftUI is split into parts, one file each: `swiftui_controls`, `swiftui_lists`, `swiftui_fields`,
+`swiftui_navigation`, `swiftui_presentation`, `swiftui_tabs`, `swiftui_gestures` … A part has a
+library number (`api.CONTROLS`), and everything about it follows from that:
+
+- **kinds** of its views: `KIND = library * 64`, then `KIND + 1` … A kind is the number a type gets
+  when it is declared, and by which the core finds the part that knows the type.
+- **functions**: rows of `TABLE`, `VALUES` and `MAKERS`.
+- **environment keys**: `library * 256 + row of VALUES`; from `+ 128` on, keys the app cannot name.
+- **words in the world**: `ROOT`, 32 of them.
+
+A part file has the same skeleton everywhere; `swiftui_lists.blood` is an empty one:
+
+```
+enum Fn { … }                        what the rows of TABLE do
+PROTOCOLS, TYPES, CONFORMANCES       declarations, see 3
+TABLE: [(str, Fn, u64)]              functions the app calls: name, what it does, a number
+VALUES                               environment values, see 6
+MAKERS                               functions that only make a view or a modifier, see 5
+create()                             runs once before the app is loaded
+call(i, f)                           runs row i of TABLE; f has the registers
+evaluate, size, arrange, draw, …     the hooks
+```
+
+**Hooks** are how the core asks about a kind. All are listed and explained in `swiftui_usual.blood`,
+which also has the usual answer of each; a part answers for its own kinds and passes on the rest:
+
+```
+pub fn size(i: u64, kind: u64, pw: f64, ph: f64) -> geo.Size needs { guest.App } {
+    match kind {
+        STAR => swiftui.layout.all_of(pw, ph)
+        _ => swiftui.usual.size(i, kind, pw, ph)
+    }
+}
+```
+
+| About a view (node `n`) | About what is laid out (item `i`) | About fingers and keys |
+|---|---|---|
+| `evaluate` what it consists of | `size` how large for this proposal | `covers` can it be touched here |
+| `end` free what `MEMORY` leads to | `arrange` where the views inside go | `touch` |
+| `effect` something to do after the update | `draw`, `drawn` write layers | `scroll` a wheel |
+| `leave` it goes off the screen | `guide` alignment lines | `key` |
+| `settled` everything has its place | `spacing` distance to neighbors | |
+| `bind`, `compares` property wrappers | `end_item` | |
+| `initial` value of an environment value | | |
+
+A large control gets a file of its own that the part's hooks call: `swiftui_toggles` for `Toggle`.
+
+Handlers get their arguments from a `frame.Frame`: `f.x(i)`, `f.d(i)`; `f.x20()` is Swift's `self`,
+`f.x(8)` where a large result goes; `f.ret`, `f.ret_d`, `f.ret_bool`, `f.set(i, v)` answer. What
+goes in registers and what by address is decided by the type: see `resilient` in the next section,
+and `fixtures/swift/CoreArgs.apple`, which lists it for some hundred types of Apple's.
+
+## 3. Declaring types
+
+```
+(DIVIDER, swift.types.Type { name: "7SwiftUI7DividerV", resilient: true })
+(TOGGLE, swift.types.Type { name: "7SwiftUI6ToggleV", of: "1 x:7SwiftUI4ViewP", has: "label:x isOn:7SwiftUI7BindingVySbG", resilient: true })
+```
+
+- `name`: mangled, without `$s`: module, then length and name, then `V` struct, `O` enum, `C` class.
+- `of`: how many type parameters, then what they must conform to. `x` is the first, `q_` the
+  second, `q0_` the third.
+- `has`: the fields in their order, `name:TYPE`; for an enum the cases, those with a payload first.
+  They need not be Apple's own fields as long as the app cannot see them.
+- `resilient`: leave it out only for types Apple marks `@frozen` (`Text`, `Color`, `Binding`,
+  modifiers whose name starts with `_`): those the app takes apart itself and passes in registers,
+  so **their fields must be exactly Apple's**. All others go by address, whatever is in them.
+
+Common types: `Sb` Bool, `Si` Int, `Sd` Double, `SS` String, `SaySSG` [String], `T…Sg` optional,
+`12CoreGraphics7CGFloatV`, `yyc` () -> (), `yycSg` its optional, `xyc` () -> T, `ySbc` (Bool) -> ().
+
+A type conforms to a protocol by a line in `create`:
+
+```
+swiftui.parts.conform(VIEWS, "7SwiftUI4ViewP", "Body=s5NeverO")
+swiftui.parts.options("7SwiftUI4EdgeO3SetV", "s4Int8V")      an OptionSet with all its methods
+```
+
+or, if it only does under a condition, a row in `CONFORMANCES` with the middle of the symbol's name
+as the app spells it. `==`, `hash(into:)`, `allCases`, `Equatable`, `Hashable`, `CaseIterable` and
+the numbers of enum cases of our plain types come from their declaration: write nothing for them.
+
+`Protocol` rows say what conforming types must have; `ToggleStyle` in `swiftui_controls` is typical.
+
+## 4. Example: a view (`Divider`)
+
+In `swiftui_stacks`. The type and its kind:
+
+```
+const DIVIDER: u64 = 5516
+(DIVIDER, swift.types.Type { name: "7SwiftUI7DividerV", resilient: true })
+```
+
+`Divider()` takes nothing and has no fields, so the function behind it is a row in `TABLE` that does
+nothing. It is a `View` because its name is in the list `VIEWS`, which `create` declares.
+
+```
+("7DividerVACycfC", .Nothing, 0)
+```
+
+It consists of nothing else, so `evaluate` answers `LEAF`. How large it is depends on the stack
+around it; it takes all of what it is offered in one direction:
+
+```
+DIVIDER => if swiftui.items.axis(i) == swiftui.items.HORIZONTAL { geo.size(HAIRLINE, swiftui.layout.or(ph, swiftui.layout.IDEAL)) }
+           else { geo.size(swiftui.layout.or(pw, swiftui.layout.IDEAL), HAIRLINE) }
+```
+
+A proposal may be `NONE` (SwiftUI's `nil`: what would be ideal?) or infinite. `or`, `less`, `all_of`
+and `maybe` in `swiftui.layout` deal with that. Then it draws itself where the fields `X Y W H` of the
+item say, and answers `into`: nothing is inside that needs another layer.
+
+```
+DIVIDER => {
+    swiftui.screen.fill(i, "Divider", swiftui.styles.separator(swiftui.items.env(i)), 0.0, geo.rect(X, Y, W, H of i), mut into)
+    into
+}
+```
+
+`swiftui.screen` is the only way to layers. The first call of `layer_at`, `own` or `fill` in a pass
+gives the item its first layer, the second its second, and so on; layers from last time are used
+again and those left over are removed. Drawings (`draw.Op`) go in with `draw_once(l, key, ops)`,
+where `key` is a text that is different for every drawing.
+
+What a view needs from outside: `swiftui.items.env(i)` in the environment (`swiftui.colors.is_dark`,
+`swiftui.styles.tint_word`, `swiftui.texts.font`), `swiftui.items.field(i, "name")` in its value.
+
+## 5. Example: a modifier (`opacity`), and rows that make modifiers
+
+A modifier is a struct that conforms to `ViewModifier` with `Body = Never`. `.opacity(0.5)` makes a
+`ModifiedContent<Content, _OpacityEffect>`. In `swiftui_modifiers`:
+
+```
+const OPACITY: u64 = 5257
+(OPACITY, swift.types.Type { name: "7SwiftUI14_OpacityEffectV", has: "opacity:Sd" })
+```
+
+and its name in the list `PLAIN_MODIFIERS`, which `create` declares as `ViewModifier`s. In a release
+build that is already all the app needs: the compiler builds the struct into the app. In a debug
+build `opacity` is a function, and for other modifiers it is one in every build. Such a function is
+one row in `MAKERS`, and from the row come both the function and the descriptor through which the
+app learns what its `some View` is (`…QOMQ`):
+
+```
+swiftui.opaque.Maker { name: "4ViewPAAE7opacityyQrSdF", makes: "7SwiftUI14_OpacityEffectV" }
+```
+
+The usual `evaluate` of a modifier adds its content and answers `EACH`, the usual `size` and
+`arrange` leave everything as it is. So only `draw` remains: a layer as large as the item, with
+one number that moves by itself if the update belongs to an animation, and the content goes in it:
+
+```
+OPACITY => {
+    let l = swiftui.screen.own(i, "Opacity", mut into)
+    swiftui.screen.set(l.parent, layer.OPACITY, std.num.min(std.num.max(k.rf64(at), 0.0), 1.0))
+    l
+}
+```
+
+### What a maker row can say
+
+`makes` is the modifier's type, written with the function's own type parameters: `x` is the view,
+`q_` and `q0_` the function's. `of` has these parameters and what they conform to; the default is the
+one of a method of `View` without parameters of its own. `takes` says, argument by argument, which
+field it fills; without it the arguments are the fields in their order.
+
+| in `takes` | means |
+|---|---|
+| `name` | the argument is the value of field `name` |
+| `name?` | the same, but the field is an optional of it |
+| `content()` | the argument is a `@ViewBuilder` closure that runs now; the field gets the view |
+| `label:7SwiftUI18LocalizedStringKeyV` | the argument is a key, the field a `Text` |
+| `label:q_` | the argument is a string of type `q_` (`StringProtocol`), the field a `Text` |
+| `icon:symbol`, `icon:picture` | the name of a symbol or a picture; the field is an `Image` |
+| `edge:vertical`, `edge:horizontal` | a `VerticalEdge` or `HorizontalEdge`; the field is an `Edge` |
+| `-:TYPE` | an argument nobody needs: `-:q_m` is a metatype |
+| `field=2` | no argument: the field is 2 |
+| `keyPath=21248` | no argument: the field is the key path of the environment value with this key |
+| `keyPath>q_` | the argument is a key path, and `q_` the type it leads to |
+
+`does` is `.Modify` (default), `.Create` for an `init` of a whole view, `.Contain` for a function
+whose result has the view in its first field, and `.Nothing` when the work is done by a row of
+`TABLE` with the same name and only the descriptor is wanted. Some rows as patterns:
+
+```
+.navigationTitle("Inbox")            name: "4ViewPAAE15navigationTitleyQrAA18LocalizedStringKeyVF", makes: "…TitleModifierV", takes: "title:7SwiftUI18LocalizedStringKeyV"
+.navigationTitle(someString)         name: "4ViewPAAE15navigationTitleyQrqd__SyRd__lF", …, takes: "title:q_", of: "2 x:7SwiftUI4ViewP"
+.toggleStyle(s)                      makes: "7SwiftUI18EnvironmentSettingVyq_G", takes: "value key=22913", of: "2 x:7SwiftUI4ViewP q_:7SwiftUI11ToggleStyleP"
+Toggle(isOn:label:)                  makes: "7SwiftUI6ToggleVyxG", takes: "isOn label()", does: .Create
+Toggle("…", isOn:)                   makes: "7SwiftUI6ToggleVyAA4TextVG", takes: "label:7SwiftUI18LocalizedStringKeyV isOn", of: "0", does: .Create
+```
+
+`EnvironmentSetting` puts a value under a key of ours that the app cannot name. `bloody tables`
+works out all rows and stops at one that names a type or field that does not exist.
+
+What a row cannot say is written by hand in `call`: fill a block with the modifier's fields and give
+it to `swiftui.opaque.wrap(f, view type, modifier type, block)`; put a `.Nothing` row in `MAKERS`
+if the function returns `some View`. `opacity`'s neighbor `.Ratio` is a short one.
+
+**When the exact type matters.** If an app imports a function that returns `some View` but not the
+`…QOMQ` of the same name, its compiler looked into the function and knows the type behind it. Then
+`makes` must be Apple's own type with Apple's fields: `font` makes an
+`_EnvironmentKeyWritingModifier<Font?>`, `disabled` an `_EnvironmentKeyTransformModifier<Bool>`. If the
+app imports the `…QOMQ`, it asks us, and the modifier can be any type of ours.
+
+## 6. Example: an environment value (`dismiss`, `disabled`)
+
+A row in the part's `VALUES` gives the app a getter, a setter and a key path:
+
+```
+swiftui.environment.Value { name: "9isEnabledSbv", type_: "Sb", starts: .Word(1) }
+swiftui.environment.Value { name: "7dismissAA13DismissActionVv", type_: "7SwiftUI13DismissActionV" }
+```
+
+`name` is the getter's name after `17EnvironmentValuesV`, without its last letter; `starts` what it
+is if nobody has set it (`.Zero`, `.Word`, `.Number`, `.Case`, or `.Made`: the hook `initial`
+writes it). Its key is `library * 256 + row`, so new rows go to the end:
+
+```
+pub const IS_ENABLED: u64 = api.VALUES * 256
+```
+
+Reading: `swiftui.environment.byte / word / number / maybe / find(env, KEY)`, where `env` is
+`swiftui.items.env(i)`, or `c.env` during `evaluate`. An app's view that reads a value is evaluated
+again when that value changes, and no other view.
+
+Setting for the views inside: a new environment for the children that are added from then on. An
+environment is a counted object that never changes; `keep_env` holds on to it for the node.
+
+```
+c.env = swiftui.nodes.keep_env(n, swiftui.environment.with_word(c.env, IS_PRESENTED, 1))
+c.env = swiftui.nodes.keep_env(n, swiftui.environment.with(c.env, DISMISS, type, address of the value))
+swiftui.nodes.add_field(mut c, CONTENT, "content")
+```
+
+A modifier that sets one is a maker row: `takes: "keyPath=KEY value"` with
+`_EnvironmentKeyWritingModifier` for a value the app knows, `"value key=KEY"` with `EnvironmentSetting`
+for a secret one. `.disabled(true)` must not undo what a view further out said, so it transforms:
+`.Disable` in `swiftui_values`.
+
+A value the app calls, such as `dismiss()`, is a struct with what it needs in it, and its
+`callAsFunction` is a row in `TABLE`:
+
+```
+(0, swift.types.Type { name: "7SwiftUI13DismissActionV", has: "isPresented:7SwiftUI7BindingVySbGSg", resilient: true })
+("13DismissActionV14callAsFunctionyyF", .Dismiss, 0)
+.Dismiss => { if swiftui.state.bound(f.x20()) != 0 { swiftui.state.turn(f.x20(), false) } }
+```
+
+## 7. Example: a control (`Toggle`)
+
+`swiftui_toggles.blood` is a whole control in 110 lines: a label, a binding, styles, touches, and a
+knob that slides. Its declarations are in `swiftui_controls`: the type, two styles, the style
+protocol and its configuration, maker rows for the three `init`s, `toggleStyle` and `labelsHidden`.
+
+**Evaluate** reads the binding on behalf of its own node (`follow`; for other types `read_for`): the
+app's view that wrote `$flag` does not depend on the flag, the control does.
+
+```
+pub fn evaluate(n: u64, mut c: swiftui.nodes.Kids) -> u64 needs { guest.App } {
+    let binding = swiftui.nodes.field(n, "isOn").0
+    let on = swiftui.state.follow(n, binding)
+    let style = swiftui.styled.of(c.env, swiftui.controls.TOGGLE_STYLE_KEY)
+    if style.is_custom() {
+        swiftui.styled.add(mut c, swiftui.nodes.CONTENT, style, "7SwiftUI11ToggleStyleP", "7SwiftUI24ToggleStyleConfigurationV", [("isOn", binding)])
+        return swiftui.nodes.GROUP
+    }
+    let i = swiftui.items.own(n)
+    if swiftui.nodes.has(n, ON) != on { swiftui.items.repaint(i) }
+    if on { swiftui.nodes.raise(n, ON) } else { swiftui.nodes.lower(n, ON) }
+    if swiftui.controls.is_enabled(c.env) { swiftui.items.raise(i, swiftui.items.TOUCHABLE) } else { swiftui.items.lower(i, swiftui.items.TOUCHABLE) }
+    if !swiftui.controls.hides_labels(c.env) { swiftui.nodes.add_field(mut c, LABEL, "label") }
+    swiftui.nodes.CONTAINER
+}
+```
+
+- **Styles**: `toggleStyle` puts the style under a key; `swiftui.styled.of` says which one is there.
+  One of ours has a kind and the control draws itself accordingly. For one of the app's,
+  `swiftui.styled.add` calls its `makeBody(configuration:)`, and the control consists of what comes
+  back. `configuration.label` is a *stand-in*: a type with the fields `node part stamp` and the kind
+  `swiftui.modifiers.STAND_IN` that becomes the label itself wherever the style puts it.
+- **Parts**: `add_field(mut c, LABEL, "label")` adds a view as part 1. In the item it is
+  `swiftui.items.part(i, LABEL)`, as one item even if the label has several views, or 0.
+- **Own flags** (`FLAG_A`, `FLAG_B`, `FLAG_C`) and `MEMORY` are for the control. A change in them is
+  no change of the view, so say it: `swiftui.items.repaint(i)` if it looks different,
+  `swiftui.items.invalidate(i)` if its size may be another, `swiftui.nodes.mark(n)` if it consists of
+  something else.
+
+**Size** and **arrange** see section 8. **Draw** makes one layer around everything and one for each
+thing that moves. A switch slides although nobody asked for an animation:
+
+```
+swiftui.motion.gently(!track.fresh) { =>
+    swiftui.screen.color(track.parent, layer.BACKGROUND, if on { ink(env) } else { … })
+    let knob = swiftui.screen.layer_at(i, "Knob", geo.rect(track.x + x, track.y + RIM, KNOB + more, KNOB), mut track).parent
+    …
+}
+```
+
+**Touch**: raise `TOUCHABLE`, answer `covers` where a finger counts, and act in `touch`:
+
+```
+pub fn touch(i: u64, t: swiftui.touch.Touch) -> swiftui.touch.Reply needs { guest.App } {
+    let n = k.r64(i + swiftui.items.NODE)
+    match t.phase {
+        .Down => { press(i, n, true)        .Watch }
+        .Move => .Watch
+        .Up => {
+            press(i, n, false)
+            swiftui.state.turn(swiftui.nodes.field(n, "isOn").0, !swiftui.nodes.has(n, ON))
+            .Take
+        }
+        .Cancel => { press(i, n, false)     .Ignore }
+    }
+}
+```
+
+Only change state and return: the update comes at the end of the run loop's turn. The view may be
+gone after code of the app ran, so do that last. `swiftui.life.run_closure(field)` calls an
+`() -> ()` of the app, `swiftui.life.tell(field, [address, …])` one with arguments.
+
+`Button` (`swiftui_controls`) is the other model: it shows that it is pressed in a way that depends on
+the style, a finger may wander 70 points off it, and its style may be a `PrimitiveButtonStyle`.
+
+## 8. Example: a container (`VStack`, `LazyVStack`, a picker)
+
+`VStack` is a container whose content is a `@ViewBuilder` result in a field:
+
+```
+VSTACK => { add_named(mut c, 0, "content"); holds(n, swiftui.items.VERTICAL) }     // evaluate
+```
+
+`holds` tells the item its axis (so that a `Spacer` or `Divider` inside knows) and answers
+`CONTAINER`. Whatever the content is made of, groups, `if`s, `ForEach`s, `AnyView`s, the item then
+simply has the views in `swiftui.items.kid(i, 0..count(i))`. A stack leaves the rest to
+`swiftui.flow`, which any container of rows can use:
+
+```
+VSTACK => swiftui.flow.size(kids, rule, pw, ph)
+VSTACK => swiftui.flow.arrange(kids, rule, b, mut out)
+```
+
+By hand, `size` measures and `arrange` pushes a `Spot` for each view that is to be seen; both ask for
+the same proposals, and answers are remembered, so asking twice costs nothing:
+
+```
+let s = swiftui.layout.measure(kid, swiftui.layout.less(pw, 32.0), ph)
+out.push(swiftui.layout.Spot { item: kid, x: 16.0, y, pw: swiftui.layout.less(b.pw, 32.0), ph: b.ph })
+out.push(swiftui.layout.aligned(kid, swiftui.layout.CENTER, swiftui.layout.MIDDLE, w, h, pw, ph))
+```
+
+What a container can ask a view inside, through all modifiers around it:
+
+- `swiftui.layout.priority`, `z_index`, `spacing`, `guide(i, key, down, box)`
+- `swiftui.items.tag(i)`, and `is_tagged(i, address, type)`: is this the selected one? That is the
+  loop of a `Picker` or `TabView`: read the selection with `read_for`, find the tagged view; to
+  select, copy the tag into a room and `swiftui.state.write(swiftui.state.bound(selection), room)`.
+- `swiftui.items.trait_of(i, KEY_KIND)`: any value written with `_trait`, as `tabItem` or
+  `listRowBackground` might. A trait key is a declared type with `holds: "Value=…"` and a kind.
+
+**Not all views at once.** `LazyVStack` sets `c.lazy = true` before it adds its content and answers
+`ROWS`: a `ForEach` in it then only counts its elements. While the item is laid out it asks for the
+ones it wants, with the sections they are in:
+
+```
+for r in swiftui.rows.runs(node) {              // elements that follow each other
+    if r.role == swiftui.rows.HEADER { … }      // or FOOTER, or ROW; r.section is the Section's node
+    for j in first..last { let items = swiftui.rows.cell(r, j) }
+}
+swiftui.items.refill(i, [items that are in sight])
+```
+
+`swiftui_lazy.blood` does this for stacks and grids: it measures what is in sight, guesses the rest
+from what it has seen, and says `swiftui.items.outgrown(i)` when the guess was wrong. A `List` is this
+plus decorations. An item that depends on what part of it can be seen calls
+`swiftui.layout.depends_on_place(i)`; `into.visible` in `draw` is that part.
+
+**Several children, one shown** (tabs, a navigation stack): add all as parts, `arrange` only the one
+in front, and call `swiftui.life.show(node, on)` for each, so that `onAppear` and `onDisappear` run
+and preferences of hidden ones do not count.
+
+## 9. Example: something over everything (`fullScreenCover`)
+
+A sheet belongs to the view that presents it: it is a part of that modifier's node, has its
+environment and ends with it. Only its item is lifted out of the page. In `swiftui_presentation`
+the modifier `COVER` shows its content (`EACH`) and, while the binding is true, one more part, a view
+`SCREEN` of ours around what the app's closure makes:
+
+```
+if kind == SCREEN {
+    swiftui.nodes.add_field(mut c, CONTENT, "content")
+    swiftui.nodes.raise(n, swiftui.nodes.APPEARED)       // so that `leave` runs
+    swiftui.over.put(swiftui.items.own(n))               // over everything, offered the whole screen
+    return swiftui.nodes.CONTAINER
+}
+```
+
+`SCREEN` sizes itself (`all_of`), draws its background, and places the content in
+`swiftui.over.safe()`. A sheet would add a dimmed layer and a rounded card; an alert would center
+one; a menu would look where its button is: `swiftui.screen.on_screen(item)`.
+
+Three things make it behave like Apple's:
+
+- **Later than the page.** SwiftUI looks after what is presented when the page is done with a change.
+  So `present` reads the binding, calls `swiftui.life.afterwards(n)`, and acts only when
+  `swiftui.life.is_due(n)`; until then it keeps the cover as it was with `swiftui.nodes.keep`.
+- **`dismiss`** inside means this binding: `show` puts it into the environment before adding the part.
+- **Coming and going**: `swiftui.over.rise(l)` in the first `draw`; `swiftui.over.sink(i)` when the
+  binding turns off, then a timer after which the part is dropped and `onDismiss` runs. If the
+  presenting view itself ends, `leave` calls `swiftui.over.sink_last(i)`: the layers stay until they
+  are out of sight, the views are gone at once.
+
+What is over everything takes all touches; raise `swiftui.items.THROUGH` for something that does not.
+Preferences of what is in there do not reach the page.
+
+## 10. Example: something that moves (`animation(_:value:)`)
+
+Nothing of ours runs while something moves. An update lays everything out in its final place; if it
+belongs to an animation, `swiftui.world.MOTION` holds it while items are drawn, and
+`swiftui.screen.set` lets the layer's number go there over time instead of setting it. So whatever is
+drawn with `set`, `color`, `fill`, `own` and `layer_at` animates by itself, frames included.
+
+`withAnimation` and `Binding.animation` put the animation into the transaction of the change.
+`animation(_:value:)` is a modifier that switches it on for the views inside it (`swiftui_motion`):
+
+```
+evaluate   swiftui.seen.notice(n)                  // has the field `value` changed? then TURNED
+draw       remember MOTION; if TURNED { MOTION = the modifier's animation }
+drawn      MOTION = what it was
+effect     swiftui.seen.over(n)                    // the update is done
+```
+
+Views that come fade in and those that go fade out, unless something else is said. For a part's own
+movements:
+
+| | |
+|---|---|
+| `swiftui.motion.gently(moving) { => … }` | what is set in there slides, asked for or not |
+| `layer.animate(l, field, to, delay, length, curve)` | one number of one layer, now |
+| `swiftui.animation.spring / cubic / …`, `move_to(o, l, field, v)`, `time(o)` | with an `Animation` |
+| `swiftui.motion.let_go(i, animation, field, v)` | the item ends, its layers leave this way |
+| `swiftui.motion.after(ns, function, context)` | a closure of the app's, later |
+| `runloop.after(ns, runloop.FUNCTION, address, word, every)` | a function of ours; `swift.parts.address(library, TABLE, Fn.X)` is its address. Cancel it in `end` |
+| `swiftui.life.again_in(n, seconds)` | evaluate the node again: clocks, `TimelineView` |
+
+A number that only our code can work out, frame by frame, needs a timer: `ScrollView` glides this
+way, every 1/120 s. Prefer a layer animation.
+
+## 11. Fingers, keys, wheels, scrolling
+
+A finger that comes down is offered to every `TOUCHABLE` item under it, from the innermost out. Each
+answers `.Ignore`, `.Watch` or `.Take`. Everybody who watches hears every move, until one takes it;
+the others then get `.Cancel`. That is how a button in a list looks pressed at once while the list
+may still turn it into scrolling after ten points: `touch` in `swiftui_scrolls`. The event that
+decides may come from a timer too: `swiftui.touch.take(i)`, for a long press.
+
+A gesture is best an item of its own around the view (a modifier with `EACH`, `TOUCHABLE`), with what
+it knows in the item's `MEMORY`. `swiftui.touch.local(i, x, y)` gives points in the item,
+`swiftui.touch.near(i, x, y, slop)` says whether it is still there. Coordinate spaces by name are in
+`swiftui.spaces`.
+
+Keys go to one item: `swiftui.touch.take_keys(i)`, or `take_keys(0)` for nobody. Its `key` hook
+gets a `GOT_KEYS` first and a `LOST_KEYS` in the end, and in between `events.KEY`s: a code point, 8 for
+delete, 10 for return. What it does not use goes to the items around it. This is what a `TextField`
+needs, and what `FocusState` has to follow; no on-screen keyboard is drawn. (Nothing uses it yet.)
+
+`scroll` gets wheel events; `ScrollView` shows how. Content that is scrolled moves by the layer's
+`SCROLL_X` and `SCROLL_Y` alone; `swiftui.layout.moved(i)` tells what is inside and cares.
+
+## 12. Views that tell the views around them
+
+Nothing is passed up when a view says something. A node that sets a preference calls
+`swiftui.preferences.announce(n)`; whoever wants to know walks the tree below when everything is
+evaluated:
+
+- `swiftui.preferences.collect(n, key type, out)` reduces a `PreferenceKey`, as the app sees it.
+- `swiftui.preferences.find_all(n, KIND, not_below, mut out)` finds all nodes of a kind, in order,
+  without looking into nodes of kind `not_below`. This is for what bars and windows want to know:
+  let `navigationTitle` be a modifier with the title in a field that announces itself, and have the
+  stack look for it below the page that is in front, but not in another stack in there.
+
+A node that calls `swiftui.life.listen(n)` gets `settled(n)` after every pass. There it looks again and
+calls `swiftui.items.invalidate(own item)` if what it found is something else than last time.
+
+A view that belongs to one place and is shown in another, such as a button in a `toolbar`, stays a
+part of the modifier's node, whose `EACH` does not show it. The bar takes its item with
+`swiftui.items.joined(swiftui.nodes.child(n, SLOT), swiftui.items.IN_HSTACK)` and puts it into its own
+item with `refill`, while it is laid out. (`find_all`, `listen` and `settled` are there for this, but
+nothing uses the three together yet: whoever builds the first bar should expect to adjust them.)
+
+## 13. State, bindings, objects
+
+A `@State` is a *location*, an object that outlives the views that mention it, knows which nodes read
+it, and marks them when it is written. A `Binding` is a location too: the state itself, closures, a
+key path into another one. In `swiftui.state`:
+
+| | |
+|---|---|
+| `follow(n, binding) -> bool` | a `Binding<Bool>`, and `n` is evaluated again when it changes |
+| `read_for(n, binding, out)` | any `Binding`, the same |
+| `turn(binding, on)` | sets a `Binding<Bool>` |
+| `write(bound(binding), room)` | sets any; the value in `room` is used up |
+| `peek(bound(binding), out)` | reads without depending on it |
+
+Property wrappers are types with a kind whose part implements `bind`; `swiftui_wrappers` has all of
+Apple's and calls `update()` of the app's. `@Observable` and `ObservableObject` classes are watched
+while a node's code runs, between `swiftui.nodes.start_reading(n)` and `stop_reading`. If you call a
+closure of the app that makes views, put it between these two: `show` in `swiftui_presentation`.
+
+Values of the app's types are handled by `swift.values`: `copy(to, from, t)`, `take`, `destroy`,
+`room(t)`, `drop`, `case_of` and `set_case` for enums and optionals. `swift.hashing.equal(a, b, t)`
+compares.
+
+## 14. When what runs
+
+- `swiftui.life.later(n)` during `evaluate`: `effect(n)` runs when the picture is up to date, last
+  view first, innermost modifier first. That is SwiftUI's order.
+- A node with the flag `swiftui.life.WAITS` gets `effect` when it first stands for a view.
+- `leave(n)` when it goes off the screen, only if `APPEARED` is raised.
+- `swiftui.life.afterwards(n)`: once more when the page has come to rest; section 9.
+- `swiftui.life.at_the_end(function, context)`: when the update is over.
+
+`body`s run parents first, in the order of the views; `onChange` closures get the value from before
+the update. `fixtures/swift/CoreOrder.swift` prints all of this on Apple's side.
+
+## 15. Finding names, testing, comparing with Apple
+
+```
+build/bloody missing APP         names the app imports that we do not have
+build/bloody tables              checks all rows of MAKERS
+BLOODY_STRICT=1 build/bloody …   stops with the name at the first thing that is not there
+build/bloody script APP FILE     drives an app: tap, drag, type, expect, tree, shot (script.blood)
+sh fixtures/swift/check.sh       runs the probes and compares with what Apple printed
+python3 fixtures/swiftui/compare.py Tasks     plays an app's script and compares places and pictures
+```
+
+`xcrun swift-demangle` or `~/.local/llvm-20/bin/llvm-cxxfilt` do not know Swift's rules on Linux;
+read a mangled name with `Mangling.rst` of the Swift repository beside it, or copy one that is
+imported by an app: `bloody missing` on a debug build is the best source, as nearly every modifier is
+a function there.
+
+**Probes** (`fixtures/swift/Core*.swift`) are small apps that print what happens; Apple's simulator
+has printed the `.expected` files. To learn how something behaves, write one, compare, and keep it.
+`CoreFrames.swift` shows how to print the frames of any layout, `CoreMoves` has a script that looks at
+places on the way of an animation (`at`, `size`).
+
+Every probe runs as a release and as a debug build (`NameDbg.app`), which go through different
+functions of ours and must print the same.
+
+Mistakes that cost time:
+
+- A `$` in a Blood string is written `$$`.
+- An `init`'s arguments are its own (release or take them); those of methods are not.
+- `swift.arrays.EMPTY` is where the empty array is noted: the array is `k.r64(swift.arrays.EMPTY)`.
+- A type parameter that a key path argument tells is not passed; one that a metatype tells is.
+- `VALUES` rows are numbered: add at the end. A constant such as `22913` in a row is
+  `library * 256 + 128 + …` of the key's constant.
+- Do not read a binding with `peek` in `evaluate`: the control would never hear of a change.
+
+## 16. What is not there
+
+- `List`, `Form`, `Navigation…`, `TabView`, sheets other than `fullScreenCover`, alerts, menus,
+  `TextField`, `Picker`, `Slider`, `Stepper`, `ProgressView`, gestures, transitions other than fading,
+  matched geometry: their parts are empty or nearly so.
+- Letters are Inter, whose widths differ from Apple's by up to 2/3 of a point in a word; italic,
+  serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
+  system's. Plurals from a string catalog are not chosen.
+- Right to left: `layoutDirection` is there, but nothing is mirrored.
+- Rotations animate as matrices; an interrupted spring loses its speed; the completion of
+  `withAnimation` runs when its time is over.
+- Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
+- Order: siblings that disappear together, several `task`s that start together, and the bodies of
+  views on whose size nothing depends can run in another order than Apple's.

@@ -55,7 +55,7 @@ prepare || { echo "error: no simulator or no player"; exit 1; }
 picture() { xcrun simctl io "$id" screenshot --type=png --mask=ignored "$1" 2>/dev/null; }
 
 if [ "$1" = run ]; then
-	app=${2%/} out=$3 shown=
+	app=${2%/} out=$3
 	mkdir -p "$out"
 	bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist") || exit 1
 	xcrun simctl uninstall "$id" "$bundle"
@@ -64,18 +64,23 @@ if [ "$1" = run ]; then
 	# and adds a line of its own with the process id.
 	xcrun simctl launch --console-pty "$id" "$bundle" > >(head -c 5000000 | tr -d '\r' | sed "/^$bundle: [0-9]*$/d" >"$out/apple.txt") 2>&1 </dev/null &
 	launch=$! end=$((SECONDS + 20))
-	sleep 1.5
+	# Keeps the last picture after which the app was still there, not the home screen it leaves behind.
+	# simctl notices the end of the app late, so this looks for the app's own process.
+	here_still() { pgrep -f "/$id/data/Containers/Bundle/.*/$(basename "$app")/" >/dev/null; }
+	sleep 0.5
 	while kill -0 $launch 2>/dev/null && [ $SECONDS -lt $end ]; do
-		[ "$shown" ] || { picture "$out/apple.png" && shown=1; }
-		sleep 0.25
+		picture "$out/next.png"
+		here_still && [ -f "$out/next.png" ] && mv "$out/next.png" "$out/apple.png"
+		sleep 0.2
 	done
+	[ -f "$out/next.png" ] && rm "$out/next.png"
 	if kill -0 $launch 2>/dev/null; then
-		picture "$out/apple.png"
 		xcrun simctl terminate "$id" "$bundle" 2>/dev/null
 		echo "run: stopped after 20 s"
 	else
 		echo "run: the app ended by itself"
 	fi
+	[ -f "$out/apple.png" ] || echo "run: it ended too soon for a picture"
 	wait $launch
 	sleep 0.2 # for the last lines
 	exit 0
