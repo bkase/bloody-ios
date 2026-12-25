@@ -73,6 +73,11 @@ final class Play: XCTestCase {
         case "tap":
             let found = try patiently { try target(rest) }
             return try tap(found.center, "\(found.type) ")
+        case "double":
+            let at = rest.hasPrefix("@") ? try point(rest.dropFirst()) : try patiently { try target(rest) }.center
+            place(at).doubleTap()
+            clock = Date() - tail
+            return "at \(Int(at.x)),\(Int(at.y))"
         case "back":
             let button = try patiently { try backButton() }
             return try tap(button.center, "\(button.label) ")
@@ -80,12 +85,19 @@ final class Play: XCTestCase {
             let words = rest.split(separator: " ")
             guard words.count == 3, let ms = Double(words[2]), ms > 0 else { throw Problem("drag x,y x2,y2 ms") }
             let from = try point(words[0]), to = try point(words[1])
-            let speed = hypot(to.x - from.x, to.y - from.y) / (ms / 1000)
-            place(from).press(forDuration: 0, thenDragTo: place(to), withVelocity: XCUIGestureVelocity(speed), thenHoldForDuration: 0)
+            let way = hypot(to.x - from.x, to.y - from.y)
+            if way < 2 {
+                // A finger that stays.
+                place(from).press(forDuration: ms / 1000)
+            } else {
+                // Swiping back from the edge works only from less than 5 points, and only if the finger rests before it moves.
+                let edge = from.x < 5 || from.x > screen.width - 5
+                place(from).press(forDuration: edge ? 0.05 : 0, thenDragTo: place(to), withVelocity: XCUIGestureVelocity(way / (ms / 1000)), thenHoldForDuration: 0)
+            }
             clock = Date() - tail
             return ""
         case "type":
-            app.typeText(rest.replacingOccurrences(of: "\\n", with: "\n"))
+            app.typeText(rest.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\u{8}", with: XCUIKeyboardKey.delete.rawValue))
         case "expect":
             try patiently { if try !isShown(rest) { throw Problem("not on screen") } }
         case "refuse":
@@ -145,7 +157,7 @@ final class Play: XCTestCase {
     }
 
     private func isShown(_ text: String) throws -> Bool {
-        try elements().contains { ($0.label == text || $0.value == text) && $0.onScreen(screen) }
+        try elements().contains { ($0.label.trimmingCharacters(in: .whitespaces) == text || $0.value == text) && $0.onScreen(screen) }
     }
 
     /// The element a person would mean by this label: something to press rather than plain text.
@@ -153,7 +165,7 @@ final class Play: XCTestCase {
         let order = ["button", "cell", "switch", "tab", "link", "menuItem", "textField", "secureTextField", "textView", "searchField", "slider"]
         func rank(_ e: Element) -> Int { order.firstIndex(of: e.type) ?? (e.type == "staticText" ? 50 : 60) }
         let all = try elements()
-        var found = all.filter { $0.label == label && $0.onScreen(screen) }
+        var found = all.filter { $0.label.trimmingCharacters(in: .whitespaces) == label && $0.onScreen(screen) }
         if found.isEmpty { found = all.filter { $0.placeholder == label && $0.onScreen(screen) } }
         guard let best = found.min(by: { rank($0) < rank($1) }) else { throw Problem("nothing on screen has this label") }
         if let keyboard = all.first(where: { $0.type == "keyboard" }), keyboard.frame.contains(best.center), best.depth <= keyboard.depth || best.type != "key" && best.type != "button" {
