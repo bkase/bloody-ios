@@ -516,8 +516,8 @@ drawn      MOTION = what it was
 effect     swiftui.seen.over(n)                    // the update is done
 ```
 
-Views that come fade in and those that go fade out, unless something else is said. For a part's own
-movements:
+Views that come fade in and those that go fade out, unless something else is said. Section 18 tells
+what happens then, and what is behind it. For a part's own movements:
 
 | | |
 |---|---|
@@ -525,6 +525,8 @@ movements:
 | `layer.animate(l, field, to, delay, length, curve)` | one number of one layer, now |
 | `swiftui.animation.spring / cubic / …`, `move_to(o, l, field, v)`, `time(o)` | with an `Animation` |
 | `swiftui.motion.let_go(i, animation, field, v)` | the item ends, its layers leave this way |
+| `swiftui.motion.animation_at(n)` | the animation that a change at node `n` belongs to in this update, or 0 |
+| `swiftui.changes.draw(i, into, layer.CONTENT, way, data, ops)` | a drawing whose numbers go from the old to the new: section 18 |
 | `swiftui.motion.after(ns, function, context)` | a closure of the app's, later |
 | `runloop.after(ns, runloop.FUNCTION, address, word, every)` | a function of ours; `swift.parts.address(library, TABLE, Fn.X)` is its address. Cancel it in `end` |
 | `swiftui.life.again_in(n, seconds)` | evaluate the node again: clocks, `TimelineView` |
@@ -540,8 +542,10 @@ the others then get `.Cancel`. That is how a button in a list looks pressed at o
 may still turn it into scrolling after ten points: `touch` in `swiftui_scrolls`. The event that
 decides may come from a timer too: `swiftui.touch.take(i)`, for a long press.
 
-A gesture is best an item of its own around the view (a modifier with `EACH`, `TOUCHABLE`), with what
-it knows in the item's `MEMORY`. `swiftui.touch.local(i, x, y)` gives points in the item,
+The views' gestures are items around the views, each with a tree of recognizers
+(`swiftui.recognizers`), and follow Apple's rules of who goes before whom; section 18 has them.
+A control of ours that is its own gesture is best an item too (a modifier with `EACH`, `TOUCHABLE`),
+with what it knows in the item's `MEMORY`. `swiftui.touch.local(i, x, y)` gives points in the item,
 `swiftui.touch.near(i, x, y, slop)` says whether it is still there. Coordinate spaces by name are in
 `swiftui.spaces`.
 
@@ -654,11 +658,27 @@ Mistakes that cost time:
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
 - Right to left: `layoutDirection` is there, but nothing is mirrored.
-- Rotations animate as matrices; an interrupted spring loses its speed; the completion of
-  `withAnimation` runs when its time is over.
+- Motion: how a symbol effect moves the parts of a symbol is our own work after how it looks, since
+  our symbols are drawings of our own; `rotation nan` that iOS sends for exactly a quarter turn of
+  two fingers is a number here. A view that comes into sight in a lazy container during an animated
+  update fades in, whatever its transition; there a transition made of the app's own views fades too.
+  `navigationTransition(.zoom)` and the sheets' own movements are described with their parts.
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
+- Navigation, bars and tabs: the phone is a compact one, so a split view is always a stack, its
+  `columnVisibility` is kept and changes nothing, and tabs have no sidebar (`TabSection` and
+  `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button
+  or a swipe from the edge, not by pulling it down or pinching. `navigationSubtitle` and
+  `ToolbarSpacer` are accepted, `navigationDocument` draws nothing. When a stack, a split view or a
+  tab view goes away as a whole, Apple lets the screens in it that were covered appear and disappear
+  once more; ours stay silent.
+- Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
+  any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
+  the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
+  takes nothing that is dropped on it. Indicators show how far a scroll view is and cannot be dragged.
+  iOS keeps a few rows above the screen that VoiceOver could read; ours are gone when they are out of
+  sight. A `ScrollTargetBehavior` of the app's is not asked for its iOS 18 `properties`.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
@@ -666,6 +686,11 @@ Mistakes that cost time:
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
+- Controls: the pipette of the color sheet says that it is missing; colors put aside there are kept
+  as long as the app runs; colors that one mixes are called `#RRGGBB`. A calendar with a time below
+  it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
+  "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
+  `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
 - UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
   cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
   struct and `defaultContentConfiguration()`.
@@ -715,3 +740,252 @@ Rules that were measured, and that are easy to break:
 - `onSubmit` closures run from the outermost to the innermost, up to a `submitScope`.
 - A field that goes away has lost the focus before its `onDisappear`, but a `FocusState` still says
   the old value in there.
+
+## 18. What moves, and what fingers do
+
+| what | where |
+|---|---|
+| `Animation`, curves, springs: where one is after so much time | `swiftui.animation`, `curves` (pure) |
+| what an animation remembers (its turn, its speed), so that another can take over | `swiftui.course` |
+| animations under way, for a number of a layer or any data | `swiftui.runs`, `layer.travel` |
+| `animatableData` of any type as numbers; amounts of such data | `swiftui.vectors`, `swiftui.amounts` |
+| drawings that change: shapes, effects, texts, transformations | `swiftui.changes` |
+| words of a text that go to other lines; digits that roll | `swiftui.wording`, `swiftui.rolling` |
+| `Animatable` views and modifiers of the app's: a body for every picture | `swiftui.movers` |
+| `withAnimation`'s completion | `swiftui.completions` |
+| views that come and go: *passages* and their phases | `swiftui.passing`; what a transition looks like: `swiftui.transitions` |
+| `matchedGeometryEffect` | `swiftui.matched` |
+| `phaseAnimator`, `keyframeAnimator`, `KeyframeTimeline` | `swiftui.animators`, `swiftui.keyframes` |
+| `symbolEffect` | `swiftui.symbol_effects`; the parts of a symbol: `symbols.Drawn.parts` |
+| `sensoryFeedback` | `swiftui.feedback` |
+| gestures: trees of recognizers, who gets the finger | `swiftui.recognizers`, `swiftui.touch.pass` |
+| `draggable`, `dropDestination`, `onDrag`, `onDrop`, rows of a `ForEach` | `swiftui.drags` |
+
+**The clock.** Everything moves by the app's virtual time and by pictures of 1/60 s: `ui.picture()`
+is when the picture being made is shown. An animation starts with the picture after the change. While
+one is under way `ui.wants_frame` says so and the run loop makes pictures; else nothing runs. All
+state is in guest memory, so a fork in the middle of an animation goes on by itself.
+
+**Overtaken animations.** A run knows the way it goes and not from where to where: what is shown is the
+value the app has set, less what all runs still have to go. So `layer.set` on a number that moves
+only moves its end. Curves add up; a spring takes the place of what was there, from where that is and
+as fast (`swiftui.animation.merge`). SwiftUI's usual spring is not a formula but small steps
+(`curves.flow`), which is why it looks a little different when pictures are late.
+
+**A drawing that changes** gives `swiftui.changes.draw` the data that Apple calls `animatableData` (type
+and address, or some numbers). For every picture on the way the part's `on_the_way` is asked for the
+drawing with the data in between; colors, widths and points of the same kind of drawing move
+without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot be compared follow each
+other.
+
+**Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
+stays a node with an item, out of the layout, until its transition is over, and is the same view
+again if it comes back. `prepare` puts items around it that look as `swiftui.transitions.look(steps,
+phase, rect)` says. Containers with children of their own order (`swiftui.lazy`, lists) do not get
+passages: their rows go through `swiftui.motion.arrive(layer)` and `depart(node)`, which play the same
+looks on the layers alone. A container that takes views away itself should call those two.
+
+**Matched geometry** needs the final layout first. The first pass of an update leaves everything where it
+was; `matched.start` puts what appeared to where it comes from, `follow` sends it home; each is a layout
+pass of its own, and only pages with such views have them.
+
+**Completions** run just behind the picture after the last one that moved, even if nothing moved at all.
+
+**Fingers.** A finger is a disc of 20 points around its middle: where nothing can be tapped exactly
+there, it means the button or the gesture that most of the disc is on (`swiftui.touch.meant`). Then, from the innermost view out, everybody hears of it, in this
+order of rank: `highPriorityGesture`, the view's own, gestures around it; `simultaneousGesture` is
+asked besides. A gesture that may still be recognized makes those behind it wait, and what they
+wanted to say is said, or never, when it is decided. A long press that has begun to count keeps
+taps behind it away; a button behind a gesture acts, but does not look pressed; a scroll view takes the
+finger after 10 points unless a drag inside has it. Recognizers are pure trees over
+`swiftui.recognizers.Input` and can be tested without an app. Two fingers of a `pinch` or `rotate` in a
+script, or the wheel with ctrl in the viewer, move at the same time; `events.moves_too` keeps them one
+step.
+
+**Drags between views** are made on the page: what is dragged is a picture of the view that follows the
+finger, the payload an `NSItemProvider` (`uikit.provides`). A list or grid that wants to take drops
+between its rows answers in `swiftui.drags` through `DynamicViewContent`'s modifiers; nothing else is
+needed.
+
+**Lines.** Text and `UILabel` do not leave a short word alone in the second of exactly two lines
+(`swiftui.lines.keep_company`).
+
+## 19. Navigation, bars and tabs
+
+| what | where |
+|---|---|
+| `NavigationStack`, `NavigationView`, links and destinations: names and types | `swiftui.navigation` |
+| the screens of a stack: which there are, how one follows the other, the swipe back | `swiftui.pages` |
+| `NavigationPath` and its form that can be written down | `swiftui.routes` |
+| `NavigationSplitView` on a phone: a stack whose columns always exist | `swiftui.split` |
+| the bar of a screen, at the top and the bottom | `swiftui.bars`; where things go in the row is arithmetic, in `swiftui.barlines` |
+| `toolbar` and everything else that is said about bars | `swiftui.toolbars` |
+| `searchable`: the field in the bar, scopes, tokens, suggestions | `swiftui.search`, `swiftui.searchbar` |
+| `TabView`, its bar, its pages with dots | `swiftui.tabs`, `swiftui.tabbar`, `swiftui.paging`, `swiftui.tabcontent` |
+| screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
+| `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+
+A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
+is that of a page, and `word(e, …)` a number in it. A page is evaluated when its screen first shows
+and stays until the screen is popped; `seen` are the two that are drawn while one slides. The bar is
+an item of its own beside the page, so that the bars of two screens can become one another while the
+screens slide.
+
+What other parts use of it:
+
+- `swiftui.pages.page_around(n)` and `around(n)`: the page and the stack around a node, or 0.
+  `closest(n, kind)` looks for any kind and stops where something presented begins.
+- `swiftui.pages.push_held(stack, n, view)`, `renew_view(n, view)`, `take_back(n)`: a view of yours as
+  a screen, as a picker with `.navigationLink` does. `leads(stack, item)`: is there a destination.
+- `swiftui.bars.scrolled(i, past, left)` is what whoever scrolls calls: large titles, the field of a
+  search and the backgrounds of both bars follow without a layout pass. `settle_at(i, past)` is where
+  a glide has to end so that a large title is there or not.
+- `swiftui.bars.around(i, label)` is the room around a button in a bar, `item_env` the environment of
+  what is in one, `leave(env)` that of what such a thing presents.
+- `swiftui.bars.keys_height()` is what the keyboard covers beyond the edge that is always covered.
+- `swiftui.searchbar.is_suggested(env)`: is a view a suggestion; `searched_by(n)` for which search.
+- `swiftui.presentation.dismissing(env, location)`: an environment whose `dismiss` and
+  `presentationMode` set a `Bool` to false.
+- `uikit.bar_look(class, covers, dark)`, `tab_look(chosen, covers, dark)`, `looked(class, at)`: what
+  the app says about all bars or views of a class.
+- `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
+  of `onAppear`, `onDisappear` and `onChange` is not the usual one.
+
+Rules that were measured, and that are easy to break:
+
+- A destination is evaluated one round after its value has come to the path, when `onChange` of the
+  path has run. After the button back it is the other way round: the screen below appears first.
+- The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
+  state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
+- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
+  once, but only the one that shows appears.
+- A bar shows its background only while something is behind it. The first screen has no bar if there
+  is nothing to say in it, further ones always have.
+- A tab bar that a screen hides stays hidden on the screens pushed over that one.
+- A keyboard goes for good when its screen is covered. It lies in front of a tab bar, and moves a bar
+  at the bottom up, or takes its place if there is a `.keyboard` item.
+- `swiftui.items.HEAD` and `TAIL` are only right after an item's `drawn` has run: use the first of its
+  `LAYERS` in there.
+
+## 20. Controls
+
+| what | where |
+|---|---|
+| how a control looks and moves, for UIKit's and SwiftUI's alike | `controls` (switch, slider, stepper, segments), `wheels`, `months`, `datewheels`, `dates` (pure) |
+| `Button`, `Link`, their styles, `Menu`'s button | `swiftui.controls`, `swiftui.openers` |
+| `Toggle`; a label with a control behind it | `swiftui.toggles`, `swiftui.beside` |
+| `Picker`: which style means what | `swiftui.pickers`; closed: `swiftui.picked`; `segments`, `options` (rows), `wheels` |
+| `Slider`, `Stepper`, `ProgressView`, `Gauge` | files of that name; declared in `swiftui.meters` |
+| `DatePicker`, `MultiDatePicker` | `swiftui.datepicking`, `swiftui.datepanels`; declared in `swiftui.dates` |
+| `ColorPicker` | `swiftui.colorwells`, its sheet `swiftui.colorpanels` |
+| `LabeledContent`, `Label`, `GroupBox`, `ControlGroup` | `swiftui.labeled`, `labels`, `groupboxes`, `groups` |
+| `ShareLink`, `PasteButton`, `RenameButton` | `swiftui.sharing`; the sheet with activities `uikit_activity`, the pasteboard `uikit_boards` |
+| `Transferable`, `UTType` | `swift.transfer`, `swift.filetypes` |
+| styles of the app's, for any control | `swiftui.styled` |
+| one control for many things (`sources:`) | `swiftui.sources` |
+
+What other parts use of it:
+
+- `swiftui.styled.of(env, key)` is the style in an environment, `styled.add(…)` puts what a style of the
+  app's makes of a control into the tree. In there the style *around* that one counts, so a style can
+  say `Label(configuration).border(.red)`.
+- `swiftui.controls.is_enabled(env)`, `hides_labels(env)`; `plate(env)` and `radius(env, w, h)` for what is
+  behind a bordered button; `press(i, on)` makes a button look pressed. `OFF_KEY` in an environment is the
+  color of buttons in there that cannot be used (`AS_OTHERS`: they look like the others); `VALUE_KEY` says that a view is
+  the title of a menu's button or the value in a link, where a `Label` looks another way.
+- `swiftui.beside.size/arrange/place` for a control with a label in front of it; `beside.called(i, slot)` is
+  the name under which it is found, also when its label is hidden or it stands in a `LabeledContent`.
+  `beside.more_for_rows(env, ph)` is the odd third of a point that a menu picker asks a row for.
+- `swiftui.labeled.is_grayed(env)`: is something gray only because it is a value? `without_gray(env)`
+  is the environment around that.
+- `uikit.looked_word(class, at, dark)`: what the app set with `UISwitch.appearance()` and its like. SwiftUI's
+  controls follow it, as Apple's do because they are UIKit's.
+- `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
+  month; the first piece gets the layer the first piece had last time, and so on.
+- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
+  the only thing in there that has one.
+
+Rules that were measured, and that are easy to break:
+
+- `state.write(object, from)` takes the value at `from`: it must not be released or destroyed after.
+- In `draw` the parts of an item are not placed yet: ask `measure`, not their `X` and `Y`. In `drawn` they
+  are, and the first of the item's own `LAYERS` is its layer.
+- A row of a list with one control in it is called like that control; a control in a `LabeledContent` by
+  both labels ("Count, Total"), a toggle the other way round.
+- What a picker's value looks like: with a picture it is not said, in a link nothing of it is. A picker
+  that opens a menu has a gray plate with `.bordered` whatever the tint, size and shape.
+- Holding a stepper repeats after 0.5 s; holding a button does so only with `buttonRepeatBehavior(.enabled)`.
+- A wheel goes on by itself only if it was faster than 230 points a second; its speed is the mean of the
+  last three moves of the finger.
+- A slider's track keeps the color it had at first when the phone turns dark.
+- Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
+  `symbols.measure` works out other sizes and weights from those, within a pixel.
+
+## 21. Lists, forms and scrolling
+
+| what | where |
+|---|---|
+| `List`, `Form`: names, types, the styles, what a place in a list means for what is in it | `swiftui.lists` |
+| the rows under each other, sections, headers that stay at the top | `swiftui.listing`; where a header has to be is arithmetic, in there too |
+| one row: insets, the color behind it, lines, chevron, badge, fingers | `swiftui.cells`; what a row says about itself: `swiftui.rowtraits` |
+| what is selected; edit mode; `onDelete`, `onMove`; moving by hand | `swiftui.choosing`, `swiftui.editing`, `swiftui.edits`, `swiftui.moves` |
+| `swipeActions` | `swiftui.swipes` |
+| `refreshable` | `swiftui.pulls` |
+| `ForEach`; the inits of `List` and `OutlineGroup` that make one | `swiftui.each`, `swiftui.trees` |
+| which rows are made, and how long the others are | `swiftui.rows`, `swiftui.rulers` |
+| lazy stacks and grids; `Grid` | `swiftui.lazy`, `swiftui.grids` |
+| `ScrollView`: names and layout; how it moves; the modifiers around it; where it stops | `swiftui.scrolls`, `swiftui.scroller`, `swiftui.surroundings`, `swiftui.targets` |
+| `ScrollPosition`, `ScrollViewReader`; `scrollTransition`, `visualEffect` | `swiftui.positions`; `swiftui.visuals` |
+| `DisclosureGroup`, `Table`, `ContentUnavailableView` | `swiftui.disclosures`, `swiftui.tables`, `swiftui.empties` |
+| `Group(subviews:)` and its relatives, `containerValue`; `_VariadicView` | `swiftui.subviews`, `swiftui.variadic` |
+
+**Long lists.** A list with 10,000 rows starts 3 ms later than one with 10, and a frame of scrolling
+takes well under 1 ms whatever its length. That holds as long as nothing is done for each element:
+
+- `ForEach` keeps the elements' ids as 64-bit keys (`swiftui.each.key`), which it works out once for each
+  collection it is given, and finds again what it had by them. A row is a node only while it is in
+  sight: `swiftui.each.row(n, j)` makes it, `show(n, first, last)` says which are to stay.
+- A row whose modifiers are around the `ForEach` (`.onDelete`, `.padding()`) is still one row for each
+  element: `add_content` hands `LAZY` through whatever wraps a view without being a container.
+- `swiftui.rulers` knows how long each row is, or that nobody knows. Those count as long as the first
+  ones that were measured. So the end of the content moves while rows are seen for the first time, and
+  whoever scrolls corrects the offset, so that nothing jumps: `swiftui.scroller.shift`, `grow_around`.
+- `swiftui.items.outgrown(i)` has everything around an item laid out again; `forget_size(i)` only
+  has it measured again when somebody asks. The second is right for "the content is longer now".
+
+What other parts use of it:
+
+- `swiftui.lists.in_row(env)`: is the view in a row; `in_place(env, place)` an environment that says where
+  it is; `leave_row(env)` that of something shown over the row. `has_header_letters`, `is_prominent` for
+  text in headers; `beside_rows(env, footer)` is the environment of a header or footer.
+- `swiftui.rowtraits.item_color(i)`, `swiftui.cells.words(i)` (what the row is called), `cells.pin(i, on)`.
+- `swiftui.choosing.lead(n)`: a link in this list was followed; it shows its row gray until it is back.
+  `choosing.leave(n)` when the screen goes.
+- `swiftui.each.finish(out, type, closure, path, how)` makes a `ForEach` from Blood, as pickers and
+  tables do: the closure is a function of ours with a context.
+- `swiftui.scroller`: `around(i)` finds what scrolls around an item, `reveal(i, rect, outer)` shows part of
+  it, `go(i, point, animation)`, `ask(n, kind, …)` for after the next layout, `covered_top(i)` for how much a
+  bar hides right now, `margins(i)`. A focused field is revealed when the keyboard has come.
+- `swiftui.subviews.resolve(n, c, type, at, parts)` gives an app's closure the views or sections that
+  a view is made of.
+
+Rules that were measured, and that are easy to break:
+
+- A row is 44 points high at least, and has 11 above and below its text; but what is at most 36 high,
+  such as a switch, fits into the 44. Heights are rounded up to a pixel. `defaultMinListRowHeight`
+  changes the 44.
+- Lines between rows begin where the row's first text begins, `alignmentGuide(.listRowSeparatorLeading)`
+  moves them. Grouped lists have none above the first and below the last row of a section.
+- What a view says to its container (tag, badge, insets, background, container values) counts more than
+  what its section or a group around it says; among modifiers on one view the inner one.
+- A glide of speed v ends 0.4995 v further on, losing 0.2% each millisecond (1% with `.fast`). What has
+  a goal (`viewAligned`, a large title that must not stop halfway) gets there as if thrown just so.
+- Paging turns the page if the finger was faster than 200 points a second, whatever the distance.
+- `scrollTo(id)` without an anchor moves as little as possible. An anchor means the part of the view that
+  bars do not cover; and a large title is out of the way by then.
+- Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
+  `animating` before it.
+- A row is deleted by a full swipe if the finger let go far enough across; in edit mode the red circle
+  only shows the button.
+- Coming back to a list, the row that was followed fades from gray; it is not selected.

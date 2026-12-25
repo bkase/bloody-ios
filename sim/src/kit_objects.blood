@@ -6,8 +6,9 @@
 ///
 /// `has` lists properties, each `name:kind` or `name:kind=default`. Kinds are `object` (retained),
 /// `copied`, `text` (copied, and an empty string instead of nil), `block`, `weak`, `bool`, `int`,
-/// `int32`, `float`, `double`, `pair` and `four` (doubles: a point, a rectangle, a coordinate, a region)
-/// and `time` (a `CMTime`). Defaults are numbers, `@Class` for a new object of that class, or a text
+/// `int32`, `float`, `double`, `pair` and `four` (doubles: a point, a rectangle, a coordinate, a region),
+/// `time` (a `CMTime`), `range` (two of them) and `matrix` (a `CGAffineTransform`, which starts as one that
+/// changes nothing). A bool can also be asked for with `is…`. Defaults are numbers, `@Class` for a new object of that class, or a text
 /// without spaces. Each property has a getter and a setter with Apple's names.
 ///
 /// `does` lists methods. What follows the selector says what a method does:
@@ -16,7 +17,7 @@
 ///                                      `_` for an argument nobody needs
 ///     +itemWithName:=name              the same with a new object
 ///     -setName:size:=name,size         a method not called `init…` answers nothing
-///     -count=#5   -scale=~1.5          answers a number, a double or float
+///     -count=#5   -scale=~1.5          answers a number, a double; `~1.5f` is a float
 ///     -title="Text"                    answers a text
 ///     +defaultCenter=@                 answers the one object of this class there is
 ///     -item=@Class                     the one object of another class
@@ -55,15 +56,44 @@ const DOUBLE: u64 = 10
 const PAIR: u64 = 11
 const FOUR: u64 = 12
 const TIME: u64 = 13
+const RANGE: u64 = 14
+const MATRIX: u64 = 15
 /// An argument nobody needs: an integer or object, a double.
-const SKIPPED: u64 = 14
-const KINDS: [str; 13] = ["object", "copied", "text", "block", "weak", "bool", "int", "int32", "float", "double", "pair", "four", "time"]
+const SKIPPED: u64 = 16
+const KINDS: [str; 15] = ["object", "copied", "text", "block", "weak", "bool", "int", "int32", "float", "double", "pair", "four", "time", "range", "matrix"]
+
+/// How the compiler writes the types of a getter's or setter's arguments and result, as C text.
+priv fn types(kind: u64, sets: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(TYPES) == 0 {
+        k.w64(TYPES, world.statics(KINDS.len() * 16))
+        for i in 0..KINDS.len() {
+            let one = match i + 1 {
+                BLOCK => "@?"
+                BOOL => "B"
+                INT => "q"
+                INT32 => "i"
+                FLOAT => "f"
+                DOUBLE => "d"
+                PAIR => "{CGSize=dd}"
+                FOUR => "{CGRect={CGPoint=dd}{CGSize=dd}}"
+                TIME => "{?=qiIq}"
+                RANGE => "{?={?=qiIq}{?=qiIq}}"
+                MATRIX => "{CGAffineTransform=dddddd}"
+                _ => "@"
+            }
+            k.w64(k.r64(TYPES) + i * 16, world.static_str("${one}16@0:8"))
+            k.w64(k.r64(TYPES) + i * 16 + 8, world.static_str("v24@0:8${one}16"))
+        }
+    }
+    k.r64(k.r64(TYPES) + (kind - 1) * 16 + if sets { 8 } else { 0 })
+}
 
 fn bytes_of(kind: u64) -> u64 {
     match kind {
         PAIR => 16
         FOUR => 32
         TIME => 24
+        RANGE | MATRIX => 48
         _ => 8
     }
 }
@@ -97,6 +127,8 @@ const COUNT: u64 = ROOT
 const BLOCKS: u64 = ROOT + 8
 /// How many rows do nothing at all: one row for all of them.
 const QUIET: u64 = ROOT + 8 + 10 * 8
+/// The type encodings of getters and setters, two for each kind.
+const TYPES: u64 = QUIET + 8
 
 fn row(i: u64) -> u64 needs { std.Unsafe } { k.r64(BLOCKS + i / api.ROOM * 8) + i % api.ROOM * ROW }
 
@@ -139,7 +171,7 @@ priv fn define_one(c: Class) needs { std.Unsafe, k.Sys } {
     let words = words_of(c.has)
     let size = k.round_up(objc.instance_size(parent), 8)
     let fields = world.statics(F_FIRST + words.len() * FIELD)
-    let methods: Vec<(u64, u64)> = []
+    let methods: Vec<(u64, u64, u64)> = []
     let holds = false
     let defaults = false
     let at = fields + F_FIRST
@@ -159,9 +191,17 @@ priv fn define_one(c: Class) needs { std.Unsafe, k.Sys } {
             defaults = true
         }
         if is_held(kind) { holds = true }
+        if kind == MATRIX {
+            k.w64(at + 16, 1)
+            defaults = true
+        }
         if !name.starts_with("_") {
-            methods.push((objc.sel(name), function(GET, kind, size, 0)))
-            methods.push((objc.sel(props.setter(name)), function(SET, kind, size, 0)))
+            methods.push((objc.sel(name), types(kind, false), function(GET, kind, size, 0)))
+            methods.push((objc.sel(props.setter(name)), types(kind, true), function(SET, kind, size, 0)))
+            if kind == BOOL && !name.starts_with("is") {
+                let set = props.setter(name)
+                methods.push((objc.sel("is${set[3..(set.len() - 1)]}"), types(kind, false), function(GET, kind, size, 0)))
+            }
         }
         size += bytes_of(kind)
         at += FIELD
@@ -169,21 +209,27 @@ priv fn define_one(c: Class) needs { std.Unsafe, k.Sys } {
     k.w64(fields + F_COUNT, words.len())
     let cls = objc.define(c.name, parent, size)
     let _ = swift.table.add(swift.table.KIT_FIELDS, [cls], fields)
-    if holds && !c.ends { methods.push((objc.sel_dealloc(), function(DEALLOC, 0, 0, cls))) }
-    if defaults { methods.push((objc.sel("init"), function(PLAIN_INIT, 0, 0, cls))) }
+    if holds && !c.ends { methods.push((objc.sel_dealloc(), 0, function(DEALLOC, 0, 0, cls))) }
+    if defaults { methods.push((objc.sel("init"), 0, function(PLAIN_INIT, 0, 0, cls))) }
     if c.value {
         k.w64(fields + F_COPIES, if c.copies.is_empty() { cls } else { objc.find(c.copies) })
-        methods.push((objc.sel("copyWithZone:"), function(COPY, 0, 0, F_COPIES)))
-        methods.push((objc.sel("isEqual:"), function(EQUAL, 0, 0, 0)))
-        methods.push((objc.sel("hash"), function(HASH, 0, 0, 0)))
+        methods.push((objc.sel("copyWithZone:"), 0, function(COPY, 0, 0, F_COPIES)))
+        methods.push((objc.sel("isEqual:"), 0, function(EQUAL, 0, 0, 0)))
+        methods.push((objc.sel("hash"), 0, function(HASH, 0, 0, 0)))
     }
     if !c.mutable.is_empty() {
         // It is a subclass and comes later, so its name is looked up when somebody wants one.
         k.w64(fields + F_MUTABLE, world.static_str(c.mutable))
-        methods.push((objc.sel("mutableCopyWithZone:"), function(COPY, 0, 0, F_MUTABLE)))
+        methods.push((objc.sel("mutableCopyWithZone:"), 0, function(COPY, 0, 0, F_MUTABLE)))
     }
+    if methods.len() > 0 { objc.add_typed_methods(cls, methods) }
+    add_does(cls, c.does)
+}
+
+priv fn add_does(cls: u64, does: str) needs { std.Unsafe, k.Sys } {
+    let methods: Vec<(u64, u64)> = []
     let statics: Vec<(u64, u64)> = []
-    for w in words_of(c.does) {
+    for w in words_of(does) {
         let equal = w.find("=") ?? w.len()
         let name: str = w[1..equal].clone()
         let what = if equal == w.len() { nothing() } else { method(cls, name, w.starts_with("+"), w[(equal + 1)..]) }
@@ -212,6 +258,7 @@ priv fn default_of(kind: u64, s: str) -> u64 needs { std.Unsafe, k.Sys } {
 /// The function of a method in `does`.
 priv fn method(cls: u64, name: str, of_class: bool, what: str) -> u64 needs { std.Unsafe, k.Sys } {
     if what.starts_with("#") { return function(NUMBER, 0, 0, (std.num.parse_i64(what[1..]) ?? 0).to_u64()) }
+    if what.starts_with("~") && what.ends_with("f") { return function(REAL, 1, 0, (std.num.parse_f64(what[1..(what.len() - 1)]) ?? 0.0).to_f32().to_bits().to_u64()) }
     if what.starts_with("~") { return function(REAL, 0, 0, (std.num.parse_f64(what[1..]) ?? 0.0).to_bits()) }
     if what.starts_with("\"") { return function(WORDS, 0, 0, foundation.new_string(what[1..(what.len() - 1)])) }
     if what.starts_with("@") {
@@ -231,6 +278,38 @@ priv fn method(cls: u64, name: str, of_class: bool, what: str) -> u64 needs { st
         k.w64(list + 8 + i * 8, word)
     }
     function(if of_class { MAKE } else if name.starts_with("init") { INIT } else { FILL }, 0, 0, list)
+}
+
+/// C functions that need no code, as `Name=0`: what they answer. A `~` in front of the number is a double.
+pub fn functions(mut out: Map<str, u64>, list: str) needs { std.Unsafe, k.Sys } {
+    for w in words_of(list) {
+        let equal = w.find("=") ?? w.len()
+        if !links.wants(w, equal + 1) { continue }
+        out.insert("_${w[..equal]}", if equal == w.len() { nothing() } else { method(0, "", false, if w[(equal + 1)..].starts_with("~") { w[(equal + 1)..].clone() } else { "#${w[(equal + 1)..]}" }) })
+    }
+}
+
+/// Constants that are strings: `Name=Text`, or just the name if the text is the same.
+pub fn strings(mut out: Map<str, u64>, list: str) needs { std.Unsafe, k.Sys } {
+    for w in words_of(list) {
+        let equal = w.find("=") ?? w.len()
+        part.constant_string(mut out, w[..equal], if equal == w.len() { w } else { w[(equal + 1)..] })
+    }
+}
+
+/// Constants that are doubles: `Name=1.5`.
+pub fn doubles(mut out: Map<str, u64>, list: str) needs { std.Unsafe, k.Sys } {
+    for w in words_of(list) {
+        let equal = w.find("=") ?? w.len()
+        part.constant_double(mut out, w[..equal], std.num.parse_f64(w[(equal + 1)..]) ?? 0.0)
+    }
+}
+
+/// A list of selectors that classes which exist already get as in `does`: `-[Class` is `owner`.
+pub fn extend(cls: str, does: str) needs { std.Unsafe, k.Sys } {
+    let c = objc.find(cls)
+    if c == 0 { k.die("$cls: no such class to extend") }
+    add_does(c, does)
 }
 
 // ---- finding ----
@@ -278,6 +357,15 @@ pub fn change(o: u64, name: str, v: u64) needs { guest.App } {
     objc.release(key)
 }
 
+pub fn change_real(o: u64, name: str, v: f64) needs { guest.App } {
+    if real(o, name) == v { return }
+    let key = foundation.new_string(name)
+    let _ = guest.tell(o, "willChangeValueForKey:", [key])
+    put_real(o, name, v)
+    let _ = guest.tell(o, "didChangeValueForKey:", [key])
+    objc.release(key)
+}
+
 /// A new object of one of these classes, with its defaults. The caller owns it.
 pub fn new(name: str) -> u64 needs { guest.App } { made_of(part.class(name)) }
 priv fn made_of(cls: u64) -> u64 needs { guest.App } {
@@ -285,6 +373,9 @@ priv fn made_of(cls: u64) -> u64 needs { guest.App } {
     set_defaults(o, objc.isa(o))
     o
 }
+
+/// Gives an object the defaults of its properties, for an `init` with more to do.
+pub fn start(o: u64) needs { guest.App } { set_defaults(o, objc.isa(o)) }
 
 /// The one object of a class.
 pub fn shared(name: str) -> u64 needs { guest.App } { shared_of(part.class(name)) }
@@ -309,7 +400,8 @@ priv fn set_defaults(o: u64, cls: u64) needs { guest.App } {
         let at = o + (k.r64(f + 8) >> 16)
         if is_held(kind) && !heap.owns(v) && k.r8(v) == '@' { k.w64(at, new(k.cstr(v + 1))) }
         else if is_held(kind) { k.w64(at, objc.retain(v)) }
-        else { for j in 0..(bytes_of(kind) / 8) { k.w64(at + j * 8, v) } }
+        else if kind == MATRIX { for j in 0..6u64 { k.wf64(at + j * 8, if j == 0 || j == 3 { 1.0 } else { 0.0 }) } }
+        else if kind != TIME && kind != RANGE { for j in 0..(bytes_of(kind) / 8) { k.w64(at + j * 8, v) } }
     }
 }
 
@@ -357,8 +449,8 @@ priv fn take(f: frame.Frame, mut a: Arguments, at: u64, kind: u64) needs { guest
             for i in 0..(bytes_of(kind) / 8) { k.wf64(at + i * 8, f.d(a.d + i)) }
             a.d += bytes_of(kind) / 8
         }
-        TIME => {
-            let _ = k.Sys.memcpy(at, f.x(a.x), 24)
+        TIME | RANGE | MATRIX => {
+            let _ = k.Sys.memcpy(at, f.x(a.x), bytes_of(kind))
             a.x += 1
         }
         _ => {
@@ -525,6 +617,16 @@ pub fn tell(to: u64, message: str, arguments: [u64]) -> u64 needs { guest.App } 
     guest.tell(to, message, arguments)
 }
 
+/// A number with so many digits behind the point.
+pub fn fixed(v: f64, digits: u64) -> str needs { std.Unsafe, k.Sys } {
+    let at = heap.alloc(400)
+    k.put_cstr(at + 360, "%.${digits}f")
+    let n = k.Sys.format_f64(at, 360, at + 360, v)
+    let out = k.text(at, std.num.min(n.to_u64(), 359))
+    heap.free(at)
+    out
+}
+
 /// An autoreleased error.
 pub fn error(domain: str, code: i64, says: str) -> u64 needs { guest.App } {
     if says.is_empty() { return objc.autorelease(foundation.new_error(domain, code, 0, "")) }
@@ -556,10 +658,7 @@ pub fn run_row(i: u64, f: frame.Frame) needs { guest.App } {
             take(f, mut a, at, kind)
         }
         NUMBER => f.ret(more)
-        REAL => {
-            // Whether it is a float or a double, the caller knows; most are doubles.
-            f.ret_d(std.f64.from_bits(more))
-        }
+        REAL => f.ret_d(std.f64.from_bits(more))
         WORDS => f.ret(more)
         SHARED => f.ret(if kind == 0 { shared_of(more) } else { shared(k.cstr(more)) })
         INIT => {
@@ -613,7 +712,7 @@ priv fn give(f: frame.Frame, at: u64, kind: u64) needs { guest.App } {
     match kind {
         FLOAT => f.set_s(0, k.rf64(at).to_f32())
         DOUBLE | PAIR | FOUR => { for i in 0..(bytes_of(kind) / 8) { f.set_d(i, k.rf64(at + i * 8)) } }
-        TIME => { let _ = k.Sys.memcpy(f.x(8), at, 24) }
+        TIME | RANGE | MATRIX => { let _ = k.Sys.memcpy(f.x(8), at, bytes_of(kind)) }
         TEXT => f.ret(if k.r64(at) == 0 { foundation.string("") } else { k.r64(at) })
         _ => f.ret(k.r64(at))
     }
