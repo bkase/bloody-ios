@@ -1,0 +1,247 @@
+/// `PRAGMA integrity_check` and `quick_check` as a program: first the pages, which [[sqlite.store]] looks
+/// at, then every row of every table: is there a NULL where none may be, a value of a kind its column
+/// does not take, a `CHECK` that is not so; and is the row in every index, once? The complaints are in
+/// SQLite's words.
+namespace sqlite
+
+// What a column takes, for [[O_CHECK_VALUE]].
+const VR_NAME: u64 = 0
+/// `NOT NULL`, and whether the table is `STRICT`.
+const VR_NOT_NULL: u64 = 8
+const VR_STRICT: u64 = 12
+/// The affinity, or for a strict table the number of its type in [[STRICT_TYPES]].
+const VR_TAKES: u64 = 16
+const VR_BYTES: u64 = 24
+
+/// The types of columns in `STRICT` tables.
+pub const STRICT_TYPES: [str; 6] = ["ANY", "INT", "INTEGER", "REAL", "BLOB", "TEXT"]
+/// The number of a type in [[STRICT_TYPES]].
+pub fn strict_type(type: u64) -> u64 needs { std.Unsafe } {
+    for i in 0..STRICT_TYPES.len() { if is_named(type, STRICT_TYPES[i]) { return i } }
+    0
+}
+
+/// Registers of a check: how many complaints are left, whether there was one, and one for the words.
+priv struct Complaints {
+    pub left: i32
+    pub some: i32
+    pub words: i32
+}
+
+/// Shows the complaint in `c.words`, and ends when there have been enough.
+priv fn complain_now(mut b: Build, c: Complaints) {
+    let _ = b.emit(O_RESULT_ROW, c.words, 1, 0)
+    b.int_to(1, c.some)
+    let _ = b.emit(O_IF_POSITIVE, c.left, b.here() + 2, 1)
+    let _ = b.emit(O_HALT, 0, 0, 0)
+}
+/// `row 3 missing from index i`: `row` is the register with its number, from 1.
+priv fn complain_row(mut b: Build, c: Complaints, row: i32, rest: str) needs { std.Unsafe, k.Sys } {
+    let more = b.reg()
+    b.text_to("row ", c.words)
+    let _ = b.emit(O_CONCAT, c.words, row, c.words)
+    b.text_to(rest, more)
+    let _ = b.emit(O_CONCAT, c.words, more, c.words)
+    complain_now(mut b, c)
+}
+
+/// `value` is how many complaints are wanted, or the one table to look at.
+pub fn code_integrity(mut b: Build, schema: u64, value: u64, quick: bool) needs { guest.App } fails { Bad } {
+    ensure_schemas(mut b)?
+    result_names(mut b, [if quick { "quick_check" } else { "integrity_check" }])
+    let most: i64 = 100
+    let only: u64 = 0
+    if value != 0 {
+        let number = cell.read_number(value, k.cstr_len(value))
+        if number.whole && number.kind == cell.INTEGER { if number.i > 0 && number.i <= 0x7fff_ffff { most = number.i } } else { only = b.locate(schema, value)? }
+    }
+    let c = Complaints { left: b.reg(), some: b.reg(), words: b.reg() }
+    b.int_to(most - 1, c.left)
+    b.int_to(0, c.some)
+    for i in 0..k.r64(b.db + DB_COUNT) {
+        if schema != 0 && database_named(b.db, schema) != i.to_i64() || only != 0 && k.r32(only + TB_DB).to_u64() != i { continue }
+        b.use_db(i)
+        let roots = roots_of(mut b, i, only)
+        if k.r64(roots + 8) == 0 { continue }
+        let _ = b.emit4(O_INTEGRITY, i.to_i32(), c.words, most.to_i32(), roots, 0)
+        let fine = b.emit(O_IS_NULL, c.words, 0, 0)
+        complain_now(mut b, c)
+        b.land(fine)
+        let master = k.r64(schema_of(b.db, i) + SC_MASTER)
+        for start in [master, k.r64(schema_of(b.db, i) + SC_TABLES)] {
+            let t = start
+            while t != 0 {
+                if (only == 0 || t == only) && k.r32(t + TB_KIND) == TK_TABLE { check_table(mut b, c, t, quick)? }
+                t = if t == master { 0 } else { k.r64(t + TB_NEXT) }
+            }
+        }
+    }
+    let end = b.emit(O_IF, c.some, 0, 0)
+    b.text_to("ok", c.words)
+    let _ = b.emit(O_RESULT_ROW, c.words, 1, 0)
+    b.land(end)
+}
+
+/// The root pages of a database, or of one table: whether that is not all, how many, and each.
+priv fn roots_of(mut b: Build, i: u64, only: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let roots: Vec<u64> = []
+    let t = if only != 0 { only } else { k.r64(schema_of(b.db, i) + SC_TABLES) }
+    if only == 0 { roots.push(1) }
+    while t != 0 {
+        if k.r32(t + TB_KIND) == TK_TABLE {
+            roots.push(k.r32(t + TB_ROOT).to_u64())
+            let x = k.r64(t + TB_INDEXES)
+            while x != 0 {
+                if x != k.r64(t + TB_PK_INDEX) || has_rowid(t) { roots.push(k.r32(x + IX_ROOT).to_u64()) }
+                x = k.r64(x + IX_NEXT)
+            }
+        }
+        t = if only != 0 { 0 } else { k.r64(t + TB_NEXT) }
+    }
+    let at = take(b.arena, 16 + roots.len() * 8)
+    k.w64(at, if only != 0 { 1 } else { 0 })
+    k.w64(at + 8, roots.len())
+    for j in 0..roots.len() { k.w64(at + 16 + j * 8, roots[j]) }
+    at
+}
+
+/// The rows of one table against its definition, and unless `quick` against its indexes.
+priv fn check_table(mut b: Build, c: Complaints, t: u64, quick: bool) needs { guest.App } fails { Bad } {
+    let cursor = b.cursor()
+    let rows = b.reg()
+    let name = k.cstr(k.r64(t))
+    open_table(mut b, cursor, t, false)?
+    // Each index, its cursor, and the register that counts what it should have.
+    let indexes: Vec<(u64, i32, i32)> = []
+    let x = if quick { 0u64 } else { k.r64(t + TB_INDEXES) }
+    while x != 0 {
+        if x != k.r64(t + TB_PK_INDEX) || has_rowid(t) {
+            let own = b.cursor()
+            let _ = b.emit4(O_OPEN_READ, own, k.r32(x + IX_ROOT).to_i32(), k.r32(t + TB_DB).to_i32(), index_order(mut b, x)?, 0)
+            indexes.push((x, own, b.reg()))
+            b.int_to(0, b.registers)
+        }
+        x = k.r64(x + IX_NEXT)
+    }
+    b.int_to(0, rows)
+    let none = b.emit(O_REWIND, cursor, 0, 0)
+    let top = b.here()
+    let _ = b.emit(O_ADD_IMMEDIATE, rows, 0, 1)
+    b.self_cursor = cursor
+    b.self_table = t
+    b.in_place += 1
+    for i in 0..columns_of(t) {
+        let rule = value_rule(mut b, t, i)
+        if rule == 0 { continue }
+        let v = b.reg()
+        let at = column_to(mut b, t, i, cursor, v, 0)?
+        let good = b.label()
+        let _ = b.emit4(O_CHECK_VALUE, at, good, c.words, rule, 0)
+        complain_now(mut b, c)
+        b.place(good)
+    }
+    let checks = k.r64(t + TB_CHECKS)
+    if checks != 0 && !setting(b.db, CONN_IGNORE_CHECKS) {
+        let bad = b.label()
+        let good = b.label()
+        let each = [k.r64(item(checks, i)) for i in 0..count(checks)]
+        for e in each { jump_unless(mut b, own_expression(mut b, t, e, IN_CHECK)?, bad, false)? }
+        b.goto(good)
+        b.place(bad)
+        b.text_to("CHECK constraint failed in $name", c.words)
+        complain_now(mut b, c)
+        b.place(good)
+    }
+    for (x, own, should) in indexes { check_entry(mut b, c, t, x, own, rows, should)? }
+    b.in_place -= 1
+    b.self_cursor = -1
+    let _ = b.emit(O_NEXT, cursor, top, 0)
+    b.land(none)
+    for (x, own, should) in indexes {
+        let _ = b.emit(O_COUNT, own, c.words, 0)
+        let good = b.label()
+        let _ = b.emit(O_EQ, c.words, good, should)
+        b.text_to("wrong # of entries in index ${k.cstr(k.r64(x))}", c.words)
+        complain_now(mut b, c)
+        b.place(good)
+        let _ = b.emit(O_CLOSE, own, 0, 0)
+    }
+    let _ = b.emit(O_CLOSE, cursor, 0, 0)
+}
+
+/// Is the row at hand in an index, and if it has to be, only once?
+priv fn check_entry(mut b: Build, c: Complaints, t: u64, x: u64, own: i32, rows: i32, should: i32) needs { guest.App } fails { Bad } {
+    let name = k.cstr(k.r64(x))
+    let next = b.label()
+    if k.r64(x + IX_WHERE) != 0 { jump_unless(mut b, own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)?, next, true)? }
+    let _ = b.emit(O_ADD_IMMEDIATE, should, 0, 1)
+    let (first, n) = index_key(mut b, t, x)?
+    let there = b.label()
+    let _ = b.emit4(O_FOUND, own, there, first, n, 0)
+    complain_row(mut b, c, rows, " missing from index $name")
+    b.goto(next)
+    b.place(there)
+    if index_is(x, XF_UNIQUE) {
+        let nkey = k.r32(x + IX_NKEY).to_u64()
+        // Keys with a NULL in them are all different.
+        for j in 0..nkey { let _ = b.emit(O_IS_NULL, first + j.to_i32(), next, 0) }
+        let more = b.label()
+        let _ = b.emit(O_NEXT, own, more, 0)
+        b.goto(next)
+        b.place(more)
+        let _ = b.emit4(O_INDEX_GT, own, next, first, nkey, 0)
+        b.text_to("non-unique entry in index $name", c.words)
+        complain_now(mut b, c)
+    }
+    b.place(next)
+}
+
+/// What a column takes, or 0 if it takes everything.
+priv fn value_rule(mut b: Build, t: u64, i: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    let column = column_of(t, i)
+    let strict = table_is(t, TF_STRICT)
+    let takes = if strict { strict_type(k.r64(column + TC_TYPE)) } else { k.r8(column + TC_AFFINITY).to_u64() }
+    let any = if strict { takes == 0 } else { takes <= cell.A_BLOB.to_u64() }
+    if i == pk_of(t) || any && k.r32(column + TC_NOT_NULL) == 0 { return 0 }
+    let at = take(b.arena, VR_BYTES)
+    k.w64(at + VR_NAME, keep_text(b.arena, "${k.cstr(k.r64(t))}.${k.cstr(k.r64(column))}"))
+    k.w32(at + VR_NOT_NULL, k.r32(column + TC_NOT_NULL))
+    k.w32(at + VR_STRICT, if strict { 1 } else { 0 })
+    k.w64(at + VR_TAKES, if any { 0 } else { takes })
+    at
+}
+
+/// May this value be in its column? If not, says so in `to`.
+pub fn value_fits(v: u64, rule: u64, to: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let kind = cell.kind(v)
+    let takes = k.r64(rule + VR_TAKES)
+    let wrong = ""
+    if kind == cell.NULL { if k.r32(rule + VR_NOT_NULL) != 0 { wrong = "NULL" } } else if takes == 0 {} else if k.r32(rule + VR_STRICT) != 0 {
+        let fits = match takes {
+            1 | 2 => kind == cell.INTEGER
+            3 => kind == cell.INTEGER || kind == cell.REAL
+            4 => kind == cell.BLOB
+            _ => kind == cell.TEXT
+        }
+        if !fits { wrong = "non-${STRICT_TYPES[takes]}" }
+    } else if takes == cell.A_TEXT.to_u64() { if kind == cell.INTEGER || kind == cell.REAL { wrong = "NUMERIC" } } else if kind == cell.TEXT {
+        // A text that is a number should have become one.
+        cell.apply(v, cell.A_NUMERIC)
+        if cell.kind(v) != cell.TEXT { wrong = "TEXT" }
+    }
+    if wrong.is_empty() { return true }
+    cell.set_text(to, "$wrong value in ${k.cstr(k.r64(rule + VR_NAME))}")
+    false
+}
+
+/// The pages of database `i`: what is wrong with them goes to `to`, or NULL.
+pub fn check_pages(st: u64, i: u64, most: u64, to: u64, roots: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    cell.set_null(to)
+    let store = store_of(db, i)
+    if store == 0 { return }
+    let pages: Vec<u64> = []
+    for j in 0..k.r64(roots + 8) { pages.push(k.r64(roots + 16 + j * 8)) }
+    let said = sqlite.store.check(store, pages, most, k.r64(roots) != 0)?
+    if !said.is_empty() { cell.set_text(to, "*** in database ${k.cstr(k.r64(attached(db, i) + AT_NAME))} ***\n${std.text.join(said, "\n")}") }
+}

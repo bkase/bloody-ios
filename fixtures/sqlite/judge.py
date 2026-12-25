@@ -41,12 +41,20 @@ class Real:
     def settings(self):
         # As Apple's are: what Debian's differ in.
         self.run("PRAGMA recursive_triggers=0")
+        self.defend(True)
+
+    def defend(self, on):
+        """SQLITE_DBCONFIG_DEFENSIVE: nobody writes to the schema's own table."""
+        self.l.sqlite3_db_config(self.db, 1010, int(on), None)
 
     def close(self):
         self.l.sqlite3_close_v2(self.db)
 
     def run(self, text):
         """What a line of statements says, as lines."""
+        if text.startswith(".defensive"):
+            self.defend(text.endswith("1"))
+            return []
         l, db = self.l, self.db
         out = []
         b = text.encode() + b"\0"
@@ -197,7 +205,8 @@ class Skip(Exception):
 
 def statements(text):
     """The statements of a file: each ends with a semicolon at the end of a line. Lines that begin with
-    `--` are comments; `.new` begins again with an empty database."""
+    `--` are comments; `.new` begins again with an empty database, `.defensive 0` lets statements write
+    to the schema's own table."""
     out, now = [], []
     for l in text.split("\n"):
         if not now and (not l.strip() or l.startswith("--")):

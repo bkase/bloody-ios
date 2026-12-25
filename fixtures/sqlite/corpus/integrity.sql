@@ -1,0 +1,46 @@
+-- integrity_check and quick_check, also on tables that are not in order: a definition is changed
+-- behind the back of the rows.
+CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c, d REAL CHECK(d < 100));
+CREATE INDEX tb ON t(b);
+CREATE UNIQUE INDEX tc ON t(c);
+CREATE INDEX te ON t(b || c) WHERE a > 2;
+INSERT INTO t VALUES(1,'x',NULL,1.5),(2,'y',2,3),(3,NULL,'z',NULL),(7,'w','w',99.5);
+PRAGMA integrity_check;
+PRAGMA quick_check;
+PRAGMA integrity_check(1);
+PRAGMA integrity_check(t);
+PRAGMA integrity_check(nobody);
+PRAGMA main.integrity_check;
+PRAGMA temp.integrity_check;
+CREATE TABLE k(a TEXT, b, c, PRIMARY KEY(b, a)) WITHOUT ROWID;
+CREATE INDEX kc ON k(c);
+INSERT INTO k VALUES('1',2,3),('a',2,4),('b','q',NULL);
+CREATE TABLE s(a INT, b TEXT, c REAL, d BLOB, e ANY, f INTEGER) STRICT;
+INSERT INTO s VALUES(1,'x',2,x'00','any',5),(NULL,NULL,NULL,NULL,NULL,NULL);
+PRAGMA integrity_check;
+.defensive 0
+CREATE TABLE p(a, b, c, d);
+INSERT INTO p VALUES(1,NULL,'5','x'),(NULL,2,3,4),('q','1e3',NULL,2.5),(1,1,1,1);
+PRAGMA writable_schema=1;
+UPDATE sqlite_schema SET sql='CREATE TABLE p(a NOT NULL, b TEXT, c INTEGER, d TEXT NOT NULL CHECK(d<>4))' WHERE name='p';
+PRAGMA writable_schema=RESET;
+PRAGMA integrity_check;
+PRAGMA integrity_check(3);
+PRAGMA quick_check;
+PRAGMA quick_check(2);
+PRAGMA integrity_check(p);
+PRAGMA integrity_check(t);
+CREATE INDEX pa ON p(b) WHERE a IS NOT NULL;
+CREATE INDEX pc ON p(c);
+PRAGMA writable_schema=1;
+UPDATE sqlite_schema SET sql='CREATE INDEX pa ON p(b)' WHERE name='pa';
+UPDATE sqlite_schema SET sql='CREATE UNIQUE INDEX pc ON p(d)' WHERE name='pc';
+UPDATE sqlite_schema SET sql='CREATE TABLE s(a TEXT, b INT, c BLOB, d REAL, e ANY NOT NULL, f INTEGER) STRICT' WHERE name='s';
+PRAGMA writable_schema=RESET;
+PRAGMA integrity_check;
+PRAGMA quick_check;
+DROP INDEX pa;
+DROP INDEX pc;
+PRAGMA integrity_check(p);
+REINDEX;
+PRAGMA integrity_check(4);
