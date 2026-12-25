@@ -887,7 +887,10 @@ as fast (`swiftui.animation.merge`). SwiftUI's usual spring is not a formula but
 and address, or some numbers). For every picture on the way the part's `on_the_way` is asked for the
 drawing with the data in between; colors, widths and points of the same kind of drawing move
 without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot be compared follow each
-other.
+other. A fade that is overtaken by the next one is not drawn inside of it: `draw.overtaken` keeps the
+drawings side by side, each with its share, and forgets those that nobody sees any more. Whatever you
+keep for a movement that can be interrupted for ever has to end like that; an app left alone for ten
+minutes shows it (script: `run 60000`, `list A`, `memory`, `run 540000`, `list B`, `memory`).
 
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
