@@ -1,0 +1,448 @@
+/// The operators of Combine that listen to several publishers: `merge`, `zip`, `combineLatest`,
+/// `flatMap`, `switchToLatest` and their like, and `buffer`, which shares what they do when values
+/// come faster than somebody wants them.
+///
+/// The step of such an operator has a *kid* for each publisher it listens to. A kid passes on what
+/// it hears, with its number, and holds the subscription. See `swift_flow.blood` for steps in general.
+namespace swift.flow
+
+// The strategies of `buffer(size:prefetch:whenFull:)`, as their enums count them.
+const KEEP_FULL: u64 = 0
+const CUSTOM_ERROR: u64 = 0
+const DROP_NEWEST: u64 = 1
+
+/// A new kid of step `n`, which listens to a publisher with facts `above`. The caller owns one
+/// reference, the parent another.
+fn kid(n: u64, i: u64, above: u64) -> u64 needs { guest.App } {
+    let c = step(KID, above, above, 0)
+    k.w64(c + PARENT, objc.retain(n))
+    k.w64(c + INDEX, i)
+    if i >= k.r64(n + NKIDS) {
+        let wide = std.num.max(k.r64(n + NKIDS) * 2, i + 1)
+        let block = heap.zalloc(wide * 8)
+        for j in 0..k.r64(n + NKIDS) { k.w64(block + j * 8, k.r64(k.r64(n + KIDS) + j * 8)) }
+        if k.r64(n + KIDS) != 0 { heap.free(k.r64(n + KIDS)) }
+        k.w64(n + KIDS, block)
+        k.w64(n + NKIDS, wide)
+    }
+    let at = k.r64(n + KIDS) + i * 8
+    let old = k.r64(at)
+    k.w64(at, objc.retain(c))
+    objc.release(old)
+    c
+}
+
+priv fn kid_at(n: u64, i: u64) -> u64 needs { std.Unsafe } { if i < k.r64(n + NKIDS) { k.r64(k.r64(n + KIDS) + i * 8) } else { 0 } }
+
+/// Ends one kid: it stops listening.
+priv fn dismiss(n: u64, i: u64) needs { guest.App } {
+    let c = kid_at(n, i)
+    if c == 0 { return }
+    k.w64(k.r64(n + KIDS) + i * 8, 0)
+    let up = take(c + UP)
+    let over = k.r64(c + STATE) == DONE
+    k.w64(c + STATE, DONE)
+    if !over { cancel(up) }
+    objc.release(up)
+    objc.release(take(c + PARENT))
+    objc.release(c)
+}
+
+/// Ends all kids.
+fn close_kids(n: u64) needs { guest.App } { for i in 0..k.r64(n + NKIDS) { dismiss(n, i) } }
+
+/// Everybody is done, or `error` of type `OUT_FAILURE` ended it.
+priv fn end_all(n: u64, error: u64) needs { guest.App } {
+    k.w64(n + STATE, DONE)
+    close_kids(n)
+    let up = take(n + UP)
+    cancel(up)
+    objc.release(up)
+    let down = take(n + DOWN)
+    completed(down, error)
+    objc.release(down)
+}
+
+// ---- subscribing ----
+
+/// Subscribes to a publisher that has several publishers above it.
+fn attach_join(op: u64, f: u64, p: u64, down: u64) needs { guest.App } {
+    let first = facts(if op == MERGE_MANY { swift.abi.argument(type_of(f), 0) } else { field_type(f, 0) })
+    let n = step(op, first, f, down)
+    k.w64(n + STATE, ACTIVE)
+    let many = op == MERGE_MANY
+    let count = if many { swift.arrays.count(k.r64(p)) } else { k.r64(swift.meta.fields(type_of(f))) }
+    match op {
+        MERGE | MERGE_MANY => {
+            k.w64(n + N, count)
+            k.w64(n + FLAG, 1)
+            subscribed(down, n)
+            if count == 0 { end_all(n, 0) }
+        }
+        COMBINE_LATEST => subscribed(down, n)
+        CONCATENATE => keep_spec(n, f, p)
+        _ => {}
+    }
+    // Whoever decides about the others is asked first; `prepend` waits with the second.
+    let last = op == PREFIX_UNTIL || op == DROP_UNTIL
+    for j in 0..(if op == CONCATENATE { 1 } else { count }) {
+        if k.r64(n + STATE) == DONE { break }
+        let i = if last { count - 1 - j } else { j }
+        if many { subscribe_kid(n, i, first, swift.arrays.element(k.r64(p), type_of(first), i)) } else { subscribe_kid(n, i, facts(field_type(f, i)), p + offset(f, i)) }
+    }
+    if (op == ZIP || last) && k.r64(n + STATE) == ACTIVE { subscribed(down, n) }
+    objc.release(n)
+}
+
+/// Lets a new kid listen to the publisher at `p`.
+priv fn subscribe_kid(n: u64, i: u64, above: u64, p: u64) needs { guest.App } {
+    let c = kid(n, i, above)
+    attach(above, p, c)
+    objc.release(c)
+}
+
+/// What `flatMap` and `buffer` take from the publisher.
+fn prepare_join(n: u64, op: u64, f: u64, p: u64) needs { guest.App } {
+    if op == BUFFER { return keep_spec(n, f, p) }
+    k.w64(n + LIMIT, k.r64(p + offset(f, 1)))
+    k.w64(n + RUN, k.r64(p + offset(f, 2)))
+    k.w64(n + RUN_SELF, objc.retain(k.r64(p + offset(f, 2) + 8)))
+}
+
+/// The publisher of publishers of `flatMap` or `switchToLatest`, or the one above `buffer`, has
+/// accepted the step.
+fn begin_join(n: u64, op: u64, sub: u64) needs { guest.App } {
+    // The buffer fills before anybody asks for something.
+    if op == BUFFER { request(sub, if keeps_full(n) { k.r64(spec(n, 1)) } else { UNLIMITED }) }
+    subscribed(k.r64(n + DOWN), n)
+    if op != BUFFER && k.r64(n + STATE) == ACTIVE { request(sub, if op == FLAT_MAP { k.r64(n + LIMIT) } else { UNLIMITED }) }
+}
+
+/// A kid's publisher has accepted it.
+fn kid_subscribed(c: u64, sub: u64) needs { guest.App } {
+    let n = k.r64(c + PARENT)
+    if k.r64(c + STATE) != WAITING || n == 0 || k.r64(n + STATE) == DONE { return cancel(sub) }
+    let _ = objc.retain(n)
+    k.w64(c + STATE, ACTIVE)
+    k.w64(c + UP, objc.retain(sub))
+    let i = k.r64(c + INDEX)
+    let wanted = k.r64(n + DEMAND)
+    match k.r64(n + STEP) {
+        FLAT_MAP | MERGE | MERGE_MANY => request(sub, if wanted == UNLIMITED { UNLIMITED } else { 1 })
+        CONCATENATE => if i == 0 { subscribed(k.r64(n + DOWN), n) } else if wanted != NONE { request(sub, wanted) }
+        PREFIX_UNTIL | DROP_UNTIL => if i == 1 { request(sub, UNLIMITED) } else if wanted != NONE { request(sub, wanted) }
+        _ => if wanted != NONE { request(sub, wanted) }
+    }
+    objc.release(n)
+}
+
+// ---- values ----
+
+/// A value for `flatMap` or `switchToLatest`, which makes or is a publisher, or for `buffer`.
+fn outer(n: u64, op: u64, p: u64) -> u64 needs { guest.App } {
+    match op {
+        FLAT_MAP => {
+            let above = facts(swift.abi.argument(type_of(k.r64(n + FACTS)), 0))
+            let made = swift.values.room(type_of(above))
+            let _ = ask_step(n, made, p, 0)
+            let i: u64 = 0
+            while kid_at(n, i) != 0 { i += 1 }
+            k.w64(n + N, k.r64(n + N) + 1)
+            subscribe_kid(n, i, above, made)
+            swift.values.drop(made, type_of(above))
+        }
+        SWITCH => {
+            dismiss(n, 0)
+            k.w64(n + N, 1)
+            subscribe_kid(n, 0, facts(k.r64(n + IN)), p)
+        }
+        _ => return store(n, p)
+    }
+    NONE
+}
+
+/// A value for a kid.
+fn kid_arrived(c: u64, p: u64) -> u64 needs { guest.App } {
+    let n = k.r64(c + PARENT)
+    if n == 0 || k.r64(n + STATE) == DONE { return NONE }
+    let _ = objc.retain(n)
+    let i = k.r64(c + INDEX)
+    let d = match k.r64(n + STEP) {
+        FLAT_MAP | MERGE | MERGE_MANY => {
+            if k.r64(n + DEMAND) == UNLIMITED {
+                let _ = send(n, p)
+                NONE
+            } else if k.r64(n + DEMAND) == NONE || waiting(c) != 0 {
+                queue(c, k.r64(c + IN)).push(p)
+                NONE
+            } else {
+                count_out(n, p)
+                1
+            }
+        }
+        ZIP => {
+            queue(c, k.r64(c + IN)).push(p)
+            pair_up(n, i)
+        }
+        COMBINE_LATEST => {
+            keep(c, p, k.r64(c + IN))
+            latest(n)
+        }
+        PREFIX_UNTIL => if i == 0 { count_out(n, p) } else {
+            end_all(n, 0)
+            NONE
+        }
+        DROP_UNTIL => if i == 1 {
+            k.w64(n + FLAG, 1)
+            k.w64(c + STATE, DONE)
+            let up = take(c + UP)
+            cancel(up)
+            objc.release(up)
+            NONE
+        } else if k.r64(n + FLAG) != 0 { count_out(n, p) } else { 1 }
+        // `catch`, `append` and `switchToLatest` have one publisher at a time.
+        _ => count_out(n, p)
+    }
+    objc.release(n)
+    d
+}
+
+/// Sends a value that was asked for.
+priv fn count_out(n: u64, p: u64) -> u64 needs { guest.App } {
+    k.w64(n + DEMAND, less(k.r64(n + DEMAND), 1))
+    let d = send(n, p)
+    k.w64(n + DEMAND, more(k.r64(n + DEMAND), d))
+    d
+}
+
+priv fn waiting(c: u64) -> u64 needs { std.Unsafe } { if k.r64(c + QUEUE) == 0 { 0 } else { Queue.at(k.r64(c + QUEUE)).count() } }
+
+/// Everybody but kid `me` gets asked for more.
+priv fn ask_others(n: u64, me: u64, d: u64) needs { guest.App } {
+    if d == NONE { return }
+    for i in 0..k.r64(n + NKIDS) {
+        let c = kid_at(n, i)
+        if c != 0 && i != me && k.r64(c + STATE) == ACTIVE { request(k.r64(c + UP), d) }
+    }
+}
+
+/// Sends the first waiting value of each kid of a `zip`, if all have one.
+priv fn pair_up(n: u64, me: u64) -> u64 needs { guest.App } {
+    let count = k.r64(n + NKIDS)
+    for i in 0..count { if waiting(kid_at(n, i)) == 0 { return NONE } }
+    let t = k.r64(n + OUT)
+    let row = swift.values.room(t)
+    for i in 0..count { queue(kid_at(n, i), 0).pop(row + swift.meta.tuple_offset(t, i)) }
+    let d = count_out(n, row)
+    swift.values.drop(row, t)
+    if k.r64(n + STATE) != DONE && runs_dry(n) {
+        end_all(n, 0)
+        return NONE
+    }
+    ask_others(n, me, d)
+    d
+}
+
+/// Whether a `zip` waits for a publisher that has nothing more.
+priv fn runs_dry(n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..k.r64(n + NKIDS) {
+        let c = kid_at(n, i)
+        if c != 0 && k.r64(c + STATE) == DONE && waiting(c) == 0 { return true }
+    }
+    false
+}
+
+/// Sends the last value of each kid of a `combineLatest`, if all have one and one is wanted.
+priv fn latest(n: u64) -> u64 needs { guest.App } {
+    let count = k.r64(n + NKIDS)
+    for i in 0..count { if kid_at(n, i) == 0 || k.r64(kid_at(n, i) + VALUE) == 0 { return NONE } }
+    if k.r64(n + DEMAND) == NONE { return NONE }
+    let t = k.r64(n + OUT)
+    let row = swift.values.room(t)
+    for i in 0..count { swift.values.copy(row + swift.meta.tuple_offset(t, i), k.r64(kid_at(n, i) + VALUE), swift.meta.tuple_type(t, i)) }
+    let d = count_out(n, row)
+    swift.values.drop(row, t)
+    // Only the one whose value it was is asked for more.
+    d
+}
+
+// ---- demand ----
+
+fn join_asked(n: u64, op: u64, d: u64) needs { guest.App } {
+    k.w64(n + DEMAND, more(k.r64(n + DEMAND), d))
+    match op {
+        FLAT_MAP | MERGE | MERGE_MANY => serve(n)
+        BUFFER => {
+            let room = deliver(n)
+            if room != NONE && k.r64(n + STATE) == ACTIVE { request(k.r64(n + UP), room) }
+        }
+        ZIP | COMBINE_LATEST => ask_others(n, world.FOREVER, d)
+        PREFIX_UNTIL | DROP_UNTIL => {
+            let c = kid_at(n, 0)
+            if c != 0 { request(k.r64(c + UP), d) }
+        }
+        _ => {
+            // The publisher that is being listened to now.
+            let c = if op == CONCATENATE && kid_at(n, 1) != 0 { kid_at(n, 1) } else { kid_at(n, 0) }
+            if c != 0 && k.r64(c + STATE) == ACTIVE { request(k.r64(c + UP), d) }
+        }
+    }
+}
+
+/// Sends values that kids had to keep back, and asks those kids for the next.
+priv fn serve(n: u64) needs { guest.App } {
+    // Somebody asks from inside the loop, which will see the new number.
+    if k.r64(n + TURN) != 0 { return }
+    k.w64(n + TURN, 1)
+    let i: u64 = 0
+    while i < k.r64(n + NKIDS) && k.r64(n + STATE) != DONE && k.r64(n + DEMAND) != NONE {
+        let c = kid_at(n, i)
+        if c == 0 || waiting(c) == 0 {
+            i += 1
+            continue
+        }
+        let _ = objc.retain(c)
+        let p = swift.values.room(k.r64(c + IN))
+        queue(c, k.r64(c + IN)).pop(p)
+        let _ = count_out(n, p)
+        swift.values.drop(p, k.r64(c + IN))
+        if k.r64(c + STATE) == ACTIVE { request(k.r64(c + UP), 1) } else if waiting(c) == 0 && k.r64(n + STATE) != DONE { dismiss(n, i) }
+        if k.r64(n + STATE) != DONE { end_if_quiet(n) }
+        objc.release(c)
+    }
+    k.w64(n + TURN, 0)
+    if k.r64(n + DEMAND) == UNLIMITED { ask_others(n, world.FOREVER, UNLIMITED) }
+}
+
+// ---- the end ----
+
+/// A kid's publisher is done.
+fn kid_ended(c: u64, error: u64) needs { guest.App } {
+    k.w64(c + STATE, DONE)
+    let n = k.r64(c + PARENT)
+    if n == 0 || k.r64(n + STATE) == DONE { return }
+    let _ = objc.retain(n)
+    let i = k.r64(c + INDEX)
+    let op = k.r64(n + STEP)
+    if error != 0 {
+        fail_all(n, error, k.r64(c + IN_FAILURE))
+        objc.release(n)
+        return
+    }
+    match op {
+        FLAT_MAP | MERGE | MERGE_MANY => {
+            if waiting(c) == 0 { dismiss(n, i) }
+            k.w64(n + N, k.r64(n + N) - 1)
+            end_if_quiet(n)
+            // There is room for another one, even if values of this one still wait.
+            if op == FLAT_MAP && k.r64(n + LIMIT) != UNLIMITED && k.r64(n + STATE) == ACTIVE { request(k.r64(n + UP), 1) }
+        }
+        SWITCH => {
+            dismiss(n, 0)
+            k.w64(n + N, 0)
+            if k.r64(n + FLAG) != 0 { end_all(n, 0) }
+        }
+        ZIP => if waiting(c) == 0 { end_all(n, 0) }
+        COMBINE_LATEST => {
+            let left: u64 = 0
+            for j in 0..k.r64(n + NKIDS) { if kid_at(n, j) == 0 || k.r64(kid_at(n, j) + STATE) != DONE { left += 1 } }
+            if left == 0 || k.r64(c + VALUE) == 0 { end_all(n, 0) }
+        }
+        CONCATENATE => if i == 0 {
+            let f = k.r64(n + FACTS)
+            subscribe_kid(n, 1, facts(field_type(f, 1)), spec(n, 1))
+        } else { end_all(n, 0) }
+        PREFIX_UNTIL => if i == 0 { end_all(n, 0) }
+        DROP_UNTIL => if i == 0 || k.r64(n + FLAG) == 0 { end_all(n, 0) }
+        _ => end_all(n, 0)
+    }
+    objc.release(n)
+}
+
+/// Fails with an error of type `t`, in a box if the operator promises no more than an error.
+priv fn fail_all(n: u64, error: u64, t: u64) needs { guest.App } {
+    if t == k.r64(n + OUT_FAILURE) || !swift.meta.is_error(k.r64(n + OUT_FAILURE)) {
+        end_all(n, error)
+        return
+    }
+    let cell = heap.alloc(8)
+    k.w64(cell, as_error(error, t))
+    end_all(n, cell)
+    objc.release(k.r64(cell))
+    heap.free(cell)
+}
+
+/// Ends `flatMap` or `merge` when no publisher is left and all values are sent.
+priv fn end_if_quiet(n: u64) needs { guest.App } {
+    if k.r64(n + N) != 0 || k.r64(n + FLAG) == 0 { return }
+    for i in 0..k.r64(n + NKIDS) { if kid_at(n, i) != 0 { return } }
+    end_all(n, 0)
+}
+
+/// The publisher of publishers is done, or the one above `buffer`.
+fn outer_ended(n: u64, op: u64, error: u64) needs { guest.App } {
+    if error != 0 && op != BUFFER {
+        close_kids(n)
+        pass_end(n, error)
+        return
+    }
+    k.w64(n + FLAG, 1)
+    if op == BUFFER {
+        if waiting(n) == 0 { return pass_end(n, error) }
+        // What is in the buffer comes first.
+        if error != 0 { keep(n, error, k.r64(n + IN_FAILURE)) }
+        return
+    }
+    if op == FLAT_MAP { end_if_quiet(n) } else if k.r64(n + N) == 0 { end_all(n, 0) }
+}
+
+// ---- `buffer` ----
+
+/// Whether the buffer is kept full, or everything is asked for and what does not fit is dropped.
+priv fn keeps_full(n: u64) -> bool needs { guest.App } { swift.values.case_of(spec(n, 2), field_type(k.r64(n + FACTS), 2)) == KEEP_FULL }
+
+/// Puts a value into the buffer, and sends what is wanted; gives how many more fit.
+priv fn store(n: u64, p: u64) -> u64 needs { guest.App } {
+    let q = queue(n, k.r64(n + IN))
+    if q.count() >= k.r64(spec(n, 1)) {
+        let t = field_type(k.r64(n + FACTS), 3)
+        let strategy = swift.values.room(t)
+        swift.values.copy(strategy, spec(n, 3), t)
+        let which = swift.values.case_of(strategy, t)
+        if which == CUSTOM_ERROR {
+            swift.values.project(strategy, t)
+            let error = swift.values.room(k.r64(n + OUT_FAILURE))
+            let _ = ask(k.r64(strategy), k.r64(strategy + 8), error, 0, 0)
+            objc.release(k.r64(strategy + 8))
+            heap.free(strategy)
+            end_all(n, error)
+            swift.values.drop(error, k.r64(n + OUT_FAILURE))
+            return NONE
+        }
+        swift.values.drop(strategy, t)
+        if which == DROP_NEWEST { return NONE }
+        let old = swift.values.room(k.r64(n + IN))
+        q.pop(old)
+        swift.values.drop(old, k.r64(n + IN))
+    }
+    q.push(p)
+    deliver(n)
+}
+
+/// Sends what is wanted from the buffer, and gives how many values may come in its place.
+priv fn deliver(n: u64) -> u64 needs { guest.App } {
+    if k.r64(n + TURN) != 0 { return NONE }
+    k.w64(n + TURN, 1)
+    let q = queue(n, k.r64(n + IN))
+    let sent: u64 = 0
+    while k.r64(n + STATE) != DONE && k.r64(n + DEMAND) != NONE && q.count() > 0 {
+        let p = swift.values.room(k.r64(n + IN))
+        q.pop(p)
+        let _ = count_out(n, p)
+        swift.values.drop(p, k.r64(n + IN))
+        sent += 1
+    }
+    k.w64(n + TURN, 0)
+    if k.r64(n + FLAG) != 0 && q.count() == 0 && k.r64(n + STATE) != DONE { pass_end(n, k.r64(n + VALUE)) }
+    if keeps_full(n) { sent } else { NONE }
+}
