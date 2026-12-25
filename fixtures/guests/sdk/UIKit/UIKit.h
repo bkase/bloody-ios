@@ -439,6 +439,10 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 - (void)scrollViewDidScroll:(UIScrollView *)view;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)view;
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)view;
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)view;
+- (void)scrollViewWillBeginZooming:(UIScrollView *)view withView:(UIView *)zoomed;
+- (void)scrollViewDidZoom:(UIScrollView *)view;
+- (void)scrollViewDidEndZooming:(UIScrollView *)view withView:(UIView *)zoomed atScale:(CGFloat)scale;
 @end
 @interface UIScrollView : UIView
 @property (nonatomic) CGPoint contentOffset;
@@ -450,6 +454,9 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 @property (nonatomic, weak) id<UIScrollViewDelegate> delegate;
 @property (nonatomic, readonly) UILayoutGuide *contentLayoutGuide, *frameLayoutGuide;
 - (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated;
+@property (nonatomic) CGFloat minimumZoomScale, maximumZoomScale, zoomScale;
+- (void)setZoomScale:(CGFloat)scale animated:(BOOL)animated;
+- (void)zoomToRect:(CGRect)rect animated:(BOOL)animated;
 @end
 @protocol UITextViewDelegate <UIScrollViewDelegate>
 @optional
@@ -602,6 +609,43 @@ enum { UIAlertControllerStyleActionSheet, UIAlertControllerStyleAlert };
 - (void)setViewControllers:(NSArray<UIViewController *> *)pages direction:(NSInteger)direction animated:(BOOL)animated completion:(void (^)(BOOL finished))done;
 @end
 extern NSString *const UIPageViewControllerOptionInterPageSpacingKey;
+
+// ---- wheels ----
+
+@class UIPickerView;
+@protocol UIPickerViewDataSource <NSObject>
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)picker;
+- (NSInteger)pickerView:(UIPickerView *)picker numberOfRowsInComponent:(NSInteger)column;
+@end
+@protocol UIPickerViewDelegate <NSObject>
+@optional
+- (CGFloat)pickerView:(UIPickerView *)picker rowHeightForComponent:(NSInteger)column;
+- (NSString *)pickerView:(UIPickerView *)picker titleForRow:(NSInteger)row forComponent:(NSInteger)column;
+- (UIView *)pickerView:(UIPickerView *)picker viewForRow:(NSInteger)row forComponent:(NSInteger)column reusingView:(UIView *)old;
+- (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)column;
+@end
+@interface UIPickerView : UIView
+@property (nonatomic, weak) id<UIPickerViewDataSource> dataSource;
+@property (nonatomic, weak) id<UIPickerViewDelegate> delegate;
+- (NSInteger)selectedRowInComponent:(NSInteger)column;
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)column animated:(BOOL)animated;
+- (void)reloadAllComponents;
+@end
+
+typedef NS_ENUM(NSInteger, UIDatePickerMode) { UIDatePickerModeTime, UIDatePickerModeDate, UIDatePickerModeDateAndTime, UIDatePickerModeCountDownTimer };
+typedef NS_ENUM(NSInteger, UIDatePickerStyle) { UIDatePickerStyleAutomatic, UIDatePickerStyleWheels, UIDatePickerStyleCompact, UIDatePickerStyleInline };
+@interface UIDatePicker : UIControl
+@property (nonatomic, strong) NSDate *date;
+@property (nonatomic, strong) NSDate *minimumDate, *maximumDate;
+@property (nonatomic, strong) NSTimeZone *timeZone;
+@property (nonatomic, strong) NSLocale *locale;
+@property (nonatomic) UIDatePickerMode datePickerMode;
+@property (nonatomic) UIDatePickerStyle preferredDatePickerStyle;
+@property (nonatomic, readonly) UIDatePickerStyle datePickerStyle;
+@property (nonatomic) NSTimeInterval countDownDuration;
+@property (nonatomic) NSInteger minuteInterval;
+- (void)setDate:(NSDate *)date animated:(BOOL)animated;
+@end
 
 // ---- the application ----
 
