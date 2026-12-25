@@ -1,0 +1,838 @@
+/// The trees in a file. A table is a tree of rows by their numbers, all of them in its leaves; an
+/// index is a tree of keys, which lie in the inner pages too.
+///
+/// A cursor is a block that knows the way from the root to where it is. It is good until the tree
+/// changes; whoever changes a tree while walking over it collects first what is to be done.
+///
+/// Pages are kept without holes, so what is free is always in one piece. A page that is full is
+/// split in two; one that has become empty is taken out. Pages that are only half empty stay so:
+/// SQLite would join them, but what is freed is mostly filled again.
+namespace sql.tree
+
+const C_FILE: u64 = 0
+const C_ROOT: u64 = 8
+const C_IS_INDEX: u64 = 16
+/// How many pages the way has; 0 if the cursor is nowhere.
+const C_DEPTH: u64 = 24
+/// The number of the row it is at.
+const C_NUMBER: u64 = 32
+/// Has the cell been looked at since the cursor moved?
+const C_LOADED: u64 = 40
+/// The page where the rest of a long row starts.
+const C_MORE: u64 = 48
+/// Where rows are put together that lie on several pages.
+const C_ARENA: u64 = 56
+/// The way: for each page its number, and the cell or, in an inner page, the child.
+const C_WAY: u64 = 64
+const MOST_DEEP: u64 = 20
+/// What [[sql.record]] knows about the row.
+pub const C_ROW: u64 = 384
+
+pub fn cursor_bytes(columns: u64) -> u64 { C_ROW + sql.record.block_bytes(columns) }
+pub fn aim(c: u64, f: u64, root: u64, is_index: bool, arena: u64) needs { std.Unsafe } {
+    k.w64(c + C_FILE, f)
+    k.w64(c + C_ROOT, root)
+    k.w64(c + C_IS_INDEX, if is_index { 1 } else { 0 })
+    k.w64(c + C_DEPTH, 0)
+    k.w64(c + C_ARENA, arena)
+}
+
+// ---- one page ----
+
+const INNER_KEYS: u8 = 2
+const INNER_ROWS: u8 = 5
+const LEAF_KEYS: u8 = 10
+const LEAF_ROWS: u8 = 13
+
+/// Where the head of page `n` is, whose bytes start at `at`: the first page has the file's first.
+@inline
+fn start(n: u64) -> u64 { if n == 1 { sql.pages.HEAD_BYTES } else { 0 } }
+@inline
+fn is_leaf(h: u64) -> bool needs { std.Unsafe } { (k.r8(h) & 8) != 0 }
+@inline
+fn count(h: u64) -> u64 needs { std.Unsafe } { sql.pages.r16(h + 3) }
+@inline
+fn pointers(h: u64) -> u64 needs { std.Unsafe } { h + if is_leaf(h) { 8 } else { 12 } }
+@inline
+fn cell(at: u64, h: u64, i: u64) -> u64 needs { std.Unsafe } { at + sql.pages.r16(pointers(h) + i * 2) }
+/// The `i`th child of an inner page; the last one is in its head.
+fn child(at: u64, h: u64, i: u64) -> u64 needs { std.Unsafe } { if i >= count(h) { sql.pages.r32(h + 8) } else { sql.pages.r32(cell(at, h, i)) } }
+
+/// What there is in a cell.
+@derive(Copy)
+struct Cell {
+    number: u64
+    /// Bytes of the row, how many of them are here and where, and how many the whole cell takes.
+    length: u64
+    here: u64
+    at: u64
+    size: u64
+}
+/// How many bytes of a row stay on its page.
+fn stays(usable: u64, length: u64, is_row: bool) -> u64 {
+    let most = if is_row { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    if length <= most { return length }
+    let least = (usable - 12) * 32 / 255 - 23
+    let n = least + (length - least) % (usable - 4)
+    if n <= most { n } else { least }
+}
+fn read_cell(f: u64, kind: u8, at: u64) -> Cell needs { std.Unsafe } {
+    let p = if kind == INNER_KEYS || kind == INNER_ROWS { at + 4 } else { at }
+    if kind == INNER_ROWS {
+        let (number, n) = sql.record.varint(p)
+        return Cell { number, length: 0, here: 0, at: p + n, size: 4 + n }
+    }
+    let (length, n) = sql.record.varint(p)
+    p += n
+    let number: u64 = 0
+    if kind == LEAF_ROWS {
+        let (found, m) = sql.record.varint(p)
+        number = found
+        p += m
+    }
+    let here = stays(k.r64(f + sql.pages.F_USABLE), length, kind == LEAF_ROWS)
+    Cell { number, length, here, at: p, size: std.num.max(p + here + if here < length { 4 } else { 0 } - at, 4) }
+}
+
+/// Bytes free for cells and their pointers.
+fn free_bytes(at: u64, h: u64, usable: u64) -> u64 needs { std.Unsafe } { content(h, usable) - (pointers(h) + count(h) * 2 - at) }
+/// Where the cells begin.
+fn content(h: u64, usable: u64) -> u64 needs { std.Unsafe } {
+    let v = sql.pages.r16(h + 5)
+    if v == 0 && usable == 65536 { 65536 } else { v }
+}
+
+/// Moves the cells of a page together at its end. Those that others have written may have holes.
+fn close_holes(f: u64, at: u64, h: u64) needs { std.Unsafe, k.Sys } {
+    if sql.pages.r16(h + 1) == 0 && k.r8(h + 7) == 0 { return }
+    let size = k.r64(f + sql.pages.F_SIZE)
+    let copy = sql.pages.buffer(f)
+    let _ = k.Sys.memcpy(copy, at, size)
+    let end = k.r64(f + sql.pages.F_USABLE)
+    for i in 0..count(h) {
+        let from = copy + sql.pages.r16(pointers(h) + i * 2)
+        let n = read_cell(f, k.r8(h), from).size
+        end -= n
+        let _ = k.Sys.memcpy(at + end, from, n)
+        sql.pages.w16(pointers(h) + i * 2, end)
+    }
+    sql.pages.w16(h + 1, 0)
+    k.w8(h + 7, 0)
+    sql.pages.w16(h + 5, end)
+}
+
+/// Puts a cell of `n` bytes at place `i` of a page that has room for it.
+fn put_in(f: u64, at: u64, h: u64, i: u64, from: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let end = content(h, k.r64(f + sql.pages.F_USABLE)) - n
+    let _ = k.Sys.memcpy(at + end, from, n)
+    let list = pointers(h)
+    let have = count(h)
+    let _ = k.Sys.memmove(list + i * 2 + 2, list + i * 2, (have - i) * 2)
+    sql.pages.w16(list + i * 2, end)
+    sql.pages.w16(h + 3, have + 1)
+    sql.pages.w16(h + 5, end)
+}
+/// Takes a cell out and closes the hole.
+fn take_out(f: u64, at: u64, h: u64, i: u64) needs { std.Unsafe, k.Sys } {
+    let list = pointers(h)
+    let have = count(h)
+    let gone = sql.pages.r16(list + i * 2)
+    let n = read_cell(f, k.r8(h), at + gone).size
+    let end = content(h, k.r64(f + sql.pages.F_USABLE))
+    let _ = k.Sys.memmove(at + end + n, at + end, gone - end)
+    let _ = k.Sys.memmove(list + i * 2, list + i * 2 + 2, (have - i - 1) * 2)
+    for j in 0..have - 1 {
+        let p = sql.pages.r16(list + j * 2)
+        if p < gone { sql.pages.w16(list + j * 2, p + n) }
+    }
+    sql.pages.w16(h + 3, have - 1)
+    sql.pages.w16(h + 5, end + n)
+}
+fn wipe(f: u64, at: u64, n: u64, kind: u8) needs { std.Unsafe, k.Sys } {
+    let h = at + start(n)
+    let _ = k.Sys.memset(h, 0, k.r64(f + sql.pages.F_USABLE) - start(n))
+    k.w8(h, kind)
+    sql.pages.w16(h + 5, k.r64(f + sql.pages.F_USABLE))
+}
+
+// ---- the way ----
+
+fn way(c: u64, level: u64) -> u64 { c + C_WAY + level * 16 }
+fn push(c: u64, n: u64, i: u64) needs { std.Unsafe } fails { sql.Failed } {
+    let depth = k.r64(c + C_DEPTH)
+    if depth == MOST_DEEP { sql.broken()? }
+    k.w64(way(c, depth), n)
+    k.w64(way(c, depth) + 8, i)
+    k.w64(c + C_DEPTH, depth + 1)
+    k.w64(c + C_LOADED, 0)
+}
+
+/// From an inner page on down to the first or last leaf.
+fn down(c: u64, n: u64, to_last: bool) needs { std.Unsafe } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let next = n
+    while true {
+        let at = sql.pages.page(f, next)?
+        let h = at + start(next)
+        let have = count(h)
+        if is_leaf(h) {
+            push(c, next, if to_last && have > 0 { have - 1 } else { 0 })?
+            if have == 0 { k.w64(c + C_DEPTH, 0) }
+            return
+        }
+        let i = if to_last { have } else { 0 }
+        push(c, next, i)?
+        next = child(at, h, i)
+    }
+}
+/// Goes to the first entry. False if there is none.
+pub fn first(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    k.w64(c + C_DEPTH, 0)
+    down(c, k.r64(c + C_ROOT), false)?
+    k.r64(c + C_DEPTH) != 0
+}
+pub fn last(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    k.w64(c + C_DEPTH, 0)
+    down(c, k.r64(c + C_ROOT), true)?
+    k.r64(c + C_DEPTH) != 0
+}
+
+pub fn next(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    let depth = k.r64(c + C_DEPTH)
+    if depth == 0 { return false }
+    let f = k.r64(c + C_FILE)
+    let top = way(c, depth - 1)
+    let n = k.r64(top)
+    let at = sql.pages.page(f, n)?
+    let h = at + start(n)
+    let i = k.r64(top + 8) + 1
+    k.w64(top + 8, i)
+    k.w64(c + C_LOADED, 0)
+    if is_leaf(h) {
+        if i < count(h) { return true }
+        return up(c)?
+    }
+    // From a key of an inner page to the smallest one of the child after it.
+    let next = child(at, h, i)
+    down(c, next, false)?
+    k.r64(c + C_DEPTH) != 0
+}
+/// From behind the end of a leaf to what comes after it.
+fn up(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let is_index = k.r64(c + C_IS_INDEX) != 0
+    let depth = k.r64(c + C_DEPTH) - 1
+    k.w64(c + C_LOADED, 0)
+    while depth > 0 {
+        let top = way(c, depth - 1)
+        let n = k.r64(top)
+        let at = sql.pages.page(f, n)?
+        let h = at + start(n)
+        let i = k.r64(top + 8)
+        k.w64(c + C_DEPTH, depth)
+        if i < count(h) {
+            if is_index { return true }
+            k.w64(top + 8, i + 1)
+            down(c, child(at, h, i + 1), false)?
+            return k.r64(c + C_DEPTH) != 0
+        }
+        depth -= 1
+    }
+    k.w64(c + C_DEPTH, 0)
+    false
+}
+pub fn previous(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    let depth = k.r64(c + C_DEPTH)
+    if depth == 0 { return false }
+    let f = k.r64(c + C_FILE)
+    let is_index = k.r64(c + C_IS_INDEX) != 0
+    let top = way(c, depth - 1)
+    let n = k.r64(top)
+    let at = sql.pages.page(f, n)?
+    let h = at + start(n)
+    k.w64(c + C_LOADED, 0)
+    if !is_leaf(h) {
+        down(c, child(at, h, k.r64(top + 8)), true)?
+        return k.r64(c + C_DEPTH) != 0
+    }
+    if k.r64(top + 8) > 0 {
+        k.w64(top + 8, k.r64(top + 8) - 1)
+        return true
+    }
+    depth -= 1
+    while depth > 0 {
+        let above = way(c, depth - 1)
+        let i = k.r64(above + 8)
+        k.w64(c + C_DEPTH, depth)
+        if i > 0 {
+            k.w64(above + 8, i - 1)
+            if is_index { return true }
+            let m = k.r64(above)
+            let there = sql.pages.page(f, m)?
+            down(c, child(there, there + start(m), i - 1), true)?
+            return k.r64(c + C_DEPTH) != 0
+        }
+        depth -= 1
+    }
+    k.w64(c + C_DEPTH, 0)
+    false
+}
+
+/// The way to where a row with this number is or would be; true if it is there. The last step may
+/// be behind the end of its leaf.
+fn find_row(c: u64, number: i64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    k.w64(c + C_DEPTH, 0)
+    let n = k.r64(c + C_ROOT)
+    while true {
+        let at = sql.pages.page(f, n)?
+        let h = at + start(n)
+        let leaf = is_leaf(h)
+        let (low, high) = (0u64, count(h))
+        let found = false
+        while low < high {
+            let middle = (low + high) / 2
+            let p = cell(at, h, middle)
+            if leaf { p += sql.record.varint(p).1 } else { p += 4 }
+            let there = sql.record.varint(p).0.to_i64()
+            if there < number { low = middle + 1 } else {
+                high = middle
+                if there == number { found = true }
+            }
+        }
+        push(c, n, low)?
+        if leaf { return found }
+        n = child(at, h, low)
+    }
+    false
+}
+/// Moves from behind the end of a leaf to the next entry, if that is where the cursor is.
+fn settle(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    let top = way(c, k.r64(c + C_DEPTH) - 1)
+    let n = k.r64(top)
+    if k.r64(top + 8) < count(sql.pages.page(k.r64(c + C_FILE), n)? + start(n)) { return true }
+    up(c)?
+}
+
+/// Goes to the row with this number. False if there is none.
+pub fn seek(c: u64, number: i64) -> bool needs { std.Unsafe } fails { sql.Failed } { find_row(c, number)? }
+/// Goes to the first row with this number or a greater one.
+pub fn seek_from(c: u64, number: i64) -> bool needs { std.Unsafe } fails { sql.Failed } { find_row(c, number)? || settle(c)? }
+/// Goes to the last row with this number or a smaller one.
+pub fn seek_up_to(c: u64, number: i64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    if find_row(c, number)? { return true }
+    before(c)?
+}
+/// From a place where something would be put to the entry before it.
+fn before(c: u64) -> bool needs { std.Unsafe } fails { sql.Failed } {
+    // `previous` only looks at where the cursor is, not whether there is anything.
+    if k.r64(c + C_DEPTH) == 0 { return false }
+    previous(c)?
+}
+
+/// The way to the first key that is not less than `n` values at `key`, or with `after` the first
+/// that is greater. It ends in a leaf, maybe behind its end.
+fn find_key(c: u64, key: u64, n: u64, order: u64, after: bool) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    k.w64(c + C_DEPTH, 0)
+    let p = k.r64(c + C_ROOT)
+    while true {
+        let at = sql.pages.page(f, p)?
+        let h = at + start(p)
+        let (low, high) = (0u64, count(h))
+        while low < high {
+            let middle = (low + high) / 2
+            let r = compare_cell(c, k.r8(h), cell(at, h, middle), key, n, order)?
+            if r < 0 || (after && r == 0) { low = middle + 1 } else { high = middle }
+        }
+        push(c, p, low)?
+        if is_leaf(h) { return }
+        p = child(at, h, low)
+    }
+}
+fn compare_cell(c: u64, kind: u8, at: u64, key: u64, n: u64, order: u64) -> i64 needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let there = read_cell(f, kind, at)
+    if there.here == there.length { return sql.record.compare(there.at, key, n, order) }
+    let arena = k.r64(c + C_ARENA)
+    let mark = sql.mark(arena)
+    let whole = join(f, there, arena)?
+    let r = sql.record.compare(whole, key, n, order)
+    sql.give_back(arena, mark)
+    r
+}
+/// All bytes of a row that goes on on other pages.
+fn join(f: u64, there: Cell, arena: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let to = sql.room(arena, there.length)
+    let _ = k.Sys.memcpy(to, there.at, there.here)
+    let more = sql.pages.r32(there.at + there.here)
+    let have = there.here
+    let step = k.r64(f + sql.pages.F_USABLE) - 4
+    while have < there.length {
+        let at = sql.pages.page(f, more)?
+        let n = std.num.min(step, there.length - have)
+        let _ = k.Sys.memcpy(to + have, at + 4, n)
+        have += n
+        more = sql.pages.r32(at)
+    }
+    to
+}
+
+/// Goes to the first key not less than this one, or greater than it. False if there is none.
+pub fn seek_key(c: u64, key: u64, n: u64, order: u64, after: bool) -> bool needs { guest.App } fails { sql.Failed } {
+    find_key(c, key, n, order, after)?
+    settle(c)?
+}
+/// Goes to the last key that is less than this one, or with `or_equal` not greater.
+pub fn seek_key_before(c: u64, key: u64, n: u64, order: u64, or_equal: bool) -> bool needs { guest.App } fails { sql.Failed } {
+    find_key(c, key, n, order, or_equal)?
+    before(c)?
+}
+
+// ---- the entry ----
+
+fn load(c: u64) needs { std.Unsafe } fails { sql.Failed } {
+    if k.r64(c + C_LOADED) != 0 { return }
+    let top = way(c, k.r64(c + C_DEPTH) - 1)
+    let n = k.r64(top)
+    let f = k.r64(c + C_FILE)
+    let at = sql.pages.page(f, n)?
+    let h = at + start(n)
+    let there = read_cell(f, k.r8(h), cell(at, h, k.r64(top + 8)))
+    k.w64(c + C_NUMBER, there.number)
+    sql.record.aim(c + C_ROW, there.at, there.length, there.here)
+    k.w64(c + C_LOADED, 1)
+}
+pub fn is_somewhere(c: u64) -> bool needs { std.Unsafe } { k.r64(c + C_DEPTH) != 0 }
+/// The number of the row, for a table.
+pub fn number(c: u64) -> i64 needs { std.Unsafe } fails { sql.Failed } {
+    load(c)?
+    k.r64(c + C_NUMBER).to_i64()
+}
+/// A column of the row; nothing at all if it was written when there were fewer.
+pub fn column(c: u64, i: u64) -> Option<sql.Value> needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    load(c)?
+    if !sql.record.is_here(c + C_ROW, i) { whole(c)? }
+    sql.record.column(c + C_ROW, i)
+}
+/// The bytes of the whole row.
+pub fn bytes(c: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    load(c)?
+    whole(c)?
+    (k.r64(c + C_ROW + sql.record.R_AT), k.r64(c + C_ROW + sql.record.R_LENGTH))
+}
+fn whole(c: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let row = c + C_ROW
+    let (at, length, here) = (k.r64(row + sql.record.R_AT), k.r64(row + sql.record.R_LENGTH), k.r64(row + sql.record.R_HERE))
+    if here == length { return }
+    let all = join(k.r64(c + C_FILE), Cell { number: 0, length, here, at, size: 0 }, k.r64(c + C_ARENA))?
+    sql.record.aim(row, all, length, length)
+}
+
+// ---- changing ----
+
+/// A new empty tree.
+pub fn create(f: u64, is_index: bool) -> u64 needs { guest.App } fails { sql.Failed } {
+    let n = sql.pages.allocate(f)?
+    wipe(f, sql.pages.touch(f, n)?, n, if is_index { LEAF_KEYS } else { LEAF_ROWS })
+    n
+}
+
+/// Puts a row in, or in the place of the one that has its number.
+pub fn put_row(c: u64, number: i64, at: u64, length: u64) needs { guest.App } fails { sql.Failed } {
+    if find_row(c, number)? {
+        let f = k.r64(c + C_FILE)
+        let top = way(c, k.r64(c + C_DEPTH) - 1)
+        let n = k.r64(top)
+        let page = sql.pages.touch(f, n)?
+        let h = page + start(n)
+        let there = read_cell(f, k.r8(h), cell(page, h, k.r64(top + 8)))
+        if there.length == length && there.here == length {
+            let _ = k.Sys.memcpy(there.at, at, length)
+            return
+        }
+        free_more(f, there)?
+        close_holes(f, page, h)
+        take_out(f, page, h, k.r64(top + 8))
+    }
+    add(c, number, at, length)?
+}
+/// Puts a key in; the order is that of all its columns.
+pub fn put_key(c: u64, key: u64, n: u64, order: u64, at: u64, length: u64) needs { guest.App } fails { sql.Failed } {
+    find_key(c, key, n, order, false)?
+    add(c, 0, at, length)?
+}
+
+/// Puts what is new where the cursor is, in a leaf.
+fn add(c: u64, number: i64, at: u64, length: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let arena = f + sql.pages.F_ARENA
+    let mark = sql.mark(arena)
+    let is_row = k.r64(c + C_IS_INDEX) == 0
+    let here = stays(k.r64(f + sql.pages.F_USABLE), length, is_row)
+    let cell = sql.room(arena, here + 24)
+    let n = sql.record.put_varint(cell, length)
+    if is_row { n += sql.record.put_varint(cell + n, number.to_u64()) }
+    let _ = k.Sys.memcpy(cell + n, at, here)
+    n += here
+    if here < length {
+        sql.pages.w32(cell + n, spill(f, at + here, length - here)?)
+        n += 4
+    }
+    put_cell(c, k.r64(c + C_DEPTH) - 1, cell, std.num.max(n, 4))?
+    sql.give_back(arena, mark)
+}
+/// Writes bytes to pages of their own and returns the first.
+fn spill(f: u64, at: u64, length: u64) -> u64 needs { guest.App } fails { sql.Failed } {
+    let step = k.r64(f + sql.pages.F_USABLE) - 4
+    let first = sql.pages.allocate(f)?
+    let n = first
+    let have: u64 = 0
+    while true {
+        let part = std.num.min(step, length - have)
+        let _ = k.Sys.memcpy(sql.pages.touch(f, n)? + 4, at + have, part)
+        have += part
+        if have == length { return first }
+        let next = sql.pages.allocate(f)?
+        sql.pages.w32(sql.pages.touch(f, n)?, next)
+        n = next
+    }
+    first
+}
+fn free_more(f: u64, there: Cell) needs { guest.App } fails { sql.Failed } {
+    if there.here == there.length { return }
+    let n = sql.pages.r32(there.at + there.here)
+    let rest = there.length - there.here
+    let step = k.r64(f + sql.pages.F_USABLE) - 4
+    while true {
+        let next = sql.pages.r32(sql.pages.page(f, n)?)
+        sql.pages.free(f, n)?
+        if rest <= step { return }
+        rest -= step
+        n = next
+    }
+}
+
+/// Puts a cell in the page at `level` of the way, at the place the way has there; splits the page
+/// if it is full.
+fn put_cell(c: u64, level: u64, from: u64, size: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let n = k.r64(way(c, level))
+    let i = k.r64(way(c, level) + 8)
+    let at = sql.pages.touch(f, n)?
+    let h = at + start(n)
+    close_holes(f, at, h)
+    if free_bytes(at, h, k.r64(f + sql.pages.F_USABLE)) >= size + 2 { return put_in(f, at, h, i, from, size) }
+    split(c, level, from, size)?
+}
+
+fn split(c: u64, level: u64, from: u64, size: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let usable = k.r64(f + sql.pages.F_USABLE)
+    let level_ = level
+    if level == 0 {
+        // The root stays where it is; what is in it moves to a page below.
+        let root = k.r64(way(c, 0))
+        let below = sql.pages.allocate(f)?
+        let at = sql.pages.touch(f, root)?
+        let h = at + start(root)
+        let to = sql.pages.touch(f, below)?
+        let kind = k.r8(h)
+        wipe(f, to, below, kind)
+        for i in 0..count(h) {
+            let p = cell(at, h, i)
+            put_in(f, to, to, i, p, read_cell(f, kind, p).size)
+        }
+        if !is_leaf(h) { sql.pages.w32(to + 8, sql.pages.r32(h + 8)) }
+        wipe(f, at, root, if kind == LEAF_ROWS || kind == INNER_ROWS { INNER_ROWS } else { INNER_KEYS })
+        sql.pages.w32(h + 8, below)
+        let depth = k.r64(c + C_DEPTH)
+        if depth == MOST_DEEP { sql.broken()? }
+        let _ = k.Sys.memmove(way(c, 1), way(c, 0), depth * 16)
+        k.w64(c + C_DEPTH, depth + 1)
+        k.w64(way(c, 0), root)
+        k.w64(way(c, 0) + 8, 0)
+        k.w64(way(c, 1), below)
+        level_ = 1
+        // The root of a file's first page had less room than this one.
+        if free_bytes(to, to, usable) >= size + 2 { return put_in(f, to, to, k.r64(way(c, 1) + 8), from, size) }
+    }
+    let n = k.r64(way(c, level_))
+    let i = k.r64(way(c, level_) + 8)
+    let right = sql.pages.allocate(f)?
+    let arena = f + sql.pages.F_ARENA
+    let mark = sql.mark(arena)
+    let at = sql.pages.touch(f, n)?
+    let kind = k.r8(at)
+    let have = count(at)
+    let last_child = if is_leaf(at) { 0 } else { sql.pages.r32(at + 8) }
+    let copy = sql.room(arena, k.r64(f + sql.pages.F_SIZE))
+    let _ = k.Sys.memcpy(copy, at, k.r64(f + sql.pages.F_SIZE))
+    // All cells in their order, the new one among them: where, and how long.
+    let total = have + 1
+    let list = sql.room(arena, total * 16)
+    let bytes: u64 = 0
+    for j in 0..total {
+        let p = if j == i { from } else { cell(copy, copy, if j < i { j } else { j - 1 }) }
+        let s = if j == i { size } else { read_cell(f, kind, p).size }
+        k.w64(list + j * 16, p)
+        k.w64(list + j * 16 + 8, s)
+        bytes += s + 2
+    }
+    // Rows stay in leaves; of other cells one goes up to stand between the two pages.
+    let moves_up = kind != LEAF_ROWS
+    let room = usable - if is_leaf(copy) { 8 } else { 12 }
+    let middle: u64 = 0
+    if i == have {
+        // What grows at its end keeps its pages full.
+        middle = if moves_up { have - 1 } else { have }
+    } else {
+        let left: u64 = 0
+        while middle < total && left + k.r64(list + middle * 16 + 8) + 2 <= room && (left < bytes / 2 || middle == 0) {
+            left += k.r64(list + middle * 16 + 8) + 2
+            middle += 1
+        }
+        if moves_up { middle = std.num.min(middle, total - 2) } else {
+            middle = std.num.min(middle, total - 1)
+            // Long rows: the two halves may not fit whichever way they are cut, and the new one gets a
+            // page of its own after what is there has been cut at its place.
+            let rest: u64 = 0
+            for j in middle..total { rest += k.r64(list + j * 16 + 8) + 2 }
+            if rest > room { return split_at_new(c, level_, list, i, total, right, from, size)? }
+        }
+    }
+    fill(f, n, kind, list, 0, middle)?
+    let up = list + middle * 16
+    let first = if moves_up { middle + 1 } else { middle }
+    fill(f, right, kind, list, first, total)?
+    if !is_leaf(copy) {
+        sql.pages.w32(sql.pages.touch(f, right)? + 8, last_child)
+        sql.pages.w32(sql.pages.touch(f, n)? + 8, sql.pages.r32(k.r64(up)))
+    }
+    lift(c, level_, kind, n, right, if kind == LEAF_ROWS { k.r64(list + (middle - 1) * 16) } else { k.r64(up) }, if kind == LEAF_ROWS { 0 } else { k.r64(up + 8) })?
+    sql.give_back(arena, mark)
+}
+/// Fills a page anew with some cells.
+fn fill(f: u64, n: u64, kind: u8, list: u64, from: u64, to: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    let at = sql.pages.touch(f, n)?
+    wipe(f, at, n, kind)
+    for j in from..to { put_in(f, at, at + start(n), j - from, k.r64(list + j * 16), k.r64(list + j * 16 + 8)) }
+}
+/// Tells the page above about a new page on the right of `left`, with what stands between them: a
+/// cell that moves up, or the number of the last row on the left.
+fn lift(c: u64, level: u64, kind: u8, left: u64, right: u64, cell_at: u64, size: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let arena = f + sql.pages.F_ARENA
+    let up = sql.room(arena, size + 16)
+    let n: u64 = 4
+    sql.pages.w32(up, left)
+    match kind {
+        LEAF_ROWS => { n += sql.record.put_varint(up + 4, read_cell(f, kind, cell_at).number) }
+        LEAF_KEYS => {
+            let real = read_cell(f, kind, cell_at)
+            let bytes = real.at + real.here + if real.here < real.length { 4 } else { 0 } - cell_at
+            let _ = k.Sys.memcpy(up + 4, cell_at, bytes)
+            n += bytes
+        }
+        _ => {
+            let _ = k.Sys.memcpy(up + 4, cell_at + 4, size - 4)
+            n = size
+        }
+    }
+    let parent = k.r64(way(c, level - 1))
+    let j = k.r64(way(c, level - 1) + 8)
+    let at = sql.pages.touch(f, parent)?
+    let h = at + start(parent)
+    sql.pages.w32(if j >= count(h) { h + 8 } else { cell(at, h, j) }, right)
+    put_cell(c, level - 1, up, n)?
+}
+/// Cuts a page of rows at the place of the new one, and then puts that where there is now room.
+fn split_at_new(c: u64, level: u64, list: u64, i: u64, total: u64, right: u64, from: u64, size: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let n = k.r64(way(c, level))
+    // The new one is in neither half; `i` is not 0, for then the rest would have fit.
+    fill(f, n, LEAF_ROWS, list, 0, i)?
+    fill(f, right, LEAF_ROWS, list, i + 1, total)?
+    lift(c, level, LEAF_ROWS, n, right, k.r64(list + (i - 1) * 16), 0)?
+    let number = read_cell(f, LEAF_ROWS, from).number.to_i64()
+    let _ = find_row(c, number)?
+    put_cell(c, k.r64(c + C_DEPTH) - 1, from, size)?
+}
+
+/// Takes out the entry where the cursor is, which is nowhere afterwards. `order` is that of the
+/// keys, for an index.
+pub fn delete(c: u64, order: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let level = k.r64(c + C_DEPTH) - 1
+    let n = k.r64(way(c, level))
+    let i = k.r64(way(c, level) + 8)
+    let at = sql.pages.touch(f, n)?
+    let h = at + start(n)
+    free_more(f, read_cell(f, k.r8(h), cell(at, h, i)))?
+    k.w64(c + C_LOADED, 0)
+    let arena = f + sql.pages.F_ARENA
+    let mark = sql.mark(arena)
+    if is_leaf(h) {
+        close_holes(f, at, h)
+        take_out(f, at, h, i)
+        if count(h) == 0 && level > 0 {
+            let (orphan, size, _) = shrink(c, level)?
+            if orphan != 0 { put_again(c, orphan, size, order)? }
+        }
+    } else {
+        // A key between two pages: the last one before it takes its place.
+        down(c, child(at, h, i), true)?
+        let deep = k.r64(c + C_DEPTH) - 1
+        let m = k.r64(way(c, deep))
+        let leaf = sql.pages.touch(f, m)?
+        close_holes(f, leaf, leaf)
+        let last = count(leaf) - 1
+        let found = cell(leaf, leaf, last)
+        let size = read_cell(f, LEAF_KEYS, found).size
+        let copy = sql.room(arena, size)
+        let _ = k.Sys.memcpy(copy, found, size)
+        take_out(f, leaf, leaf, last)
+        let (orphan, orphan_size, reached) = if last == 0 { shrink(c, deep)? } else { (0u64, 0u64, deep) }
+        if last == 0 && reached == level { put_again(c, copy, size, order)? } else {
+            let page = sql.pages.touch(f, n)?
+            let head = page + start(n)
+            close_holes(f, page, head)
+            let up = sql.room(arena, size + 4)
+            let old = cell(page, head, i)
+            sql.pages.w32(up, sql.pages.r32(old))
+            let real = read_cell(f, LEAF_KEYS, copy)
+            let bytes = real.at + real.here + if real.here < real.length { 4 } else { 0 } - copy
+            let _ = k.Sys.memcpy(up + 4, copy, bytes)
+            take_out(f, page, head, i)
+            k.w64(c + C_DEPTH, level + 1)
+            put_cell(c, level, up, bytes + 4)?
+            if orphan != 0 { put_again(c, orphan, orphan_size, order)? }
+        }
+    }
+    sql.give_back(arena, mark)
+    k.w64(c + C_DEPTH, 0)
+}
+/// Puts a key that lost its place back in, by the bytes of a cell that a leaf would have.
+fn put_again(c: u64, from: u64, size: u64, order: u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    let arena = f + sql.pages.F_ARENA
+    let there = read_cell(f, LEAF_KEYS, from)
+    let at = if there.here == there.length { there.at } else { join(f, there, arena)? }
+    let n = k.r64(order)
+    let row = sql.room(arena, sql.record.block_bytes(n))
+    sql.record.aim(row, at, there.length, there.length)
+    let key = sql.room(arena, n * sql.CELL)
+    for i in 0..n { sql.put(key + i * sql.CELL, sql.record.column(row, i) ?? sql.null()) }
+    find_key(c, key, n, order, false)?
+    put_cell(c, k.r64(c + C_DEPTH) - 1, from, size)?
+}
+
+/// Frees the page at `level` of the way, which has nothing in it any more, and takes it out of the
+/// one above. The key that stood beside it there has lost its place: it is returned as the cell of
+/// a leaf with its size, or 0, and with it the level it came from.
+fn shrink(c: u64, level: u64) -> (u64, u64, u64) needs { guest.App } fails { sql.Failed } {
+    let f = k.r64(c + C_FILE)
+    sql.pages.free(f, k.r64(way(c, level)))?
+    let n = k.r64(way(c, level - 1))
+    let j = k.r64(way(c, level - 1) + 8)
+    let at = sql.pages.touch(f, n)?
+    let h = at + start(n)
+    let have = count(h)
+    let kind = k.r8(h)
+    if have == 0 {
+        if level > 1 { return shrink(c, level - 1)? }
+        wipe(f, at, n, if kind == INNER_ROWS { LEAF_ROWS } else { LEAF_KEYS })
+        return (0, 0, 0)
+    }
+    close_holes(f, at, h)
+    let i = std.num.min(j, have - 1)
+    let gone = cell(at, h, i)
+    let orphan: u64 = 0
+    let size: u64 = 0
+    if kind == INNER_KEYS {
+        size = std.num.max(read_cell(f, kind, gone).size - 4, 4)
+        orphan = sql.room(f + sql.pages.F_ARENA, size)
+        let _ = k.Sys.memcpy(orphan, gone + 4, size)
+    }
+    if j == have { sql.pages.w32(h + 8, sql.pages.r32(gone)) }
+    take_out(f, at, h, i)
+    if have == 1 && level == 1 { flatten(f, n)? }
+    (orphan, size, level - 1)
+}
+/// A root with only one child takes over what is in it, if it has room for that.
+fn flatten(f: u64, root: u64) needs { guest.App } fails { sql.Failed } {
+    let at = sql.pages.touch(f, root)?
+    let h = at + start(root)
+    let only = sql.pages.r32(h + 8)
+    let from = sql.pages.touch(f, only)?
+    close_holes(f, from, from)
+    let usable = k.r64(f + sql.pages.F_USABLE)
+    if free_bytes(from, from, usable) < start(root) { return }
+    let kind = k.r8(from)
+    wipe(f, at, root, kind)
+    for i in 0..count(from) {
+        let p = cell(from, from, i)
+        put_in(f, at, h, i, p, read_cell(f, kind, p).size)
+    }
+    if !is_leaf(from) { sql.pages.w32(h + 8, sql.pages.r32(from + 8)) }
+    sql.pages.free(f, only)?
+}
+
+/// Empties a tree and, unless `keep`, frees its root too.
+pub fn clear(f: u64, root: u64, keep: bool) needs { guest.App } fails { sql.Failed } {
+    let at = sql.pages.page(f, root)?
+    let h = at + start(root)
+    let kind = k.r8(h)
+    let have = count(h)
+    if !is_leaf(h) { for i in 0..have + 1 { clear(f, child(sql.pages.page(f, root)?, sql.pages.page(f, root)? + start(root), i), false)? } }
+    if kind != INNER_ROWS {
+        for i in 0..have {
+            let page = sql.pages.page(f, root)?
+            free_more(f, read_cell(f, kind, cell(page, page + start(root), i)))?
+        }
+    }
+    if keep { wipe(f, sql.pages.touch(f, root)?, root, if kind == INNER_ROWS || kind == LEAF_ROWS { LEAF_ROWS } else { LEAF_KEYS }) } else { sql.pages.free(f, root)? }
+}
+/// How many entries there are.
+pub fn entries(f: u64, root: u64) -> u64 needs { std.Unsafe } fails { sql.Failed } {
+    let at = sql.pages.page(f, root)?
+    let h = at + start(root)
+    let have = count(h)
+    if is_leaf(h) { return have }
+    let total = if k.r8(h) == INNER_KEYS { have } else { 0 }
+    for i in 0..have + 1 { total += entries(f, child(at, h, i))? }
+    total
+}
+
+/// Looks whether a tree is in order. Says what is wrong, or nothing.
+pub fn check(f: u64, root: u64, seen: u64) -> str needs { guest.App } fails { sql.Failed } {
+    if root == 0 || root > k.r64(f + sql.pages.F_COUNT) { return "Tree $root: invalid page number" }
+    if k.r8(seen + root) != 0 { return "Tree $root: 2nd reference to page $root" }
+    k.w8(seen + root, 1)
+    let at = sql.pages.page(f, root)?
+    let h = at + start(root)
+    let kind = k.r8(h)
+    if kind != INNER_KEYS && kind != INNER_ROWS && kind != LEAF_KEYS && kind != LEAF_ROWS { return "Tree $root: btreeInitPage() returns error code 11" }
+    for i in 0..count(h) {
+        let there = read_cell(f, kind, cell(at, h, i))
+        if there.at + there.here > at + k.r64(f + sql.pages.F_USABLE) { return "Tree $root cell $i: Extends off end of page" }
+        if there.here < there.length {
+            let n = sql.pages.r32(there.at + there.here)
+            let rest = there.length - there.here
+            while true {
+                if n == 0 || n > k.r64(f + sql.pages.F_COUNT) || k.r8(seen + n) != 0 { return "Tree $root cell $i: overflow list" }
+                k.w8(seen + n, 1)
+                let step = k.r64(f + sql.pages.F_USABLE) - 4
+                if rest <= step { break }
+                rest -= step
+                n = sql.pages.r32(sql.pages.page(f, n)?)
+            }
+        }
+    }
+    if is_leaf(h) { return "" }
+    for i in 0..count(h) + 1 {
+        let said = check(f, child(at, h, i), seen)?
+        if !said.is_empty() { return said }
+    }
+    ""
+}

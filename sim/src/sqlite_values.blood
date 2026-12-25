@@ -1,0 +1,490 @@
+/// SQLite, written anew: `libsqlite3` for apps that bring their SQL with them. This file is what
+/// everything else stands on: values, the memory that work is done in, and how a statement fails.
+///
+/// From the bottom up: [[sql.pages]] has the pages of a file and undoes what is taken back,
+/// [[sql.tree]] the trees in them, [[sql.record]] how a row lies there. [[sql.words]] and
+/// [[sql.parse]] read SQL, [[sql.schema]] knows the tables, [[sql.bind]] finds out what every name
+/// means, [[sql.plan]] how to get at the rows, [[sql.run]] and [[sql.change]] do it. [[sql.api]] is
+/// what the app calls.
+///
+/// Files have SQLite's own format, so one that comes with an app can be read, and one that is made
+/// here can be sent somewhere else.
+///
+/// An app may be copied at any moment, so nothing lives in values of ours between two calls: a
+/// statement, what it was parsed to and the rows it has found are blocks in the app's memory. A
+/// *word* below is always eight bytes, and a structure is told by the numbers of its words.
+namespace sql
+
+pub const NULL: u64 = 0
+pub const INT: u64 = 1
+pub const REAL: u64 = 2
+pub const TEXT: u64 = 3
+pub const BLOB: u64 = 4
+
+/// A value of SQL. `a` is the number, a real one by its bits, or where text or bytes lie in the
+/// app's memory: they belong to a page, an [[arena]] or the app, and stay as long as those do.
+/// `n` is how many bytes there are; a blob that is only zeros has `a == 0`.
+@derive(Copy, Eq)
+pub struct Value { sort: u64, a: u64, n: u64 }
+
+/// How many bytes a value takes in memory.
+pub const CELL: u64 = 24
+
+/// Why a statement stops: SQLite's result code, and what it says about it.
+pub struct Failed { code: u64, text: str }
+
+pub const ERROR: u64 = 1
+pub const ABORT: u64 = 4
+pub const BUSY: u64 = 5
+pub const LOCKED: u64 = 6
+pub const READONLY: u64 = 8
+pub const INTERRUPT: u64 = 9
+pub const CORRUPT: u64 = 11
+pub const CANNOT_OPEN: u64 = 14
+pub const TOO_BIG: u64 = 18
+pub const CONSTRAINT: u64 = 19
+pub const MISMATCH: u64 = 20
+pub const MISUSE: u64 = 21
+pub const DENIED: u64 = 23
+pub const RANGE: u64 = 25
+pub const NOT_A_DATABASE: u64 = 26
+
+/// The SQLite that iOS 18 comes with.
+pub const VERSION: str = "3.43.2"
+pub const VERSION_NUMBER: u64 = 3043002
+
+pub fn wrong(text: str) fails { Failed } { fail Failed { code: ERROR, text: text.clone() } }
+pub fn broken() fails { Failed } { fail Failed { code: CORRUPT, text: "database disk image is malformed" } }
+
+pub fn null() -> Value { Value { sort: NULL, a: 0, n: 0 } }
+pub fn int(v: i64) -> Value { Value { sort: INT, a: v.to_u64(), n: 0 } }
+pub fn real(v: f64) -> Value { if v != v { null() } else { Value { sort: REAL, a: v.to_bits(), n: 0 } } }
+pub fn yes(v: bool) -> Value { int(if v { 1 } else { 0 }) }
+
+pub fn get(at: u64) -> Value needs { std.Unsafe } { Value { sort: k.r64(at), a: k.r64(at + 8), n: k.r64(at + 16) } }
+pub fn put(at: u64, v: Value) needs { std.Unsafe } {
+    k.w64(at, v.sort)
+    k.w64(at + 8, v.a)
+    k.w64(at + 16, v.n)
+}
+
+pub fn Value.whole(v: Value) -> i64 { v.a.to_i64() }
+pub fn Value.float(v: Value) -> f64 { std.f64.from_bits(v.a) }
+pub fn Value.is_null(v: Value) -> bool { v.sort == NULL }
+pub fn Value.is_number(v: Value) -> bool { v.sort == INT || v.sort == REAL }
+
+// ---- memory for work ----
+
+/// Memory that is given back all at once, or back to a mark: blocks one after another, in chunks.
+/// The owner has two words, zero at the start: the newest chunk, and where it is free from.
+///
+///     a chunk   +0 the one before   +8 its size   +16 blocks
+const CHUNK: u64 = 4072
+
+/// Room for `n` bytes, which are not zero.
+pub fn room(arena: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let need = (n + 7) & ~7u64
+    let chunk = k.r64(arena)
+    let at = k.r64(arena + 8)
+    if chunk != 0 && at + need <= chunk + k.r64(chunk + 8) {
+        k.w64(arena + 8, at + need)
+        return at
+    }
+    // Twice as large each time, so that much needs few.
+    let size = std.num.max(need + 16, if chunk == 0 { CHUNK } else { std.num.min(k.r64(chunk + 8) * 2, 0x10_0000) })
+    let fresh = heap.alloc(size)
+    k.w64(fresh, chunk)
+    k.w64(fresh + 8, size)
+    k.w64(arena, fresh)
+    k.w64(arena + 8, fresh + 16 + need)
+    fresh + 16
+}
+pub fn zeros(arena: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = room(arena, n)
+    let _ = k.Sys.memset(at, 0, n)
+    at
+}
+
+/// What to give [[give_back]] to be where one is now.
+pub fn mark(arena: u64) -> (u64, u64) needs { std.Unsafe } { (k.r64(arena), k.r64(arena + 8)) }
+pub fn give_back(arena: u64, to: (u64, u64)) needs { std.Unsafe, k.Sys } {
+    while k.r64(arena) != to.0 && k.r64(arena) != 0 {
+        let chunk = k.r64(arena)
+        // The first one stays, or a loop would ask for it again and again.
+        if to.0 == 0 && k.r64(chunk) == 0 {
+            k.w64(arena + 8, chunk + 16)
+            return
+        }
+        k.w64(arena, k.r64(chunk))
+        heap.free(chunk)
+    }
+    k.w64(arena + 8, to.1)
+}
+pub fn empty(arena: u64) needs { std.Unsafe, k.Sys } {
+    while k.r64(arena) != 0 {
+        let chunk = k.r64(arena)
+        k.w64(arena, k.r64(chunk))
+        heap.free(chunk)
+    }
+    k.w64(arena + 8, 0)
+}
+
+/// Bytes, with a NUL after them that C may look for.
+pub fn keep_bytes(arena: u64, b: [u8]) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = room(arena, b.len() + 1)
+    k.put_bytes(at, b)
+    k.w8(at + b.len(), 0)
+    at
+}
+pub fn text(arena: u64, s: str) -> Value needs { std.Unsafe, k.Sys } { Value { sort: TEXT, a: keep_bytes(arena, s), n: s.len() } }
+pub fn blob(arena: u64, b: [u8]) -> Value needs { std.Unsafe, k.Sys } { Value { sort: BLOB, a: keep_bytes(arena, b), n: b.len() } }
+
+/// The same value with its bytes in another arena, a NUL after them.
+pub fn keep(arena: u64, v: Value) -> Value needs { std.Unsafe, k.Sys } {
+    if v.sort < TEXT { return v }
+    let at = room(arena, v.n + 1)
+    if v.a == 0 { let _ = k.Sys.memset(at, 0, v.n) } else { let _ = k.Sys.memcpy(at, v.a, v.n) }
+    k.w8(at + v.n, 0)
+    Value { sort: v.sort, a: at, n: v.n }
+}
+
+// ---- names ----
+
+/// A name in memory is its length and its bytes, or 0 where there is none.
+pub fn name(arena: u64, s: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = room(arena, s.len() + 9)
+    k.w64(at, s.len())
+    k.put_bytes(at + 8, s)
+    k.w8(at + 8 + s.len(), 0)
+    at
+}
+pub fn spell(name: u64) -> str needs { std.Unsafe, k.Sys } { if name == 0 { "" } else { k.text(name + 8, k.r64(name)) } }
+/// As SQL compares names: capital letters of ASCII are as good as small ones.
+pub fn same(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == b { return true }
+    if a == 0 || b == 0 || k.r64(a) != k.r64(b) { return false }
+    for i in 0..k.r64(a) { if small(k.r8(a + 8 + i)) != small(k.r8(b + 8 + i)) { return false } }
+    true
+}
+pub fn is_named(a: u64, s: str) -> bool needs { std.Unsafe } {
+    if a == 0 || k.r64(a) != s.len() { return false }
+    for i in 0..s.len() { if small(k.r8(a + 8 + i)) != small(s.byte(i)) { return false } }
+    true
+}
+@inline
+pub fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+pub fn small_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(small(s.byte(i))) }
+    out.to_str() ?? ""
+}
+
+// ---- numbers as text ----
+
+/// Fifteen digits, as SQLite writes a real number: always with a point, `1.0e+20`.
+pub fn real_text(v: f64) -> str needs { std.Unsafe, k.Sys } { real_digits(v, 15) }
+pub fn real_digits(v: f64, digits: i64) -> str needs { std.Unsafe, k.Sys } {
+    if v == 1.0 / 0.0 { return "Inf" }
+    if v == -1.0 / 0.0 { return "-Inf" }
+    if v == 0.0 { return "0.0" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    printf.push_f64(mut out, v, 'g', digits, false)
+    let s = out.to_str() ?? "0"
+    if s.contains(".") { return s }
+    let e = s.find("e") ?? s.len()
+    "${s[..e]}.0${s[e..]}"
+}
+
+/// How much of a text is a number.
+@derive(Copy, Eq)
+pub enum Extent { None, Start, Whole }
+
+fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number a text starts with, blanks aside: 0 if there is none.
+pub fn number_in(at: u64, n: u64) -> (Value, Extent) needs { std.Unsafe, k.Sys } {
+    let i: u64 = 0
+    while i < n && is_blank(k.r8(at + i)) { i += 1 }
+    let from = i
+    if i < n && (k.r8(at + i) == '-' || k.r8(at + i) == '+') { i += 1 }
+    let first = i
+    while i < n && is_digit(k.r8(at + i)) { i += 1 }
+    let digits = i - first
+    let is_whole = true
+    if i < n && k.r8(at + i) == '.' {
+        let j = i + 1
+        while j < n && is_digit(k.r8(at + j)) { j += 1 }
+        let more = j - i - 1
+        if digits + more > 0 {
+            is_whole = false
+            digits += more
+            i = j
+        }
+    }
+    if digits == 0 { return (int(0), .None) }
+    if i < n && (k.r8(at + i) == 'e' || k.r8(at + i) == 'E') {
+        let j = i + 1
+        if j < n && (k.r8(at + j) == '-' || k.r8(at + j) == '+') { j += 1 }
+        if j < n && is_digit(k.r8(at + j)) {
+            while j < n && is_digit(k.r8(at + j)) { j += 1 }
+            is_whole = false
+            i = j
+        }
+    }
+    let end = i
+    while i < n && is_blank(k.r8(at + i)) { i += 1 }
+    let extent: Extent = if i == n { .Whole } else { .Start }
+    if is_whole {
+        let v: u64 = 0
+        let fits = true
+        for j in first..end {
+            let d = (k.r8(at + j) - '0').to_u64()
+            if v > (std.u64.MAX - d) / 10 { fits = false } else { v = v * 10 + d }
+        }
+        let is_minus = k.r8(at + from) == '-'
+        if fits && v <= 0x7fff_ffff_ffff_ffff { return (int(if is_minus { 0 - v.to_i64() } else { v.to_i64() }), extent) }
+        if fits && is_minus && v == 0x8000_0000_0000_0000 { return (int(std.i64.MIN), extent) }
+    }
+    // C wants a NUL after it.
+    let copy = heap.alloc(end - from + 1)
+    let _ = k.Sys.memcpy(copy, at + from, end - from)
+    k.w8(copy + end - from, 0)
+    let v = k.Sys.strtod(copy, 0)
+    heap.free(copy)
+    (Value { sort: REAL, a: v.to_bits(), n: 0 }, extent)
+}
+
+/// A real number that is a whole one, and is exactly that as one.
+pub fn as_whole(v: f64) -> Option<i64> {
+    if !(v > -9.2233720368547e18 && v < 9.2233720368547e18) { return .None }
+    let w = v.to_i64()
+    if w.to_f64() == v { .Some(w) } else { .None }
+}
+
+/// What a value counts as in arithmetic.
+pub fn number(v: Value) -> Value needs { std.Unsafe, k.Sys } {
+    match v.sort {
+        INT | REAL => v
+        NULL => v
+        _ => if v.a == 0 { int(0) } else { number_in(v.a, v.n).0 }
+    }
+}
+/// The same as a whole number, cut off.
+pub fn whole(v: Value) -> i64 needs { std.Unsafe, k.Sys } {
+    let n = number(v)
+    match n.sort {
+        INT => n.whole()
+        REAL => cut(n.float())
+        _ => 0
+    }
+}
+pub fn cut(v: f64) -> i64 { if v >= 9.2233720368547758e18 { std.i64.MAX } else if v <= -9.2233720368547758e18 { std.i64.MIN } else { v.to_i64() } }
+pub fn float(v: Value) -> f64 needs { std.Unsafe, k.Sys } {
+    let n = number(v)
+    match n.sort {
+        INT => n.whole().to_f64()
+        REAL => n.float()
+        _ => 0.0
+    }
+}
+/// Is it so? Nothing is neither so nor not so.
+pub fn truth(v: Value) -> Option<bool> needs { std.Unsafe, k.Sys } {
+    let n = number(v)
+    match n.sort {
+        NULL => .None
+        INT => .Some(n.a != 0)
+        _ => .Some(n.float() != 0.0)
+    }
+}
+
+/// A value as text; nothing stays nothing.
+pub fn as_text(arena: u64, v: Value) -> Value needs { std.Unsafe, k.Sys } {
+    match v.sort {
+        INT => {
+            let s = ""
+            std.text.push_i64(mut s, v.whole())
+            text(arena, s)
+        }
+        REAL => text(arena, real_text(v.float()))
+        BLOB => if v.a == 0 { Value { sort: TEXT, ..keep(arena, v) } } else { Value { sort: TEXT, a: v.a, n: v.n } }
+        _ => v
+    }
+}
+pub fn string(v: Value) -> str needs { std.Unsafe, k.Sys } {
+    match v.sort {
+        NULL => ""
+        INT => "${v.whole()}"
+        REAL => real_text(v.float())
+        _ => if v.a == 0 { "" } else { k.text(v.a, v.n) }
+    }
+}
+
+// ---- affinity ----
+
+/// What a column would like to hold; `NONE` is an expression that says nothing about it.
+pub const NONE: u64 = 0
+pub const LIKES_BLOB: u64 = 1
+pub const LIKES_TEXT: u64 = 2
+pub const NUMERIC: u64 = 3
+pub const INTEGER: u64 = 4
+pub const LIKES_REAL: u64 = 5
+
+/// By what a column's type is called.
+pub fn affinity_of(kind: str) -> u64 {
+    let s = small_text(kind)
+    if s.contains("int") { return INTEGER }
+    if s.contains("char") || s.contains("clob") || s.contains("text") { return LIKES_TEXT }
+    if s.contains("blob") || s.is_empty() { return LIKES_BLOB }
+    if s.contains("real") || s.contains("floa") || s.contains("doub") { return LIKES_REAL }
+    NUMERIC
+}
+
+/// A value as a column of that affinity stores it.
+pub fn apply(arena: u64, v: Value, affinity: u64) -> Value needs { std.Unsafe, k.Sys } {
+    if affinity >= NUMERIC {
+        let n = v
+        if v.sort == TEXT {
+            let (found, extent) = number_in(v.a, v.n)
+            if extent != Extent.Whole { return v }
+            n = found
+        }
+        if n.sort == REAL && affinity != LIKES_REAL {
+            if as_whole(n.float()) is .Some(w) { return int(w) }
+        }
+        if n.sort == INT && affinity == LIKES_REAL { return Value { sort: REAL, a: n.whole().to_f64().to_bits(), n: 0 } }
+        return n
+    }
+    if affinity == LIKES_TEXT && v.is_number() { return as_text(arena, v) }
+    v
+}
+
+/// `CAST`.
+pub fn cast(arena: u64, v: Value, affinity: u64) -> Value needs { std.Unsafe, k.Sys } {
+    if v.is_null() { return v }
+    match affinity {
+        LIKES_TEXT => as_text(arena, v)
+        LIKES_BLOB | NONE => if v.sort == BLOB { v } else { Value { sort: BLOB, ..as_text(arena, v) } }
+        INTEGER => int(match v.sort {
+            INT => v.whole()
+            REAL => cut(v.float())
+            _ => cast_whole(v)
+        })
+        LIKES_REAL => Value { sort: REAL, a: float(v).to_bits(), n: 0 }
+        _ => {
+            let n = number(v)
+            if n.sort == REAL && v.sort != REAL { if as_whole(n.float()) is .Some(w) { return int(w) } }
+            n
+        }
+    }
+}
+/// Only the digits at the start of a text count, not what makes it a real number.
+fn cast_whole(v: Value) -> i64 needs { std.Unsafe, k.Sys } {
+    if v.a == 0 { return 0 }
+    let i: u64 = 0
+    while i < v.n && is_blank(k.r8(v.a + i)) { i += 1 }
+    let is_minus = i < v.n && k.r8(v.a + i) == '-'
+    if is_minus || (i < v.n && k.r8(v.a + i) == '+') { i += 1 }
+    let total: u64 = 0
+    while i < v.n && is_digit(k.r8(v.a + i)) {
+        if total > 922337203685477580 { return if is_minus { std.i64.MIN } else { std.i64.MAX } }
+        total = total * 10 + (k.r8(v.a + i) - '0').to_u64()
+        i += 1
+    }
+    if is_minus { if total > 0x7fff_ffff_ffff_ffff { std.i64.MIN } else { 0 - total.to_i64() } } else if total > 0x7fff_ffff_ffff_ffff { std.i64.MAX } else { total.to_i64() }
+}
+
+// ---- order ----
+
+/// How texts are compared: one of these, or the address of what an app has defined.
+pub const BINARY: u64 = 0
+pub const NOCASE: u64 = 1
+pub const RTRIM: u64 = 2
+/// An app's: what it is called, its function, what that is given, what to call when it is gone.
+pub const O_NAME: u64 = 0
+pub const O_CALL: u64 = 8
+pub const O_ARGUMENT: u64 = 16
+pub const O_DESTROY: u64 = 24
+
+/// Less than, equal to or greater than zero.
+pub fn compare(a: Value, b: Value, collation: u64) -> i64 needs { guest.App } {
+    let (x, y) = (rank(a.sort), rank(b.sort))
+    if x != y { return if x < y { -1 } else { 1 } }
+    match x {
+        0 => 0
+        1 => compare_numbers(a, b)
+        2 => if collation == BINARY { compare_bytes(a, b) } else { compare_texts(a, b, collation) }
+        _ => compare_bytes(a, b)
+    }
+}
+@inline
+fn rank(sort: u64) -> u64 { if sort <= INT { sort } else { sort - 1 } }
+
+fn compare_numbers(a: Value, b: Value) -> i64 {
+    if a.sort == INT && b.sort == INT { return if a.whole() < b.whole() { -1 } else if a.whole() > b.whole() { 1 } else { 0 } }
+    if a.sort == REAL && b.sort == REAL { return if a.float() < b.float() { -1 } else if a.float() > b.float() { 1 } else { 0 } }
+    if a.sort == REAL { return 0 - compare_numbers(b, a) }
+    // A whole number and a real one, neither rounded.
+    let (w, r) = (a.whole(), b.float())
+    if r < -9223372036854775808.0 { return 1 }
+    if r >= 9223372036854775808.0 { return -1 }
+    let near = r.to_i64()
+    if w != near { return if w < near { -1 } else { 1 } }
+    let back = w.to_f64()
+    if back < r { -1 } else if back > r { 1 } else { 0 }
+}
+pub fn compare_bytes(a: Value, b: Value) -> i64 needs { std.Unsafe, k.Sys } {
+    let n = std.num.min(a.n, b.n)
+    if a.a == 0 || b.a == 0 {
+        for i in 0..n {
+            let (x, y) = (if a.a == 0 { 0u8 } else { k.r8(a.a + i) }, if b.a == 0 { 0u8 } else { k.r8(b.a + i) })
+            if x != y { return if x < y { -1 } else { 1 } }
+        }
+    } else if n > 0 {
+        let c = k.Sys.memcmp(a.a, b.a, n)
+        if c != 0 { return if c < 0 { -1 } else { 1 } }
+    }
+    if a.n < b.n { -1 } else if a.n > b.n { 1 } else { 0 }
+}
+fn compare_texts(a: Value, b: Value, collation: u64) -> i64 needs { guest.App } {
+    if collation == NOCASE {
+        for i in 0..std.num.min(a.n, b.n) {
+            let (x, y) = (small(k.r8(a.a + i)), small(k.r8(b.a + i)))
+            if x != y { return if x < y { -1 } else { 1 } }
+        }
+        return if a.n < b.n { -1 } else if a.n > b.n { 1 } else { 0 }
+    }
+    if collation == RTRIM { return compare_bytes(trimmed(a), trimmed(b)) }
+    guest.call8(k.r64(collation + O_CALL), [k.r64(collation + O_ARGUMENT), a.n, a.a, b.n, b.a, 0, 0, 0]).to_u32().to_i32().to_i64()
+}
+fn trimmed(v: Value) -> Value needs { std.Unsafe } {
+    let n = v.n
+    while n > 0 && k.r8(v.a + n - 1) == ' ' { n -= 1 }
+    Value { sort: v.sort, a: v.a, n }
+}
+
+/// Equal values have the same number. All texts do if an app compares them.
+@overflow(wrap)
+pub fn hash(v: Value, collation: u64) -> u64 needs { std.Unsafe } {
+    match v.sort {
+        NULL => 7
+        INT => mix(v.whole().to_f64().to_bits())
+        REAL => mix(if v.float() == 0.0 { 0 } else { v.a })
+        _ => {
+            if v.sort == TEXT && collation > RTRIM { return 11 }
+            let n = if v.sort == TEXT && collation == RTRIM { trimmed(v).n } else { v.n }
+            let h: u64 = 0xcbf2_9ce4_8422_2325 + v.sort
+            for i in 0..n {
+                let c = if v.a == 0 { 0u8 } else { k.r8(v.a + i) }
+                h = (h ^ (if v.sort == TEXT && collation == NOCASE { small(c) } else { c }).to_u64()) * 0x100_0000_01b3
+            }
+            mix(h)
+        }
+    }
+}
+@inline
+@overflow(wrap)
+pub fn mix(h: u64) -> u64 {
+    let x = (h ^ (h >> 32)) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 29)
+}

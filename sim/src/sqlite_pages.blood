@@ -1,0 +1,413 @@
+/// The pages of a database file, and taking back what was done to them.
+///
+/// The pages lie in the file's own contents, one after another ([[foundation.hold_contents]]), and
+/// are changed there. Before a page is changed for the first time in a *level*, its bytes are put
+/// aside, and to take a level back is to put them where they were. A transaction is a level, so is
+/// a savepoint in it, and so is a statement, which may fail half way. Nothing has to be done for
+/// what is there to last.
+///
+/// All connections to a file share its block here. One of them at a time may write; what the others
+/// read meanwhile are the bytes that were put aside.
+namespace sql.pages
+
+/// The next file that is open.
+pub const F_NEXT: u64 = 0
+/// Its path as a name, or 0 for one that is only in memory.
+pub const F_PATH: u64 = 8
+/// The NSData with its contents, and where those are.
+const F_DATA: u64 = 16
+const F_BYTES: u64 = 24
+const F_USERS: u64 = 32
+/// Bytes of a page, and how many of them trees may use.
+pub const F_SIZE: u64 = 40
+pub const F_USABLE: u64 = 48
+/// How many pages there are.
+pub const F_COUNT: u64 = 56
+/// The newest level, or 0.
+const F_LEVEL: u64 = 64
+/// The connection whose transaction it is.
+pub const F_WRITER: u64 = 72
+/// For each page a word: the serial number of the newest level that has put it aside.
+const F_MARKS: u64 = 80
+const F_ROOM: u64 = 88
+const F_SERIAL: u64 = 96
+pub const F_FLAGS: u64 = 104
+/// Set while somebody reads who shall not see what the writer has not finished.
+const F_OLD: u64 = 112
+/// What [[sql.schema]] knows about it.
+pub const F_SCHEMA: u64 = 120
+/// Work with the trees: an arena, and room for one page.
+pub const F_ARENA: u64 = 128
+pub const F_BUFFER: u64 = 144
+/// Has the transaction changed anything?
+const F_CHANGED: u64 = 152
+/// Changes that others have finished, for `PRAGMA data_version`.
+pub const F_VERSION: u64 = 160
+const F_BLOCK: u64 = 168
+
+pub const READ_ONLY: u64 = 1
+/// Shared between connections by its name, though it is only in memory.
+pub const IS_SHARED: u64 = 2
+
+// A level: the one below, its number, what it has put aside, how many pages there were, and how
+// deep the connection was in its transactions and savepoints.
+const L_BELOW: u64 = 0
+const L_SERIAL: u64 = 8
+const L_FIRST: u64 = 16
+const L_COUNT: u64 = 24
+const L_DEPTH: u64 = 32
+const L_BLOCK: u64 = 40
+// What was put aside: the next one, the number of the page, its mark before, the bytes.
+const P_NEXT: u64 = 0
+const P_PAGE: u64 = 8
+const P_MARK: u64 = 16
+const P_BYTES: u64 = 24
+
+const SIZE_AT_FIRST: u64 = 4096
+const HEAD: str = "SQLite format 3\0"
+pub const HEAD_BYTES: u64 = 100
+/// Where the head of a file has what.
+pub const H_FREE: u64 = 32
+pub const H_FREE_COUNT: u64 = 36
+pub const H_COOKIE: u64 = 40
+pub const H_LARGEST_ROOT: u64 = 52
+pub const H_ENCODING: u64 = 56
+pub const H_USER_VERSION: u64 = 60
+pub const H_APPLICATION: u64 = 68
+
+pub fn r16(at: u64) -> u64 needs { std.Unsafe } { k.r16(at).swap_bytes().to_u64() }
+pub fn r32(at: u64) -> u64 needs { std.Unsafe } { k.r32(at).swap_bytes().to_u64() }
+pub fn w16(at: u64, v: u64) needs { std.Unsafe } { k.w16(at, v.to_u16().swap_bytes()) }
+pub fn w32(at: u64, v: u64) needs { std.Unsafe } { k.w32(at, v.to_u32().swap_bytes()) }
+
+// ---- files ----
+
+/// The block for a file, new or the one that others have it open with; 0 if it cannot be opened.
+/// `list` is the word where the files that are open start. An empty path is a file of nobody else's.
+pub fn open(list: u64, path: str, flags: u64, make: bool) -> u64 needs { guest.App } {
+    let is_shared = (flags & IS_SHARED) != 0
+    let full = if path.is_empty() || is_shared { path.clone() } else { foundation.one_path(path) }
+    let f = k.r64(list)
+    while f != 0 {
+        if !full.is_empty() && sql.is_named(k.r64(f + F_PATH), full) && (is_shared || foundation.is_contents_of(full, k.r64(f + F_DATA))) {
+            k.w64(f + F_USERS, k.r64(f + F_USERS) + 1)
+            return f
+        }
+        f = k.r64(f + F_NEXT)
+    }
+    let data = if full.is_empty() || is_shared { foundation.new_data([]) } else { foundation.hold_contents(full, make) }
+    if data == 0 { return 0 }
+    let fresh = heap.zalloc(F_BLOCK)
+    k.w64(fresh + F_NEXT, k.r64(list))
+    k.w64(list, fresh)
+    if !full.is_empty() {
+        let at = heap.alloc(full.len() + 9)
+        k.w64(at, full.len())
+        k.put_cstr(at + 8, full)
+        k.w64(fresh + F_PATH, at)
+    }
+    k.w64(fresh + F_DATA, data)
+    k.w64(fresh + F_USERS, 1)
+    k.w64(fresh + F_FLAGS, flags | if full.is_empty() || is_shared || foundation.is_writable(full) { 0 } else { READ_ONLY })
+    look(fresh)
+    fresh
+}
+
+pub fn close(list: u64, f: u64) needs { guest.App } {
+    k.w64(f + F_USERS, k.r64(f + F_USERS) - 1)
+    if k.r64(f + F_USERS) > 0 { return }
+    let at = list
+    while k.r64(at) != f { at = k.r64(at) + F_NEXT }
+    k.w64(at, k.r64(f + F_NEXT))
+    objc.release(k.r64(f + F_DATA))
+    sql.empty(f + F_ARENA)
+    for w in [F_PATH, F_MARKS, F_BUFFER] { if k.r64(f + w) != 0 { heap.free(k.r64(f + w)) } }
+    heap.free(f)
+}
+
+/// Finds out about the pages from the first of them.
+fn look(f: u64) needs { guest.App } {
+    let data = k.r64(f + F_DATA)
+    let at = foundation.data_at(data)
+    k.w64(f + F_BYTES, at)
+    let length = foundation.data_length(data)
+    if length == 0 { return set_size(f, SIZE_AT_FIRST) }
+    if !is_database(f) { return }
+    let size = r16(at + 16)
+    k.w64(f + F_SIZE, if size == 1 { 65536 } else { size })
+    k.w64(f + F_USABLE, k.r64(f + F_SIZE) - k.r8(at + 20).to_u64())
+    k.w64(f + F_COUNT, length / k.r64(f + F_SIZE))
+}
+/// Is it empty, or does it start as a database does?
+pub fn is_database(f: u64) -> bool needs { guest.App } {
+    let n = foundation.data_length(k.r64(f + F_DATA))
+    if n == 0 { return true }
+    let at = foundation.data_at(k.r64(f + F_DATA))
+    if n < HEAD_BYTES || k.text(at, HEAD.len()) != HEAD { return false }
+    let size = r16(at + 16)
+    size == 1 || (size >= 512 && (size & (size - 1)) == 0)
+}
+/// Only a file without pages can change how large they are.
+pub fn set_size(f: u64, size: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(f + F_COUNT) != 0 { return }
+    k.w64(f + F_SIZE, size)
+    k.w64(f + F_USABLE, size)
+    if k.r64(f + F_BUFFER) != 0 { heap.free(k.r64(f + F_BUFFER)) }
+    k.w64(f + F_BUFFER, 0)
+}
+
+/// Room for one page, for whoever takes one apart.
+pub fn buffer(f: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(f + F_BUFFER) == 0 { k.w64(f + F_BUFFER, heap.alloc(k.r64(f + F_SIZE))) }
+    k.r64(f + F_BUFFER)
+}
+
+// ---- pages ----
+
+/// Where a page is, for reading, until the next page is made.
+@inline
+pub fn page(f: u64, n: u64) -> u64 needs { std.Unsafe } fails { sql.Failed } {
+    if n == 0 || n > k.r64(f + F_COUNT) { sql.broken()? }
+    if k.r64(f + F_OLD) != 0 { return old_page(f, n) }
+    k.r64(f + F_BYTES) + (n - 1) * k.r64(f + F_SIZE)
+}
+/// Where it is as it was before the transaction that is going on.
+fn old_page(f: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let at = k.r64(f + F_BYTES) + (n - 1) * k.r64(f + F_SIZE)
+    let level = k.r64(f + F_LEVEL)
+    while level != 0 {
+        let p = k.r64(level + L_FIRST)
+        while p != 0 {
+            if k.r64(p + P_PAGE) == n { at = p + P_BYTES }
+            p = k.r64(p + P_NEXT)
+        }
+        level = k.r64(level + L_BELOW)
+    }
+    at
+}
+/// Says who reads from now on: somebody else than the writer sees what was there before.
+pub fn read_as(f: u64, who: u64) needs { std.Unsafe } { k.w64(f + F_OLD, if k.r64(f + F_WRITER) != 0 && k.r64(f + F_WRITER) != who && k.r64(f + F_CHANGED) != 0 { 1 } else { 0 }) }
+
+/// Where a page is, for changing it.
+pub fn touch(f: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } fails { sql.Failed } {
+    if n == 0 || n > k.r64(f + F_COUNT) { sql.broken()? }
+    let size = k.r64(f + F_SIZE)
+    let at = k.r64(f + F_BYTES) + (n - 1) * size
+    let level = k.r64(f + F_LEVEL)
+    let mark = k.r64(f + F_MARKS) + (n - 1) * 8
+    let before = k.r64(mark)
+    if before >= k.r64(level + L_SERIAL) { return at }
+    k.w64(mark, k.r64(level + L_SERIAL))
+    // Of a page that is newer than the level nothing has to be kept.
+    if n > k.r64(level + L_COUNT) { return at }
+    let p = heap.alloc(P_BYTES + size)
+    k.w64(p + P_NEXT, k.r64(level + L_FIRST))
+    k.w64(p + P_PAGE, n)
+    k.w64(p + P_MARK, before)
+    let _ = k.Sys.memcpy(p + P_BYTES, at, size)
+    k.w64(level + L_FIRST, p)
+    at
+}
+
+fn set_count(f: u64, n: u64) needs { guest.App } {
+    let before = k.r64(f + F_COUNT)
+    if n > k.r64(f + F_ROOM) {
+        let room = std.num.max(n * 2, 16)
+        k.w64(f + F_MARKS, heap.realloc(k.r64(f + F_MARKS), room * 8))
+        k.w64(f + F_ROOM, room)
+    }
+    if n > before { let _ = k.Sys.memset(k.r64(f + F_MARKS) + before * 8, 0, (n - before) * 8) }
+    let data = k.r64(f + F_DATA)
+    foundation.resize_contents(data, n * k.r64(f + F_SIZE))
+    k.w64(f + F_BYTES, foundation.data_at(data))
+    k.w64(f + F_COUNT, n)
+}
+
+/// A page that is free, all zeros, or a new one.
+pub fn allocate(f: u64) -> u64 needs { guest.App } fails { sql.Failed } {
+    let head = touch(f, 1)?
+    let free = r32(head + H_FREE_COUNT)
+    let n = r32(head + H_FREE)
+    if free > 0 && n != 0 {
+        w32(head + H_FREE_COUNT, free - 1)
+        // A page that lists free ones: the next such page, how many it lists, their numbers.
+        let list = touch(f, n)?
+        let leaves = r32(list + 4)
+        if leaves == 0 { w32(head + H_FREE, r32(list)) } else {
+            w32(list + 4, leaves - 1)
+            n = r32(list + 8 + (leaves - 1) * 4)
+        }
+        let at = touch(f, n)?
+        let _ = k.Sys.memset(at, 0, k.r64(f + F_SIZE))
+        return n
+    }
+    n = k.r64(f + F_COUNT) + 1
+    // SQLite locks files at this place and leaves the page alone.
+    if (n - 1) * k.r64(f + F_SIZE) == 0x4000_0000 { n += 1 }
+    set_count(f, n)
+    let _ = touch(f, n)?
+    w32(touch(f, 1)? + 28, n)
+    n
+}
+pub fn free(f: u64, n: u64) needs { guest.App } fails { sql.Failed } {
+    let head = touch(f, 1)?
+    w32(head + H_FREE_COUNT, r32(head + H_FREE_COUNT) + 1)
+    let first = r32(head + H_FREE)
+    if first != 0 {
+        let leaves = r32(page(f, first)? + 4)
+        if leaves < k.r64(f + F_USABLE) / 4 - 8 {
+            let list = touch(f, first)?
+            w32(list + 4, leaves + 1)
+            w32(list + 8 + leaves * 4, n)
+            return
+        }
+    }
+    let at = touch(f, n)?
+    w32(at, first)
+    w32(at + 4, 0)
+    w32(head + H_FREE, n)
+}
+
+/// A number from the head of the file; 0 if there is none yet.
+pub fn head(f: u64, at: u64) -> u64 needs { std.Unsafe } fails { sql.Failed } { if k.r64(f + F_COUNT) == 0 { 0 } else { r32(page(f, 1)? + at) } }
+pub fn set_head(f: u64, at: u64, v: u64) needs { std.Unsafe, k.Sys } fails { sql.Failed } { w32(touch(f, 1)? + at, v) }
+
+// ---- levels ----
+
+fn depth(f: u64) -> u64 needs { std.Unsafe } { if k.r64(f + F_LEVEL) == 0 { 0 } else { k.r64(k.r64(f + F_LEVEL) + L_DEPTH) } }
+
+/// Makes a connection the one that writes, until its transaction ends.
+pub fn claim(f: u64, who: u64) needs { guest.App } fails { sql.Failed } {
+    if (k.r64(f + F_FLAGS) & READ_ONLY) != 0 { fail sql.Failed { code: sql.READONLY, text: "attempt to write a readonly database" } }
+    if k.r64(f + F_WRITER) != who {
+        if k.r64(f + F_WRITER) != 0 { fail sql.Failed { code: sql.BUSY, text: "database is locked" } }
+        if !is_database(f) { fail sql.Failed { code: sql.NOT_A_DATABASE, text: "file is not a database" } }
+        k.w64(f + F_WRITER, who)
+        k.w64(f + F_CHANGED, 0)
+    }
+}
+/// Has to be called before anything is changed: `who` is the connection, `deep` how many
+/// transactions, savepoints and statements it is in.
+pub fn prepare(f: u64, who: u64, deep: u64) needs { guest.App } fails { sql.Failed } {
+    claim(f, who)?
+    if depth(f) >= deep { return }
+    if k.r64(f + F_CHANGED) == 0 {
+        k.w64(f + F_CHANGED, 1)
+        let data = foundation.changeable_contents(sql.spell(k.r64(f + F_PATH)), k.r64(f + F_DATA))
+        k.w64(f + F_DATA, data)
+        set_count(f, k.r64(f + F_COUNT))
+    }
+    for d in depth(f) + 1..deep + 1 {
+        let level = heap.zalloc(L_BLOCK)
+        k.w64(level + L_BELOW, k.r64(f + F_LEVEL))
+        k.w64(f + F_SERIAL, k.r64(f + F_SERIAL) + 1)
+        k.w64(level + L_SERIAL, k.r64(f + F_SERIAL))
+        k.w64(level + L_COUNT, k.r64(f + F_COUNT))
+        k.w64(level + L_DEPTH, d)
+        k.w64(f + F_LEVEL, level)
+    }
+    if k.r64(f + F_COUNT) == 0 { return start(f)? }
+    if head(f, H_LARGEST_ROOT)? != 0 { forget_owners(f)? }
+}
+
+/// The first page of a new file.
+fn start(f: u64) needs { guest.App } fails { sql.Failed } {
+    set_count(f, 1)
+    let at = touch(f, 1)?
+    k.put_bytes(at, HEAD)
+    let size = k.r64(f + F_SIZE)
+    w16(at + 16, if size == 65536 { 1 } else { size })
+    for (i, v) in [(18u64, 1u8), (19u64, 1u8), (20u64, 0u8), (21u64, 64u8), (22u64, 32u8), (23u64, 32u8)] { k.w8(at + i, v) }
+    w32(at + 28, 1)
+    w32(at + 44, 4)
+    w32(at + H_ENCODING, 1)
+    w32(at + 96, sql.VERSION_NUMBER)
+    // An empty tree: the list of what there is.
+    k.w8(at + HEAD_BYTES, 13)
+    w16(at + HEAD_BYTES + 5, k.r64(f + F_USABLE))
+}
+
+/// Some files say on pages of their own who points to each page, so that they can be made shorter.
+/// We do not keep that up: those pages become free ones, and the file one like others.
+fn forget_owners(f: u64) needs { guest.App } fails { sql.Failed } {
+    set_head(f, H_LARGEST_ROOT, 0)?
+    set_head(f, 64, 0)?
+    let step = k.r64(f + F_USABLE) / 5 + 1
+    let n: u64 = 2
+    while n <= k.r64(f + F_COUNT) {
+        free(f, n)?
+        n += step
+    }
+}
+
+/// Ends the levels down to `deep`. What they have done stays, and is final once none is left.
+pub fn finish(f: u64, deep: u64) needs { guest.App } fails { sql.Failed } {
+    while depth(f) > deep {
+        let level = k.r64(f + F_LEVEL)
+        let below = k.r64(level + L_BELOW)
+        if below == 0 {
+            // Everybody who has the file open can see by this number that it has changed.
+            let head = touch(f, 1)?
+            w32(head + 24, r32(head + 24).wrapping_add(1) & 0xffff_ffff)
+            w32(head + 92, r32(head + 24))
+            w32(head + 28, k.r64(f + F_COUNT))
+        }
+        let p = k.r64(level + L_FIRST)
+        while p != 0 {
+            let next = k.r64(p + P_NEXT)
+            // The level below needs it if it did not have it, and the page was there then.
+            if below != 0 && k.r64(p + P_MARK) < k.r64(below + L_SERIAL) && k.r64(p + P_PAGE) <= k.r64(below + L_COUNT) {
+                k.w64(p + P_NEXT, k.r64(below + L_FIRST))
+                k.w64(below + L_FIRST, p)
+            } else { heap.free(p) }
+            p = next
+        }
+        k.w64(f + F_LEVEL, below)
+        heap.free(level)
+    }
+    if deep == 0 && k.r64(f + F_WRITER) != 0 {
+        k.w64(f + F_WRITER, 0)
+        if k.r64(f + F_CHANGED) != 0 {
+            k.w64(f + F_CHANGED, 0)
+            k.w64(f + F_VERSION, k.r64(f + F_VERSION) + 1)
+            if k.r64(f + F_PATH) != 0 && (k.r64(f + F_FLAGS) & IS_SHARED) == 0 { foundation.contents_changed(sql.spell(k.r64(f + F_PATH))) }
+        }
+    }
+}
+
+/// Takes back what the levels down to `deep` have done, and ends them.
+pub fn undo(f: u64, deep: u64) needs { guest.App } {
+    while depth(f) > deep {
+        let level = k.r64(f + F_LEVEL)
+        let p = k.r64(level + L_FIRST)
+        while p != 0 {
+            let next = k.r64(p + P_NEXT)
+            let n = k.r64(p + P_PAGE)
+            let _ = k.Sys.memcpy(k.r64(f + F_BYTES) + (n - 1) * k.r64(f + F_SIZE), p + P_BYTES, k.r64(f + F_SIZE))
+            k.w64(k.r64(f + F_MARKS) + (n - 1) * 8, k.r64(p + P_MARK))
+            heap.free(p)
+            p = next
+        }
+        if k.r64(level + L_COUNT) != k.r64(f + F_COUNT) { set_count(f, k.r64(level + L_COUNT)) }
+        k.w64(f + F_LEVEL, k.r64(level + L_BELOW))
+        heap.free(level)
+    }
+    if deep == 0 {
+        k.w64(f + F_WRITER, 0)
+        k.w64(f + F_CHANGED, 0)
+    }
+}
+
+/// Takes other contents: those of another file, all at once.
+pub fn replace(f: u64, by: u64) needs { guest.App } fails { sql.Failed } {
+    let size = k.r64(by + F_SIZE)
+    if size != k.r64(f + F_SIZE) { sql.wrong("the pages have another size")? }
+    let cookie = head(f, H_COOKIE)?
+    for n in 1..std.num.min(k.r64(f + F_COUNT), k.r64(by + F_COUNT)) + 1 { let _ = k.Sys.memcpy(touch(f, n)?, page(by, n)?, size) }
+    let before = k.r64(f + F_COUNT)
+    // The pages that go must be kept until this is final.
+    for n in k.r64(by + F_COUNT) + 1..std.num.max(before, k.r64(by + F_COUNT)) + 1 { let _ = touch(f, n)? }
+    set_count(f, k.r64(by + F_COUNT))
+    for n in before + 1..std.num.max(before, k.r64(by + F_COUNT)) + 1 { let _ = k.Sys.memcpy(touch(f, n)?, page(by, n)?, size) }
+    set_head(f, H_COOKIE, cookie.wrapping_add(1) & 0xffff_ffff)?
+}
