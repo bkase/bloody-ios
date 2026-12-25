@@ -148,9 +148,10 @@ const KIND_INSERTION: u64 = 2
 const KIND_REMOVAL: u64 = 3
 const KIND_REPLACEMENT: u64 = 4
 
-// NSKeyValueSetMutationKind; 3 is the intersection.
+// NSKeyValueSetMutationKind.
 const SET_UNION: u64 = 1
 const SET_MINUS: u64 = 2
+const SET_COMMON: u64 = 3
 const SET_WHOLE: u64 = 4
 
 /// What happens to a value: it is set to another, some elements of an array change, or a set does.
@@ -175,7 +176,7 @@ priv fn tell(r: u64, before: bool, old: bool, c: Change) needs { std.Unsafe, k.S
     put_text(change, "kind", objc.autorelease(new_int(c.kind.to_i64())))
     if c.indexes != 0 { put_text(change, "indexes", c.indexes) }
     if before { put_text(change, "notificationIsPrior", boolean(true)) }
-    if (slot(r, R_OPTIONS) & TELL_OLD) != 0 && old {
+    if (slot(r, R_OPTIONS) & TELL_OLD) != 0 && old && c.kind != KIND_INSERTION {
         if slot(r, R_OLD) != 0 { put_text(change, "old", slot(r, R_OLD)) } else if c.kind == KIND_SETTING { put_text(change, "old", single(THE_NULL)) }
     }
     if (slot(r, R_OPTIONS) & TELL_NEW) != 0 && !before {
@@ -229,6 +230,103 @@ priv fn did_change(o: u64, key: str, c: Change = Change {}) needs { std.Unsafe, 
     }
 }
 
+// ---- changing a property's array or set in place ----
+
+// The words of `[o mutableArrayValueForKey:]` behind those of an array or a set. Its contents are
+// those the property had when it was asked for, or after the last change made through it.
+const P_OBJECT: u64 = TABLE_BYTES / 8
+const P_KEY: u64 = TABLE_BYTES / 8 + 1
+const PROXY_BYTES: u64 = TABLE_BYTES + 16
+
+priv fn new_proxy(class: u64, o: u64, key: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = new(class)
+    put(p, P_OBJECT, objc.retain(o))
+    put(p, P_KEY, new_string(key))
+    fill_proxy(p, value_for(o, key))
+    p
+}
+
+/// Gives a proxy the contents of the property's value, by the plain methods of its class.
+priv fn fill_proxy(p: u64, value: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let s = objc.sel(if is_a(p, SET) { "setSet:" } else { "setArray:" })
+    let given = if value == 0 { objc.autorelease(if is_a(p, SET) { new_set([]) } else { new_array([]) }) } else { value }
+    let _ = guest.call(objc.method(objc.superclass(objc.isa(p)), s), p, s, given, 0)
+}
+
+/// The same at the end of a key path.
+priv fn proxy_at(o: u64, selector: str, path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let at = o
+    let rest = path.clone()
+    while at != 0 {
+        let (key, more) = first_step(rest)
+        if more.is_empty() { return guest.send(at, objc.sel(selector), string(key), 0) }
+        at = value_for(at, key)
+        rest = more
+    }
+    0
+}
+
+/// A message that changes the array or set of a property: a copy gets the message, the property
+/// gets the copy, and who observes is told what the difference is.
+priv fn through_proxy(f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    let (o, key) = (slot(me, P_OBJECT), text(slot(me, P_KEY)))
+    let was = value_for(o, key)
+    let is_set = is_a(me, SET)
+    let now = objc.autorelease(if was == 0 { if is_set { new_set([]) } else { new_mutable_array(0) } } else { guest.send(was, objc.sel("mutableCopy"), 0, 0) })
+    let name = k.cstr(f.x(1))
+    let c = if is_set { set_change(name, f.x(2)) } else { Change {} }
+    let answer = guest.call8(stubs.MSG_SEND, [now, f.x(1), f.x(2), f.x(3), f.x(4), f.x(5), 0, 0])
+    if !is_set {
+        let before: Vec<u64> = if was == 0 { [] } else { members(was) }
+        c = array_change(before, members(now))
+    }
+    will_change(o, key, c)
+    let setter = objc.sel("set${capital(key)}:")
+    let real = objc.method(plain_class(o), setter)
+    if real != 0 { let _ = guest.call(real, o, setter, now, 0) } else { set_value(o, key, now) }
+    did_change(o, key, c)
+    fill_proxy(me, now)
+    answer
+}
+
+/// What a message to a mutable set does, by its name.
+priv fn set_change(name: str, given: u64) -> Change needs { std.Unsafe, k.Sys, k.Call } {
+    match name {
+        "addObject:" => change_of_set(SET_UNION, objc.autorelease(new_set([given])))
+        "removeObject:" => change_of_set(SET_MINUS, objc.autorelease(new_set([given])))
+        "addObjectsFromArray:" => change_of_set(SET_UNION, objc.autorelease(new_set(members(given))))
+        "unionSet:" => change_of_set(SET_UNION, given)
+        "minusSet:" => change_of_set(SET_MINUS, given)
+        "intersectSet:" => change_of_set(SET_COMMON, given)
+        "removeAllObjects" => change_of_set(SET_COMMON, objc.autorelease(new_set([])))
+        "setSet:" => change_of_set(SET_WHOLE, given)
+        _ => Change {}
+    }
+}
+
+/// The difference between two arrays as key-value observing says it: elements that came, that
+/// went, or that others took the place of. The indexes are autoreleased.
+priv fn array_change(was: [u64], now: [u64]) -> Change needs { std.Unsafe, k.Sys, k.Call } {
+    let (kind, places) = changed_places(was, now)
+    if places.is_empty() { return Change {} }
+    Change { kind, indexes: objc.autorelease(new_index_set(places, false)) }
+}
+
+/// The kind of change that makes `now` of `was`, and at which places; no places if it is none of
+/// the three.
+pub fn changed_places(was: [u64], now: [u64]) -> (u64, Vec<u64>) {
+    let places: Vec<u64> = []
+    if was.len() == now.len() {
+        for i in 0..was.len() { if was[i] != now[i] { places.push(i) } }
+        return (KIND_REPLACEMENT, places)
+    }
+    let (long, short, kind) = if now.len() > was.len() { (now, was, KIND_INSERTION) } else { (was, now, KIND_REMOVAL) }
+    let j: u64 = 0
+    for i in 0..long.len() { if j < short.len() && long[i] == short[j] { j += 1 } else { places.push(i) } }
+    if j == short.len() { (kind, places) } else { (KIND_SETTING, []) }
+}
+
 /// A setter of an observed object: the real one, between two announcements.
 priv fn set_observed(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
     let o = objc.retain(f.x(0))
@@ -249,9 +347,9 @@ priv fn set_observed(f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
 }
 
 @derive(Copy, Eq, Show)
-priv enum ObserveFn { None, Set, ClassOf, Add, Remove, RemoveContext, Received, Will, Did, WillAt, DidAt, WillSet, DidSet, Automatic, Affecting }
+priv enum ObserveFn { None, Set, ClassOf, Add, Remove, RemoveContext, Received, Will, Did, WillAt, DidAt, WillSet, DidSet, ListProxy, SetProxy, ListProxyAt, SetProxyAt, ThroughProxy, EndProxy, Automatic, Affecting }
 
-const OBSERVE_TABLE: [(str, ObserveFn); 18] = [
+const OBSERVE_TABLE: [(str, ObserveFn); 57] = [
     ("", .None)
     ("", .Set)
     ("", .ClassOf)
@@ -267,6 +365,45 @@ const OBSERVE_TABLE: [(str, ObserveFn); 18] = [
     ("-[NSObject didChangeValueForKey:withSetMutation:usingObjects:]", .DidSet)
     ("+[NSObject automaticallyNotifiesObserversForKey:]", .Automatic)
     ("+[NSObject keyPathsForValuesAffectingValueForKey:]", .Affecting)
+    ("-[NSObject mutableArrayValueForKey:]", .ListProxy)
+    ("-[NSObject mutableSetValueForKey:]", .SetProxy)
+    ("-[NSObject mutableArrayValueForKeyPath:]", .ListProxyAt)
+    ("-[NSObject mutableSetValueForKeyPath:]", .SetProxyAt)
+    ("-[__NSKeyValueMutableArray dealloc]", .EndProxy)
+    ("-[__NSKeyValueMutableSet dealloc]", .EndProxy)
+    ("-[__NSKeyValueMutableArray addObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray insertObject:atIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObjectAtIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeLastObject]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObjectIdenticalTo:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObjectsInArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObjectsInRange:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeAllObjects]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray replaceObjectAtIndex:withObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray setObject:atIndexedSubscript:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray exchangeObjectAtIndex:withObjectAtIndex:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray addObjectsFromArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray setArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray sortUsingComparator:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray sortWithOptions:usingComparator:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray sortUsingSelector:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray sortUsingFunction:context:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray sortUsingDescriptors:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray filterUsingPredicate:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray insertObjects:atIndexes:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray removeObjectsAtIndexes:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray replaceObjectsInRange:withObjectsFromArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableArray replaceObjectsAtIndexes:withObjects:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet addObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet removeObject:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet addObjectsFromArray:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet removeAllObjects]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet unionSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet minusSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet intersectSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet setSet:]", .ThroughProxy)
+    ("-[__NSKeyValueMutableSet filterUsingPredicate:]", .ThroughProxy)
     ("-[NSObject observationInfo]", .None)
     ("-[NSObject classForCoder]", .ClassOf)
     ("-[NSObject classForKeyedArchiver]", .ClassOf)
@@ -299,6 +436,16 @@ pub fn call_observe(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Cal
         .Received => raise("NSInternalInconsistencyException", "${describe_plain(me)}: An -observeValueForKeyPath:ofObject:change:context: message was received but not handled.\nKey path: ${text(f.x(2))}")
         .Will => will_change(me, text(f.x(2)))
         .Did => did_change(me, text(f.x(2)))
+        .ListProxy => f.ret(objc.autorelease(new_proxy(PROXY_ARRAY, me, text(f.x(2)))))
+        .SetProxy => f.ret(objc.autorelease(new_proxy(PROXY_SET, me, text(f.x(2)))))
+        .ListProxyAt => f.ret(proxy_at(me, "mutableArrayValueForKey:", text(f.x(2))))
+        .SetProxyAt => f.ret(proxy_at(me, "mutableSetValueForKey:", text(f.x(2))))
+        .ThroughProxy => f.ret(through_proxy(f))
+        .EndProxy => {
+            objc.release(slot(me, P_OBJECT))
+            objc.release(slot(me, P_KEY))
+            let _ = guest.call(objc.method(objc.superclass(objc.isa(me)), f.x(1)), me, f.x(1), 0, 0)
+        }
         .WillAt => will_change(me, text(f.x(4)), Change { kind: f.x(2), indexes: f.x(3) })
         .DidAt => did_change(me, text(f.x(4)), Change { kind: f.x(2), indexes: f.x(3) })
         .WillSet => will_change(me, text(f.x(2)), change_of_set(f.x(3), f.x(4)))
