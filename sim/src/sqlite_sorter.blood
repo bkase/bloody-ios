@@ -1,0 +1,210 @@
+/// Rows put in order in memory, for `ORDER BY` and `GROUP BY` that no index helps with.
+///
+/// Every row is a record; the first columns of it are the key. Each row also has a *hint*, 8 bytes made
+/// from its first column that already say which of two rows comes first, unless they are equal: most
+/// comparisons of a sort never look at the records.
+namespace sqlite.sorter
+
+/// 0 order, 8 rows, 16 how many, 24 room for how many, 32 where it stands, 40 the chunk being filled,
+/// 48 bytes used of it, 56 its size, 64 whether it is sorted.
+const O_ORDER: u64 = 0
+const O_ROWS: u64 = 8
+const O_COUNT: u64 = 16
+const O_ROOM: u64 = 24
+const O_AT: u64 = 32
+const O_CHUNK: u64 = 40
+const O_USED: u64 = 48
+const O_SIZE: u64 = 56
+const O_SORTED: u64 = 64
+const O_BYTES: u64 = 72
+
+/// A row of [[O_ROWS]]: hint, address of the record, its length.
+const ROW: u64 = 24
+const FIRST_CHUNK: u64 = 8_000
+const LAST_CHUNK: u64 = 1_000_000
+
+pub fn new(order: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = heap.zalloc(O_BYTES)
+    k.w64(s + O_ORDER, order)
+    s
+}
+
+pub fn free(s: u64) needs { std.Unsafe, k.Sys } {
+    empty(s)
+    heap.free(s)
+}
+
+/// Throws the rows away.
+pub fn empty(s: u64) needs { std.Unsafe, k.Sys } {
+    let chunk = k.r64(s + O_CHUNK)
+    while chunk != 0 {
+        let next = k.r64(chunk)
+        heap.free(chunk)
+        chunk = next
+    }
+    if k.r64(s + O_ROWS) != 0 { heap.free(k.r64(s + O_ROWS)) }
+    let order = k.r64(s + O_ORDER)
+    let _ = k.Sys.memset(s, 0, O_BYTES)
+    k.w64(s + O_ORDER, order)
+}
+
+pub fn add(s: u64, at: u64, n: u64) needs { guest.App } {
+    let used = k.r64(s + O_USED)
+    if k.r64(s + O_CHUNK) == 0 || used + n > k.r64(s + O_SIZE) {
+        let size = std.num.max(std.num.min(std.num.max(k.r64(s + O_SIZE) * 2, FIRST_CHUNK), LAST_CHUNK), n + 16)
+        let chunk = heap.alloc(size)
+        k.w64(chunk, k.r64(s + O_CHUNK))
+        k.w64(s + O_CHUNK, chunk)
+        k.w64(s + O_SIZE, size)
+        used = 8
+    }
+    let to = k.r64(s + O_CHUNK) + used
+    let _ = k.Sys.memcpy(to, at, n)
+    k.w64(s + O_USED, used + n)
+    let count = k.r64(s + O_COUNT)
+    if count == k.r64(s + O_ROOM) {
+        let room = std.num.max(64, count * 2)
+        let rows = heap.alloc(room * ROW)
+        if count > 0 {
+            let _ = k.Sys.memcpy(rows, k.r64(s + O_ROWS), count * ROW)
+            heap.free(k.r64(s + O_ROWS))
+        }
+        k.w64(s + O_ROWS, rows)
+        k.w64(s + O_ROOM, room)
+    }
+    let row = k.r64(s + O_ROWS) + count * ROW
+    k.w64(row, hint(k.r64(s + O_ORDER), to, n))
+    k.w64(row + 8, to)
+    k.w64(row + 16, n)
+    k.w64(s + O_COUNT, count + 1)
+    k.w64(s + O_SORTED, 0)
+}
+
+/// Two bits for the kind of the first column, then what fits of it.
+priv fn hint(order: u64, at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let f = sqlite.record.fields(at, n)
+    let v = f.next()
+    let collation = k.r64(order + 8)
+    let flags = k.r64(order + 16)
+    let out: u64 = 0
+    if v.t == 0 || v.t == sqlite.record.NO_COLUMN {
+        out = 0
+        if (flags & sqlite.record.NULLS_LAST) != 0 { out = std.u64.MAX }
+    } else if v.t < 12 {
+        let r = if v.t == sqlite.record.REAL_TYPE { sqlite.record.real_at(v.at) } else { sqlite.record.int_at(v.t, v.at).to_f64() }
+        if r == 0.0 { r = 0.0 }
+        let bits = r.to_bits()
+        let bits = if r == 0.0 { 0x8000_0000_0000_0000 } else if (bits >> 63) != 0 { ~bits } else { bits | 0x8000_0000_0000_0000 }
+        out = 1u64 << 62 | bits >> 2
+    } else {
+        let text = (v.t & 1) == 1
+        let bits: u64 = 0
+        // Only bytes that compare as they are can say anything before the whole is compared.
+        if !text || collation == sqlite.record.BINARY && k.r32(order + 4) <= 1 {
+            for i in 0..8u64 { bits = bits << 8 | (if i < v.n { k.r8(v.at + i).to_u64() } else { 0 }) }
+        }
+        out = (if text { 2u64 } else { 3 }) << 62 | bits >> 2
+    }
+    if (flags & sqlite.record.DESCENDING) != 0 { ~out } else { out }
+}
+
+@inline
+priv fn before(order: u64, a: u64, b: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let x = k.r64(a)
+    let y = k.r64(b)
+    if x != y { return x < y }
+    sqlite.record.compare(order, k.r64(a + 8), k.r64(a + 16), k.r64(b + 8), k.r64(b + 16), 0)? <= 0
+}
+
+/// Merges runs that are twice as long each time. Rows that are equal stay in the order they came.
+priv fn sort(s: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let n = k.r64(s + O_COUNT)
+    k.w64(s + O_SORTED, 1)
+    if n < 2 { return }
+    let order = k.r64(s + O_ORDER)
+    let from = k.r64(s + O_ROWS)
+    let spare = heap.alloc(n * ROW)
+    // Short runs by insertion.
+    let run: u64 = 8
+    let start: u64 = 0
+    while start < n {
+        let stop = std.num.min(start + run, n)
+        for i in start + 1..stop {
+            let row = from + i * ROW
+            let (h, a, l) = (k.r64(row), k.r64(row + 8), k.r64(row + 16))
+            let j = i
+            k.w64(spare, h)
+            k.w64(spare + 8, a)
+            k.w64(spare + 16, l)
+            while j > start && !before(order, from + (j - 1) * ROW, spare)? {
+                let _ = k.Sys.memcpy(from + j * ROW, from + (j - 1) * ROW, ROW)
+                j -= 1
+            }
+            let _ = k.Sys.memcpy(from + j * ROW, spare, ROW)
+        }
+        start = stop
+    }
+    let width = run
+    let a = from
+    let b = spare
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(lo + width * 2, n)
+            let i = a + lo * ROW
+            let j = a + mid * ROW
+            let i_end = j
+            let j_end = a + hi * ROW
+            let to = b + lo * ROW
+            if mid == hi || before(order, j - ROW, j)? { let _ = k.Sys.memcpy(to, i, (hi - lo) * ROW) } else {
+                while i < i_end && j < j_end {
+                    if before(order, i, j)? {
+                        put(to, i)
+                        i += ROW
+                    } else {
+                        put(to, j)
+                        j += ROW
+                    }
+                    to += ROW
+                }
+                if i < i_end { let _ = k.Sys.memcpy(to, i, i_end - i) }
+                if j < j_end { let _ = k.Sys.memcpy(to, j, j_end - j) }
+            }
+            lo = hi
+        }
+        let t = a
+        a = b
+        b = t
+        width *= 2
+    }
+    k.w64(s + O_ROWS, a)
+    k.w64(s + O_ROOM, if a == from { k.r64(s + O_ROOM) } else { n })
+    heap.free(b)
+}
+@inline
+priv fn put(to: u64, from: u64) needs { std.Unsafe } {
+    k.w64(to, k.r64(from))
+    k.w64(to + 8, k.r64(from + 8))
+    k.w64(to + 16, k.r64(from + 16))
+}
+
+/// Goes to the first row; false if there is none.
+pub fn first(s: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    if k.r64(s + O_SORTED) == 0 { sort(s)? }
+    k.w64(s + O_AT, 0)
+    k.r64(s + O_COUNT) > 0
+}
+@inline
+pub fn next(s: u64) -> bool needs { std.Unsafe } {
+    let i = k.r64(s + O_AT) + 1
+    k.w64(s + O_AT, i)
+    i < k.r64(s + O_COUNT)
+}
+pub fn count(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + O_COUNT) }
+/// The record it stands on.
+@inline
+pub fn record(s: u64) -> sqlite.store.Bytes needs { std.Unsafe } {
+    let row = k.r64(s + O_ROWS) + k.r64(s + O_AT) * ROW
+    sqlite.store.Bytes { at: k.r64(row + 8), n: k.r64(row + 16) }
+}
