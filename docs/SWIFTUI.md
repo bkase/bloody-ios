@@ -711,8 +711,7 @@ Mistakes that cost time:
   `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button,
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
-  The title of a split view's middle column that came first can stay small on Apple's when somebody
-  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps what the
+  The bar at the bottom of a stack keeps what the
   first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
   each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
@@ -939,6 +938,8 @@ needed. A gap opens before the row that is under the finger; that row's number i
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
 | bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| the `UINavigationController` and `UITabBarController` that apps find behind stacks and tabs | `uikit_standins` |
+| controllers of UIKit's that an app pushes there, as screens of the stack | `swiftui.foreign` |
 | titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
 | in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
 | links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
@@ -967,8 +968,19 @@ What other parts use of it:
 - `swiftui.searchbar.is_suggested(env)`: is a view a suggestion; `searched_by(n)` for which search.
 - `swiftui.presentation.dismissing(env, location)`: an environment whose `dismiss` and
   `presentationMode` set a `Bool` to false.
-- `uikit.bar_look(class, covers, dark)`, `tab_look(chosen, covers, dark)`, `looked(class, at)`: what
-  the app says about all bars or views of a class.
+- `uikit.bar_look(n, class, covers, tone)`, `tab_look(n, chosen, covers, tone)`: what the app says about
+  the bar over the stack or tabs at node `n`, or about all bars; `looked(class, at)` the same for any class.
+- `uikit.controller_at(n)` is the controller that something of UIKit's at node `n` is inside of. SwiftUI's
+  stacks and tabs have no controllers here; when an app asks for one (`navigationController`,
+  `children`, `parent`) it gets a *stand-in*, made then, whose methods do to the stack what the app
+  wants. `is_standin(c)` says so. Extensions of the app's that override `viewDidLoad` and its like are
+  called for them, for all stacks and tabs from the start.
+- `swiftui.tabs.page(x)` is the outermost node with nothing but the tab of item `x`, which is what comes
+  and goes; `page_over(view, n)` the same for whatever is in it. `node(x)` can be that of a modifier
+  around several tabs.
+- `Into.under` says how far something covers the edges although views around ignore that: whatever is
+  UIKit's on Apple's, as pages are, keeps clear of it all the same. `Into.kept` is what the app itself keeps
+  at the lower edge with `safeAreaInset`: the bar of a stack in there goes below it.
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
@@ -978,6 +990,8 @@ What other parts use of it:
 
 Rules that were measured, and that are easy to break:
 
+- In a row of a bar what a `toolbar` has with no place of its own comes first, then what is to be at the
+  right edge, then what is important (`primaryAction`, `confirmationAction`).
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
@@ -1004,7 +1018,8 @@ Rules that were measured, and that are easy to break:
 - A scroll view follows a finger from about half a step before it was sure of it, to where the finger
   goes up, and is thrown as fast as the finger was one step before the last (`scrolling.finger_speed`).
   Where it would come to rest with less than 60% of a large title gone, that comes back.
-- Columns of a split view have large titles. Going back tells `preferredCompactColumn` only if the one
+- Columns of a split view have large titles, but the middle one a small one if it has a toolbar and came
+  first, for as long as it shows the same view. Going back tells `preferredCompactColumn` only if the one
   gone back from was preferred.
 - A tab bar that a screen hides stays hidden on the screens pushed over that one.
 - A keyboard goes for good when its screen is covered. It lies in front of a tab bar, and moves a bar
