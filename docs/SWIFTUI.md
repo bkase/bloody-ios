@@ -695,9 +695,8 @@ Mistakes that cost time:
   serif, rounded and monospaced designs look like the plain one, and fonts of the app like the
   system's. Plurals from a string catalog are not chosen.
 - Right to left: `layoutDirection` is there, but nothing is mirrored.
-- Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings. A
-  symbol that comes or goes with `transition(.symbolEffect)` does so as a whole; Apple's go part by
-  part. `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
+- Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings.
+  `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
   `phaseAnimator` around an `Animatable` modifier of the app's waits two to four times as long
   between phases on Apple's. The first row of a lazy stack that becomes the last leaves over the top
   edge there, and over the lower one here; rows that go far away start or end up to one row from
@@ -711,8 +710,7 @@ Mistakes that cost time:
   `TabViewCustomization` are there, their JSON is ours). A screen that zooms goes back by its button,
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
-  The title of a split view's middle column that came first can stay small on Apple's when somebody
-  goes back to it from the sidebar; ours gets large. The bar at the bottom of a stack keeps what the
+  The bar at the bottom of a stack keeps what the
   first screen with a `toolbarBackground` for it says, color and visibility, on Apple's; ours takes
   each screen's. Closures of `userActivity` run once when a view appears, on Apple's three times.
 - Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
@@ -736,11 +734,11 @@ Mistakes that cost time:
   it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
   "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
   `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
-- UIKit, alone or inside SwiftUI: nothing is loaded from nib files and storyboards (`UINib` says so);
-  rows and cells are not picked up and moved by a finger, except with the handles of a list that is
-  being edited; what a cell offers in a context menu is not asked for; the diffable data sources are
-  those of Swift, not the classes of Objective-C. A sideways section of a compositional layout comes to
-  rest up to 24 points short of where a fling takes it on Apple's.
+- UIKit, alone or inside SwiftUI: rows and cells are moved by hand within their table or collection
+  (`uikit_carry.blood`), but not dragged out of it or between two of them; an empty place of a
+  collection does not offer a context menu; the diffable data sources are those of Swift, not the
+  classes of Objective-C. A sideways section of a compositional layout comes to rest up to 24 points
+  short of where a fling takes it on Apple's.
 - Scenes: one window. `openWindow`, commands and their shortcuts are accepted and do nothing;
   `backgroundTask` never runs, since nothing goes to the background; `DocumentGroup` is missing.
 
@@ -833,6 +831,25 @@ makes. Hosts have worlds of their own (safe area, focus, sheets), but one clock 
 - Cells are measured when they come into sight. If something above what one looks at turns out to be
   longer, `uikit_scroll.slip` moves the content, the finger and the glide along.
 - Colors with a name are equal only to themselves, as on Apple's, however alike they are.
+- What a subclass written in Swift overrides with a bridged struct (`updateConfiguration(using:)`,
+  `configurationState`) has another name in Objective-C, `_bridged…`: ask with `cell_override`.
+
+### UIKit's bars and searching
+
+| what | where |
+|---|---|
+| navigation, tab and tool bars | `uikit_bars` |
+| `UISearchBar`, `UISearchController`: the bar, what lies over the screen meanwhile | `uikit_search` |
+| `UISearchTextField`, its glass and its tokens | `uikit_search_field` |
+| suggestions | `uikit_offers` |
+
+- `bar_parts(bar, item)` says where everything of a navigation bar is, `bar_rests` how high it is
+  before anything scrolls and how much of that can go. Whoever adds a part adds it there: layout,
+  scrolling and the way from one screen to the next all ask these two.
+- What a search lays over a screen is one view, `SE_COVER`: the veil, the controller with results, the
+  list of suggestions, in this order. It has the screen's safe area and goes where the screen goes.
+- What is asked of a text field's subclass (`textRect(forBounds:)`, `leftViewRect(forBounds:)`, …) is
+  asked each time it is laid out, because an app may override any of them: `asked_rect`.
 
 ## 18. What moves, and what fingers do
 
@@ -878,6 +895,11 @@ again if it comes back. `prepare` puts items around it that look as `swiftui.tra
 phase, rect)` says; lazy stacks and grids do the same. Lists do not: their rows go through
 `swiftui.motion.arrive(layer)` and `depart(node)`, which play the same looks on the layers alone. A
 container that takes views away itself should call those two.
+
+A transition of the app's is a small tree of views around the item, not above its node. What that tree
+puts into the environment (a font, a style, a `textRenderer`) still reaches the view: the passage gives
+its outermost node (`WEARER`, flag `DRESSED`) the environment that the placeholder in the tree has,
+whenever either of them changes. `transition(.symbolEffect)` is a record in such an environment, too.
 
 **Rows out of sight** have no views. When others make room in an animated update, those that come into
 sight have never been anywhere: `swiftui.spots.come` says from their number where they would have been,
@@ -939,6 +961,8 @@ needed. A gap opens before the row that is under the finger; that row's number i
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
 | bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| the `UINavigationController` and `UITabBarController` that apps find behind stacks and tabs | `uikit_standins` |
+| controllers of UIKit's that an app pushes there, as screens of the stack | `swiftui.foreign` |
 | titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
 | in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
 | links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
@@ -967,8 +991,19 @@ What other parts use of it:
 - `swiftui.searchbar.is_suggested(env)`: is a view a suggestion; `searched_by(n)` for which search.
 - `swiftui.presentation.dismissing(env, location)`: an environment whose `dismiss` and
   `presentationMode` set a `Bool` to false.
-- `uikit.bar_look(class, covers, dark)`, `tab_look(chosen, covers, dark)`, `looked(class, at)`: what
-  the app says about all bars or views of a class.
+- `uikit.bar_look(n, class, covers, tone)`, `tab_look(n, chosen, covers, tone)`: what the app says about
+  the bar over the stack or tabs at node `n`, or about all bars; `looked(class, at)` the same for any class.
+- `uikit.controller_at(n)` is the controller that something of UIKit's at node `n` is inside of. SwiftUI's
+  stacks and tabs have no controllers here; when an app asks for one (`navigationController`,
+  `children`, `parent`) it gets a *stand-in*, made then, whose methods do to the stack what the app
+  wants. `is_standin(c)` says so. Extensions of the app's that override `viewDidLoad` and its like are
+  called for them, for all stacks and tabs from the start.
+- `swiftui.tabs.page(x)` is the outermost node with nothing but the tab of item `x`, which is what comes
+  and goes; `page_over(view, n)` the same for whatever is in it. `node(x)` can be that of a modifier
+  around several tabs.
+- `Into.under` says how far something covers the edges although views around ignore that: whatever is
+  UIKit's on Apple's, as pages are, keeps clear of it all the same. `Into.kept` is what the app itself keeps
+  at the lower edge with `safeAreaInset`: the bar of a stack in there goes below it.
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
@@ -978,6 +1013,8 @@ What other parts use of it:
 
 Rules that were measured, and that are easy to break:
 
+- In a row of a bar what a `toolbar` has with no place of its own comes first, then what is to be at the
+  right edge, then what is important (`primaryAction`, `confirmationAction`).
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
@@ -1004,7 +1041,8 @@ Rules that were measured, and that are easy to break:
 - A scroll view follows a finger from about half a step before it was sure of it, to where the finger
   goes up, and is thrown as fast as the finger was one step before the last (`scrolling.finger_speed`).
   Where it would come to rest with less than 60% of a large title gone, that comes back.
-- Columns of a split view have large titles. Going back tells `preferredCompactColumn` only if the one
+- Columns of a split view have large titles, but the middle one a small one if it has a toolbar and came
+  first, for as long as it shows the same view. Going back tells `preferredCompactColumn` only if the one
   gone back from was preferred.
 - A tab bar that a screen hides stays hidden on the screens pushed over that one.
 - A keyboard goes for good when its screen is covered. It lies in front of a tab bar, and moves a bar
@@ -1071,11 +1109,27 @@ What other parts use of it:
   (`alignmentRectInsets`): a slider's 0 2 1 2, segments' 0 0 1 0, a switch's 0 0 0 2, and the app's own.
 - Whoever asks the app or SwiftUI for something while the app waits, as a script does between two taps, does
   so between `sched.enter_main()` and `sched.leave_main()`: code of the app may run, and it wants a thread.
+- `swiftui.colors.ground(level, env)` is `.background` on a level, 0 for a page. `swiftui.groupboxes.depth(env)` says
+  in how many boxes a view is: each makes `.background` one level more. `swiftui.styles.chosen_background(env, r)` is
+  what `backgroundStyle` has said instead; under a style of the app's all levels look the same.
+- `swiftui.colors.in_scheme(env, dark)` is the environment of a window or sheet that is dark; `.colorScheme(…)` on a
+  view changes only the colors in it, not what is the window's (materials, plates of `UIKit`).
+- `swiftui.spacing.apart(s)` and `stacked(above, below)`: what a control asks of its neighbours in a stack that has
+  other views at its ends.
+- `layer.PIECE`: a layer that belongs to the layer it is in, and is freed with it. `panes` set it for what they make;
+  whoever makes layers in a layer that nobody else knows sets it too, or forks grow with every page that is turned.
+- `layer.set_identifier(l, name)` for the parts of a control that Apple gives an identifier (`Increment`,
+  `DatePicker.NextMonth`). Scripts find a thing by its label, then by its placeholder, then by its identifier;
+  a picture also by what its symbol is called ("Favorite" and `star`).
+- `swiftui.nodes.borrow(object)` marks a `@State` that a closure of a view further out reads
+  (`ForEach(items.indices) { items[$0] }`): a branch on its way out does not hear of its changes any more, or
+  it would ask for an item that is gone.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
 Rules that were measured, and that are easy to break:
 
+- What `f.ret(…)` writes is register 0: read `f.x(0)` before, not after it.
 - `state.write(object, from)` takes the value at `from`: it must not be released or destroyed after.
 - In `draw` the parts of an item are not placed yet: ask `measure`, not their `X` and `Y`. In `drawn` they
   are, and the first of the item's own `LAYERS` is its layer.

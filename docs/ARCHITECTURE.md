@@ -39,7 +39,10 @@ changes one word on it, and then has 4 KB of its own. So:
   stacks of ended threads, the host's own heap. It runs after a script has been played in many copies,
   and in a node on the canvas whenever that has grown by a quarter of a megabyte.
 - To find something that is never freed, write `memory` in a script, repeat an action ten times and
-  write it again: it lists how many blocks of each size are in use.
+  write it again: it lists how many blocks of each size are in use. `python3 fixtures/swift/leaks.py
+  NAME…` does so with the scripts of tests; `blocks SIZE` in a script shows the blocks of one size.
+- `blood build bloody.main --symbols -o build/bloody-symbols` names the functions in the backtrace of a
+  crash.
 
 ## The gate (`stubs.blood`, `api.blood`, `frame.blood`)
 
@@ -201,6 +204,16 @@ up. Whoever needs to know that an `ObservableObject` is about to change calls
 `swift.flow.watch_object(object, code, me)`, and `unwatch` when it no longer matters.
 
 What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to stderr.
+
+### What apps keep (`predicates*.blood`, `store*.blood`, `swiftdata*.blood`, `coredata*.blood`)
+
+SwiftData and Core Data are two faces of one engine whose rows, files included, are in the app's memory.
+[STORE.md](STORE.md) explains it, and how to add to it.
+
+### Swift Charts (`charts*.blood`)
+
+A `Chart` is a view whose content is a description of marks until it knows how large it is; then it is
+laid out and drawn in one go. [CHARTS.md](CHARTS.md) says how, how to add to it, and what is not there.
 
 ### Debug builds
 
