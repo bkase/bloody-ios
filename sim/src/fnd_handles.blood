@@ -1,0 +1,486 @@
+/// `NSFileHandle` and `NSPipe`.
+///
+/// A handle on a file keeps the file's contents, the very object on our disk (see [[disk]]), so
+/// what one handle writes another one reads, and a file that is deleted lives on until its last
+/// handle is gone. A pipe is a channel between two handles: bytes that nobody has read yet, and
+/// who wants to hear of new ones.
+///
+///     NSFileHandle   +8 contents or channel   +16 sort   +24 offset, or number of a standard file
+///                    +32 what it may do   +40 readability block   +48 writeability block
+///     NSPipe         +8 handle for reading   +16 handle for writing
+///     __NSChannel    +8 unread bytes   +16 is nobody writing any more?   +24 listeners
+namespace foundation
+
+// Sorts of handle.
+const ON_FILE: u64 = 0
+const ON_CHANNEL: u64 = 1
+const ON_STANDARD: u64 = 2
+const ON_NOTHING: u64 = 3
+
+// What a handle may do; nothing once it is closed.
+const MAY_READ: u64 = 1
+const MAY_WRITE: u64 = 2
+
+/// Where numbers of handles start that are none of the three standard ones.
+const FIRST_NUMBER: u64 = 3
+const NOT_READABLE: i64 = 256
+const NOT_WRITABLE: i64 = 512
+/// How long a `readabilityHandler` that ignores the end of its file is left alone.
+const NAG: u64 = 100_000_000
+
+// One who waits for bytes: a function, what it gets, whether only the end interests it, the next.
+const L_RUN: u64 = 0
+const L_ME: u64 = 8
+const L_END_ONLY: u64 = 16
+const L_NEXT: u64 = 24
+const L_BYTES: u64 = 32
+
+// ---- opening ----
+
+/// A file's contents, as an object that everybody shares who has it open: 0 if there is no such
+/// file. One of the app's own files cannot change, so each handle may have its own copy.
+priv fn contents_of(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if is_folder(p) { return 0 }
+    let have = if on_host(p) { 0 } else { get_text(disk(), p) }
+    if have != 0 && objc.isa(have) == cls(DATA_M) { return objc.retain(have) }
+    let bytes = read_file(p) ?? return 0
+    let made = new_mutable_data(bytes.len())
+    k.put_bytes(slot(made, 2), bytes)
+    if have != 0 { put_text(disk(), p, made) }
+    made
+}
+
+priv fn new_handle(on: u64, sort: u64, may: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let h = new(FILE_HANDLE)
+    put(h, 1, on)
+    put(h, 2, sort)
+    put(h, 4, may)
+    h
+}
+
+/// A handle on a file, owned by the caller; 0 with the error filled in if there is no such file.
+priv fn open_file(path: str, may: u64, error: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let p = real_path(path)
+    if (may & MAY_WRITE) != 0 && on_host(p) && exists(p) {
+        put_error(error, "NSCocoaErrorDomain", 513, "", path)
+        return 0
+    }
+    let contents = contents_of(p)
+    if contents == 0 {
+        put_error(error, "NSCocoaErrorDomain", 4, "", path)
+        return 0
+    }
+    new_handle(contents, ON_FILE, may)
+}
+
+/// The same for Swift's side.
+pub fn open_to_read(url: u64, error: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { open_file(url_path(url), MAY_READ, error) }
+
+priv fn standard_handle(number: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let which = STANDARD_HANDLES + number
+    if single(which) == 0 {
+        let h = new_handle(0, if number < FIRST_NUMBER { ON_STANDARD } else { ON_NOTHING }, MAY_READ | MAY_WRITE)
+        put(h, 3, number)
+        let _ = set_single(which, h)
+    }
+    single(which)
+}
+
+priv fn fill_pipe(p: u64) needs { std.Unsafe, k.Sys } {
+    let c = new(CHANNEL)
+    put(c, 1, new_mutable_data(0))
+    put(p, 1, new_handle(c, ON_CHANNEL, MAY_READ))
+    put(p, 2, new_handle(objc.retain(c), ON_CHANNEL, MAY_WRITE))
+}
+
+// ---- reading ----
+
+pub fn can_read(h: u64) -> bool needs { std.Unsafe } { (slot(h, 4) & MAY_READ) != 0 }
+pub fn can_write(h: u64) -> bool needs { std.Unsafe } { (slot(h, 4) & MAY_WRITE) != 0 }
+
+priv fn is_over(channel: u64) -> bool needs { std.Unsafe } { slot(channel, 2) != 0 }
+
+/// Would a read have to wait for somebody to write?
+pub fn is_dry(h: u64) -> bool needs { std.Unsafe } { slot(h, 2) == ON_CHANNEL && slot(slot(h, 1), 1) != 0 && slot(slot(slot(h, 1), 1), 1) == 0 && !is_over(slot(h, 1)) }
+
+/// Up to `most` bytes that are there now, as NSData the caller owns.
+pub fn take_bytes(h: u64, most: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match slot(h, 2) {
+        ON_FILE => {
+            let d = slot(h, 1)
+            let from = std.num.min(slot(h, 3), slot(d, 1))
+            let n = std.num.min(slot(d, 1) - from, most)
+            put(h, 3, slot(h, 3) + n)
+            part_of_data(d, from, n)
+        }
+        ON_CHANNEL => {
+            let d = slot(slot(h, 1), 1)
+            let n = std.num.min(slot(d, 1), most)
+            let out = part_of_data(d, 0, n)
+            splice_data(d, 0, n, 0, 0)
+            out
+        }
+        ON_STANDARD => {
+            let room = std.num.min(most, 0x1_0000)
+            let at = heap.alloc(room)
+            let n = libsystem.read_input(at, room)
+            let out = new_data(k.bytes(at, n))
+            heap.free(at)
+            out
+        }
+        _ => new_data([])
+    }
+}
+
+priv fn part_of_data(d: u64, from: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let out = blank_data(n)
+    let _ = k.Sys.memcpy(slot(out, 2), slot(d, 2) + from, n)
+    out
+}
+
+/// Reads like `read(2)`: as much as there is, but waits if there is nothing yet.
+priv fn read_some(h: u64, most: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    while is_dry(h) { let _ = sched.block(slot(h, 1), world.FOREVER) }
+    take_bytes(h, most)
+}
+
+/// Reads until there are `most` bytes or the end has come. The caller owns the data.
+pub fn read_fully(h: u64, most: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let out = read_some(h, most)
+    if slot(h, 2) == ON_FILE { return out }
+    let whole = new_mutable_data(0)
+    while slot(out, 1) != 0 {
+        splice_data(whole, slot(whole, 1), 0, slot(out, 2), slot(out, 1))
+        objc.release(out)
+        if slot(whole, 1) == most { return whole }
+        out = read_some(h, most - slot(whole, 1))
+    }
+    objc.release(out)
+    whole
+}
+
+// ---- writing ----
+
+pub fn write_bytes(h: u64, at: u64, n: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    match slot(h, 2) {
+        ON_FILE => {
+            let d = slot(h, 1)
+            let (from, have) = (slot(h, 3), slot(d, 1))
+            // Behind the end: the gap reads as zeros.
+            if from > have { splice_data(d, have, 0, 0, from - have) }
+            splice_data(d, from, std.num.min(n, slot(d, 1) - from), at, n)
+            put(h, 3, from + n)
+        }
+        ON_CHANNEL => {
+            let d = slot(slot(h, 1), 1)
+            splice_data(d, slot(d, 1), 0, at, n)
+            if n != 0 { tell_listeners(slot(h, 1)) }
+        }
+        ON_STANDARD => libsystem.emit(slot(h, 3), at, n)
+        _ => {}
+    }
+}
+
+/// There are new bytes, or there will be no more: whoever waits goes on.
+priv fn tell_listeners(channel: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let _ = sched.wake(channel, world.FOREVER)
+    let l = slot(channel, 3)
+    put(channel, 3, 0)
+    while l != 0 {
+        let next = k.r64(l + L_NEXT)
+        if k.r64(l + L_END_ONLY) != 0 && !is_over(channel) { add_listener(channel, k.r64(l + L_RUN), k.r64(l + L_ME), true) } else {
+            let _ = guest.call(k.r64(l + L_RUN), k.r64(l + L_ME), 0, 0, 0)
+        }
+        heap.free(l)
+        l = next
+    }
+}
+
+priv fn add_listener(channel: u64, run: u64, me: u64, end_only: bool) needs { std.Unsafe, k.Sys } {
+    let l = heap.alloc(L_BYTES)
+    k.w64(l + L_RUN, run)
+    k.w64(l + L_ME, me)
+    k.w64(l + L_END_ONLY, if end_only { 1 } else { 0 })
+    k.w64(l + L_NEXT, slot(channel, 3))
+    put(channel, 3, l)
+}
+
+/// Calls `run(me)` once, as soon as the handle can be read without waiting: at once if it can be
+/// already, else when somebody writes.
+pub fn when_readable(h: u64, run: u64, me: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if is_dry(h) { add_listener(slot(h, 1), run, me, false) } else { let _ = guest.call(run, me, 0, 0, 0) }
+}
+
+/// The same, once all there will ever be is there.
+priv fn when_over(h: u64, run: u64, me: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(h, 2) == ON_CHANNEL && !is_over(slot(h, 1)) { add_listener(slot(h, 1), run, me, true) } else { let _ = guest.call(run, me, 0, 0, 0) }
+}
+
+priv fn close_handle(h: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let was = slot(h, 4)
+    put(h, 4, 0)
+    if slot(h, 2) != ON_CHANNEL || (was & MAY_WRITE) == 0 { return }
+    put(slot(h, 1), 2, 1)
+    tell_listeners(slot(h, 1))
+}
+
+/// Where the next byte goes or comes from, or nothing for what has no places.
+pub fn offset_of(h: u64) -> Option<u64> needs { std.Unsafe } { if slot(h, 2) == ON_FILE && slot(h, 4) != 0 { .Some(slot(h, 3)) } else { .None } }
+
+priv fn seek(h: u64, to: u64) -> bool needs { std.Unsafe } {
+    if offset_of(h) is .None { return false }
+    put(h, 3, to)
+    true
+}
+
+/// Goes to the end of a file, and says where that is.
+pub fn seek_to_end(h: u64) -> Option<u64> needs { std.Unsafe } {
+    if offset_of(h) is .None { return .None }
+    put(h, 3, slot(slot(h, 1), 1))
+    .Some(slot(h, 3))
+}
+
+/// Makes a file exactly this long. The handle is at its end after that.
+priv fn cut(h: u64, to: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(h, 2) != ON_FILE || !can_write(h) { return false }
+    let have = slot(slot(h, 1), 1)
+    if to < have { splice_data(slot(h, 1), to, have - to, 0, 0) } else { splice_data(slot(h, 1), have, 0, 0, to - have) }
+    put(h, 3, to)
+    true
+}
+
+/// The older methods throw an exception where the newer ones fill in an error.
+priv fn insist(ok: bool, method: str) needs { std.Unsafe, k.Sys, k.Call } {
+    if !ok { raise("NSFileHandleOperationException", "*** -[NSConcreteFileHandle $method]: Bad file descriptor") }
+}
+
+priv fn refuse(f: frame.Frame, ok: bool, error: u64, code: i64) needs { std.Unsafe, k.Sys, k.Call } {
+    if !ok { put_error(error, "NSCocoaErrorDomain", code, "", "") }
+    f.ret_bool(ok)
+}
+
+// ---- being told ----
+
+/// Calls the handle's `readabilityHandler` as long as it has one and there is something to read,
+/// or the end. `h` is retained for this.
+priv fn feed(h: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let block = objc.retain(slot(h, 5))
+    if block == 0 || !can_read(h) {
+        objc.release(block)
+        objc.release(h)
+        return
+    }
+    // The end of a file or channel can be read again and again, but is news only once.
+    let at_end = if slot(h, 2) == ON_FILE { slot(h, 3) >= slot(slot(h, 1), 1) } else { slot(h, 2) != ON_CHANNEL || slot(slot(slot(h, 1), 1), 1) == 0 }
+    let _ = guest.call(k.r64(block + 16), block, h, 0, 0)
+    objc.release(block)
+    dispatch.after_function(dispatch.global(0), if at_end { NAG } else { 0 }, handle_code(.Feed), h)
+}
+
+// What a background read owes: a block with the handle, the thread whose run loop hears of it,
+// and what it was asked for.
+const J_HANDLE: u64 = 0
+const J_THREAD: u64 = 8
+const J_WHAT: u64 = 16
+const J_BYTES: u64 = 24
+
+const TELL_READABLE: u64 = 0
+const TELL_SOME: u64 = 1
+const TELL_ALL: u64 = 2
+
+/// `-waitForDataInBackgroundAndNotify` and its kin.
+priv fn notify_later(h: u64, what: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let j = heap.alloc(J_BYTES)
+    k.w64(j + J_HANDLE, objc.retain(h))
+    k.w64(j + J_THREAD, sched.current())
+    k.w64(j + J_WHAT, what)
+    if what == TELL_ALL { when_over(h, handle_code(.Heard), j) } else { when_readable(h, handle_code(.Heard), j) }
+}
+
+priv fn notify_now(j: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let (h, what) = (k.r64(j + J_HANDLE), k.r64(j + J_WHAT))
+    heap.free(j)
+    let info: u64 = 0
+    if what != TELL_READABLE {
+        info = objc.autorelease(new(DICTIONARY_M))
+        let d = if what == TELL_ALL { read_fully(h, world.FOREVER) } else { take_bytes(h, world.FOREVER) }
+        put_text(info, "NSFileHandleNotificationDataItem", d)
+        objc.release(d)
+    }
+    post(string(match what {
+        TELL_READABLE => "NSFileHandleDataAvailableNotification"
+        TELL_SOME => "NSFileHandleReadCompletionNotification"
+        _ => "NSFileHandleReadToEndOfFileCompletionNotification"
+    }), h, info)
+    objc.release(h)
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandleFn {
+    Feed, Heard, NotifyNow, Standard(u64), OpenUrl(u64), OpenPath(u64), FromNumber, Number, Dealloc, End, ReadAll, ReadSome, Read, ReadError, ReadAllError,
+    Write, WriteError, Offset, OffsetError, SeekEnd, SeekEndError, Seek, SeekError, Cut, CutError, Sync, SyncError, Close, CloseError, Block(u64), SetFeeder, SetBlock(u64),
+    Later(u64), Pipe, InitPipe, Word(u64)
+}
+
+const HANDLE_TABLE: [(str, HandleFn); 51] = [
+    ("", .Feed)
+    ("", .Heard)
+    ("", .NotifyNow)
+    ("+[NSFileHandle fileHandleWithStandardInput]", .Standard(0))
+    ("+[NSFileHandle fileHandleWithStandardOutput]", .Standard(1))
+    ("+[NSFileHandle fileHandleWithStandardError]", .Standard(2))
+    ("+[NSFileHandle fileHandleWithNullDevice]", .Standard(FIRST_NUMBER))
+    ("+[NSFileHandle fileHandleForReadingFromURL:error:]", .OpenUrl(MAY_READ))
+    ("+[NSFileHandle fileHandleForWritingToURL:error:]", .OpenUrl(MAY_WRITE))
+    ("+[NSFileHandle fileHandleForUpdatingURL:error:]", .OpenUrl(MAY_READ|MAY_WRITE))
+    ("+[NSFileHandle fileHandleForReadingAtPath:]", .OpenPath(MAY_READ))
+    ("+[NSFileHandle fileHandleForWritingAtPath:]", .OpenPath(MAY_WRITE))
+    ("+[NSFileHandle fileHandleForUpdatingAtPath:]", .OpenPath(MAY_READ|MAY_WRITE))
+    ("-[NSFileHandle initWithFileDescriptor:]", .FromNumber)
+    ("-[NSFileHandle initWithFileDescriptor:closeOnDealloc:]", .FromNumber)
+    ("-[NSFileHandle fileDescriptor]", .Number)
+    ("-[NSFileHandle dealloc]", .Dealloc)
+    ("-[__NSChannel dealloc]", .End)
+    ("-[NSFileHandle readDataToEndOfFile]", .ReadAll)
+    ("-[NSFileHandle availableData]", .ReadSome)
+    ("-[NSFileHandle readDataOfLength:]", .Read)
+    ("-[NSFileHandle readDataUpToLength:error:]", .ReadError)
+    ("-[NSFileHandle readDataToEndOfFileAndReturnError:]", .ReadAllError)
+    ("-[NSFileHandle writeData:]", .Write)
+    ("-[NSFileHandle writeData:error:]", .WriteError)
+    ("-[NSFileHandle offsetInFile]", .Offset)
+    ("-[NSFileHandle getOffset:error:]", .OffsetError)
+    ("-[NSFileHandle seekToEndOfFile]", .SeekEnd)
+    ("-[NSFileHandle seekToEndReturningOffset:error:]", .SeekEndError)
+    ("-[NSFileHandle seekToFileOffset:]", .Seek)
+    ("-[NSFileHandle seekToOffset:error:]", .SeekError)
+    ("-[NSFileHandle truncateFileAtOffset:]", .Cut)
+    ("-[NSFileHandle truncateAtOffset:error:]", .CutError)
+    ("-[NSFileHandle synchronizeFile]", .Sync)
+    ("-[NSFileHandle synchronizeAndReturnError:]", .SyncError)
+    ("-[NSFileHandle closeFile]", .Close)
+    ("-[NSFileHandle closeAndReturnError:]", .CloseError)
+    ("-[NSFileHandle readabilityHandler]", .Block(5))
+    ("-[NSFileHandle setReadabilityHandler:]", .SetFeeder)
+    ("-[NSFileHandle writeabilityHandler]", .Block(6))
+    ("-[NSFileHandle setWriteabilityHandler:]", .SetBlock(6))
+    ("-[NSFileHandle waitForDataInBackgroundAndNotify]", .Later(TELL_READABLE))
+    ("-[NSFileHandle waitForDataInBackgroundAndNotifyForModes:]", .Later(TELL_READABLE))
+    ("-[NSFileHandle readInBackgroundAndNotify]", .Later(TELL_SOME))
+    ("-[NSFileHandle readInBackgroundAndNotifyForModes:]", .Later(TELL_SOME))
+    ("-[NSFileHandle readToEndOfFileInBackgroundAndNotify]", .Later(TELL_ALL))
+    ("-[NSFileHandle readToEndOfFileInBackgroundAndNotifyForModes:]", .Later(TELL_ALL))
+    ("+[NSPipe pipe]", .Pipe)
+    ("-[NSPipe init]", .InitPipe)
+    ("-[NSPipe fileHandleForReading]", .Word(1))
+    ("-[NSPipe fileHandleForWriting]", .Word(2))
+]
+pub fn handle_name(i: u64) -> str { HANDLE_TABLE[i].0.clone() }
+
+priv fn handle_code(run: HandleFn) -> u64 {
+    for i in 0..HANDLE_TABLE.len() { if HANDLE_TABLE[i].1 == run { return stubs.import(api.number(HANDLES, i)) } }
+    0
+}
+
+pub fn call_handle(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    match HANDLE_TABLE[index].1 {
+        .Feed => feed(me)
+        .Heard => { let _ = runloop.after_on(k.r64(me + J_THREAD), 0, runloop.FUNCTION, handle_code(.NotifyNow), me, 0) }
+        .NotifyNow => notify_now(me)
+
+        .Standard(n) => f.ret(standard_handle(n))
+        .OpenUrl(may) => f.ret(objc.autorelease(open_file(url_path(f.x(2)), may, f.x(3))))
+        .OpenPath(may) => f.ret(objc.autorelease(open_file(text(f.x(2)), may, 0)))
+        .FromNumber => {
+            let n = f.x(2) & 0xffff_ffff
+            put(me, 2, if n < FIRST_NUMBER { ON_STANDARD } else { ON_NOTHING })
+            put(me, 3, n)
+            put(me, 4, if n < FIRST_NUMBER { MAY_READ | MAY_WRITE } else { 0 })
+        }
+        .Number => f.ret(if slot(me, 2) == ON_STANDARD { slot(me, 3) } else { FIRST_NUMBER })
+        .Dealloc => {
+            if slot(me, 2) == ON_CHANNEL && slot(me, 1) != 0 { close_handle(me) }
+            for i in [1u64, 5, 6] { objc.release(slot(me, i)) }
+            objc.dispose(me)
+        }
+        .End => {
+            objc.release(slot(me, 1))
+            let l = slot(me, 3)
+            while l != 0 {
+                let next = k.r64(l + L_NEXT)
+                heap.free(l)
+                l = next
+            }
+            objc.dispose(me)
+        }
+
+        .ReadAll => {
+            insist(can_read(me), "readDataToEndOfFile")
+            f.ret(objc.autorelease(read_fully(me, world.FOREVER)))
+        }
+        .ReadSome => {
+            insist(can_read(me), "availableData")
+            f.ret(objc.autorelease(read_some(me, world.FOREVER)))
+        }
+        .Read => {
+            insist(can_read(me), "readDataOfLength:")
+            f.ret(objc.autorelease(read_fully(me, f.x(2))))
+        }
+        .ReadError | .ReadAllError => {
+            let all = HANDLE_TABLE[index].1 is .ReadAllError
+            if !can_read(me) {
+                put_error(f.x(if all { 2 } else { 3 }), "NSCocoaErrorDomain", NOT_READABLE, "", "")
+                f.ret(0)
+            } else { f.ret(objc.autorelease(read_fully(me, if all { world.FOREVER } else { f.x(2) }))) }
+        }
+        .Write => {
+            insist(can_write(me), "writeData:")
+            write_bytes(me, data_at(f.x(2)), data_length(f.x(2)))
+        }
+        .WriteError => {
+            if can_write(me) { write_bytes(me, data_at(f.x(2)), data_length(f.x(2))) }
+            refuse(f, can_write(me), f.x(3), NOT_WRITABLE)
+        }
+        .Offset | .SeekEnd => {
+            let to = if HANDLE_TABLE[index].1 is .Offset { offset_of(me) } else { seek_to_end(me) }
+            insist(to is .Some(_), "offsetInFile")
+            f.ret(to ?? 0)
+        }
+        .OffsetError | .SeekEndError => {
+            let to = if HANDLE_TABLE[index].1 is .OffsetError { offset_of(me) } else { seek_to_end(me) }
+            if f.x(2) != 0 && to is .Some(n) { k.w64(f.x(2), n) }
+            refuse(f, to is .Some(_), f.x(3), NOT_READABLE)
+        }
+        .Seek => insist(seek(me, f.x(2)), "seekToFileOffset:")
+        .SeekError => refuse(f, seek(me, f.x(2)), f.x(3), NOT_READABLE)
+        .Cut => insist(cut(me, f.x(2)), "truncateFileAtOffset:")
+        .CutError => refuse(f, cut(me, f.x(2)), f.x(3), NOT_WRITABLE)
+        .Sync => insist(slot(me, 4) != 0, "synchronizeFile")
+        .SyncError => refuse(f, slot(me, 4) != 0, f.x(2), NOT_WRITABLE)
+        .Close => close_handle(me)
+        .CloseError => {
+            close_handle(me)
+            f.ret_bool(true)
+        }
+
+        .Block(i) => f.ret(slot(me, i))
+        .SetBlock(i) => keep_copy(me, i, f.x(2))
+        .SetFeeder => {
+            let had = slot(me, 5) != 0
+            keep_copy(me, 5, f.x(2))
+            // One that has a handler is being fed already.
+            if !had && f.x(2) != 0 { when_readable(objc.retain(me), handle_code(.Feed), me) }
+        }
+        .Later(what) => notify_later(me, what)
+
+        .Pipe => {
+            let p = new(PIPE)
+            fill_pipe(p)
+            f.ret(objc.autorelease(p))
+        }
+        .InitPipe => fill_pipe(me)
+        .Word(i) => f.ret(slot(me, i))
+    }
+}
