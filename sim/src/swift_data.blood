@@ -1,0 +1,175 @@
+/// Foundation's `Data` as it lies in the app's memory. Swift inlines much of it into the app, so the
+/// layout is Apple's (Data.swift in swift-foundation). It is two words; the top two bits of the
+/// second say what they are:
+///
+///     0  up to 14 bytes, right here, and their number in the second word's bits 48 to 55
+///     1  a range of 32-bit positions, and an object with the bytes
+///     2  an object with a range, for data beyond 2 GB, and an object with the bytes
+///     3  nothing
+///
+/// The object with the bytes is `__DataStorage`; the app asks our functions for what is in it.
+namespace swift.data
+
+/// The second word of no bytes, and of `nil` in an `Optional`.
+pub const EMPTY: u64 = 0xc000_0000_0000_0000
+pub const NONE: u64 = 0xf000_0000_0000_0000
+const SLICE: u64 = 1
+const LARGE: u64 = 2
+const OBJECT: u64 = 0x3fff_ffff_ffff_ffff
+/// As many bytes as fit in the value itself.
+const FEW: u64 = 14
+
+// The storage, behind the object's header: where the bytes are, how many, the position the first
+// one has in slices, and how many there is room for.
+pub const BYTES: u64 = 16
+pub const LENGTH: u64 = 24
+pub const OFFSET: u64 = 32
+pub const CAPACITY: u64 = 40
+/// Who gives the bytes back: a Swift closure with its context, or an `NSData` they belong to.
+pub const GIVE_BACK: u64 = 48
+pub const OWNER: u64 = 64
+pub const STORAGE_BYTES: u64 = 72
+
+// The range of large data.
+const LOWER: u64 = 16
+const UPPER: u64 = 24
+pub const RANGE_BYTES: u64 = 32
+
+pub fn tag(b: u64) -> u64 { b >> 62 }
+pub fn storage(b: u64) -> u64 { if tag(b) == SLICE || tag(b) == LARGE { b & OBJECT } else { 0 } }
+
+pub fn retain(a: u64, b: u64) needs { std.Unsafe } {
+    match tag(b) {
+        SLICE => { let _ = objc.retain(b & OBJECT) }
+        LARGE => {
+            let _ = objc.retain(b & OBJECT)
+            let _ = objc.retain(a)
+        }
+        _ => {}
+    }
+}
+
+pub fn release(a: u64, b: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    match tag(b) {
+        SLICE => objc.release(b & OBJECT)
+        LARGE => {
+            objc.release(b & OBJECT)
+            objc.release(a)
+        }
+        _ => {}
+    }
+}
+
+/// The positions of the first byte and of the one after the last.
+pub fn range(a: u64, b: u64) -> (u64, u64) needs { std.Unsafe } {
+    match tag(b) {
+        0 => (0, (b >> 48) & 0xff)
+        SLICE => (sign_extended(a & 0xffff_ffff), sign_extended(a >> 32))
+        LARGE => (k.r64(a + LOWER), k.r64(a + UPPER))
+        _ => (0, 0)
+    }
+}
+priv fn sign_extended(v: u64) -> u64 { v.to_u32().to_i32().to_i64().to_u64() }
+
+pub fn count(a: u64, b: u64) -> u64 needs { std.Unsafe } {
+    let (from, to) = range(a, b)
+    to - from
+}
+
+/// Address and number of the bytes of the value at `p`. A small value has them inside.
+pub fn span(p: u64) -> (u64, u64) needs { std.Unsafe } {
+    let (a, b) = (k.r64(p), k.r64(p + 8))
+    let o = storage(b)
+    if o == 0 { return (p, count(a, b)) }
+    let (from, to) = range(a, b)
+    (k.r64(o + BYTES) + from - k.r64(o + OFFSET), to - from)
+}
+
+/// The bytes of a value in registers.
+pub fn bytes(a: u64, b: u64) -> Vec<u8> needs { std.Unsafe, k.Sys } {
+    let o = storage(b)
+    let (from, to) = range(a, b)
+    if o != 0 { return k.bytes(k.r64(o + BYTES) + from - k.r64(o + OFFSET), to - from) }
+    let out: Vec<u8> = Vec.with_capacity(to)
+    for i in 0..to { out.push(((if i < 8 { a >> (i * 8) } else { b >> ((i - 8) * 8) }) & 0xff).to_u8()) }
+    out
+}
+
+/// A new storage with room for `room` bytes, of which `n` are in use.
+pub fn new_storage(n: u64, room: u64) -> u64 needs { guest.App } {
+    let o = swift.classes.alloc(swift.meta.apply("10Foundation13__DataStorageC", []), STORAGE_BYTES, 15)
+    let most = std.num.max(room, 16)
+    k.w64(o + BYTES, heap.alloc(most))
+    k.w64(o + LENGTH, n)
+    k.w64(o + OFFSET, 0)
+    k.w64(o + CAPACITY, most)
+    k.w64(o + GIVE_BACK, 0)
+    k.w64(o + OWNER, 0)
+    o
+}
+
+pub fn end_storage(o: u64) needs { guest.App } {
+    let code = k.r64(o + GIVE_BACK)
+    if k.r64(o + OWNER) != 0 { objc.release(k.r64(o + OWNER)) } else if code != 0 {
+        let c = swift.code.Call.to(code)
+        c.self_(k.r64(o + GIVE_BACK + 8))
+        c.x(0, k.r64(o + BYTES))
+        c.x(1, k.r64(o + LENGTH))
+        c.run()
+        c.done()
+        objc.release(k.r64(o + GIVE_BACK + 8))
+    } else if k.r64(o + BYTES) != 0 { heap.free(k.r64(o + BYTES)) }
+    objc.free(o)
+}
+
+/// The value for a part of a storage. The reference goes with it.
+pub fn slice(o: u64, from: u64, to: u64) -> (u64, u64) needs { guest.App } {
+    if to < 0x7fff_ffff { return (from | to << 32, o | SLICE << 62) }
+    let r = swift.classes.alloc(swift.meta.apply("10Foundation4DataV14RangeReferenceC", []), RANGE_BYTES, 15)
+    k.w64(r + LOWER, from)
+    k.w64(r + UPPER, to)
+    (r, o | LARGE << 62)
+}
+
+/// A value with room for `n` bytes, and where they go: a storage's, or 0 if the caller has to use
+/// [[small]].
+pub fn blank(n: u64) -> (u64, u64, u64) needs { guest.App } {
+    let o = new_storage(n, n)
+    let (a, b) = slice(o, 0, n)
+    (a, b, k.r64(o + BYTES))
+}
+
+/// Up to 14 bytes as a value.
+priv fn small(at: u64, n: u64) -> (u64, u64) needs { std.Unsafe } {
+    if n == 0 { return (0, EMPTY) }
+    let a: u64 = 0
+    let b = n << 48
+    for i in 0..n { if i < 8 { a |= k.r8(at + i).to_u64() << (i * 8) } else { b |= k.r8(at + i).to_u64() << ((i - 8) * 8) } }
+    (a, b)
+}
+
+/// A new value with a copy of `n` bytes from `at`.
+pub fn make(at: u64, n: u64) -> (u64, u64) needs { guest.App } {
+    if n <= FEW { return small(at, n) }
+    let (a, b, to) = blank(n)
+    let _ = k.Sys.memcpy(to, at, n)
+    (a, b)
+}
+
+/// The same from bytes of ours.
+pub fn from(v: [u8]) -> (u64, u64) needs { guest.App } {
+    if v.is_empty() { return (0, EMPTY) }
+    let (a, b, to) = blank(v.len())
+    k.put_bytes(to, v)
+    if v.len() > FEW { return (a, b) }
+    let made = small(to, v.len())
+    release(a, b)
+    made
+}
+
+/// Writes a new value to `p`.
+pub fn put(p: u64, v: [u8]) needs { guest.App } {
+    let (a, b) = from(v)
+    k.w64(p, a)
+    k.w64(p + 8, b)
+}
