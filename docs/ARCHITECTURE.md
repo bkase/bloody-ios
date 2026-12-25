@@ -39,7 +39,10 @@ changes one word on it, and then has 4 KB of its own. So:
   stacks of ended threads, the host's own heap. It runs after a script has been played in many copies,
   and in a node on the canvas whenever that has grown by a quarter of a megabyte.
 - To find something that is never freed, write `memory` in a script, repeat an action ten times and
-  write it again: it lists how many blocks of each size are in use.
+  write it again: it lists how many blocks of each size are in use. `python3 fixtures/swift/leaks.py
+  NAME…` does so with the scripts of tests; `blocks SIZE` in a script shows the blocks of one size.
+- `blood build bloody.main --symbols -o build/bloody-symbols` names the functions in the backtrace of a
+  crash.
 
 ## The gate (`stubs.blood`, `api.blood`, `frame.blood`)
 
