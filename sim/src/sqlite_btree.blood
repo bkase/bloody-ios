@@ -1,0 +1,475 @@
+/// Cursors: finding entries of trees, going from one to the next, reading them.
+///
+/// A cursor knows the way from the root to where it stands: for each level the page and the cell on
+/// it. In a table's tree entries are on leaves only; in an index's tree the cells of interior pages
+/// are entries as well, between those of the pages left and right of them.
+///
+/// When somebody else is about to change the tree, or to undo changes, the cursors on it are
+/// *saved*: they keep the key of their entry and find it again when they are next used. If it is
+/// gone, they are on a neighbour of it, and `C_SKIP` says on which: 1 the one behind, so that
+/// [[next]] only has to say so, -1 the one before.
+///
+///     a cursor   see the `C_` words, then the way: 8 bytes for each level, page and cell
+namespace sqlite.store
+
+const C_STORE: u64 = 0
+const C_FILE: u64 = 8
+const C_ROOT: u64 = 16
+const C_ORDER: u64 = 24
+const C_NEXT: u64 = 32
+const C_STATE: u64 = 40
+const C_SKIP: u64 = 48
+/// The key while it is saved: a rowid, or a block with a record and its length.
+const C_KEY: u64 = 56
+const C_KEY_BYTES: u64 = 64
+/// The page it stands on: where that was when the file's stamp was this, its kind and cells.
+const C_STAMP: u64 = 72
+const C_AT: u64 = 80
+const C_KIND: u64 = 88
+const C_CELLS: u64 = 96
+const C_LEVEL: u64 = 104
+/// A record that does not lie together on one page, in one piece; and whether it is the entry's.
+const C_WHOLE: u64 = 112
+const C_WHOLE_IS: u64 = 120
+/// The part of the overflow chain that was read last: how many pages into it, and which page.
+const C_CHAIN: u64 = 128
+const C_CHAIN_PAGE: u64 = 136
+/// Is it on the last leaf of the tree?
+const C_AT_END: u64 = 144
+/// Was it opened to write?
+const C_WRITES: u64 = 152
+const C_WAY: u64 = 160
+const MOST_LEVELS: u64 = 20
+const C_BYTES: u64 = C_WAY + MOST_LEVELS * 8
+
+// States.
+const NOWHERE: u64 = 0
+const ON: u64 = 1
+const SAVED: u64 = 2
+/// Every use fails with the code in `C_SKIP`.
+const TRIPPED: u64 = 3
+
+@inline
+priv fn way(c: u64) -> u64 needs { std.Unsafe } { c + C_WAY + k.r64(c + C_LEVEL) * 8 }
+@inline
+priv fn index(c: u64) -> u64 needs { std.Unsafe } { k.r32(way(c) + 4).to_u64() }
+@inline
+priv fn set_index(c: u64, i: u64) needs { std.Unsafe } { k.w32(way(c) + 4, i.to_u32()) }
+
+/// The page the cursor stands on.
+@inline
+priv fn here(c: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } {
+    let n = k.r32(way(c)).to_u64()
+    if k.r64(c + C_STAMP) != k.r64(k.r64(c + C_FILE) + F_STAMP) { return arrive(c, n)? }
+    let at = k.r64(c + C_AT)
+    Page { n, at, head: head_of(at, n), kind: k.r64(c + C_KIND), cells: k.r64(c + C_CELLS) }
+}
+
+/// Remembers page `n`, which the way already leads to, as the one the cursor is on.
+priv fn arrive(c: u64, n: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } {
+    let p = page(k.r64(c + C_STORE), n)?
+    if p.is_table() != (k.r64(c + C_ORDER) == 0) { fail corrupt() }
+    k.w64(c + C_STAMP, k.r64(k.r64(c + C_FILE) + F_STAMP))
+    k.w64(c + C_AT, p.at)
+    k.w64(c + C_KIND, p.kind)
+    k.w64(c + C_CELLS, p.cells)
+    p
+}
+
+/// Down to page `n`, at its cell `i`.
+priv fn go_down(c: u64, n: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } {
+    let level = k.r64(c + C_LEVEL) + 1
+    if level >= MOST_LEVELS { fail corrupt() }
+    k.w64(c + C_LEVEL, level)
+    k.w64(way(c), n)
+    let p = arrive(c, n)?
+    if p.cells == 0 { fail corrupt() }
+    p
+}
+priv fn go_up(c: u64) -> Page needs { std.Unsafe, k.Sys } fails { Fault } {
+    k.w64(c + C_LEVEL, k.r64(c + C_LEVEL) - 1)
+    arrive(c, k.r32(way(c)).to_u64())?
+}
+
+/// To the root. Nothing if the tree is empty.
+priv fn go_to_root(c: u64) -> Option<Page> needs { std.Unsafe, k.Sys } fails { Fault } {
+    forget_place(c)
+    k.w64(c + C_STATE, NOWHERE)
+    k.w64(c + C_LEVEL, 0)
+    k.w64(c + C_WAY, k.r64(c + C_ROOT))
+    // A file without a byte is a database without tables.
+    if k.r64(k.r64(c + C_STORE) + S_PAGES) == 0 { return .None }
+    let p = arrive(c, k.r64(c + C_ROOT))?
+    if p.cells == 0 {
+        if p.is_leaf() { return .None }
+        // Only page 1 may be so, where its header leaves less room than its one child needs.
+        if p.n != 1 { fail corrupt() }
+    }
+    .Some(p)
+}
+
+/// What was found out about the entry is of no use for the next one.
+@inline
+priv fn forget_place(c: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(c + C_WHOLE_IS, 0)
+    k.w64(c + C_CHAIN_PAGE, 0)
+    k.w64(c + C_SKIP, 0)
+    k.w64(c + C_AT_END, 0)
+}
+
+priv fn drop_key(c: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(c + C_ORDER) != 0 { heap.free(k.r64(c + C_KEY)) }
+    k.w64(c + C_KEY, 0)
+}
+
+/// Makes sure that the cursor is where it was, after others have changed the tree.
+@inline
+priv fn settle(c: u64) needs { guest.App } fails { Fault } {
+    if k.r64(c + C_STATE) > ON { return_to_key(c)? }
+}
+priv fn return_to_key(c: u64) needs { guest.App } fails { Fault } {
+    if k.r64(c + C_STATE) == TRIPPED { fail Fault { code: k.r64(c + C_SKIP) } }
+    let skip = k.r64(c + C_SKIP)
+    let (key, bytes) = (k.r64(c + C_KEY), k.r64(c + C_KEY_BYTES))
+    k.w64(c + C_KEY, 0)
+    k.w64(c + C_STATE, NOWHERE)
+    let near = if k.r64(c + C_ORDER) == 0 { search_row(c, key.to_i64())? } else {
+        defer heap.free(key)
+        search_key(c, key, bytes, 0)?
+    }
+    if k.r64(c + C_STATE) == ON { k.w64(c + C_SKIP, if near == 0 { skip } else { near.to_u64() }) }
+}
+
+/// Keeps the key of the entry a cursor is on, because the tree is going to change.
+priv fn save(c: u64) needs { guest.App } {
+    if k.r64(c + C_STATE) != ON { return }
+    try {
+        let skip = k.r64(c + C_SKIP)
+        if k.r64(c + C_ORDER) == 0 { k.w64(c + C_KEY, cell_rowid(k.r64(c + C_STORE), here(c)?, index(c))?.to_u64()) } else {
+            let r = whole_record(c)?
+            let copy = heap.alloc(r.n)
+            let _ = k.Sys.memcpy(copy, r.at, r.n)
+            k.w64(c + C_KEY, copy)
+            k.w64(c + C_KEY_BYTES, r.n)
+        }
+        forget_place(c)
+        k.w64(c + C_SKIP, skip)
+        k.w64(c + C_STATE, SAVED)
+    } catch { Fault { code } => {
+        k.w64(c + C_STATE, TRIPPED)
+        k.w64(c + C_SKIP, code)
+    } }
+}
+/// Saves all cursors on a tree (0 for every tree) but one.
+priv fn save_cursors(s: u64, root: u64, but: u64) needs { guest.App } {
+    let c = k.r64(s + S_CURSORS)
+    while c != 0 {
+        if c != but && (root == 0 || k.r64(c + C_ROOT) == root) { save(c) }
+        c = k.r64(c + C_NEXT)
+    }
+}
+
+// ---- moving ----
+
+/// Down along the first children, or the last ones, to an entry on a leaf.
+priv fn go_to_leaf(c: u64, start: Page, last: bool) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let p = start
+    while !p.is_leaf() {
+        let i = if last { p.cells } else { 0 }
+        set_index(c, i)
+        p = go_down(c, child(s, p, i)?)?
+    }
+    set_index(c, if last { p.cells - 1 } else { 0 })
+    k.w64(c + C_STATE, ON)
+}
+
+priv fn to_first(c: u64) -> bool needs { guest.App } fails { Fault } {
+    leave(c)?
+    let .Some(p) = go_to_root(c)? else { return false }
+    go_to_leaf(c, p, false)?
+    true
+}
+priv fn to_last(c: u64) -> bool needs { guest.App } fails { Fault } {
+    leave(c)?
+    let .Some(p) = go_to_root(c)? else { return false }
+    go_to_leaf(c, p, true)?
+    k.w64(c + C_AT_END, 1)
+    true
+}
+
+/// The cursor is about to be moved elsewhere: a saved key is of no use any more.
+@inline
+priv fn leave(c: u64) needs { guest.App } fails { Fault } {
+    let state = k.r64(c + C_STATE)
+    if state <= ON { return }
+    if state == TRIPPED { fail Fault { code: k.r64(c + C_SKIP) } }
+    drop_key(c)
+    k.w64(c + C_STATE, NOWHERE)
+}
+
+priv fn to_next(c: u64) -> bool needs { guest.App } fails { Fault } {
+    settle(c)?
+    if k.r64(c + C_STATE) != ON { return false }
+    if k.r64(c + C_SKIP) != 0 {
+        let skip = k.r64(c + C_SKIP).to_i64()
+        k.w64(c + C_SKIP, 0)
+        if skip > 0 { return true }
+    }
+    k.w64(c + C_WHOLE_IS, 0)
+    k.w64(c + C_CHAIN_PAGE, 0)
+    let p = here(c)?
+    let i = index(c) + 1
+    if p.is_leaf() {
+        if i < p.cells {
+            set_index(c, i)
+            return true
+        }
+        k.w64(c + C_AT_END, 0)
+        while true {
+            if k.r64(c + C_LEVEL) == 0 {
+                k.w64(c + C_STATE, NOWHERE)
+                return false
+            }
+            p = go_up(c)?
+            if index(c) < p.cells { break }
+        }
+        // The cell between the two children is an entry itself in an index.
+        if !p.is_table() { return true }
+        i = index(c) + 1
+    }
+    set_index(c, i)
+    go_to_leaf(c, go_down(c, child(k.r64(c + C_STORE), p, i)?)?, false)?
+    true
+}
+
+priv fn to_previous(c: u64) -> bool needs { guest.App } fails { Fault } {
+    settle(c)?
+    if k.r64(c + C_STATE) != ON { return false }
+    if k.r64(c + C_SKIP) != 0 {
+        let skip = k.r64(c + C_SKIP).to_i64()
+        k.w64(c + C_SKIP, 0)
+        if skip < 0 { return true }
+    }
+    forget_place(c)
+    let p = here(c)?
+    let i = index(c)
+    if p.is_leaf() {
+        if i > 0 {
+            set_index(c, i - 1)
+            return true
+        }
+        while true {
+            if k.r64(c + C_LEVEL) == 0 {
+                k.w64(c + C_STATE, NOWHERE)
+                return false
+            }
+            p = go_up(c)?
+            i = index(c)
+            if i > 0 { break }
+        }
+        set_index(c, i - 1)
+        if !p.is_table() { return true }
+        i -= 1
+    }
+    go_to_leaf(c, go_down(c, child(k.r64(c + C_STORE), p, i)?)?, true)?
+    true
+}
+
+// ---- searching ----
+
+/// Goes to a row, or to a neighbour of where it would be: the answer compares the entry with it.
+priv fn search_row(c: u64, rowid: i64) -> i64 needs { guest.App } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    if k.r64(c + C_STATE) == ON {
+        // Rows are often looked up in their order, so the leaf the cursor is on may do.
+        let p = here(c)?
+        let end = cell_rowid(s, p, p.cells - 1)?
+        if rowid > end && k.r64(c + C_AT_END) != 0 {
+            forget_place(c)
+            k.w64(c + C_AT_END, 1)
+            set_index(c, p.cells - 1)
+            return -1
+        }
+        if rowid <= end && rowid >= cell_rowid(s, p, 0)? {
+            let at_end = k.r64(c + C_AT_END)
+            forget_place(c)
+            k.w64(c + C_AT_END, at_end)
+            return search_leaf(c, s, p, rowid)?
+        }
+    }
+    leave(c)?
+    let .Some(p) = go_to_root(c)? else { return -1 }
+    let at_end = true
+    while !p.is_leaf() {
+        // The first cell that is not before the row: its left child has all rows up to it.
+        let lo: u64 = 0
+        let hi = p.cells
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cell_rowid(s, p, mid)? < rowid { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < p.cells { at_end = false }
+        set_index(c, lo)
+        p = go_down(c, child(s, p, lo)?)?
+    }
+    if at_end { k.w64(c + C_AT_END, 1) }
+    k.w64(c + C_STATE, ON)
+    search_leaf(c, s, p, rowid)?
+}
+priv fn search_leaf(c: u64, s: u64, p: Page, rowid: i64) -> i64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let lo: u64 = 0
+    let hi = p.cells
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = cell_rowid(s, p, mid)?
+        if r == rowid {
+            set_index(c, mid)
+            return 0
+        }
+        if r < rowid { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.cells {
+        set_index(c, lo)
+        return 1
+    }
+    set_index(c, p.cells - 1)
+    -1
+}
+
+/// The same for a key in an index. `tie` is what an entry is taken for whose columns are all equal
+/// to those the key has: 0 found, -1 before the key, 1 behind it.
+priv fn search_key(c: u64, key: u64, bytes: u64, tie: i64) -> i64 needs { guest.App } fails { Fault } {
+    leave(c)?
+    let s = k.r64(c + C_STORE)
+    let .Some(p) = go_to_root(c)? else { return -1 }
+    let at_end = true
+    while true {
+        let lo: u64 = 0
+        let hi = p.cells
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let order = compare_cell(c, s, cell(s, p, mid)?, key, bytes, tie)?
+            if order == 0 {
+                set_index(c, mid)
+                k.w64(c + C_STATE, ON)
+                return 0
+            }
+            if order < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < p.cells { at_end = false }
+        if p.is_leaf() {
+            k.w64(c + C_STATE, ON)
+            if at_end { k.w64(c + C_AT_END, 1) }
+            set_index(c, if lo < p.cells { lo } else { p.cells - 1 })
+            return if lo < p.cells { 1 } else { -1 }
+        }
+        set_index(c, lo)
+        p = go_down(c, child(s, p, lo)?)?
+    }
+    0
+}
+
+priv fn compare_cell(c: u64, s: u64, x: Cell, key: u64, bytes: u64, tie: i64) -> i64 needs { guest.App } fails { Fault } {
+    if x.here == x.bytes { return sqlite.record.compare(k.r64(c + C_ORDER), x.data, x.bytes, key, bytes, tie)? }
+    let whole = heap.alloc(x.bytes)
+    defer heap.free(whole)
+    read_payload(0, s, x, 0, x.bytes, whole)?
+    sqlite.record.compare(k.r64(c + C_ORDER), whole, x.bytes, key, bytes, tie)?
+}
+
+// ---- reading ----
+
+/// The cell of the entry the cursor is on.
+@inline
+priv fn this_cell(c: u64) -> Cell needs { guest.App } fails { Fault } {
+    settle(c)?
+    if k.r64(c + C_STATE) != ON || k.r64(c + C_SKIP) != 0 { fail Fault { code: sqlite.codes.ABORT } }
+    cell(k.r64(c + C_STORE), here(c)?, index(c))?
+}
+
+/// Copies a part of a payload, following the overflow chain. The cursor remembers how far it went,
+/// so that a long payload can be read piece by piece; `c` is 0 where there is none.
+priv fn read_payload(c: u64, s: u64, x: Cell, from: u64, n: u64, to: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if from > x.bytes || n > x.bytes - from { fail Fault { code: sqlite.codes.ERROR } }
+    let first = if from < x.here { std.num.min(n, x.here - from) } else { 0 }
+    let _ = k.Sys.memcpy(to, x.data + from, first)
+    if first == n { return }
+    let room = k.r64(s + S_USABLE) - 4
+    let skip = from + first - x.here
+    let page = chain_page(c, s, x, skip / room)?
+    let (off, left, q) = (skip % room, n - first, to + first)
+    while left > 0 {
+        let at = look(s, page)?
+        let m = std.num.min(left, room - off)
+        let _ = k.Sys.memcpy(q, at + 4 + off, m)
+        q += m
+        left -= m
+        off = 0
+        if left > 0 { page = sqlite.record.be32(at) }
+    }
+    if c != 0 {
+        k.w64(c + C_CHAIN, (from + n - 1 - x.here) / room)
+        k.w64(c + C_CHAIN_PAGE, page)
+    }
+}
+/// Page number `i` of an overflow chain, from 0.
+priv fn chain_page(c: u64, s: u64, x: Cell, i: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let (n, page) = (0u64, x.overflow())
+    if c != 0 && k.r64(c + C_CHAIN_PAGE) != 0 && k.r64(c + C_CHAIN) <= i {
+        n = k.r64(c + C_CHAIN)
+        page = k.r64(c + C_CHAIN_PAGE)
+    }
+    for _ in n..i { page = sqlite.record.be32(look(s, page)?) }
+    page
+}
+/// Writes over a part of a payload where it lies.
+priv fn write_payload(c: u64, s: u64, x: Cell, from: u64, n: u64, bytes: u64) needs { guest.App } fails { Fault } {
+    let first = if from < x.here { std.num.min(n, x.here - from) } else { 0 }
+    if first != 0 {
+        let p = here(c)?
+        let _ = k.Sys.memcpy(own(s, p.n)? + (x.data - p.at) + from, bytes, first)
+    }
+    k.w64(c + C_WHOLE_IS, 0)
+    if first == n { return }
+    let room = k.r64(s + S_USABLE) - 4
+    let skip = from + first - x.here
+    let page = chain_page(c, s, x, skip / room)?
+    let (off, left, q) = (skip % room, n - first, bytes + first)
+    while left > 0 {
+        let at = own(s, page)?
+        let m = std.num.min(left, room - off)
+        let _ = k.Sys.memcpy(at + 4 + off, q, m)
+        q += m
+        left -= m
+        off = 0
+        page = sqlite.record.be32(at)
+    }
+}
+
+priv fn whole_record(c: u64) -> Bytes needs { guest.App } fails { Fault } {
+    // A saved entry is read before the cursor is on it in the full sense, so not by `this_cell`.
+    let x = cell(k.r64(c + C_STORE), here(c)?, index(c))?
+    if x.here == x.bytes { return Bytes { at: x.data, n: x.bytes } }
+    if k.r64(c + C_WHOLE_IS) == 0 {
+        if heap.size_of(k.r64(c + C_WHOLE)) < x.bytes {
+            heap.free(k.r64(c + C_WHOLE))
+            k.w64(c + C_WHOLE, 0)
+            k.w64(c + C_WHOLE, heap.alloc(x.bytes))
+        }
+        read_payload(0, k.r64(c + C_STORE), x, 0, x.bytes, k.r64(c + C_WHOLE))?
+        k.w64(c + C_WHOLE_IS, 1)
+    }
+    Bytes { at: k.r64(c + C_WHOLE), n: x.bytes }
+}
+
+/// How many entries are on a page and all below it.
+priv fn count_below(c: u64, n: u64, level: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let s = k.r64(c + C_STORE)
+    let p = page(s, n)?
+    if level >= MOST_LEVELS || p.is_table() != (k.r64(c + C_ORDER) == 0) { fail corrupt() }
+    if p.is_leaf() { return p.cells }
+    let sum = if p.is_table() { 0 } else { p.cells }
+    for i in 0..p.cells + 1 { sum += count_below(c, child(s, p, i)?, level + 1)? }
+    sum
+}

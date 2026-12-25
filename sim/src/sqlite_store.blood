@@ -21,35 +21,68 @@ pub struct Fault { pub code: u64 }
 
 // ---- opening ----
 
-/// Opens a database: a path, "" for a temporary one, ":memory:" for one in memory. `flags` are those
-/// of `sqlite3_open_v2`; with `OPEN_URI`, or for [[sqlite.names]] that say so, `file:…` is taken apart.
-/// The file is made if it may be. It is not looked at before the first transaction.
-pub fn open(name: str, flags: u64) -> u64 needs { guest.App } fails { Fault } {
-    let _ = (name.len(), flags)
+/// Opens a database: a path, "" for a temporary one, ":memory:" for one in memory. `name` comes from
+/// [[sqlite.names.read]], which takes URIs apart. The file is made if the flags allow it, and not
+/// looked at before the first transaction. Fails with CANTOPEN.
+pub fn open(name: sqlite.names.Name) -> u64 needs { guest.App } fails { Fault } {
+    let f = open_file_record(name)?
     let s = heap.zalloc(S_BYTES)
-    for (i, v) in [(FORMAT_META, 4u64), (ENCODING_META, 1)] { k.w64(s + S_META + i * 8, v) }
-    let _ = new_tree(s, true)
+    k.w64(s + S_FILE, f)
+    k.w64(s + S_PEER, k.r64(f + F_STORES))
+    k.w64(f + F_STORES, s)
+    let kind = k.r64(f + F_KIND)
+    let read_only = kind == IN_BUNDLE || (kind == ON_DISK && (name.flags & sqlite.codes.OPEN_READWRITE) == 0)
+    k.w64(s + S_FLAGS, (if read_only { IS_READ_ONLY } else { 0 }) | (if name.says("immutable", false) { IS_IMMUTABLE } else { 0 }))
+    k.w64(s + S_MODE, if kind == IN_MEMORY || kind == IN_SHARED_MEMORY { MEMORY_MODE } else { DELETE_MODE })
+    k.w64(s + S_NEW_SIZE, 4096)
+    set_shape(s, 4096, 4096)
+    k.w64(s + S_MOST_PAGES, 0x3fff_ffff)
+    k.w64(s + S_SEEN, k.r64(f + F_COMMITS))
+    k.w64(s + S_VERSION, 1)
     s
 }
 
 /// Closes a store. What was not committed is gone. All its cursors must be closed before.
-pub fn close(s: u64) needs { guest.App } { heap.free(s) }
+pub fn close(s: u64) needs { guest.App } {
+    roll_back(s, false)
+    k.w64(s + S_KEEPS_LOCKS, 0)
+    unlock(s, UNLOCKED)
+    let f = k.r64(s + S_FILE)
+    let at = f + F_STORES
+    while k.r64(at) != s { at = k.r64(at) + S_PEER }
+    k.w64(at, k.r64(s + S_PEER))
+    if k.r64(f + F_STORES) == 0 {
+        if k.r64(f + F_LOG) != 0 { close_log(s, f, false) }
+        drop_file_record(f)
+    }
+    for w in [S_CHANGED, S_POINTS, S_OLD, S_CUT_PAGE] { heap.free(k.r64(s + w)) }
+    heap.free(s)
+}
 
 /// The file's path as it is on the phone, or "".
 pub fn path(s: u64) -> str needs { guest.App } {
-    let _ = s
-    ""
+    let f = k.r64(s + S_FILE)
+    if k.r64(f + F_KIND) == ON_DISK || k.r64(f + F_KIND) == IN_BUNDLE { file_path(f) } else { "" }
 }
-pub fn is_read_only(s: u64) -> bool needs { guest.App } {
-    let _ = s
-    false
-}
+pub fn is_read_only(s: u64) -> bool needs { guest.App } { (k.r64(s + S_FLAGS) & IS_READ_ONLY) != 0 }
 
 /// What is done when somebody else has a lock: the app's `sqlite3_busy_handler` (a C function that
 /// gets `argument` and how often it was called for this lock, and answers 0 to give up), or nothing.
-pub fn set_busy_handler(s: u64, function: u64, argument: u64) needs { guest.App } { let _ = (s, function, argument) }
+pub fn set_busy_handler(s: u64, function: u64, argument: u64) needs { guest.App } {
+    k.w64(s + S_BUSY_RUN, function)
+    k.w64(s + S_BUSY_ME, argument)
+    k.w64(s + S_BUSY_MS, 0)
+}
 /// `sqlite3_busy_timeout`: waits this long on the app's clock, letting other threads run.
-pub fn set_busy_timeout(s: u64, ms: u64) needs { guest.App } { let _ = (s, ms) }
+pub fn set_busy_timeout(s: u64, ms: u64) needs { guest.App } {
+    k.w64(s + S_BUSY_RUN, 0)
+    k.w64(s + S_BUSY_MS, ms)
+}
+/// `PRAGMA locking_mode`: with EXCLUSIVE no lock is given back before the store closes.
+pub fn keep_locks(s: u64, yes: bool) needs { guest.App } {
+    k.w64(s + S_KEEPS_LOCKS, if yes { 1 } else { 0 })
+    if !yes && k.r64(s + S_STATE) == NONE { unlock(s, UNLOCKED) }
+}
 
 // ---- transactions ----
 
@@ -61,44 +94,54 @@ pub const EXCLUSIVE: u64 = 3
 
 /// Makes sure there is a transaction of at least this kind. Fails with BUSY (after the busy handler
 /// has given up), BUSY_SNAPSHOT, READONLY, NOTADB, CORRUPT, CANTOPEN.
-pub fn begin(s: u64, how: u64) needs { guest.App } fails { Fault } {
-    if how >= WRITE && k.r64(s + S_STATE) < WRITE { keep(s, 0) }
-    k.w64(s + S_STATE, std.num.max(k.r64(s + S_STATE), std.num.min(how, WRITE)))
-}
+pub fn begin(s: u64, how: u64) needs { guest.App } fails { Fault } { begin_transaction(s, how)? }
 /// NONE, READ or WRITE.
 pub fn state(s: u64) -> u64 needs { guest.App } { k.r64(s + S_STATE) }
 
 /// The first half of a commit: gets every lock it needs, so that [[commit]] cannot fail after it.
 /// With several databases in one transaction call it for all of them first.
-pub fn prepare(s: u64) needs { guest.App } fails { Fault } { let _ = s }
+pub fn prepare(s: u64) needs { guest.App } fails { Fault } { prepare_commit(s)? }
 /// Makes what was written last, and ends the transaction. With `keep_reading`, because other
 /// statements of the connection are still reading, it goes on as one that reads.
 pub fn commit(s: u64, keep_reading: bool) needs { guest.App } fails { Fault } {
-    k.w64(s + S_SAVED, 0)
-    k.w64(s + S_STATE, if keep_reading && state(s) != NONE { READ } else { NONE })
+    if k.r64(s + S_STATE) == WRITE && k.r64(s + S_CHANGED_COUNT) != 0 {
+        prepare_commit(s)?
+        finish_commit(s)?
+    }
+    end(s, keep_reading)
 }
 /// Takes back everything since the transaction began, and ends it like [[commit]]. Cursors that were
 /// open stay open; call [[trip]] for those that must not go on.
-pub fn rollback(s: u64, keep_reading: bool) needs { guest.App } {
-    if state(s) == WRITE { bring_back(s, 0) }
-    k.w64(s + S_SAVED, 0)
-    k.w64(s + S_STATE, if keep_reading && state(s) != NONE { READ } else { NONE })
-}
+pub fn rollback(s: u64, keep_reading: bool) needs { guest.App } { roll_back(s, keep_reading) }
 /// From now on every use of the store's cursors fails with `code`, such as ABORT_ROLLBACK. With
 /// `writers_only` cursors that only read are left alone.
-pub fn trip(s: u64, code: u64, writers_only: bool) needs { guest.App } { let _ = (s, code, writers_only) }
+pub fn trip(s: u64, code: u64, writers_only: bool) needs { guest.App } {
+    save_cursors(s, 0, 0)
+    let c = k.r64(s + S_CURSORS)
+    while c != 0 {
+        if k.r64(c + C_STATE) == SAVED && (!writers_only || k.r64(c + C_WRITES) != 0) {
+            drop_key(c)
+            k.w64(c + C_STATE, TRIPPED)
+            k.w64(c + C_SKIP, code)
+        }
+        c = k.r64(c + C_NEXT)
+    }
+}
 
 /// Savepoints are numbered from 0 in the order they are opened, statements' own ones among them.
 /// This opens as many as are missing until there are `count`. Only in a transaction that writes;
 /// call it after `begin` for those the connection had before this store began to write.
-pub fn open_savepoints(s: u64, count: u64) needs { guest.App } fails { Fault } { while k.r64(s + S_SAVED) < count + 1 { keep(s, k.r64(s + S_SAVED)) } }
+pub fn open_savepoints(s: u64, count: u64) needs { guest.App } fails { Fault } {
+    if k.r64(s + S_STATE) != WRITE { fail Fault { code: sqlite.codes.MISUSE } }
+    open_points(s, count)
+}
 /// Forgets savepoint `i` and all after it, keeping what was written.
-pub fn release_savepoint(s: u64, i: u64) needs { guest.App } { if state(s) == WRITE { k.w64(s + S_SAVED, std.num.min(k.r64(s + S_SAVED), i + 1)) } }
+pub fn release_savepoint(s: u64, i: u64) needs { guest.App } { release_points(s, i) }
 /// Takes back everything since savepoint `i` was opened. It stays open, those after it are gone.
 pub fn rollback_savepoint(s: u64, i: u64) needs { guest.App } fails { Fault } {
-    if state(s) != WRITE || k.r64(s + S_SAVED) < i + 2 { return }
-    bring_back(s, i + 1)
-    k.w64(s + S_SAVED, i + 2)
+    if i >= k.r64(s + S_POINT_COUNT) { return }
+    save_cursors(s, 0, 0)
+    return_to_point(s, i)
 }
 
 // ---- what the header says ----
@@ -119,58 +162,64 @@ pub const APPLICATION_META: u64 = 8
 pub const DATA_VERSION_META: u64 = 15
 
 /// Needs a transaction. All values are 32 bits.
-pub fn meta(s: u64, field: u64) -> u64 needs { guest.App } fails { Fault } { k.r64(s + S_META + field * 8) }
-pub fn set_meta(s: u64, field: u64, value: u64) needs { guest.App } fails { Fault } { k.w64(s + S_META + field * 8, value & 0xffff_ffff) }
+pub fn meta(s: u64, field: u64) -> u64 needs { guest.App } fails { Fault } {
+    if field == DATA_VERSION_META { return k.r64(s + S_VERSION) }
+    if k.r64(s + S_PAGES) == 0 { return 0 }
+    sqlite.record.be32(look(s, 1)? + FREE_PAGES + field * 4)
+}
+pub fn set_meta(s: u64, field: u64, value: u64) needs { guest.App } fails { Fault } { sqlite.record.put_be32(own(s, 1)? + FREE_PAGES + field * 4, value) }
 
-pub fn page_size(s: u64) -> u64 needs { guest.App } {
-    let _ = s
-    4096
-}
+pub fn page_size(s: u64) -> u64 needs { guest.App } { k.r64(s + S_SIZE) }
 /// Only does something while the database is empty. Sizes that are none are ignored.
-pub fn set_page_size(s: u64, bytes: u64, reserved: u64) needs { guest.App } { let _ = (s, bytes, reserved) }
-/// Bytes at the end of each page that are left alone.
-pub fn reserved_bytes(s: u64) -> u64 needs { guest.App } {
-    let _ = s
-    0
+pub fn set_page_size(s: u64, bytes: u64, reserved: u64) needs { guest.App } {
+    if bytes >= 512 && bytes <= 0x1_0000 && (bytes & (bytes - 1)) == 0 { k.w64(s + S_NEW_SIZE, bytes) }
+    if reserved < 256 && k.r64(s + S_NEW_SIZE) - reserved >= 480 { k.w64(s + S_NEW_RESERVED, reserved) }
+    if length_of(k.r64(k.r64(s + S_FILE) + F_DATA)) == 0 && k.r64(s + S_STATE) == NONE { set_shape(s, k.r64(s + S_NEW_SIZE), k.r64(s + S_NEW_SIZE) - k.r64(s + S_NEW_RESERVED)) }
 }
+/// Bytes at the end of each page that are left alone.
+pub fn reserved_bytes(s: u64) -> u64 needs { guest.App } { k.r64(s + S_SIZE) - k.r64(s + S_USABLE) }
 /// `PRAGMA page_count`; needs a transaction.
-pub fn page_count(s: u64) -> u64 needs { guest.App } { k.r64(s + S_TREES) }
+pub fn page_count(s: u64) -> u64 needs { guest.App } { k.r64(s + S_PAGES) }
 /// Sets how large the database may become, unless `pages` is 0, and answers what holds now.
 pub fn max_page_count(s: u64, pages: u64) -> u64 needs { guest.App } {
-    let _ = (s, pages)
-    0xffff_fffe
+    if pages != 0 { k.w64(s + S_MOST_PAGES, std.num.max(std.num.min(pages, 0xffff_fffe), k.r64(s + S_PAGES))) }
+    k.r64(s + S_MOST_PAGES)
 }
 /// 0 none, 1 full, 2 incremental.
-pub fn auto_vacuum(s: u64) -> u64 needs { guest.App } {
-    let _ = s
-    0
-}
+pub fn auto_vacuum(s: u64) -> u64 needs { guest.App } { k.r64(s + S_AUTO_VACUUM) }
 /// Only does something while the database is empty, or between 1 and 2.
-pub fn set_auto_vacuum(s: u64, mode: u64) needs { guest.App } fails { Fault } { let _ = (s, mode) }
-/// Gives up to `pages` free pages back (0 for all); how many went. Needs a transaction that writes.
-pub fn incremental_vacuum(s: u64, pages: u64) -> u64 needs { guest.App } fails { Fault } {
-    let _ = (s, pages)
-    0
+pub fn set_auto_vacuum(s: u64, mode: u64) needs { guest.App } fails { Fault } {
+    if length_of(k.r64(k.r64(s + S_FILE) + F_DATA)) == 0 && k.r64(s + S_PAGES) == 0 {
+        k.w64(s + S_AUTO_VACUUM, mode)
+        return
+    }
+    let state = k.r64(s + S_STATE)
+    if state != WRITE { begin_transaction(s, WRITE)? }
+    if k.r64(s + S_AUTO_VACUUM) != 0 && mode != 0 && k.r64(s + S_AUTO_VACUUM) != mode {
+        set_meta(s, INCREMENTAL_META, mode - 1)?
+        k.w64(s + S_AUTO_VACUUM, mode)
+    }
+    if state != WRITE { commit(s, state == READ)? }
 }
+/// Gives up to `pages` free pages back (0 for all); how many went. Needs a transaction that writes.
+pub fn incremental_vacuum(s: u64, pages: u64) -> u64 needs { guest.App } fails { Fault } { if k.r64(s + S_AUTO_VACUUM) == 0 { 0 } else { vacuum_pages(s, if pages == 0 { world.FOREVER } else { pages })? } }
 
 // ---- trees ----
 
 /// A new empty tree, by its root page. Tree 1 is there from the start: the table of the schema.
-pub fn create_table_tree(s: u64) -> u64 needs { guest.App } fails { Fault } { new_tree(s, true) }
-pub fn create_index_tree(s: u64) -> u64 needs { guest.App } fails { Fault } { new_tree(s, false) }
+pub fn create_table_tree(s: u64) -> u64 needs { guest.App } fails { Fault } { new_root(s, TABLE_LEAF)? }
+pub fn create_index_tree(s: u64) -> u64 needs { guest.App } fails { Fault } { new_root(s, INDEX_LEAF)? }
 /// Takes everything out of a tree; how many entries there were.
 pub fn clear_tree(s: u64, root: u64) -> u64 needs { guest.App } fails { Fault } {
-    let t = tree(s, root)?
-    let n = k.r64(t + T_COUNT)
-    k.w64(t + T_COUNT, 0)
-    n
+    save_cursors(s, root, 0)
+    clear_below(s, root, 0)?
 }
 /// Takes a tree away, whose cursors must be closed. With auto_vacuum the last root of the file may
 /// move into the place that is free now: then the answer is that root's old number, and whoever
 /// knew it by that must call it `root` from now on. Else 0.
 pub fn drop_tree(s: u64, root: u64) -> u64 needs { guest.App } fails { Fault } {
     let _ = clear_tree(s, root)?
-    0
+    drop_root(s, root)?
 }
 
 // ---- cursors ----
@@ -179,72 +228,45 @@ pub fn drop_tree(s: u64, root: u64) -> u64 needs { guest.App } fails { Fault } {
 /// order of the index, which must stay as long as the cursor. `writes` says that it may be used to
 /// change the tree.
 pub fn open_cursor(s: u64, root: u64, order: u64, writes: bool) -> u64 needs { guest.App } fails { Fault } {
-    let _ = writes
     let c = heap.zalloc(C_BYTES)
     k.w64(c + C_STORE, s)
+    k.w64(c + C_FILE, k.r64(s + S_FILE))
     k.w64(c + C_ROOT, root)
     k.w64(c + C_ORDER, order)
+    k.w64(c + C_WRITES, if writes { 1 } else { 0 })
     k.w64(c + C_NEXT, k.r64(s + S_CURSORS))
     k.w64(s + S_CURSORS, c)
     c
 }
 pub fn close_cursor(c: u64) needs { guest.App } {
     let at = k.r64(c + C_STORE) + S_CURSORS
-    while k.r64(at) != 0 {
-        if k.r64(at) == c {
-            k.w64(at, k.r64(c + C_NEXT))
-            break
-        }
-        at = k.r64(at) + C_NEXT
-    }
+    while k.r64(at) != c { at = k.r64(at) + C_NEXT }
+    k.w64(at, k.r64(c + C_NEXT))
+    if k.r64(c + C_STATE) == SAVED { drop_key(c) }
+    heap.free(k.r64(c + C_WHOLE))
     heap.free(c)
 }
 
 /// Goes to the first entry, or the last. False if there is none.
-pub fn first(c: u64) -> bool needs { guest.App } fails { Fault } { go(c, 0) }
-pub fn last(c: u64) -> bool needs { guest.App } fails { Fault } {
-    let n = k.r64(tree_of(c) + T_COUNT)
-    if n == 0 { go(c, 0) } else { go(c, n - 1) }
-}
+pub fn first(c: u64) -> bool needs { guest.App } fails { Fault } { to_first(c)? }
+pub fn last(c: u64) -> bool needs { guest.App } fails { Fault } { to_last(c)? }
 /// Goes to the next entry, or the one before. False, standing nowhere, if there is none. After the
 /// entry under the cursor was deleted these go to its neighbours all the same.
-pub fn next(c: u64) -> bool needs { guest.App } fails { Fault } {
-    let gone = k.r64(c + C_GONE) != 0
-    if k.r64(c + C_ON) == 0 && !gone { return false }
-    go(c, k.r64(c + C_AT) + (if gone { 0 } else { 1 }))
-}
-pub fn previous(c: u64) -> bool needs { guest.App } fails { Fault } {
-    if (k.r64(c + C_ON) == 0 && k.r64(c + C_GONE) == 0) || k.r64(c + C_AT) == 0 {
-        k.w64(c + C_ON, 0)
-        k.w64(c + C_GONE, 0)
-        return false
-    }
-    go(c, k.r64(c + C_AT) - 1)
-}
+pub fn next(c: u64) -> bool needs { guest.App } fails { Fault } { to_next(c)? }
+pub fn previous(c: u64) -> bool needs { guest.App } fails { Fault } { to_previous(c)? }
 /// Is it on no entry?
-pub fn eof(c: u64) -> bool needs { guest.App } { k.r64(c + C_ON) == 0 }
+pub fn eof(c: u64) -> bool needs { guest.App } { k.r64(c + C_STATE) == NOWHERE }
 /// Is it no longer on the entry it was moved to, because somebody (another cursor, a rollback)
 /// deleted that? It is found again if it is still there. Ask before reading an entry after others
 /// may have written; a row that is gone reads as NULLs.
-pub fn has_moved(c: u64) -> bool needs { guest.App } fails { Fault } { k.r64(c + C_ON) == 0 }
+pub fn has_moved(c: u64) -> bool needs { guest.App } fails { Fault } {
+    settle(c)?
+    k.r64(c + C_STATE) != ON || k.r64(c + C_SKIP) != 0
+}
 
 /// Goes to the row `rowid`, or near it: 0 on it, -1 on one before it, 1 on one behind it. The tree
 /// is empty if the cursor is nowhere then.
-pub fn seek_row(c: u64, rowid: i64) -> i64 needs { guest.App } fails { Fault } {
-    let t = tree_of(c)
-    let n = k.r64(t + T_COUNT)
-    let i = place_of_row(t, rowid)
-    if i < n && row_of(t, i) == rowid {
-        let _ = go(c, i)
-        return 0
-    }
-    if i < n {
-        let _ = go(c, i)
-        return 1
-    }
-    let _ = last(c)?
-    -1
-}
+pub fn seek_row(c: u64, rowid: i64) -> i64 needs { guest.App } fails { Fault } { search_row(c, rowid)? }
 
 pub const EQUAL: u64 = 0
 /// The first entry behind the key or equal to it, and so on.
@@ -255,29 +277,37 @@ pub const BEFORE: u64 = 4
 
 /// Goes to the nearest row as `how` says; false, standing nowhere, if there is none.
 pub fn find_row(c: u64, rowid: i64, how: u64) -> bool needs { guest.App } fails { Fault } {
-    let near = seek_row(c, rowid)?
-    if eof(c) { return false }
-    match how {
-        EQUAL => if near == 0 { true } else { nowhere(c) }
-        AT_LEAST => if near < 0 { next(c)? } else { true }
-        BEHIND => if near <= 0 { next(c)? } else { true }
-        AT_MOST => if near > 0 { previous(c)? } else { true }
-        _ => if near >= 0 { previous(c)? } else { true }
-    }
+    let near = search_row(c, rowid)?
+    if k.r64(c + C_STATE) != ON { return false }
+    found(c, near, how)?
 }
 /// The same in an index, for a key that is a record. It may have fewer columns than the entries:
 /// then only those are compared, and AT_LEAST finds the first of all that have them, BEHIND the
 /// first after these, AT_MOST the last of them, BEFORE the last before them.
 pub fn find_key(c: u64, key: u64, bytes: u64, how: u64) -> bool needs { guest.App } fails { Fault } {
-    let t = tree_of(c)
-    let i = place_of_key(c, key, bytes, if how == BEHIND || how == AT_MOST { 1 } else { -1 })?
-    match how {
-        AT_LEAST | BEHIND => go(c, i)
-        AT_MOST | BEFORE => if i == 0 { nowhere(c) } else { go(c, i - 1) }
-        _ => if i < k.r64(t + T_COUNT) && compare_entry(c, i, key, bytes, 0)? == 0 { go(c, i) } else { nowhere(c) }
-    }
+    // An entry that begins like the key counts as behind it or before it, whichever leads to the right end.
+    let near = search_key(c, key, bytes, match how {
+        EQUAL => 0
+        AT_LEAST | BEFORE => 1
+        _ => -1
+    })?
+    if k.r64(c + C_STATE) != ON { return false }
+    found(c, near, how)?
 }
 
+/// From an entry near the one that is wanted to that one: `near` compares it with the key.
+priv fn found(c: u64, near: i64, how: u64) -> bool needs { guest.App } fails { Fault } {
+    match how {
+        EQUAL => {
+            if near != 0 { k.w64(c + C_STATE, NOWHERE) }
+            near == 0
+        }
+        AT_LEAST => if near < 0 { to_next(c)? } else { true }
+        BEHIND => if near <= 0 { to_next(c)? } else { true }
+        AT_MOST => if near > 0 { to_previous(c)? } else { true }
+        _ => if near >= 0 { to_previous(c)? } else { true }
+    }
+}
 /// [[find_key]] for `count` of the executor's values instead of a record.
 pub fn find_values(c: u64, values: u64, count: u64, how: u64) -> bool needs { guest.App } fails { Fault } {
     let key = encoded(c, values, count)?
@@ -297,7 +327,10 @@ pub fn encoded(c: u64, values: u64, count: u64) -> Bytes needs { guest.App } fai
 }
 
 /// The number of the row it is on.
-pub fn rowid(c: u64) -> i64 needs { guest.App } fails { Fault } { row_of(tree_of(c), k.r64(c + C_AT)) }
+pub fn rowid(c: u64) -> i64 needs { guest.App } fails { Fault } {
+    if k.r64(c + C_STATE) != ON || k.r64(c + C_SKIP) != 0 { return this_cell(c)?.rowid }
+    cell_rowid(k.r64(c + C_STORE), here(c)?, index(c))?
+}
 
 /// Bytes in the app's memory.
 @derive(Copy)
@@ -309,69 +342,39 @@ pub struct Bytes {
 /// The whole record it is on: the row's columns, or the key. No bytes are copied if they lie
 /// together on a page, which all short records do.
 pub fn record(c: u64) -> Bytes needs { guest.App } fails { Fault } {
-    let e = entry(tree_of(c), k.r64(c + C_AT))
-    Bytes { at: e + E_HEAD, n: k.r64(e + 8) }
+    let x = this_cell(c)?
+    if x.here == x.bytes { return Bytes { at: x.data, n: x.bytes } }
+    whole_record(c)?
 }
 /// How long the record is.
-pub fn record_bytes(c: u64) -> u64 needs { guest.App } fails { Fault } { record(c)?.n }
+pub fn record_bytes(c: u64) -> u64 needs { guest.App } fails { Fault } { this_cell(c)?.bytes }
 /// The first bytes of the record, as many as lie together on the page: at least the first dozens.
 /// For long rows of which only some columns are wanted; [[read]] gets others.
-pub fn record_start(c: u64) -> Bytes needs { guest.App } fails { Fault } { record(c)? }
-/// Copies a part of the record.
-pub fn read(c: u64, from: u64, n: u64, to: u64) needs { guest.App } fails { Fault } {
-    let r = record(c)?
-    if from > r.n || n > r.n - from { fail Fault { code: sqlite.codes.ERROR } }
-    let _ = k.Sys.memcpy(to, r.at + from, n)
+pub fn record_start(c: u64) -> Bytes needs { guest.App } fails { Fault } {
+    let x = this_cell(c)?
+    Bytes { at: x.data, n: x.here }
 }
+/// Copies a part of the record.
+pub fn read(c: u64, from: u64, n: u64, to: u64) needs { guest.App } fails { Fault } { read_payload(c, k.r64(c + C_STORE), this_cell(c)?, from, n, to)? }
 /// Writes over a part of the record in place, for incremental blobs. Its length stays.
 pub fn write(c: u64, from: u64, n: u64, bytes: u64) needs { guest.App } fails { Fault } {
-    let r = record(c)?
-    if from > r.n || n > r.n - from { fail Fault { code: sqlite.codes.ERROR } }
-    let _ = k.Sys.memcpy(r.at + from, bytes, n)
+    let s = k.r64(c + C_STORE)
+    let x = this_cell(c)?
+    if from > x.bytes || n > x.bytes - from { fail Fault { code: sqlite.codes.ERROR } }
+    write_payload(c, s, x, from, n, bytes)?
 }
 
 /// Puts a row into a table, in place of the one with this number if there is one. `zeros` bytes of
 /// 0 come after the record's, for `zeroblob`. The cursor is on the row afterwards. Rows that come
 /// in the order of their numbers are fast.
-pub fn insert_row(c: u64, rowid: i64, at: u64, bytes: u64, zeros: u64) needs { guest.App } fails { Fault } {
-    let t = tree_of(c)
-    let i = place_of_row(t, rowid)
-    let e = new_entry(rowid, at, bytes, zeros)
-    if i < k.r64(t + T_COUNT) && row_of(t, i) == rowid { k.w64(k.r64(t + T_ENTRIES) + i * 8, e) } else { put_in(c, t, i, e) }
-    let _ = go(c, i)
-}
+pub fn insert_row(c: u64, rowid: i64, at: u64, bytes: u64, zeros: u64) needs { guest.App } fails { Fault } { put_row(c, rowid, at, bytes, zeros)? }
 /// Puts a key into an index, in place of one that is equal in all columns of the order.
-pub fn insert_key(c: u64, at: u64, bytes: u64) needs { guest.App } fails { Fault } {
-    let t = tree_of(c)
-    let i = place_of_key(c, at, bytes, -1)?
-    let e = new_entry(0, at, bytes, 0)
-    if i < k.r64(t + T_COUNT) && compare_entry(c, i, at, bytes, 0)? == 0 { k.w64(k.r64(t + T_ENTRIES) + i * 8, e) } else { put_in(c, t, i, e) }
-    let _ = go(c, i)
-}
+pub fn insert_key(c: u64, at: u64, bytes: u64) needs { guest.App } fails { Fault } { put_key(c, at, bytes)? }
 /// Deletes the entry it is on. Then it is between that one's neighbours: [[next]] and [[previous]]
 /// go on from there.
-pub fn delete(c: u64) needs { guest.App } fails { Fault } {
-    let t = tree_of(c)
-    let i = k.r64(c + C_AT)
-    if eof(c) || i >= k.r64(t + T_COUNT) { fail Fault { code: sqlite.codes.CORRUPT } }
-    let list = k.r64(t + T_ENTRIES)
-    let n = k.r64(t + T_COUNT)
-    let _ = k.Sys.memmove(list + i * 8, list + i * 8 + 8, (n - i - 1) * 8)
-    k.w64(t + T_COUNT, n - 1)
-    let o = k.r64(k.r64(c + C_STORE) + S_CURSORS)
-    while o != 0 {
-        if k.r64(o + C_ROOT) == k.r64(c + C_ROOT) {
-            let at = k.r64(o + C_AT)
-            if at > i { k.w64(o + C_AT, at - 1) } else if at == i && k.r64(o + C_ON) != 0 {
-                k.w64(o + C_ON, 0)
-                k.w64(o + C_GONE, 1)
-            }
-        }
-        o = k.r64(o + C_NEXT)
-    }
-}
+pub fn delete(c: u64) needs { guest.App } fails { Fault } { remove(c)? }
 /// How many entries the tree has, by going through its pages.
-pub fn count(c: u64) -> u64 needs { guest.App } fails { Fault } { k.r64(tree_of(c) + T_COUNT) }
+pub fn count(c: u64) -> u64 needs { guest.App } fails { Fault } { if k.r64(k.r64(c + C_STORE) + S_PAGES) == 0 { 0 } else { count_below(c, k.r64(c + C_ROOT), 0)? } }
 
 // ---- journals and checkpoints ----
 
@@ -382,20 +385,14 @@ pub const TRUNCATE_MODE: u64 = 3
 pub const MEMORY_MODE: u64 = 4
 pub const WAL_MODE: u64 = 5
 
-pub fn journal_mode(s: u64) -> u64 needs { guest.App } fails { Fault } {
-    let _ = s
-    MEMORY_MODE
-}
+pub fn journal_mode(s: u64) -> u64 needs { guest.App } fails { Fault } { current_mode(s)? }
 /// Changes the journal mode if that can be done now; what it is afterwards. No transaction may be
 /// open for a change to or from WAL.
-pub fn set_journal_mode(s: u64, mode: u64) -> u64 needs { guest.App } fails { Fault } {
-    let _ = (s, mode)
-    MEMORY_MODE
-}
+pub fn set_journal_mode(s: u64, mode: u64) -> u64 needs { guest.App } fails { Fault } { change_mode(s, mode)? }
 /// Frames in the write-ahead log, for `sqlite3_wal_hook` after a commit; 0 without one.
 pub fn wal_frames(s: u64) -> u64 needs { guest.App } {
-    let _ = s
-    0
+    let l = log_of(s)
+    if l == 0 || k.r64(s + S_LOGGED) == 0 { 0 } else { k.r64(l + L_FRAMES) }
 }
 
 pub const PASSIVE: u64 = 0
@@ -412,8 +409,9 @@ pub struct Checkpoint {
     pub done: i64
 }
 pub fn checkpoint(s: u64, how: u64) -> Checkpoint needs { guest.App } fails { Fault } {
-    let _ = (s, how)
-    Checkpoint { busy: 0, frames: -1, done: -1 }
+    if k.r64(s + S_STATE) != NONE { fail Fault { code: sqlite.codes.LOCKED } }
+    if current_mode(s)? != WAL_MODE { return Checkpoint { busy: 0, frames: -1, done: -1 } }
+    run_checkpoint(s, how)?
 }
 
 // ---- whole databases ----
@@ -427,140 +425,5 @@ pub fn copy_all(to: u64, from: u64) needs { guest.App } fails { Fault } {
 /// `roots` are all root pages the schema names; pages that belong to none are complained about,
 /// unless `partial`.
 pub fn check(s: u64, roots: [u64], most: u64, partial: bool) -> Vec<str> needs { guest.App } fails { Fault } {
-    let _ = (s, roots, most, partial)
-    []
-}
-
-// ==== the simple version behind it: arrays in memory, which the real one replaces ====
-
-const S_STATE: u64 = 0
-const S_SAVED: u64 = 8
-const S_CURSORS: u64 = 16
-const S_META: u64 = 24
-const S_TREES: u64 = 152
-/// Trees: pointers. Saved states: pointers to blocks of meta and trees.
-const S_TREE: u64 = 160
-const S_KEPT: u64 = S_TREE + 512 * 8
-const S_BYTES: u64 = S_KEPT + 256 * 8
-
-const T_TABLE: u64 = 0
-const T_COUNT: u64 = 8
-const T_ROOM: u64 = 16
-const T_ENTRIES: u64 = 24
-const T_BYTES: u64 = 32
-
-const E_HEAD: u64 = 16
-
-const C_STORE: u64 = 0
-const C_ROOT: u64 = 8
-const C_ORDER: u64 = 16
-const C_NEXT: u64 = 24
-const C_AT: u64 = 32
-const C_ON: u64 = 40
-const C_GONE: u64 = 48
-const C_BYTES: u64 = 56
-
-priv fn new_tree(s: u64, table: bool) -> u64 needs { guest.App } {
-    let n = k.r64(s + S_TREES) + 1
-    if n >= 512 { k.die("the simple store has room for 511 trees") }
-    let t = heap.zalloc(T_BYTES)
-    k.w64(t + T_TABLE, if table { 1 } else { 0 })
-    k.w64(s + S_TREE + n * 8, t)
-    k.w64(s + S_TREES, n)
-    n
-}
-priv fn tree(s: u64, root: u64) -> u64 needs { guest.App } fails { Fault } {
-    if root == 0 || root > k.r64(s + S_TREES) { fail Fault { code: sqlite.codes.CORRUPT } }
-    k.r64(s + S_TREE + root * 8)
-}
-priv fn tree_of(c: u64) -> u64 needs { guest.App } { k.r64(k.r64(c + C_STORE) + S_TREE + k.r64(c + C_ROOT) * 8) }
-priv fn entry(t: u64, i: u64) -> u64 needs { guest.App } { k.r64(k.r64(t + T_ENTRIES) + i * 8) }
-priv fn row_of(t: u64, i: u64) -> i64 needs { guest.App } { k.r64(entry(t, i)).to_i64() }
-priv fn new_entry(rowid: i64, at: u64, n: u64, zeros: u64) -> u64 needs { guest.App } {
-    let e = heap.alloc(E_HEAD + n + zeros)
-    k.w64(e, rowid.to_u64())
-    k.w64(e + 8, n + zeros)
-    let _ = k.Sys.memcpy(e + E_HEAD, at, n)
-    let _ = k.Sys.memset(e + E_HEAD + n, 0, zeros)
-    e
-}
-priv fn put_in(c: u64, t: u64, i: u64, e: u64) needs { guest.App } {
-    let n = k.r64(t + T_COUNT)
-    if n == k.r64(t + T_ROOM) {
-        k.w64(t + T_ROOM, n * 2 + 8)
-        k.w64(t + T_ENTRIES, heap.realloc(k.r64(t + T_ENTRIES), (n * 2 + 8) * 8))
-    }
-    let list = k.r64(t + T_ENTRIES)
-    let _ = k.Sys.memmove(list + i * 8 + 8, list + i * 8, (n - i) * 8)
-    k.w64(list + i * 8, e)
-    k.w64(t + T_COUNT, n + 1)
-    let o = k.r64(k.r64(c + C_STORE) + S_CURSORS)
-    while o != 0 {
-        if k.r64(o + C_ROOT) == k.r64(c + C_ROOT) && k.r64(o + C_AT) >= i { k.w64(o + C_AT, k.r64(o + C_AT) + 1) }
-        o = k.r64(o + C_NEXT)
-    }
-}
-priv fn go(c: u64, i: u64) -> bool needs { guest.App } {
-    let on = i < k.r64(tree_of(c) + T_COUNT)
-    k.w64(c + C_AT, i)
-    k.w64(c + C_ON, if on { 1 } else { 0 })
-    k.w64(c + C_GONE, 0)
-    on
-}
-priv fn nowhere(c: u64) -> bool needs { guest.App } {
-    k.w64(c + C_ON, 0)
-    k.w64(c + C_GONE, 0)
-    false
-}
-/// The first place whose row is not before `rowid`.
-priv fn place_of_row(t: u64, rowid: i64) -> u64 needs { guest.App } {
-    let lo: u64 = 0
-    let hi = k.r64(t + T_COUNT)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if row_of(t, mid) < rowid { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-priv fn compare_entry(c: u64, i: u64, key: u64, bytes: u64, tie: i64) -> i64 needs { guest.App } fails { Fault } {
-    let e = entry(tree_of(c), i)
-    sqlite.record.compare(k.r64(c + C_ORDER), e + E_HEAD, k.r64(e + 8), key, bytes, tie)?
-}
-/// The first place whose key is behind `key`; with `side` -1 equal ones count as behind.
-priv fn place_of_key(c: u64, key: u64, bytes: u64, side: i64) -> u64 needs { guest.App } fails { Fault } {
-    let lo: u64 = 0
-    let hi = k.r64(tree_of(c) + T_COUNT)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if compare_entry(c, mid, key, bytes, -side)? < 0 { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-priv fn keep(s: u64, slot: u64) needs { guest.App } {
-    let n = k.r64(s + S_TREES)
-    let b = heap.alloc(136 + (n + 1) * 32)
-    let _ = k.Sys.memcpy(b, s + S_META, 136)
-    for i in 1..n + 1 {
-        let t = k.r64(s + S_TREE + i * 8)
-        let count = k.r64(t + T_COUNT)
-        let copy = heap.alloc(count * 8 + 8)
-        let _ = k.Sys.memcpy(copy, k.r64(t + T_ENTRIES), count * 8)
-        k.w64(b + 136 + i * 16, count)
-        k.w64(b + 136 + i * 16 + 8, copy)
-    }
-    k.w64(s + S_KEPT + slot * 8, b)
-    k.w64(s + S_SAVED, slot + 1)
-}
-priv fn bring_back(s: u64, slot: u64) needs { guest.App } {
-    let b = k.r64(s + S_KEPT + slot * 8)
-    let _ = k.Sys.memcpy(s + S_META, b, 136)
-    for i in 1..k.r64(s + S_TREES) + 1 {
-        let t = k.r64(s + S_TREE + i * 8)
-        let count = k.r64(b + 136 + i * 16)
-        // Kept states are used once more if the same savepoint is gone back to again.
-        k.w64(t + T_ENTRIES, heap.alloc(count * 8 + 8))
-        let _ = k.Sys.memcpy(k.r64(t + T_ENTRIES), k.r64(b + 136 + i * 16 + 8), count * 8)
-        k.w64(t + T_ROOM, count + 1)
-        k.w64(t + T_COUNT, count)
-    }
+    inspect(s, roots, most, partial)?
 }
