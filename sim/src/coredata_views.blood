@@ -59,7 +59,7 @@ pub enum Part { Sort, Predicate, Path, SwiftSort }
 fn field(what: Part) -> u64 { match what { .Predicate => 8, .Path => 16, _ => 0 } }
 
 @derive(Copy, Eq, Show)
-pub enum Fn { Wrapped, Projected, Of(Part), Put(Part), Lend(Part), ConfigOf(Part), ConfigPut(Part), ConfigLend(Part), TakeBack, From(Origin), End, At, Id }
+pub enum Fn { Wrapped, Projected, Of(Part), Put(Part), Lend(Part), ConfigOf(Part), ConfigPut(Part), ConfigLend(Part), TakeBack, From(Origin), Start, End, At, Id }
 /// What the `init` of a property gets first.
 @derive(Copy, Eq, Show)
 pub enum Origin { Request, Entity, Class }
@@ -96,6 +96,8 @@ const L_FOUND: u64 = 48
 const L_OBJECTS: u64 = 56
 /// The request has to be made again.
 const L_STALE: u64 = 64
+/// If the app gave a request, a copy of it with what the configuration has said since.
+const L_REQUEST: u64 = 72
 
 fn new_part(what: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let o = swift.classes.create(k.r64(CLASS))
@@ -106,7 +108,7 @@ fn new_part(what: u64) -> u64 needs { std.Unsafe, k.Sys } {
 pub fn end_part(o: u64) needs { guest.App } {
     if k.r64(o + WHAT) == LINK {
         leave(o)
-        for at in [L_SOURCE, L_CONFIG, L_FOUND, L_OBJECTS] { objc.release(k.r64(o + at)) }
+        for at in [L_SOURCE, L_CONFIG, L_FOUND, L_OBJECTS, L_REQUEST] { objc.release(k.r64(o + at)) }
     } else {
         for at in [S_REQUEST, S_ENTITY, S_CONFIG, S_CONFIG + 8, S_CONFIG + 16, S_ANIMATION, S_TRANSACTION] { objc.release(k.r64(o + at)) }
     }
@@ -213,6 +215,10 @@ pub fn bind(n: u64, kind: u64, t: u64, at: u64, slot: u64) needs { guest.App } {
     }
     let before = k.r64(link + L_SOURCE)
     if before != source {
+        if k.r64(link + L_REQUEST) != 0 {
+            objc.release(k.r64(link + L_REQUEST))
+            k.w64(link + L_REQUEST, 0)
+        }
         k.w64(link + L_SOURCE, objc.retain(source))
         if before != 0 && !same_config(before, source) {
             // Another request than before: what the app has changed in the old one is over.
@@ -272,23 +278,29 @@ pub fn initial(key: u64, out: u64) needs { guest.App } { k.w64(out, objc.retain(
 /// The objects a link asks for now, each held.
 fn find(link: u64) -> Vec<u64> needs { guest.App } {
     k.w64(link + L_STALE, 0)
-    let source = k.r64(link + L_SOURCE)
     let context = k.r64(link + L_CONTEXT)
     if kits.objects.get(context, "persistentStoreCoordinator") == 0 && kits.objects.get(context, "parentContext") == 0 {
         api.report("Context in environment is not connected to a persistent store coordinator: $context")
         return []
     }
-    let request = if k.r64(source + S_REQUEST) != 0 { guest.send(k.r64(source + S_REQUEST), objc.sel("copy"), 0, 0) } else {
-        let made = guest.tell(objc.find("NSFetchRequest"), "new", [])
-        kits.objects.put(made, "entity", if k.r64(source + S_ENTITY) != 0 { k.r64(source + S_ENTITY) } else { coredata.entity_for(swift.meta.class_of(k.r64(source + S_RESULT)), context) })
+    let out = coredata.fetch.results(context, request(link))
+    out
+}
+/// The request for what the configuration says, which lives as long as the current pool. A
+/// predicate that is taken away stays in a request the app gave, as it does on Apple's.
+fn request(link: u64) -> u64 needs { guest.App } {
+    let source = k.r64(link + L_SOURCE)
+    let config = swiftui.state.at(k.r64(link + L_CONFIG))
+    let given = k.r64(source + S_REQUEST)
+    if given != 0 && k.r64(link + L_REQUEST) == 0 { k.w64(link + L_REQUEST, guest.send(given, objc.sel("copy"), 0, 0)) }
+    let request = if given != 0 { k.r64(link + L_REQUEST) } else {
+        let made = objc.autorelease(guest.tell(objc.find("NSFetchRequest"), "new", []))
+        kits.objects.put(made, "entity", if k.r64(source + S_ENTITY) != 0 { k.r64(source + S_ENTITY) } else { coredata.entity_for(swift.meta.class_of(k.r64(source + S_RESULT)), k.r64(link + L_CONTEXT)) })
         made
     }
-    let config = swiftui.state.at(k.r64(link + L_CONFIG))
     kits.objects.put(request, "sortDescriptors", foundation.array(items(k.r64(config), sort_type())))
-    kits.objects.put(request, "predicate", k.r64(config + 8))
-    let out = coredata.fetch.results(context, request)
-    objc.release(request)
-    out
+    if k.r64(config + 8) != 0 || given == 0 { kits.objects.put(request, "predicate", k.r64(config + 8)) }
+    request
 }
 
 /// Makes these what the link has found. Nobody is told.
@@ -339,8 +351,9 @@ pub fn update(link: u64, news: coredata.contexts.News) needs { guest.App } {
     let source = k.r64(link + L_SOURCE)
     let entity = if k.r64(source + S_REQUEST) != 0 { coredata.fetch.entity(k.r64(link + L_CONTEXT), k.r64(source + S_REQUEST)) } else if k.r64(source + S_ENTITY) != 0 { k.r64(source + S_ENTITY) } else { coredata.entity_for(swift.meta.class_of(k.r64(source + S_RESULT)), k.r64(link + L_CONTEXT)) }
     if !about(entity, news.inserted) && !about(entity, news.updated) && !about(entity, news.deleted) && !about(entity, news.refreshed) { return }
-    let list = find(link)
-    if list == items(k.r64(link + L_OBJECTS), k.r64(source + S_RESULT)) && !shares(list, news.updated) && !shares(list, news.refreshed) {
+    let had = items(k.r64(link + L_OBJECTS), k.r64(source + S_RESULT))
+    let list = if kits.objects.get(request(link), "resultType") != 0 { find(link) } else { coredata.sections.follow(k.r64(link + L_CONTEXT), request(link), had, news) }
+    if list == had && !shares(list, news.updated) && !shares(list, news.refreshed) {
         for p in list { objc.release(p) }
         return
     }
@@ -454,11 +467,14 @@ pub fn call(does: Fn, n: u64, f: frame.Frame) needs { guest.App } {
         .ConfigPut(what) => put_part(me, what, f.x(0), swift.abi.argument(f.x(1), n))
         .ConfigLend(what) => lend(f, part_of(me, what, swift.abi.argument(f.x(1), n)), me, true, what, swift.abi.argument(f.x(1), n))
         .TakeBack => take_back(k.r64(f.x(0)))
+        .Start => f.ret(0)
         .End => f.ret(swift.arrays.count(k.r64(me)))
         .At => {
             let t = swift.items.of(f.x(1)).element()
             if f.x(0) >= swift.arrays.count(k.r64(me)) { swift.stops.fatal("Fatal error: Index out of range") }
-            swift.values.copy(f.x(8), swift.arrays.element(k.r64(me), t, f.x(0)), t)
+            let at = swift.arrays.element(k.r64(me), t, f.x(0))
+            // A result is an object, as Swift knows, and comes back as one.
+            if n == 1 { f.ret(objc.retain(k.r64(at))) } else { swift.values.copy(f.x(8), at, t) }
         }
         .Id => {
             let t = f.x(0)

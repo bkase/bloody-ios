@@ -15,6 +15,8 @@ const ANIMATION: u64 = swiftui.nodes.MEMORY + 16
 /// For positions: there is such a wish. For a `ScrollPosition` also, in the bits above, the number
 /// of the last wish that was seen. For those who hear of phases: they know that it stands still.
 const PENDING: u64 = swiftui.nodes.MEMORY + 24
+/// A flag of a position's node: the wish was there before the scroll view was.
+const EARLY: u64 = swiftui.nodes.FLAG_A
 
 // ---- the chain ----
 
@@ -218,6 +220,7 @@ priv fn follow(n: u64, kind: u64) needs { guest.App } {
     objc.release(k.r64(n + ANIMATION))
     k.w64(n + ANIMATION, if first { 0 } else { objc.retain(swiftui.values.motion_of(k.r64(swiftui.world.TRANSACTION))) })
     k.w64(n + PENDING, k.r64(n + PENDING) | 1)
+    if first { swiftui.nodes.raise(n, EARLY) }
     swiftui.life.later(n)
 }
 
@@ -236,10 +239,12 @@ priv fn pass_on(n: u64, kind: u64) needs { guest.App } {
     let at = k.r64(n + swiftui.seen.LAST)
     let t = swift.abi.argument(swiftui.nodes.field(n, "position").1, 0)
     let anchor = swiftui.nodes.field(n, "anchor").0
+    let early = swiftui.nodes.has(n, EARLY)
+    swiftui.nodes.lower(n, EARLY)
     if kind == swiftui.scrolls.POSITION_ID {
         let (x, y) = anchor_at(anchor)
-        swiftui.scroller.ask(scroll, swiftui.scroller.TO_VIEW, x, y, at, swift.abi.argument(t, 0), animation)
-    } else { swiftui.positions.pass_on(scroll, at, t, anchor, animation) }
+        swiftui.scroller.ask(scroll, swiftui.scroller.TO_VIEW, x, y, at, swift.abi.argument(t, 0), animation, early)
+    } else { swiftui.positions.pass_on(scroll, at, anchor, animation, early) }
     objc.release(animation)
 }
 
@@ -277,17 +282,34 @@ priv fn write_back(n: u64, kind: u64, i: u64) needs { guest.App } {
 /// Every modifier around scroll item `i` hears where it is now.
 pub fn tell(i: u64) needs { guest.App } {
     let m = next(k.r64(i + swiftui.items.NODE))
-    calm_from(m, i)
+    // A page of a stack and a list have no size yet when SwiftUI asks the first time.
+    let is_list = k.r64(i + swiftui.items.KIND) != swiftui.scrolls.SCROLL
+    let early = (is_list || swiftui.pages.page_around(k.r64(i + swiftui.items.NODE)) != 0) && anchors(swiftui.items.env(i)).at_first is .None
+    let new = first_from(m, i, if early { .Nothing } else { .Bare })
+    if early && !is_list { for n in new { tell_value(n, i, .Bare) } }
     tell_from(m, i)
 }
 
-/// Everybody is told once that nothing is going on, the outermost first.
-priv fn calm_from(m: u64, i: u64) needs { guest.App } {
-    if m == 0 { return }
-    calm_from(next(m), i)
-    if !hears_phases(k.r64(m + swiftui.nodes.KIND)) || k.r64(m + PENDING) != 0 { return }
-    k.w64(m + PENDING, 1)
-    tell_one(m, i, .Idle, .Idle)
+/// What a `ScrollGeometry` is made from: nothing is known; the size of the view, but not what covers
+/// it; everything.
+@derive(Copy, Eq)
+priv enum Stage { Nothing, Bare, Whole }
+
+/// Everybody who has never been told anything is told where the view is before anything is known, and
+/// that nothing is going on, the outermost first. Returns those who want the geometry.
+priv fn first_from(m: u64, i: u64, stage: Stage) -> Vec<u64> needs { guest.App } {
+    if m == 0 { return [] }
+    let out = first_from(next(m), i, stage)
+    let kind = k.r64(m + swiftui.nodes.KIND)
+    if kind == swiftui.scrolls.ON_GEOMETRY && k.r64(m + swiftui.seen.LAST) == 0 {
+        tell_value(m, i, stage)
+        out.push(m)
+    }
+    if hears_phases(kind) && k.r64(m + PENDING) == 0 {
+        k.w64(m + PENDING, 1)
+        tell_one(m, i, .Idle, .Idle, stage)
+    }
+    out
 }
 
 /// Modifier `m` and those around it hear where item `i` is, the outermost first as Apple's.
@@ -295,7 +317,7 @@ priv fn tell_from(m: u64, i: u64) needs { guest.App } {
     if m == 0 { return }
     tell_from(next(m), i)
     match k.r64(m + swiftui.nodes.KIND) {
-        swiftui.scrolls.ON_GEOMETRY => tell_geometry(m, i)
+        swiftui.scrolls.ON_GEOMETRY => tell_value(m, i, .Whole)
         swiftui.scrolls.ON_TARGETS => tell_targets(m, i)
         swiftui.scrolls.POSITION_ID => write_back(m, swiftui.scrolls.POSITION_ID, i)
         swiftui.scrolls.POSITION => write_back(m, swiftui.scrolls.POSITION, i)
@@ -305,13 +327,18 @@ priv fn tell_from(m: u64, i: u64) needs { guest.App } {
 }
 
 /// Writes a `ScrollGeometry` for scroll item `i`: the offset, the size of the content, the insets,
-/// and what is left of the view between them. Margins beside the way it goes are insets too. With
-/// `fresh` it is as SwiftUI tells it the first time.
-priv fn put_geometry(out: u64, i: u64, fresh: bool) needs { std.Unsafe } {
+/// and what is left of the view between them, or for a list all of the view. Margins beside the way
+/// it goes are insets too.
+priv fn put_geometry(out: u64, i: u64, stage: Stage) needs { std.Unsafe, k.Sys } {
+    if stage == .Nothing {
+        let _ = k.Sys.memset(out, 0, GEOMETRY_BYTES)
+        return
+    }
+    let fresh = stage == .Bare
     let at = swiftui.scroller.offset(i)
     let c = swiftui.scroller.insets(i)
     // Under a large title that gives way its insets get smaller.
-    c.top += swiftui.pulls.room(swiftui.scroller.state(i)) + swiftui.scroller.covered_top(i) - swiftui.scroller.covered(i).top
+    c.top = geo.to_pixel(c.top + swiftui.pulls.room(swiftui.scroller.state(i)) + swiftui.scroller.covered_top(i) - swiftui.scroller.covered(i).top)
     let m = margins(swiftui.items.env(i), false)
     if !swiftui.scroller.goes(i, swiftui.scroller.ACROSS) {
         at.x -= m.left
@@ -324,7 +351,7 @@ priv fn put_geometry(out: u64, i: u64, fresh: bool) needs { std.Unsafe } {
         c.bottom += m.bottom
     }
     let s = swiftui.scroller.seen(i)
-    let room = geo.size(s.w - c.left - c.right, s.h - c.top - c.bottom)
+    let room = if k.r64(i + swiftui.items.KIND) != swiftui.scrolls.SCROLL { s } else { geo.size(s.w - c.left - c.right, s.h - c.top - c.bottom) }
     // SwiftUI knows of the insets only after the first time, and if they do not show in the offset
     // only once somebody has touched the view.
     if fresh && anchors(swiftui.items.env(i)).at_first is .None { at = geo.point(0.0, 0.0) }
@@ -339,14 +366,10 @@ const GEOMETRY_BYTES: u64 = 80
 
 /// `onScrollGeometryChange`: asks the app's closure what it makes of the geometry, and tells it if
 /// that is something else than last time.
-priv fn tell_geometry(n: u64, i: u64) needs { guest.App } {
-    if k.r64(n + swiftui.seen.LAST) == 0 { tell_value(n, i, true) }
-    tell_value(n, i, false)
-}
-priv fn tell_value(n: u64, i: u64, fresh: bool) needs { guest.App } {
+priv fn tell_value(n: u64, i: u64, stage: Stage) needs { guest.App } {
     let t = swift.abi.argument(k.r64(n + swiftui.nodes.OF), 0)
     let g = heap.alloc(GEOMETRY_BYTES)
-    put_geometry(g, i, fresh)
+    put_geometry(g, i, stage)
     let value = swift.values.room(t)
     let make = swiftui.nodes.field(n, "value").0
     let c = swift.code.Call.to(k.r64(make))
@@ -365,20 +388,20 @@ priv fn tell_value(n: u64, i: u64, fresh: bool) needs { guest.App } {
 }
 
 /// `onScrollPhaseChange`: what is going on with scroll item `i` is something else now.
-/// Apple's inset lists only ever tell of the first one.
+/// Apple's lists without a style only ever tell of the first one.
 pub fn tell_phase(i: u64, before: swiftui.scroller.Phase, now: swiftui.scroller.Phase) needs { guest.App } {
-    if k.r64(i + swiftui.items.KIND) != swiftui.scrolls.SCROLL && swiftui.lists.style_in(swiftui.items.env(i)) == swiftui.lists.INSET_GROUPED { return }
+    if k.r64(i + swiftui.items.KIND) == swiftui.lists.LIST && swiftui.lists.is_unstyled(swiftui.items.env(i)) { return }
     tell_phase_from(next(k.r64(i + swiftui.items.NODE)), i, before, now)
 }
 priv fn tell_phase_from(m: u64, i: u64, before: swiftui.scroller.Phase, now: swiftui.scroller.Phase) needs { guest.App } {
     if m == 0 { return }
     tell_phase_from(next(m), i, before, now)
-    if hears_phases(k.r64(m + swiftui.nodes.KIND)) { tell_one(m, i, before, now) }
+    if hears_phases(k.r64(m + swiftui.nodes.KIND)) { tell_one(m, i, before, now, .Whole) }
 }
 /// The phases are passed as the numbers of their cases.
-priv fn tell_one(n: u64, i: u64, before: swiftui.scroller.Phase, now: swiftui.scroller.Phase) needs { guest.App } {
+priv fn tell_one(n: u64, i: u64, before: swiftui.scroller.Phase, now: swiftui.scroller.Phase, stage: Stage) needs { guest.App } {
     let room = heap.zalloc(GEOMETRY_BYTES + 24)
-    put_geometry(room, i, false)
+    put_geometry(room, i, stage)
     // Behind that is the `velocity`: a speed of 0, as Apple's says even when it was thrown.
     swiftui.life.tell(swiftui.nodes.field(n, "action").0, [swiftui.scroller.number(before), swiftui.scroller.number(now), room])
     heap.free(room)
