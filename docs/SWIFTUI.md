@@ -673,6 +673,11 @@ Mistakes that cost time:
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
+- Controls: the pipette of the color sheet says that it is missing; colors put aside there are kept
+  as long as the app runs; colors that one mixes are called `#RRGGBB`. A calendar with a time below
+  it is not cut off where there is less room than it needs. What a share sheet's activities do beyond
+  "Copy" is up to nobody: they close the sheet and tell the app that it was shared. `hoverEffect`,
+  `help` and `defaultHoverEffect` are for a pointer, which a phone does not have.
 - UIKit inside SwiftUI: `UICollectionView` is missing, and with it `UIHostingConfiguration` in its
   cells; so are the parts of UIKit that exist only in Swift, such as `UIButton.Configuration` as a
   struct and `defaultContentConfiguration()`.
@@ -791,3 +796,58 @@ needed.
 
 **Lines.** Text and `UILabel` do not leave a short word alone in the second of exactly two lines
 (`swiftui.lines.keep_company`).
+
+## 19. Controls
+
+| what | where |
+|---|---|
+| how a control looks and moves, for UIKit's and SwiftUI's alike | `controls` (switch, slider, stepper, segments), `wheels`, `months`, `datewheels`, `dates` (pure) |
+| `Button`, `Link`, their styles, `Menu`'s button | `swiftui.controls`, `swiftui.openers` |
+| `Toggle`; a label with a control behind it | `swiftui.toggles`, `swiftui.beside` |
+| `Picker`: which style means what | `swiftui.pickers`; closed: `swiftui.picked`; `segments`, `options` (rows), `wheels` |
+| `Slider`, `Stepper`, `ProgressView`, `Gauge` | files of that name; declared in `swiftui.meters` |
+| `DatePicker`, `MultiDatePicker` | `swiftui.datepicking`, `swiftui.datepanels`; declared in `swiftui.dates` |
+| `ColorPicker` | `swiftui.colorwells`, its sheet `swiftui.colorpanels` |
+| `LabeledContent`, `Label`, `GroupBox`, `ControlGroup` | `swiftui.labeled`, `labels`, `groupboxes`, `groups` |
+| `ShareLink`, `PasteButton`, `RenameButton` | `swiftui.sharing`; the sheet with activities `uikit_activity`, the pasteboard `uikit_boards` |
+| `Transferable`, `UTType` | `swift.transfer`, `swift.filetypes` |
+| styles of the app's, for any control | `swiftui.styled` |
+| one control for many things (`sources:`) | `swiftui.sources` |
+
+What other parts use of it:
+
+- `swiftui.styled.of(env, key)` is the style in an environment, `styled.add(…)` puts what a style of the
+  app's makes of a control into the tree. In there the style *around* that one counts, so a style can
+  say `Label(configuration).border(.red)`.
+- `swiftui.controls.is_enabled(env)`, `hides_labels(env)`; `plate(env)` and `radius(env, w, h)` for what is
+  behind a bordered button; `press(i, on)` makes a button look pressed. `OFF_KEY` in an environment is the
+  color of buttons in there that cannot be used (`AS_OTHERS`: they look like the others); `VALUE_KEY` says that a view is
+  the title of a menu's button or the value in a link, where a `Label` looks another way.
+- `swiftui.beside.size/arrange/place` for a control with a label in front of it; `beside.called(i, slot)` is
+  the name under which it is found, also when its label is hidden or it stands in a `LabeledContent`.
+  `beside.more_for_rows(env, ph)` is the odd third of a point that a menu picker asks a row for.
+- `swiftui.labeled.is_grayed(env)`: is something gray only because it is a value? `without_gray(env)`
+  is the environment around that.
+- `uikit.looked_word(class, at, dark)`: what the app set with `UISwitch.appearance()` and its like. SwiftUI's
+  controls follow it, as Apple's do because they are UIKit's.
+- `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
+  month; the first piece gets the layer the first piece had last time, and so on.
+- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
+  the only thing in there that has one.
+
+Rules that were measured, and that are easy to break:
+
+- `state.write(object, from)` takes the value at `from`: it must not be released or destroyed after.
+- In `draw` the parts of an item are not placed yet: ask `measure`, not their `X` and `Y`. In `drawn` they
+  are, and the first of the item's own `LAYERS` is its layer.
+- A row of a list with one control in it is called like that control; a control in a `LabeledContent` by
+  both labels ("Count, Total"), a toggle the other way round.
+- What a picker's value looks like: with a picture it is not said, in a link nothing of it is. A picker
+  that opens a menu has a gray plate with `.bordered` whatever the tint, size and shape.
+- Holding a stepper repeats after 0.5 s; holding a button does so only with `buttonRepeatBehavior(.enabled)`.
+- A wheel goes on by itself only if it was faster than 230 points a second; its speed is the mean of the
+  last three moves of the finger.
+- A slider's track keeps the color it had at first when the phone turns dark.
+- Symbols: `symbol_sizes` has the frames of 785 symbols in body text, medium and large, to the pixel;
+  `symbols.measure` works out other sizes and weights from those, within a pixel.
