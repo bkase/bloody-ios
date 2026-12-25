@@ -1,0 +1,464 @@
+/// Editing in a UITextField or a UITextView. What fingers and keys do to a text is the same as in
+/// SwiftUI's fields: [[editing.hand]] and [[editing.keys]]. Here is what UIKit adds: a delegate
+/// that is asked first and told afterwards, and events.
+///
+/// The text is an `NSString` of the view's. As soon as somebody edits it, a record of [[editing]]
+/// says the same, and knows what is selected and what can be undone.
+namespace uikit
+
+// What such a view keeps besides its properties: a block, by its first word in the view.
+/// The record of [[editing]].
+const TY_EDIT: u64 = 0
+/// How far a field's text is moved to the left, and was when a finger began to move it.
+const TY_SLID: u64 = 8
+const TY_SLID_FROM: u64 = 16
+/// Timers: the blinking caret, the wait for a long touch, the end of a password's last character.
+const TY_BLINK: u64 = 24
+const TY_HOLD: u64 = 32
+const TY_REVEAL: u64 = 40
+/// A password that has just got the focus: the first key replaces all of it.
+const TY_FRESH: u64 = 48
+/// The selection the delegate has been told of.
+const TY_TOLD_FROM: u64 = 56
+const TY_TOLD_TO: u64 = 64
+/// The layers of the caret and of the two ends of a selection.
+const TY_CARET: u64 = 72
+const TY_START: u64 = 80
+const TY_END: u64 = 88
+/// The words of [[editing.hand]].
+const TY_HAND: u64 = 96
+const TY_BYTES: u64 = TY_HAND + editing.hand.BYTES
+
+/// How much higher than a line of its font a field with one line is, and with it the caret.
+const LINE_MORE: f64 = 1.7
+
+priv fn typing_at(v: u64) -> u64 needs { std.Unsafe } { v + if is_field(v) { TF_TYPING } else { TV_TYPING } }
+
+/// The block of a view, made when it is first needed.
+priv fn typing(v: u64) -> u64 needs { guest.App } {
+    let at = typing_at(v)
+    if k.r64(at) == 0 {
+        let b = heap.zalloc(TY_BYTES)
+        k.w64(b + TY_EDIT, editing.new(input_text(v)))
+        // The delegate of a field hears that the caret goes to the end of its text at first.
+        let end = if is_field(v) { 0 } else { input_text(v).len() }
+        k.w64(b + TY_TOLD_FROM, end)
+        k.w64(b + TY_TOLD_TO, end)
+        k.w64(at, b)
+    }
+    k.r64(at)
+}
+priv fn edited(v: u64) -> u64 needs { guest.App } { k.r64(typing(v) + TY_EDIT) }
+
+priv fn end_typing(v: u64) needs { guest.App } {
+    let b = k.r64(typing_at(v))
+    if b == 0 { return }
+    for at in [TY_BLINK, TY_HOLD, TY_REVEAL] { stop_timer(b + at) }
+    for at in [TY_CARET, TY_START, TY_END] { if k.r64(b + at) != 0 { layer.free(k.r64(b + at)) } }
+    editing.free(k.r64(b + TY_EDIT))
+    heap.free(b)
+    k.w64(typing_at(v), 0)
+}
+priv fn stop_timer(at: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(at) != 0 { runloop.cancel(k.r64(at)) }
+    k.w64(at, 0)
+}
+priv fn start_timer(at: u64, delay: u64, run: InputFn, v: u64, every: u64) needs { std.Unsafe, k.Sys } {
+    stop_timer(at)
+    k.w64(at, runloop.after(delay, runloop.FUNCTION, part.address(INPUTS, INPUT_TABLE, run), v, every))
+}
+
+/// Is it for a password?
+priv fn is_secret(v: u64) -> bool needs { std.Unsafe } { is_field(v) && k.r64(v + TF_SECRET) != 0 }
+/// Can one only read it, and copy from it?
+priv fn only_reads(v: u64) -> bool needs { std.Unsafe } { !is_field(v) && k.r64(v + TV_EDITABLE) == 0 }
+priv fn takes_keys(v: u64) -> bool needs { std.Unsafe } { if is_field(v) { k.r64(v + CT_ENABLED) != 0 } else { k.r64(v + TV_EDITABLE) != 0 || k.r64(v + TV_SELECTS) != 0 } }
+
+// ---- where the text is ----
+
+/// The positions of a text in the lines made of it.
+priv fn rows_of(text: str, lines: [SetLine], width: f64, align: u64) -> Vec<editing.Row> needs { std.Unsafe } {
+    let out: Vec<editing.Row> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    let y: f64 = 0.0
+    for l in 0..lines.len() {
+        let line = lines[l]
+        let x = if align == CENTERED { (width - line.width) / 2.0 } else if align == RIGHTWARD { width - line.width } else { 0.0 }
+        let from = at
+        let stops: Vec<(u64, f64)> = [(at, x)]
+        let space: f64 = 0.0
+        for p in line.pieces {
+            space = typeset.width(" ", p.span.size, p.span.weight)
+            let steps = typeset.advances(p.span.text, p.span.size, p.span.weight)
+            let step: u64 = 0
+            let i: u64 = 0
+            while i < p.span.text.len() {
+                let end = editing.after(p.span.text, i)
+                for _ in p.span.text[i..end].chars() {
+                    x += steps[step]
+                    step += 1
+                }
+                stops.push((at + end, x))
+                i = end
+            }
+            at += p.span.text.len()
+        }
+        // The spaces at the end of a line and the end of a paragraph are in no line.
+        let last = l + 1 == lines.len()
+        while at < b.len() && (b[at] == ' ' || b[at] == '\t') {
+            at += 1
+            x = std.num.min(x + space, std.num.max(width, x))
+            stops.push((at, x))
+        }
+        if !last && at < b.len() && b[at] == '\r' { at += 1 }
+        if !last && at < b.len() && b[at] == '\n' { at += 1 }
+        // Where the next line starts belongs to that one.
+        while !last && stops.len() > 1 && stops[stops.len() - 1].0 >= at { let _ = try stops.pop() }
+        out.push(editing.Row { from, to: stops[stops.len() - 1].0, y, h: line.height, stops })
+        y += line.height
+    }
+    out
+}
+
+/// A field's text as dots, and its last character as long as that can be seen.
+priv fn dot_rows(v: u64, size: f64, weight: u32) -> Vec<editing.Row> needs { guest.App } {
+    let e = edited(v)
+    let s = editing.text(e)
+    let bare = bare_character(v)
+    let stops: Vec<(u64, f64)> = [(0, 0.0)]
+    let x: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let end = editing.after(s, i)
+        x += if i == bare { typeset.width(s[i..end], size, weight) } else { size * editing.dots.STEP }
+        stops.push((end, x))
+        i = end
+    }
+    [editing.Row { from: 0, to: s.len(), y: 0.0, h: 0.0, stops }]
+}
+/// The character of a password that still shows, or a place behind the text.
+priv fn bare_character(v: u64) -> u64 needs { guest.App } {
+    let e = edited(v)
+    if k.r64(typing(v) + TY_REVEAL) == 0 { std.u64.MAX } else { editing.before(editing.text(e), editing.caret(e)) }
+}
+
+/// Where a view that is edited or touched has its text, in the view's coordinates.
+priv fn sight(v: u64) -> editing.hand.Sight needs { guest.App } {
+    let on = k.r64(FOCUS) == v
+    let b = bounds_of(v)
+    if !is_field(v) {
+        let (lines, r) = text_lines(v, b.w)
+        return editing.hand.Sight { rows: rows_of(input_text(v), lines, r.w, k.r64(v + TV_ALIGN)), at: geo.point(r.x, r.y), room: geo.size(r.w, std.num.max(r.h, b.h - r.y * 2.0)), slid: geo.point(0.0, 0.0), more: 1.0, tall: true, on }
+    }
+    let r = guest.ask(v, objc.sel(if on { "editingRectForBounds:" } else { "textRectForBounds:" }), [], [0.0, 0.0, b.w, b.h]).rect()
+    let font = k.r64(v + TF_FONT)
+    let size = font_size(font)
+    let secret = is_secret(v)
+    let rows = if secret { dot_rows(v, size, font_weight(font)) } else { rows_of(input_text(v), set_lines(plain(input_text(v), size, font_weight(font), 0), 1.0e9, 1, CLIPS), 0.0, 0) }
+    let h = geo.to_pixel(typeset.line_height(size) + LINE_MORE)
+    let wide = rows[0].stops[rows[0].stops.len() - 1].1
+    let place = editing.place(rows, editing.caret(edited(v)))
+    let at = typing(v) + TY_SLID
+    k.wf64(at, if on { editing.hand.kept(typing(v) + TY_HAND, k.rf64(at), (place.x, place.x + editing.hand.CARET_WIDTH), r.w, wide + editing.hand.CARET_WIDTH, editing.hand.AHEAD) } else { 0.0 })
+    let align = k.r64(v + TF_ALIGN)
+    let free = std.num.max(r.w - wide, 0.0)
+    let left = if align == CENTERED { free / 2.0 } else if align == RIGHTWARD { free } else { 0.0 }
+    rows[0].h = h
+    editing.hand.Sight { rows, at: geo.point(r.x + left, geo.to_pixel(r.y + (r.h - h) / 2.0)), room: geo.size(r.w - left, h), slid: geo.point(k.rf64(at), 0.0), secret, on }
+}
+
+/// The area of what is selected.
+priv fn selection_ops(v: u64, s: editing.hand.Sight) -> Vec<draw.Op> needs { guest.App } {
+    let out: Vec<draw.Op> = []
+    let (from, to) = editing.selection(edited(v))
+    for r in editing.covered(s.rows, from, to, s.room.w) { out.push(bar(r.offset(s.at.x - s.slid.x, s.at.y - s.slid.y), 0.0, color.fade(tint_word(v), 0.2))) }
+    out
+}
+
+/// Shows the caret, or the two ends of the selection, in layers of their own: the caret blinks.
+priv fn show_ends(v: u64, s: editing.hand.Sight) needs { guest.App } {
+    let b = typing(v)
+    let (from, to) = editing.selection(edited(v))
+    let reads = only_reads(v)
+    if from == to && !reads && s.on {
+        let l = end_layer(v, TY_CARET, "Caret")
+        let r = editing.hand.bar(s, to, 1.0)
+        put_piece(l, r, editing.hand.CARET_WIDTH / 2.0, tint_word(v))
+    }
+    if from != to && s.on {
+        for (at, where, first) in [(TY_START, from, true), (TY_END, to, false)] {
+            let l = end_layer(v, at, if first { "SelectionStart" } else { "SelectionEnd" })
+            let (r, ops) = editing.hand.end(s, where, first, tint_word(v))
+            put_piece(l, r, 0.0, 0)
+            layer.set_content(l, ops)
+        }
+    }
+    if k.r64(b + TY_CARET) != 0 { layer.flag(k.r64(b + TY_CARET), layer.HIDDEN, !s.on || reads || from != to) }
+    for at in [TY_START, TY_END] { if k.r64(b + at) != 0 { layer.flag(k.r64(b + at), layer.HIDDEN, !s.on || from == to) } }
+}
+priv fn end_layer(v: u64, at: u64, name: str) -> u64 needs { guest.App } {
+    let b = typing(v)
+    if k.r64(b + at) == 0 {
+        let l = layer.new(0, world.static_str(name))
+        layer.add(record_of(v), l)
+        k.w64(b + at, l)
+    }
+    k.r64(b + at)
+}
+
+priv fn blink_caret(v: u64) needs { guest.App } {
+    let l = k.r64(typing(v) + TY_CARET)
+    if l != 0 { layer.set(l, layer.OPACITY, if layer.get(l, layer.OPACITY) > 0.5 { 0.0 } else { 1.0 }) }
+}
+
+// ---- changing it ----
+
+/// The view got the keys, or lost them.
+priv fn typing_starts(v: u64) needs { guest.App } {
+    let b = typing(v)
+    k.w64(b + TY_FRESH, if is_secret(v) { 1 } else { 0 })
+    if is_field(v) { editing.select(k.r64(b + TY_EDIT), std.u64.MAX, std.u64.MAX) }
+    caret_moved(v)
+}
+priv fn typing_ends(v: u64) needs { guest.App } {
+    editmenu.hide()
+    stop_timer(typing(v) + TY_BLINK)
+    redraw(v)
+}
+
+/// The caret or the text is another one: shows it, and tells the keyboard and the delegate.
+priv fn caret_moved(v: u64) needs { guest.App } {
+    let b = typing(v)
+    let e = k.r64(b + TY_EDIT)
+    if k.r64(FOCUS) == v && !only_reads(v) {
+        start_timer(b + TY_BLINK, editing.hand.HALF_BLINK, .Blink, v, editing.hand.HALF_BLINK)
+        if k.r64(b + TY_CARET) != 0 { layer.set(k.r64(b + TY_CARET), layer.OPACITY, 1.0) }
+        expect_key(v)
+    }
+    redraw(v)
+    if !is_field(v) && k.r64(FOCUS) == v {
+        // The caret stays in sight.
+        let r = editing.hand.bar(sight(v), editing.caret(e), 0.0)
+        show_rect(v, geo.rect(0.0, r.y, 1.0, r.h), false)
+    }
+    let (from, to) = editing.selection(e)
+    if k.r64(b + TY_TOLD_FROM) == from && k.r64(b + TY_TOLD_TO) == to { return }
+    k.w64(b + TY_TOLD_FROM, from)
+    k.w64(b + TY_TOLD_TO, to)
+    let _ = ask_if(input_delegate(v), if is_field(v) { "textFieldDidChangeSelection:" } else { "textViewDidChangeSelection:" }, [v])
+}
+
+/// Tells the keyboard whether a capital would be next.
+priv fn expect_key(v: u64) needs { guest.App } {
+    let e = edited(v)
+    let s = editing.text(e)
+    let (at, _) = editing.selection(e)
+    let how = if is_secret(v) { editing.NEVER } else { k.r64(v + if is_field(v) { TF_CAPITALS } else { TV_CAPITALS }) }
+    keyboard.expect(editing.starts_large(s, at, how), s[..at])
+}
+
+/// Replaces bytes `from`..`to` with `new` and tells everybody. With `asks`, only if the delegate
+/// agrees: it is asked about what the user does.
+priv fn retype(v: u64, from: u64, to: u64, new: str, asks: bool) needs { guest.App } {
+    if asks && !delegate_agrees(v, from, to, new) { return }
+    let e = edited(v)
+    editing.replace(e, from, to, new)
+    if is_secret(v) && !new.is_empty() { start_timer(typing(v) + TY_REVEAL, editing.hand.REVEALED, .Conceal, v, 0) }
+    typed_text(v)
+}
+
+priv fn delegate_agrees(v: u64, from: u64, to: u64, new: str) -> bool needs { guest.App } {
+    let d = input_delegate(v)
+    let message = objc.sel(if is_field(v) { "textField:shouldChangeCharactersInRange:replacementString:" } else { "textView:shouldChangeTextInRange:replacementText:" })
+    if !objc.responds(d, message) { return true }
+    let s = input_text(v)
+    flagged(guest.ask(d, message, [v, foundation.utf16_length(s[0..from]), foundation.utf16_length(s[from..to]), foundation.string(new)], []).x)
+}
+
+/// The record says something else now: so does the view, and everybody hears of it.
+priv fn typed_text(v: u64) needs { guest.App } {
+    let s = editing.text(edited(v))
+    let old = input_text(v)
+    let rich = k.r64(v + if is_field(v) { TF_RICH } else { TV_RICH })
+    let kept = if rich == 0 { 0 } else { retyped(rich, old, s) }
+    let _ = graphics.keep(input_at(v), foundation.string(s))
+    let _ = graphics.keep(v + if is_field(v) { TF_RICH } else { TV_RICH }, kept)
+    if !is_field(v) { measure_text(v) }
+    needs_layout(v)
+    changed(v, .Size)
+    caret_moved(v)
+    if is_field(v) {
+        send_events(v, EDIT_CHANGED, 0)
+        notify("UITextFieldTextDidChangeNotification", v)
+        return
+    }
+    let _ = ask_if(input_delegate(v), "textViewDidChange:", [v])
+    notify("UITextViewTextDidChangeNotification", v)
+}
+
+/// A copy of an attributed string that says `new` instead of `old`: what is the same keeps its look,
+/// and what is typed looks like what is before it.
+priv fn retyped(rich: u64, old: str, new: str) -> u64 needs { guest.App } {
+    let a: [u8] = old
+    let b: [u8] = new
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    same = std.num.min(old.floor_char_boundary(same), new.floor_char_boundary(same))
+    let end: u64 = 0
+    while end < old.len() - same && end < new.len() - same && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    while !old.is_char_boundary(old.len() - end) || !new.is_char_boundary(new.len() - end) { end -= 1 }
+    let made = objc.autorelease(guest.tell(rich, "mutableCopy", []))
+    let gone = foundation.utf16_length(old[same..(old.len() - end)])
+    let _ = guest.tell(made, "replaceCharactersInRange:withString:", [foundation.utf16_length(old[0..same]), gone, foundation.string(new[same..(new.len() - end)])])
+    made
+}
+
+// ---- keys ----
+
+/// A key for a view of ours.
+priv fn key_for_text(v: u64, code: u64) needs { guest.App } {
+    editmenu.hide()
+    let b = typing(v)
+    let e = k.r64(b + TY_EDIT)
+    let act = editing.keys.act(editing.text(e), editing.selection(e), code, editing.keys.Kind { tall: !is_field(v), secret: is_secret(v), fresh: k.r64(b + TY_FRESH) != 0 })
+    if act is .Other || act is .Nothing { return }
+    if act is .Return {
+        return_typed(v)
+        return
+    }
+    k.w64(b + TY_FRESH, 0)
+    let reads = only_reads(v)
+    match act {
+        .Go(way, extends) => {
+            if reads { return }
+            editing.go(e, sight(v).rows, way, extends)
+            caret_moved(v)
+        }
+        .Select(from, to) => {
+            editing.select(e, from, to)
+            caret_moved(v)
+            offer_menu(v)
+        }
+        .Put(from, to, new) => if !reads { retype(v, from, to, new, true) }
+        .Copy(from, to) => {
+            set_board_text(editing.selected(e))
+            if from != to && !reads { retype(v, from, to, "", true) }
+        }
+        .Paste => {
+            let s = board_text()
+            let (from, to) = editing.selection(e)
+            if !s.is_empty() && !reads { retype(v, from, to, if is_field(v) { s.replace("\n", " ") } else { s }, true) }
+        }
+        .Undo => if editing.undo(e) { typed_text(v) }
+        .Redo => if editing.redo(e) { typed_text(v) }
+        _ => {}
+    }
+}
+
+/// The return key in a field.
+priv fn return_typed(v: u64) needs { guest.App } {
+    let d = input_delegate(v)
+    if objc.responds(d, objc.sel("textFieldShouldReturn:")) && !flagged(guest.tell(d, "textFieldShouldReturn:", [v])) { return }
+    if k.r64(FOCUS) != v { return }
+    // A field with an action for "did end on exit" gives up the focus at return.
+    let ends = false
+    for i in 0..(seq.len(v + CT_ACTIONS) / 3) { if (seq.get(v + CT_ACTIONS, i * 3 + 2) & EDIT_RETURN) != 0 { ends = true } }
+    send_events(v, EDIT_RETURN | PRIMARY, 0)
+    if ends { let _ = guest.tell(v, "resignFirstResponder", []) }
+}
+
+// ---- fingers ----
+
+/// A finger on the text came down, moved, or left.
+priv fn text_touched(v: u64, phase: u64) needs { guest.App } {
+    let t = touch_in(v)
+    if t == 0 || !takes_keys(v) { return }
+    let b = typing(v)
+    let h = b + TY_HAND
+    let e = k.r64(b + TY_EDIT)
+    let s = sight(v)
+    let p = touch_point(t, v)
+    let start = point_in(geo.read_point(t + T_FROM), v)
+    match phase {
+        BEGAN => if editing.hand.down(h, e, s, p) { keep_touch(t) } else { start_timer(b + TY_HOLD, editing.hand.LONG, .Held, v, 0) }
+        MOVED => {
+            let was_sliding = editing.hand.is_sliding(h)
+            let what = editing.hand.drag(h, e, s, start, p)
+            if what is .Waits { return }
+            stop_timer(b + TY_HOLD)
+            if what is .Leaves { return }
+            keep_touch(t)
+            if what is .Slides && is_field(v) {
+                if !was_sliding { k.wf64(b + TY_SLID_FROM, k.rf64(b + TY_SLID)) }
+                k.wf64(b + TY_SLID, k.rf64(b + TY_SLID_FROM) + start.x - p.x)
+                redraw(v)
+            }
+            if what is .Selects {
+                let _ = guest.tell(v, "becomeFirstResponder", [])
+                caret_moved(v)
+            }
+        }
+        ENDED => {
+            stop_timer(b + TY_HOLD)
+            if editing.hand.is_loose(h) && std.f64.hypot(p.x - start.x, p.y - start.y) > editing.hand.SLOP {
+                editing.hand.cancel(h)
+                return
+            }
+            let what = editing.hand.up(h, e, s, p)
+            if what is .Slid { return }
+            let selected = editing.selection(e)
+            if what is .Tapped(_) && !flagged(guest.tell(v, "becomeFirstResponder", [])) { return }
+            // The focus put the caret at the end.
+            editing.select(e, selected.0, selected.1)
+            caret_moved(v)
+            if what is .Dropped || what is .Tapped(true) { offer_menu(v) }
+        }
+        _ => {
+            stop_timer(b + TY_HOLD)
+            editing.hand.cancel(h)
+        }
+    }
+}
+
+/// The finger has rested on the text.
+priv fn text_held(v: u64) needs { guest.App } {
+    let b = typing(v)
+    k.w64(b + TY_HOLD, 0)
+    let t = touch_in(v)
+    if t == 0 { return }
+    let e = k.r64(b + TY_EDIT)
+    editing.hand.rest(b + TY_HAND, e, sight(v), touch_point(t, v), only_reads(v))
+    let selected = editing.selection(e)
+    if !flagged(guest.tell(v, "becomeFirstResponder", [])) { return }
+    editing.select(e, selected.0, selected.1)
+    keep_touch(t)
+    caret_moved(v)
+}
+
+/// A finger that the text wants for itself is no recognizer's.
+priv fn keep_touch(t: u64) needs { guest.App } {
+    for g in seq.items(t + T_GESTURES) { if k.r64(g + G_STATE) == POSSIBLE { gesture_to(g, G_FAILED) } }
+}
+
+/// May the recognizer begin that scrolls a text view? Not if the finger takes the caret along.
+priv fn may_scroll(v: u64, g: u64) -> bool needs { guest.App } {
+    let t = touch_in(v)
+    if t == 0 || k.r64(typing_at(v)) == 0 || g != k.r64(v + SC_PAN) { return true }
+    !editing.hand.wants(typing(v) + TY_HAND, point_in(geo.read_point(t + T_FROM), v), touch_point(t, v))
+}
+
+/// Shows the bar above what is selected, or above the caret.
+priv fn offer_menu(v: u64) needs { guest.App } {
+    if k.r64(FOCUS) != v { return }
+    let (from, to) = editing.selection(edited(v))
+    let reads = only_reads(v)
+    if reads && from == to { return }
+    let s = sight(v)
+    let b = bounds_of(v)
+    let o = point_on_screen(v, geo.point(b.x, b.y))
+    // Only as much of a text view as can be seen.
+    let seen = if is_field(v) { s.room } else { geo.size(s.room.w, b.h - s.at.y * 2.0) }
+    editing.hand.offer(edited(v), editing.hand.Sight { slid: geo.point(s.slid.x + b.x, s.slid.y + b.y), room: seen, ..s }, o.x, o.y, !reads, !board_text().is_empty(), is_dark(v))
+}
+priv fn point_on_screen(v: u64, p: geo.Point) -> geo.Point needs { std.Unsafe } { between_views(v, 0).apply(p) }
