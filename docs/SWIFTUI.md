@@ -1046,8 +1046,9 @@ Rules that were measured, and that are easy to break:
 - Phases: the modifiers farthest out hear of a new phase first. A jump ends in `idle` without
   `animating` before it.
 - An action of `swipeActions` happens by itself once the finger has gone 0.59 of the row's width from
-  where it came down. The `Delete` of `onDelete` waits until the finger is 29 points from the other end
-  of the row. In edit mode the red circle only shows the button.
+  where it came down. A destructive one, such as the `Delete` of `onDelete`, also waits until the
+  finger is 49 points from the other side of the list. In edit mode the red circle only shows the
+  button.
 - Rows of plain and inset lists have the background of the screen behind them, and what `.background`
   puts behind a list shows through. Grouped lists are gray, but white while they have no row at all.
 - Coming back to a list, the row that was followed fades from gray; it is not selected.
