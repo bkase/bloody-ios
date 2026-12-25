@@ -72,12 +72,24 @@ priv fn set_pointer(a: u64, i: u64, v: u64) needs { std.Unsafe, k.Sys, k.Call } 
     k.w64(at, if holds_strongly(a) { objc.retain(v) } else { v })
     if holds_strongly(a) { objc.release(old) }
 }
-priv fn all_pointers(a: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } { [pointer_at(a, i) for i in 0..slot(a, 2)] }
+/// What the list holds. Its objects are held once more, so that none dies on its way from one place
+/// to another; [[release_pointers]] ends that, at once and not with the pool, for whoever looks next may count
+/// on a weak place being empty.
+priv fn held_pointers(a: u64) -> Vec<u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let weak = (slot(a, 4) & 0xff) == WEAK_POINTER
+    let all: Vec<u64> = []
+    for i in 0..slot(a, 2) {
+        let at = slot(a, 1) + i * 8
+        all.push(if weak { objc.load_weak(at) } else if holds_strongly(a) { objc.retain(k.r64(at)) } else { k.r64(at) })
+    }
+    all
+}
+priv fn release_pointers(a: u64, held: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
+    if (slot(a, 4) & 0xff) == WEAK_POINTER || holds_strongly(a) { for p in held { objc.release(p) } }
+}
 
 /// Writes the list anew; weak places belong to their addresses, so nothing is moved.
 priv fn set_pointers(a: u64, list: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
-    // What is on its way from one place to another must not die there.
-    for p in list { if holds_strongly(a) { let _ = objc.autorelease(objc.retain(p)) } }
     for i in 0..slot(a, 2) { set_pointer(a, i, 0) }
     if list.len() > slot(a, 3) {
         if slot(a, 1) != 0 { heap.free(slot(a, 1)) }
@@ -132,7 +144,7 @@ priv enum ActivityFn {
     TransformerFor, SetTransformer, TransformerNames, ResultClass, Reverses, Transform, TransformBack, OwnTransform
     Pointers, PointersInit, PointerDrop, Count, SetCount, At, Add, RemoveAt, InsertAt, ReplaceAt, Compact, Objects, CopyPointers
     Queue, QueueInit, Enqueue, EnqueueLike, Dequeue, PostWaiting
-    Itself, ReadFile, ReadTwo, Intents, IntentNew, IntentUrl, Presenters
+    Itself, ReadFile, ReadTwo, Intents, IntentNew, IntentUrl, Presenters, Purpose
     WrapUrl, WrapFolder, WrapFile, WrapLink, WrapFlat, IsKind, Children, AddChild, AddFile, RemoveChild, KeyOf, Contents, LinkTo, Matches, ReadWrapper, WriteWrapper, Flat, SetLiked
 }
 
@@ -217,7 +229,7 @@ const ACTIVITY_TABLE: [(str, ActivityFn, u64); 103] = [
     ("-[NSFileCoordinator itemAtURL:willMoveToURL:]", .Nothing, 0)
     ("-[NSFileCoordinator itemAtURL:didMoveToURL:]", .Nothing, 0)
     ("-[NSFileCoordinator cancel]", .Nothing, 0)
-    ("-[NSFileCoordinator purposeIdentifier]", .Get, 1)
+    ("-[NSFileCoordinator purposeIdentifier]", .Purpose, 0)
     ("-[NSFileCoordinator setPurposeIdentifier:]", .SetLiked, 1)
     ("+[NSFileCoordinator addFilePresenter:]", .Nothing, 0)
     ("+[NSFileCoordinator removeFilePresenter:]", .Nothing, 0)
@@ -274,8 +286,10 @@ priv fn call_activity(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.C
             let type = if n == 0 { f.x(2) } else { guest.send(get_text(bundle_info(main_bundle()), "NSUserActivityTypes"), objc.sel("firstObject"), 0, 0) }
             if type == 0 { return raise("NSInvalidArgumentException", "Caller did not provide an activityType, and this process does not have a NSUserActivityTypes in its Info.plist.") }
             put(me, 1, copy_of(type))
+            put(me, 3, new(DICTIONARY_I))
             put(me, 5, new_set([]))
             put(me, 12, 1)
+            put(me, 16, 1)
         }
         .AddInfo => {
             let all = pairs_of(slot(me, 3))
@@ -296,7 +310,6 @@ priv fn call_activity(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.C
 
         .Cloud => f.ret(cloud())
         .Get => {
-            if n == 1 { return f.ret(slot(me, 1)) }
             let v = table_get(slot(me, 1), f.x(2))
             f.ret(if v == 0 || n == 0 || kind(v) == n { v } else { 0 })
         }
@@ -356,34 +369,48 @@ priv fn call_activity(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.C
         }
         .Count => f.ret(slot(me, 2))
         .SetCount => {
-            let all = all_pointers(me)
-            set_pointers(me, [if i < all.len() { all[i] } else { 0 } for i in 0..f.x(2)])
+            let before = held_pointers(me)
+            set_pointers(me, [if i < before.len() { before[i] } else { 0 } for i in 0..f.x(2)])
+            release_pointers(me, before)
         }
         .At => {
             if f.x(2) >= slot(me, 2) { return raise("NSInvalidArgumentException", "*** -[NSConcretePointerArray pointerAtIndex:]: attempt to access pointer at index ${f.x(2)} beyond bounds ${slot(me, 2)}") }
             f.ret(pointer_at(me, f.x(2)))
         }
         .Add => {
-            let all = all_pointers(me)
-            all.push(f.x(2))
-            set_pointers(me, all)
+            let before = held_pointers(me)
+            let after = before.clone()
+            after.push(f.x(2))
+            set_pointers(me, after)
+            release_pointers(me, before)
         }
         .RemoveAt | .InsertAt | .ReplaceAt => {
             let i = if run == .InsertAt { f.x(3) } else { f.x(2) }
             if i >= slot(me, 2) + (if run == .InsertAt { 1 } else { 0 }) { return raise("NSInvalidArgumentException", "*** ${name}: attempt to use pointer at index $i beyond bounds ${slot(me, 2)}") }
             if run == .ReplaceAt { return set_pointer(me, i, f.x(3)) }
-            let before = all_pointers(me)
+            let before = held_pointers(me)
             let after = before[0..i].to_vec()
             if run == .InsertAt { after.push(f.x(2)) }
             for j in (if run == .RemoveAt { i + 1 } else { i })..before.len() { after.push(before[j]) }
             set_pointers(me, after)
+            release_pointers(me, before)
         }
-        .Compact => set_pointers(me, [p for p in all_pointers(me) if p != 0])
-        .Objects => f.ret(array([p for p in all_pointers(me) if p != 0]))
+        .Compact => {
+            let before = held_pointers(me)
+            set_pointers(me, [p for p in before if p != 0])
+            release_pointers(me, before)
+        }
+        .Objects => {
+            let held = held_pointers(me)
+            f.ret(array([p for p in held if p != 0]))
+            release_pointers(me, held)
+        }
         .CopyPointers => {
             let c = new(POINTER_ARRAY)
             put(c, 4, slot(me, 4))
-            set_pointers(c, all_pointers(me))
+            let held = held_pointers(me)
+            set_pointers(c, held)
+            release_pointers(me, held)
             f.ret(c)
         }
 
@@ -422,6 +449,7 @@ priv fn call_activity(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.C
             answer_new(f, o)
         }
         .IntentUrl => f.ret(slot(me, 1))
+        .Purpose => f.ret(slot(me, 1))
         .Presenters => f.ret(single(EMPTY_ARRAY))
 
         .WrapUrl => if !read_wrapper(me, url_path(f.x(2)), f.x(4)) { no_object(f) }
