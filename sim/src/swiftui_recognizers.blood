@@ -1,0 +1,716 @@
+/// How gestures find out what a finger is doing.
+///
+/// A gesture is a value made of others: `TapGesture().onEnded { }` is an `_EndedGesture` around a
+/// `TapGesture`. While fingers are on a view, a tree of *recognizers* stands beside that value, one
+/// for each gesture in it. Every event goes through the tree twice. [[advance]] tells the gestures
+/// that watch fingers, and the others work out their phase from those inside them. [[speak]] then
+/// calls what the app has given to `onChanged`, `onEnded` and `updating`. In between
+/// [[swiftui.touch]] decides whose gesture it is: one that has recognised its finger but has to
+/// wait for another to fail keeps silent until then.
+///
+/// The functions of the app are always taken from the gesture value the view has now: a new one
+/// may have come with an update in the middle of a drag.
+namespace swiftui.recognizers
+
+/// How far a gesture is. As in SwiftUI, one can have a value while it is still possible: a long
+/// press says so from the moment the finger is down.
+pub const POSSIBLE: u64 = 0
+pub const ACTIVE: u64 = 1
+pub const ENDED: u64 = 2
+pub const FAILED: u64 = 3
+
+// ---- a recognizer ----
+
+const KIND: u64 = 0
+const TYPE: u64 = 8
+/// Where its gesture is.
+const AT: u64 = 16
+const PHASE: u64 = 24
+/// Its value: room for one of its own, or 0 if it passes on that of the gesture inside; its type;
+/// and whether there is one.
+const VALUE: u64 = 32
+const VALUE_TYPE: u64 = 40
+const HAS: u64 = 48
+/// The gestures inside.
+const FIRST: u64 = 56
+const SECOND: u64 = 64
+/// The value `onChanged` was last called with, in room of its own.
+const LAST: u64 = 72
+/// What it had to say at its end has been said.
+const SAID: u64 = 80
+/// For a gesture with a body: the room its body is in.
+const BODY: u64 = 88
+/// The next moment at which something happens without a finger moving, or 0.
+const DUE: u64 = 96
+/// Numbers for whoever watches fingers.
+const WORDS: u64 = 104
+const BYTES: u64 = WORDS + 24 * 8
+
+// Words of all that watch one finger: where it came down and where it is, on the screen; when it
+// came down; and how many are down.
+const START_X: u64 = WORDS
+const START_Y: u64 = WORDS + 8
+const X: u64 = WORDS + 16
+const Y: u64 = WORDS + 24
+const SINCE: u64 = WORDS + 32
+const FINGERS: u64 = WORDS + 40
+/// For taps: how many were made.
+const TAPS: u64 = WORDS + 48
+/// For drags: where the last steps were and when, for the speed.
+const PAST: u64 = WORDS + 48
+const PAST_ROWS: u64 = 4
+const SPEED_X: u64 = PAST + PAST_ROWS * 24
+const SPEED_Y: u64 = SPEED_X + 8
+/// For two fingers: which they are, where each came down and is, and what was measured last.
+const SECOND_X: u64 = WORDS + 48
+const SECOND_Y: u64 = WORDS + 56
+const FAR: u64 = WORDS + 64
+const TURN: u64 = WORDS + 72
+const MEASURED: u64 = WORDS + 80
+const BEFORE: u64 = WORDS + 88
+const RATE: u64 = WORDS + 96
+const FIRST_FINGER: u64 = WORDS + 168
+
+/// How far a finger may stray and still tap.
+const TAP_SLOP: f64 = 10.0
+/// How long the finger may stay down, and how soon the next tap has to come.
+const TAP_HELD: u64 = 750_000_000
+const TAP_AGAIN: u64 = 350_000_000
+
+/// What happened: a finger, or only that time has passed.
+@derive(Copy, Eq, Show)
+pub enum What { Down, Move, Up, Cancel, Time }
+
+@derive(Copy)
+pub struct Input {
+    pub what: What
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub finger: u64 = 0
+}
+
+// ---- making the tree ----
+
+/// The tree for the gesture of type `t` at `at`.
+pub fn create(t: u64, at: u64) -> u64 needs { guest.App } {
+    let r = heap.zalloc(BYTES)
+    k.w64(r + TYPE, t)
+    k.w64(r + KIND, kind_of(t))
+    bind(r, at)
+    r
+}
+
+priv fn kind_of(t: u64) -> u64 needs { guest.App } {
+    if swift.abi.kind(t) == swift.abi.OPTIONAL { return swiftui.gestures.MAYBE }
+    swiftui.types.kind(t)
+}
+
+/// The type of a gesture's values.
+priv fn value_of_type(t: u64) -> u64 needs { guest.App } {
+    let w = swift.witness.find(t, swift.types.find("7SwiftUI7GestureP"))
+    if w == 0 { k.die("${swift.show.type_path(t)} is used as a gesture but is none") }
+    swift.witness.associated(w, t, swiftui.gestures.VALUE_AT)
+}
+
+priv fn field(r: u64, i: u64) -> (u64, u64) needs { guest.App } {
+    let f = swift.meta.field(swift.meta.fields(k.r64(r + TYPE)), i)
+    (k.r64(r + AT) + f.offset, f.type_)
+}
+
+/// The gesture's value is at `at` now. Makes the recognizers inside if they are not there yet.
+pub fn bind(r: u64, at: u64) needs { guest.App } {
+    k.w64(r + AT, at)
+    match k.r64(r + KIND) {
+        swiftui.gestures.CHANGED | swiftui.gestures.FINISHED | swiftui.gestures.UPDATING | swiftui.gestures.MAPPED => inside(r, FIRST, field(r, 0))
+        swiftui.gestures.SEQUENCE | swiftui.gestures.TOGETHER | swiftui.gestures.EITHER => {
+            inside(r, FIRST, field(r, 0))
+            inside(r, SECOND, field(r, 1))
+        }
+        swiftui.gestures.ANY => {
+            let (value, t) = swiftui.values.held(k.r64(at))
+            inside(r, FIRST, (value, t))
+        }
+        swiftui.gestures.MAYBE => {
+            if swift.values.case_of(at, k.r64(r + TYPE)) == 0 { inside(r, FIRST, (at, swift.abi.argument(k.r64(r + TYPE), 0))) } else { inside(r, FIRST, (0, 0)) }
+        }
+        swiftui.types.PLAIN => inside(r, FIRST, body(r))
+        _ => {}
+    }
+}
+
+priv fn inside(r: u64, which: u64, gesture: (u64, u64)) needs { guest.App } {
+    let (at, t) = gesture
+    let have = k.r64(r + which)
+    if have != 0 && k.r64(have + TYPE) == t {
+        bind(have, at)
+        return
+    }
+    if have != 0 { free(have) }
+    k.w64(r + which, if t == 0 { 0 } else { create(t, at) })
+}
+
+/// Asks a gesture of the app's for its body, and returns where that is and its type.
+priv fn body(r: u64) -> (u64, u64) needs { guest.App } {
+    let t = k.r64(r + TYPE)
+    let protocol = swift.types.find("7SwiftUI7GestureP")
+    let w = swift.witness.find(t, protocol)
+    if w == 0 { k.die("${swift.show.type_path(t)} is used as a gesture but is none") }
+    let made = swift.witness.associated(w, t, swiftui.gestures.BODY_AT)
+    if made == 0 { k.die("the gesture ${swift.show.type_path(t)} has a body of a type we cannot make") }
+    let old = k.r64(r + BODY)
+    let room = swift.values.room(made)
+    let run = swift.code.Call.to(k.r64(w + swift.types.slot(protocol, "4body4BodyQzvg") * 8))
+    run.result_at(room)
+    run.self_(k.r64(r + AT))
+    run.x(0, t)
+    run.x(1, w)
+    run.run()
+    run.done()
+    k.w64(r + BODY, room)
+    if old != 0 { swift.values.drop(old, made) }
+    (room, made)
+}
+
+pub fn free(r: u64) needs { guest.App } {
+    if k.r64(r + VALUE) != 0 {
+        if k.r64(r + HAS) != 0 { swift.values.destroy(k.r64(r + VALUE), k.r64(r + VALUE_TYPE)) }
+        heap.free(k.r64(r + VALUE))
+    }
+    if k.r64(r + LAST) != 0 { swift.values.drop(k.r64(r + LAST), value_of_type(k.r64(k.r64(r + FIRST) + TYPE))) }
+    let inner = k.r64(r + FIRST)
+    if k.r64(r + BODY) != 0 { swift.values.drop(k.r64(r + BODY), k.r64(inner + TYPE)) }
+    if inner != 0 { free(inner) }
+    if k.r64(r + SECOND) != 0 { free(k.r64(r + SECOND)) }
+    heap.free(r)
+}
+
+/// Starts from the beginning.
+priv fn reset(r: u64) needs { guest.App } {
+    if k.r64(r + VALUE) != 0 && k.r64(r + HAS) != 0 { swift.values.destroy(k.r64(r + VALUE), k.r64(r + VALUE_TYPE)) }
+    k.w64(r + HAS, 0)
+    k.w64(r + PHASE, POSSIBLE)
+    k.w64(r + SAID, 0)
+    k.w64(r + DUE, 0)
+    let _ = k.Sys.memset(r + WORDS, 0, BYTES - WORDS)
+    if k.r64(r + FIRST) != 0 { reset(k.r64(r + FIRST)) }
+    if k.r64(r + SECOND) != 0 { reset(k.r64(r + SECOND)) }
+}
+
+// ---- values ----
+
+/// Room for a new value of its own; the one before has ended.
+priv fn room(r: u64) -> u64 needs { guest.App } {
+    if k.r64(r + VALUE) == 0 {
+        let t = value_of_type(k.r64(r + TYPE))
+        k.w64(r + VALUE_TYPE, t)
+        k.w64(r + VALUE, swift.values.room(t))
+    } else if k.r64(r + HAS) != 0 { swift.values.destroy(k.r64(r + VALUE), k.r64(r + VALUE_TYPE)) }
+    k.w64(r + HAS, 1)
+    k.r64(r + VALUE)
+}
+
+/// Where a gesture's value is, or 0 if it has none.
+priv fn value(r: u64) -> u64 needs { std.Unsafe } {
+    if k.r64(r + HAS) == 0 { return 0 }
+    if k.r64(r + VALUE) != 0 { return k.r64(r + VALUE) }
+    value(k.r64(r + FIRST))
+}
+
+pub fn phase(r: u64) -> u64 needs { std.Unsafe } { k.r64(r + PHASE) }
+priv fn become(r: u64, phase: u64) needs { std.Unsafe } { k.w64(r + PHASE, phase) }
+priv fn is_over(r: u64) -> bool needs { std.Unsafe } { k.r64(r + PHASE) >= ENDED }
+
+/// The next moment at which something in the tree happens by itself, or 0.
+pub fn due(r: u64) -> u64 needs { std.Unsafe } {
+    let first = if is_over(r) { 0 } else { k.r64(r + DUE) }
+    for which in [FIRST, SECOND] {
+        let c = k.r64(r + which)
+        let d = if c == 0 || is_over(r) { 0 } else { due(c) }
+        if d != 0 && (first == 0 || d < first) { first = d }
+    }
+    first
+}
+
+// ---- events ----
+
+/// Tells the tree what happened. `i` is the view the gesture is on.
+pub fn advance(r: u64, i: u64, e: Input) needs { guest.App } {
+    if is_over(r) { return }
+    match k.r64(r + KIND) {
+        swiftui.gestures.TAP | swiftui.gestures.TAP_AT | swiftui.gestures.ON_TAP | swiftui.gestures.ON_TAP_AT => tap(r, i, e)
+        swiftui.gestures.LONG_PRESS | swiftui.gestures.ON_LONG_PRESS => press(r, e)
+        swiftui.gestures.DRAG => drag(r, i, e)
+        swiftui.gestures.MAGNIFY | swiftui.gestures.MAGNIFICATION | swiftui.gestures.ROTATE | swiftui.gestures.ROTATION => pinch(r, i, e)
+        swiftui.gestures.SEQUENCE => {
+            let (a, b) = (k.r64(r + FIRST), k.r64(r + SECOND))
+            if phase(a) != ENDED {
+                advance(a, i, e)
+                become(r, if phase(a) == ENDED { ACTIVE } else { phase(a) })
+                if phase(a) == ENDED && e.what != .Up {
+                    // The next one starts with the finger that is still down.
+                    let (x, y) = finger(a, e)
+                    advance(b, i, Input { what: .Down, x, y, finger: e.finger })
+                }
+            } else { advance(b, i, e) }
+            if phase(a) == ENDED && is_over(b) { become(r, phase(b)) }
+            sequence_value(r, a, b)
+        }
+        swiftui.gestures.TOGETHER => {
+            let (a, b) = (k.r64(r + FIRST), k.r64(r + SECOND))
+            advance(a, i, e)
+            advance(b, i, e)
+            become(r, together(phase(a), phase(b)))
+            both_value(r, a, b)
+        }
+        swiftui.gestures.EITHER => {
+            let (a, b) = (k.r64(r + FIRST), k.r64(r + SECOND))
+            advance(a, i, e)
+            advance(b, i, e)
+            // The second one counts once the first has failed.
+            let which = if phase(a) == FAILED { 1 } else { 0 }
+            let c = if which == 1 { b } else { a }
+            become(r, phase(c))
+            if value(c) != 0 {
+                let at = room(r)
+                swift.values.copy(at, value(c), value_of_type(k.r64(c + TYPE)))
+                swift.values.set_case(at, which, k.r64(r + VALUE_TYPE))
+            }
+        }
+        _ => {
+            let c = k.r64(r + FIRST)
+            if c == 0 {
+                become(r, FAILED)
+                return
+            }
+            advance(c, i, e)
+            become(r, phase(c))
+            if k.r64(r + KIND) != swiftui.gestures.MAPPED { k.w64(r + HAS, k.r64(c + HAS)) } else if value(c) != 0 { map(r, value(c)) }
+        }
+    }
+}
+
+/// Both at once: over when both are, and failed only if both have.
+priv fn together(a: u64, b: u64) -> u64 {
+    if a == FAILED { return b }
+    if b == FAILED { return a }
+    if a == ENDED && b == ENDED { return ENDED }
+    if a == POSSIBLE && b == POSSIBLE { return POSSIBLE }
+    if a == POSSIBLE && b == ENDED || a == ENDED && b == POSSIBLE { return POSSIBLE }
+    ACTIVE
+}
+
+/// Where the finger is, for a gesture that starts in the middle.
+priv fn finger(r: u64, e: Input) -> (f64, f64) needs { std.Unsafe } {
+    if e.what != .Time { return (e.x, e.y) }
+    (k.rf64(swiftui.gestures.FINGER_X), k.rf64(swiftui.gestures.FINGER_Y))
+}
+
+/// `.first(value)`, or `.second(value, value?)`.
+priv fn sequence_value(r: u64, a: u64, b: u64) needs { guest.App } {
+    if value(a) == 0 { return }
+    let at = room(r)
+    let t = k.r64(r + VALUE_TYPE)
+    let first = value_of_type(k.r64(a + TYPE))
+    swift.values.copy(at, value(a), first)
+    if phase(a) != ENDED {
+        swift.values.set_case(at, 0, t)
+        return
+    }
+    let second = value_of_type(k.r64(b + TYPE))
+    let maybe = swift.meta.optional(second)
+    let to = at + swift.abi.align_up(swift.abi.size(first), swift.abi.align_mask(maybe))
+    put_maybe(to, value(b), second, maybe)
+    swift.values.set_case(at, 1, t)
+}
+
+priv fn both_value(r: u64, a: u64, b: u64) needs { guest.App } {
+    if value(a) == 0 && value(b) == 0 { return }
+    let at = room(r)
+    let block = swift.meta.fields(k.r64(r + VALUE_TYPE))
+    for (j, c) in [(0u64, a), (1u64, b)] {
+        let f = swift.meta.field(block, j)
+        put_maybe(at + f.offset, value(c), value_of_type(k.r64(c + TYPE)), f.type_)
+    }
+}
+
+priv fn put_maybe(to: u64, from: u64, t: u64, maybe: u64) needs { guest.App } {
+    let _ = k.Sys.memset(to, 0, swift.abi.size(maybe))
+    if from != 0 { swift.values.copy(to, from, t) }
+    swift.values.set_case(to, if from == 0 { 1 } else { 0 }, maybe)
+}
+
+/// The value of `map`: what the app's function makes of the one inside.
+priv fn map(r: u64, from: u64) needs { guest.App } {
+    let (at, _) = field(r, 1)
+    let to = room(r)
+    let c = swift.code.Call.to(k.r64(at))
+    c.result_at(to)
+    c.x(0, from)
+    c.self_(k.r64(at + 8))
+    c.run()
+    c.done()
+}
+
+// ---- gestures that watch fingers ----
+
+priv fn number(r: u64, name: str) -> u64 needs { guest.App } { k.r64(k.r64(r + AT) + swift.meta.field_named(k.r64(r + TYPE), name).offset) }
+priv fn real(r: u64, name: str) -> f64 needs { guest.App } { k.rf64(k.r64(r + AT) + swift.meta.field_named(k.r64(r + TYPE), name).offset) }
+
+priv fn distance(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+/// A finger came down: the first of them is remembered.
+priv fn land(r: u64, e: Input) needs { std.Unsafe } {
+    k.w64(r + FINGERS, k.r64(r + FINGERS) + 1)
+    if k.r64(r + FINGERS) > 1 { return }
+    k.wf64(r + START_X, e.x)
+    k.wf64(r + START_Y, e.y)
+    k.wf64(r + X, e.x)
+    k.wf64(r + Y, e.y)
+    k.w64(r + SINCE, sched.now())
+}
+
+priv fn tap(r: u64, i: u64, e: Input) needs { guest.App } {
+    match e.what {
+        .Down => {
+            land(r, e)
+            if k.r64(r + FINGERS) > 1 { become(r, FAILED) }
+            k.w64(r + DUE, sched.now() + TAP_HELD)
+        }
+        .Move => { if distance(e.x - k.rf64(r + START_X), e.y - k.rf64(r + START_Y)) > TAP_SLOP { become(r, FAILED) } }
+        .Up => {
+            k.w64(r + FINGERS, 0)
+            k.w64(r + TAPS, k.r64(r + TAPS) + 1)
+            k.w64(r + DUE, sched.now() + TAP_AGAIN)
+            if k.r64(r + TAPS) < number(r, "count") { return }
+            let kind = k.r64(r + KIND)
+            if kind == swiftui.gestures.TAP_AT {
+                let p = place(r, i, e.x, e.y)
+                let at = room(r)
+                k.wf64(at, p.x)
+                k.wf64(at + 8, p.y)
+            } else {
+                k.wf64(r + X, e.x)
+                k.wf64(r + Y, e.y)
+                k.w64(r + HAS, 1)
+                if kind == swiftui.gestures.TAP { let _ = room(r) }
+            }
+            become(r, ENDED)
+        }
+        .Cancel => become(r, FAILED)
+        .Time => { if k.r64(r + DUE) != 0 && sched.now() >= k.r64(r + DUE) { become(r, FAILED) } }
+    }
+}
+
+priv fn press(r: u64, e: Input) needs { guest.App } {
+    match e.what {
+        .Down => {
+            land(r, e)
+            let least = real(r, "minimumDuration")
+            k.w64(r + DUE, sched.now() + nanoseconds(least))
+            say_pressed(r)
+            if least <= 0.0 { become(r, ENDED) }
+        }
+        .Move => { if distance(e.x - k.rf64(r + START_X), e.y - k.rf64(r + START_Y)) > real(r, "maximumDistance") { become(r, FAILED) } }
+        .Up | .Cancel => become(r, FAILED)
+        .Time => { if k.r64(r + DUE) != 0 && sched.now() >= k.r64(r + DUE) { become(r, ENDED) } }
+    }
+}
+
+priv fn say_pressed(r: u64) needs { guest.App } {
+    if k.r64(r + KIND) == swiftui.gestures.LONG_PRESS { k.w8(room(r), 1) }
+    k.w64(r + HAS, 1)
+}
+
+pub fn nanoseconds(seconds: f64) -> u64 { if seconds <= 0.0 { 0 } else if seconds > 1.0e9 { 1_000_000_000_000_000_000 } else { (seconds * 1.0e9 + 0.5).to_u64() } }
+
+/// A point on the screen as the gesture's coordinate space has it.
+priv fn place(r: u64, i: u64, x: f64, y: f64) -> geo.Point needs { guest.App } {
+    let f = swift.meta.field_named(k.r64(r + TYPE), "space")
+    let p = swiftui.touch.local(i, x, y)
+    let space = swiftui.spaces.in_space(i, f.type_, k.r64(r + AT) + f.offset)
+    geo.point(p.x + space.x, p.y + space.y)
+}
+
+priv fn drag(r: u64, i: u64, e: Input) needs { guest.App } {
+    match e.what {
+        .Down => {
+            land(r, e)
+            if k.r64(r + FINGERS) > 1 { return }
+            step(r, e.x, e.y)
+            k.w64(r + FIRST_FINGER, e.finger)
+            if real(r, "minimumDistance") <= 0.0 {
+                drag_value(r, i)
+                become(r, ACTIVE)
+            }
+        }
+        .Move => {
+            if e.finger != k.r64(r + FIRST_FINGER) { return }
+            step(r, e.x, e.y)
+            if phase(r) == POSSIBLE && distance(e.x - k.rf64(r + START_X), e.y - k.rf64(r + START_Y)) < real(r, "minimumDistance") { return }
+            drag_value(r, i)
+            become(r, ACTIVE)
+        }
+        .Up => {
+            if e.finger != k.r64(r + FIRST_FINGER) { return }
+            step(r, e.x, e.y)
+            if phase(r) == ACTIVE {
+                drag_value(r, i)
+                become(r, ENDED)
+            } else { become(r, FAILED) }
+        }
+        .Cancel => become(r, FAILED)
+        .Time => {}
+    }
+}
+
+/// Notes where the finger is, and how fast it moves: over the last few steps, and nothing if it
+/// has stood still since.
+priv fn step(r: u64, x: f64, y: f64) needs { std.Unsafe, k.Sys } {
+    k.wf64(r + X, x)
+    k.wf64(r + Y, y)
+    let now = sched.now()
+    let _ = k.Sys.memmove(r + PAST + 24, r + PAST, (PAST_ROWS - 1) * 24)
+    k.w64(r + PAST, now)
+    k.wf64(r + PAST + 8, x)
+    k.wf64(r + PAST + 16, y)
+    let (vx, vy) = (0.0f64, 0.0f64)
+    for j in 1..PAST_ROWS {
+        let row = r + PAST + j * 24
+        if k.r64(row) == 0 || now - k.r64(row) > 100_000_000 || now == k.r64(row) { continue }
+        let dt = (now - k.r64(row)).to_f64() / 1.0e9
+        vx = (x - k.rf64(row + 8)) / dt
+        vy = (y - k.rf64(row + 16)) / dt
+    }
+    k.wf64(r + SPEED_X, vx)
+    k.wf64(r + SPEED_Y, vy)
+}
+
+/// `DragGesture.Value`: when, where, where it started and how fast.
+priv fn drag_value(r: u64, i: u64) needs { guest.App } {
+    let from = place(r, i, k.rf64(r + START_X), k.rf64(r + START_Y))
+    let to = place(r, i, k.rf64(r + X), k.rf64(r + Y))
+    let at = room(r)
+    swiftui.gestures.put_time(at)
+    k.wf64(at + 8, to.x)
+    k.wf64(at + 16, to.y)
+    k.wf64(at + 24, from.x)
+    k.wf64(at + 32, from.y)
+    k.wf64(at + 40, k.rf64(r + SPEED_X))
+    k.wf64(at + 48, k.rf64(r + SPEED_Y))
+}
+
+/// Two fingers: how far they are apart and how they lie, against the moment the second came down.
+priv fn pinch(r: u64, i: u64, e: Input) needs { guest.App } {
+    match e.what {
+        .Down => {
+            land(r, e)
+            if k.r64(r + FINGERS) == 1 { k.w64(r + FIRST_FINGER, e.finger) }
+            if k.r64(r + FINGERS) != 2 { return }
+            k.wf64(r + SECOND_X, e.x)
+            k.wf64(r + SECOND_Y, e.y)
+            let (dx, dy) = (e.x - k.rf64(r + X), e.y - k.rf64(r + Y))
+            k.wf64(r + FAR, std.num.max(distance(dx, dy), 1.0))
+            k.wf64(r + TURN, dy.atan2(dx))
+            k.wf64(r + START_X, k.rf64(r + X) + dx / 2.0)
+            k.wf64(r + START_Y, k.rf64(r + Y) + dy / 2.0)
+            k.w64(r + BEFORE, sched.now())
+            k.wf64(r + MEASURED, if turns(r) { 0.0 } else { 1.0 })
+        }
+        .Move | .Up => {
+            let at = if e.finger == k.r64(r + FIRST_FINGER) { X } else { SECOND_X }
+            k.wf64(r + at, e.x)
+            k.wf64(r + at + 8, e.y)
+            if k.r64(r + FINGERS) < 2 {
+                if e.what == .Up { become(r, FAILED) }
+                return
+            }
+            measure(r, i)
+            if e.what == .Up { become(r, if phase(r) == ACTIVE { ENDED } else { FAILED }) }
+        }
+        .Cancel => become(r, FAILED)
+        .Time => {}
+    }
+}
+
+priv fn turns(r: u64) -> bool needs { std.Unsafe } { k.r64(r + KIND) == swiftui.gestures.ROTATE || k.r64(r + KIND) == swiftui.gestures.ROTATION }
+
+priv fn measure(r: u64, i: u64) needs { guest.App } {
+    let (dx, dy) = (k.rf64(r + SECOND_X) - k.rf64(r + X), k.rf64(r + SECOND_Y) - k.rf64(r + Y))
+    let before = k.rf64(r + MEASURED)
+    let now = if turns(r) {
+        // The shorter way round from where it was.
+        let a = dy.atan2(dx) - k.rf64(r + TURN)
+        let turn = 6.283185307179586
+        a + ((before - a) / turn).round() * turn
+    } else { distance(dx, dy) / k.rf64(r + FAR) }
+    let started = if turns(r) { now.abs() >= real(r, "minimumAngleDelta") } else { (now - 1.0).abs() >= real(r, "minimumScaleDelta") }
+    let time = sched.now()
+    if time > k.r64(r + BEFORE) {
+        k.wf64(r + RATE, (now - before) / ((time - k.r64(r + BEFORE)).to_f64() / 1.0e9))
+        k.w64(r + BEFORE, time)
+    }
+    k.wf64(r + MEASURED, now)
+    if phase(r) == POSSIBLE && !started { return }
+    become(r, ACTIVE)
+    let at = room(r)
+    if k.r64(r + KIND) == swiftui.gestures.MAGNIFICATION || k.r64(r + KIND) == swiftui.gestures.ROTATION {
+        k.wf64(at, now)
+        return
+    }
+    let p = swiftui.touch.local(i, k.rf64(r + START_X), k.rf64(r + START_Y))
+    swiftui.gestures.put_time(at)
+    k.wf64(at + 8, now)
+    k.wf64(at + 16, k.rf64(r + RATE))
+    k.wf64(at + 24, p.x / std.num.max(k.rf64(i + swiftui.items.W), 1.0))
+    k.wf64(at + 32, p.y / std.num.max(k.rf64(i + swiftui.items.H), 1.0))
+    k.wf64(at + 40, p.x)
+    k.wf64(at + 48, p.y)
+}
+
+// ---- telling the app ----
+
+/// Calls the functions of the app that have something new to hear, those inside first.
+pub fn speak(r: u64, i: u64) needs { guest.App } {
+    let (a, b) = (k.r64(r + FIRST), k.r64(r + SECOND))
+    match k.r64(r + KIND) {
+        swiftui.gestures.SEQUENCE => {
+            speak(a, i)
+            if phase(a) == ENDED { speak(b, i) }
+        }
+        swiftui.gestures.EITHER => {
+            speak(a, i)
+            if phase(a) == FAILED { speak(b, i) }
+        }
+        swiftui.gestures.TOGETHER => {
+            speak(a, i)
+            speak(b, i)
+        }
+        swiftui.gestures.CHANGED => {
+            speak(a, i)
+            if phase(a) <= ENDED && value(a) != 0 { tell_changed(r, a) }
+        }
+        swiftui.gestures.FINISHED => {
+            speak(a, i)
+            if phase(a) != ENDED || k.r64(r + SAID) != 0 { return }
+            k.w64(r + SAID, 1)
+            run(field(r, 1).0, value(a))
+        }
+        swiftui.gestures.UPDATING => {
+            speak(a, i)
+            if phase(a) < ENDED { if value(a) != 0 { update_state(r, value(a)) } } else if k.r64(r + SAID) == 1 {
+                k.w64(r + SAID, 2)
+                reset_state(r)
+            }
+        }
+        swiftui.gestures.ON_TAP | swiftui.gestures.ON_TAP_AT => {
+            if phase(r) != ENDED || k.r64(r + SAID) != 0 { return }
+            k.w64(r + SAID, 1)
+            let at = k.r64(r + AT) + swift.meta.field_named(k.r64(r + TYPE), "action").offset
+            if k.r64(r + KIND) == swiftui.gestures.ON_TAP { swift.code.run_closure(k.r64(at), k.r64(at + 8)) } else {
+                let p = place(r, i, k.rf64(r + X), k.rf64(r + Y))
+                let c = swift.code.Call.to(k.r64(at))
+                c.d(0, p.x)
+                c.d(1, p.y)
+                c.self_(k.r64(at + 8))
+                c.run()
+                c.done()
+            }
+        }
+        swiftui.gestures.ON_LONG_PRESS => {
+            // `SAID` is 1 while the app knows that the finger is down.
+            let pressed = phase(r) == POSSIBLE && k.r64(r + HAS) != 0
+            let known = k.r64(r + SAID) == 1
+            if pressed && !known {
+                k.w64(r + SAID, 1)
+                tell_pressing(r, true)
+            } else if !pressed && known {
+                k.w64(r + SAID, 2)
+                tell_pressing(r, false)
+                let at = k.r64(r + AT) + swift.meta.field_named(k.r64(r + TYPE), "action").offset
+                if phase(r) == ENDED { swift.code.run_closure(k.r64(at), k.r64(at + 8)) }
+            }
+        }
+        _ => { if a != 0 { speak(a, i) } }
+    }
+}
+
+priv fn tell_pressing(r: u64, on: bool) needs { guest.App } {
+    let at = k.r64(r + AT) + swift.meta.field_named(k.r64(r + TYPE), "pressing").offset
+    if k.r64(at) == 0 { return }
+    let c = swift.code.Call.to(k.r64(at))
+    c.x(0, if on { 1 } else { 0 })
+    c.self_(k.r64(at + 8))
+    c.run()
+    c.done()
+}
+
+/// Calls the closure at `at` with a value by address, as functions of generic types want it.
+priv fn run(at: u64, value: u64) needs { guest.App } {
+    let c = swift.code.Call.to(k.r64(at))
+    c.x(0, value)
+    c.self_(k.r64(at + 8))
+    c.run()
+    c.done()
+}
+
+priv fn tell_changed(r: u64, a: u64) needs { guest.App } {
+    let t = value_of_type(k.r64(a + TYPE))
+    let last = k.r64(r + LAST)
+    if last != 0 && swift.hashing.equal(last, value(a), t) { return }
+    let kept = swift.values.room(t)
+    swift.values.copy(kept, value(a), t)
+    k.w64(r + LAST, kept)
+    if last != 0 { swift.values.drop(last, t) }
+    run(field(r, 1).0, kept)
+}
+
+/// The location behind the `GestureState` that a gesture updates, or 0, and the type of its value.
+priv fn state_of(r: u64) -> (u64, u64, u64) needs { guest.App } {
+    let (at, t) = field(r, 1)
+    let state = swift.meta.field(swift.meta.fields(t), 0).type_
+    (k.r64(at + swift.meta.field(swift.meta.fields(state), 1).offset), at, t)
+}
+
+/// Runs the body of `updating` with the state as it is and a new transaction, in which the state
+/// is then set.
+priv fn update_state(r: u64, value: u64) needs { guest.App } {
+    k.w64(r + SAID, 1)
+    let (o, _, _) = state_of(r)
+    if o == 0 { return }
+    let t = swiftui.state.type_of(o)
+    let room = swift.values.room(t)
+    swiftui.state.peek(o, room)
+    let transaction = heap.zalloc(8)
+    let at = field(r, 2).0
+    let c = swift.code.Call.to(k.r64(at))
+    c.x(0, value)
+    c.x(1, room)
+    c.x(2, transaction)
+    c.self_(k.r64(at + 8))
+    c.run()
+    c.done()
+    let before = swiftui.values.begin_transaction(k.r64(transaction))
+    heap.free(transaction)
+    swiftui.state.write(o, room)
+    heap.free(room)
+    swiftui.values.end_transaction(before)
+}
+
+/// The gesture is over: its state is what it was at first.
+priv fn reset_state(r: u64) needs { guest.App } {
+    let (o, at, t) = state_of(r)
+    if o == 0 { return }
+    swiftui.wrappers.reset_gesture(o, at, t)
+}
+
+/// The fingers are not this gesture's any more: whoever updates a state sets it back.
+pub fn cancel(r: u64, i: u64) needs { guest.App } {
+    give_up(r)
+    speak(r, i)
+}
+
+priv fn give_up(r: u64) needs { std.Unsafe } {
+    if !is_over(r) { become(r, FAILED) }
+    if k.r64(r + FIRST) != 0 { give_up(k.r64(r + FIRST)) }
+    if k.r64(r + SECOND) != 0 { give_up(k.r64(r + SECOND)) }
+}
