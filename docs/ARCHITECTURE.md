@@ -81,7 +81,8 @@ an iPhone prints.
 
 ## The screen (`layer.blood`, `draw/src/list.blood`)
 
-Frameworks keep one tree of layers. `layer.picture()` turns it into a display list; whoever wants
+Frameworks keep one tree of layers. `layer.picture()` turns it into a display list, with the status
+bar, Dynamic Island and home bar of `chrome.blood` on top (for UIKit and SwiftUI apps); whoever wants
 pixels rasterizes the list. A running app never draws pixels.
 
 `runloop.run()` is the main thread's loop: due work, then touches (`ui.handle`), then animation
