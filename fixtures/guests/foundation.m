@@ -394,6 +394,40 @@ static void observing(void) {
     a.balance = 1; a.first = @"x"; a.owner.name = @"y"; printf("quiet again\n");
 }
 
+/// A tree whose parts know the whole.
+@interface Branch : NSObject <NSSecureCoding>
+@property (copy) NSString *label;
+@property (retain) NSMutableArray *twigs;
+@property (assign) Branch *parent;
+@property double length;
+@end
+@implementation Branch
++ (BOOL)supportsSecureCoding { return YES; }
++ (instancetype)labelled:(NSString *)s { Branch *b = [[[self alloc] init] autorelease]; b.label = s; b.twigs = [NSMutableArray array]; b.length = s.length / 2.0; return b; }
+- (void)dealloc { [_label release]; [_twigs release]; [super dealloc]; }
+- (void)add:(Branch *)b { b.parent = self; [_twigs addObject:b]; }
+- (void)encodeWithCoder:(NSCoder *)c { [c encodeObject:_label forKey:@"label"]; [c encodeObject:_twigs forKey:@"twigs"]; [c encodeObject:_parent forKey:@"parent"]; [c encodeDouble:_length forKey:@"length"]; [c encodeBool:YES forKey:@"flag"]; }
+- (instancetype)initWithCoder:(NSCoder *)c { if ((self = [super init])) { _label = [[c decodeObjectOfClass:[NSString class] forKey:@"label"] copy]; _twigs = [[c decodeObjectOfClasses:[NSSet setWithObjects:[NSMutableArray class], [Branch class], nil] forKey:@"twigs"] retain]; _parent = [c decodeObjectOfClass:[Branch class] forKey:@"parent"]; _length = [c decodeDoubleForKey:@"length"]; if (![c decodeBoolForKey:@"flag"] || [c containsValueForKey:@"other"]) printf("wrong\n"); } return self; }
+@end
+
+static void archives(void) {
+    title("archives and expressions");
+    Branch *root = [Branch labelled:@"trunk"]; [root add:[Branch labelled:@"left é"]]; [root add:[Branch labelled:@"right"]]; NSError *e = nil;
+    NSData *d = [NSKeyedArchiver archivedDataWithRootObject:root requiringSecureCoding:YES error:&e]; Branch *back = [NSKeyedUnarchiver unarchivedObjectOfClass:[Branch class] fromData:d error:&e]; Branch *second = back.twigs[1];
+    printf("back %s, %lu twigs, second %s %g, its parent is the root %s\n", back.label.UTF8String, back.twigs.count, second.label.UTF8String, second.length, yn(second.parent == back)); [back.twigs addObject:@"still changeable"];
+    NSDictionary *mixed = @{@"when": [NSDate dateWithTimeIntervalSince1970:86400], @"url": [NSURL URLWithString:@"http://h/p"], @"set": [NSSet setWithObject:@3], @"data": [NSData dataWithBytes:"ab" length:2], @"null": NSNull.null, @"n": @[@1.5, @YES], @"range": [NSValue valueWithRange:NSMakeRange(1, 2)]};
+    say("mixed survives", [[NSKeyedUnarchiver unarchivedObjectOfClasses:[NSSet setWithObjects:[NSDictionary class], [NSDate class], [NSURL class], [NSSet class], [NSData class], [NSNull class], [NSArray class], [NSValue class], nil] fromData:[NSKeyedArchiver archivedDataWithRootObject:mixed requiringSecureCoding:NO error:nil] error:nil] isEqual:mixed] ? @"yes" : @"no");
+    say("archive format", [[NSPropertyListSerialization propertyListWithData:d options:0 format:nil error:nil] objectForKey:@"$archiver"]);
+    say("no archive", [NSKeyedUnarchiver unarchivedObjectOfClass:[NSArray class] fromData:[@"junk" dataUsingEncoding:4] error:&e]); printf("error %ld\n", e.code);
+
+    NSString *log = @"é 12:30 start\n14:05 stop"; NSRange all = NSMakeRange(0, log.length);
+    NSRegularExpression *time = [NSRegularExpression regularExpressionWithPattern:@"(\\d+):(\\d+) (\\w+)" options:0 error:&e];
+    for (NSTextCheckingResult *r in [time matchesInString:log options:0 range:all]) printf("[%s at %lu, %lu groups, %s] ", [log substringWithRange:[r rangeAtIndex:3]].UTF8String, r.range.location, r.numberOfRanges - 1, [log substringWithRange:[r rangeAtIndex:1]].UTF8String);
+    printf("\n"); say("rewritten", [time stringByReplacingMatchesInString:log options:0 range:all withTemplate:@"$3@$1h$2"]);
+    printf("lines %lu, none %s\n", [[NSRegularExpression regularExpressionWithPattern:@"^.*$" options:NSRegularExpressionAnchorsMatchLines error:nil] numberOfMatchesInString:log options:0 range:all], yn([time firstMatchInString:@"nothing" options:0 range:NSMakeRange(0, 7)] == nil));
+    say("bad pattern", [NSRegularExpression regularExpressionWithPattern:@"(" options:0 error:&e]); printf("error %ld\n", e.code);
+}
+
 static void core(void) {
     title("CoreFoundation");
     CFStringRef s = CFStringCreateWithCString(NULL, "core", kCFStringEncodingUTF8);
@@ -418,6 +452,7 @@ int main(int argc, char **argv) {
     @autoreleasepool { theApp(); }
     @autoreleasepool { predicates(); }
     @autoreleasepool { observing(); }
+    @autoreleasepool { archives(); }
     @autoreleasepool { core(); }
     printf("\npeople left %d\n", alivePeople);
     return 0;

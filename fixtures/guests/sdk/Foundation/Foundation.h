@@ -912,6 +912,46 @@ enum { NSPropertyListXMLFormat_v1_0 = 100, NSPropertyListBinaryFormat_v1_0 = 200
 + (id)propertyListWithData:(NSData *)d options:(NSUInteger)opts format:(NSUInteger *)format error:(NSError **)error;
 @end
 
+@interface NSCoder : NSObject
+- (void)encodeObject:(id)o forKey:(NSString *)key;
+- (void)encodeInteger:(NSInteger)v forKey:(NSString *)key;
+- (void)encodeInt:(int)v forKey:(NSString *)key;
+- (void)encodeBool:(BOOL)v forKey:(NSString *)key;
+- (void)encodeDouble:(double)v forKey:(NSString *)key;
+- (void)encodeFloat:(float)v forKey:(NSString *)key;
+- (id)decodeObjectForKey:(NSString *)key;
+- (id)decodeObjectOfClass:(Class)c forKey:(NSString *)key;
+- (id)decodeObjectOfClasses:(NSSet *)c forKey:(NSString *)key;
+- (NSInteger)decodeIntegerForKey:(NSString *)key;
+- (int)decodeIntForKey:(NSString *)key;
+- (BOOL)decodeBoolForKey:(NSString *)key;
+- (double)decodeDoubleForKey:(NSString *)key;
+- (float)decodeFloatForKey:(NSString *)key;
+- (BOOL)containsValueForKey:(NSString *)key;
+@end
+@interface NSKeyedArchiver : NSCoder
++ (NSData *)archivedDataWithRootObject:(id)o requiringSecureCoding:(BOOL)secure error:(NSError **)error;
+@end
+@interface NSKeyedUnarchiver : NSCoder
++ (id)unarchivedObjectOfClass:(Class)c fromData:(NSData *)d error:(NSError **)error;
++ (id)unarchivedObjectOfClasses:(NSSet *)c fromData:(NSData *)d error:(NSError **)error;
+@end
+
+@interface NSTextCheckingResult : NSObject
+@property (readonly) NSRange range;
+@property (readonly) NSUInteger numberOfRanges;
+- (NSRange)rangeAtIndex:(NSUInteger)i;
+@end
+@interface NSRegularExpression : NSObject <NSCopying>
++ (instancetype)regularExpressionWithPattern:(NSString *)p options:(NSUInteger)o error:(NSError **)error;
+@property (readonly) NSUInteger numberOfCaptureGroups;
+- (NSArray<NSTextCheckingResult *> *)matchesInString:(NSString *)s options:(NSUInteger)o range:(NSRange)r;
+- (NSTextCheckingResult *)firstMatchInString:(NSString *)s options:(NSUInteger)o range:(NSRange)r;
+- (NSUInteger)numberOfMatchesInString:(NSString *)s options:(NSUInteger)o range:(NSRange)r;
+- (NSString *)stringByReplacingMatchesInString:(NSString *)s options:(NSUInteger)o range:(NSRange)r withTemplate:(NSString *)t;
+@end
+enum { NSRegularExpressionCaseInsensitive = 1, NSRegularExpressionDotMatchesLineSeparators = 8, NSRegularExpressionAnchorsMatchLines = 16 };
+
 // ---- calendars and formatters ----
 
 @interface NSLocale : NSObject <NSCopying>
