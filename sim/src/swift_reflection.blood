@@ -1,0 +1,224 @@
+/// What the runtime tells about types without a value: their fields and mangled names. Apps do not
+/// see this in the standard library's interface, but libraries that print or compare any value do
+/// use it: `_forEachField(of:)`, `_mangledTypeName`, `swift_reflectionMirror_recursiveCount`.
+namespace swift.reflection
+
+@derive(Copy, Eq, Show)
+enum Fn {
+    Mangled, Fields, FieldPaths, PathAt, Count, FieldType, FieldOffset, KindFromRaw, KindRaw,
+    /// The same names for C: an address and a length.
+    MangledForC, NameForC,
+    /// Functions that a loaded library may replace, and what they were before.
+    Replacement, Original,
+    SameDeclaration,
+    /// Options: `n` is what they are.
+    Options, OptionsRaw
+}
+
+const OPTIONS: str = "s17_EachFieldOptionsV"
+const METADATA_KIND: str = "s13_MetadataKindO"
+/// The type is a class.
+const CLASS_TYPE: u64 = 1
+/// Fields that key paths cannot lead to are left out instead of ending it all.
+const IGNORE_UNKNOWN: u64 = 2
+
+/// What `Metadata.getKind()` answers for each case of `_MetadataKind`; the last stands for the rest.
+const KINDS: [u64; 16] = [0, 0x200, 0x201, 0x202, 0x203, 0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x400, 0x500, 0x501, 0xffff]
+const UNKNOWN: u64 = 15
+
+pub fn name(i: u64) -> str { TABLE[i].0.clone() }
+pub fn types(mut out: Vec<(u64, swift.types.Type)>) { for t in TYPES { out.push(t.clone()) } }
+/// Runs once, before the app is loaded, when everybody's types are declared.
+pub fn create() needs { std.Unsafe, k.Sys } { for c in CONFORMANCES { let _ = swift.witness.declare(c) } }
+pub fn symbols(mut out: Map<str, u64>) needs { guest.App } { swift.parts.export(mut out, api.REFLECTION, "", TABLE) }
+
+/// A stored property of a type, one of a class counting from the topmost class that is Swift's.
+@derive(Copy)
+struct Stored {
+    name: u64
+    type_: u64
+    offset: u64
+    /// Not `weak` or `unowned`, and a `var`.
+    strong: bool
+    mutable: bool
+}
+
+const IS_VAR: u32 = 2
+/// Where an empty name is, behind the kind that a closure is told about: elements of tuples have
+/// no names here.
+const NO_NAME: u64 = 8
+
+fn stored(mut out: Vec<Stored>, t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    match swift.abi.kind(t) {
+        swift.abi.TUPLE => {
+            for i in 0..swift.meta.tuple_count(t) { out.push(Stored { name: 0, type_: swift.meta.tuple_type(t, i), offset: swift.meta.tuple_offset(t, i), strong: true, mutable: true }) }
+        }
+        swift.abi.STRUCT | swift.abi.CLASS => {
+            let d = swift.abi.descriptor(t)
+            if d == 0 { return }
+            if swift.abi.kind(t) == swift.abi.CLASS { stored(mut out, objc.superclass(t)) }
+            let block = swift.meta.fields(t)
+            for i in 0..k.r64(block) {
+                let f = swift.meta.field(block, i)
+                let referred = swift.meta.referred(t, i)
+                out.push(Stored {
+                    name: f.name, type_: if referred != 0 { referred } else { f.type_ }, offset: f.offset, strong: referred == 0,
+                    mutable: (swift.abi.field(d, i).flags & IS_VAR) != 0
+                })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// All stored properties of a type, or the elements of a tuple.
+pub fn all(t: u64) -> Vec<Stored> needs { std.Unsafe, k.Sys, k.Call } {
+    let out: Vec<Stored> = []
+    stored(mut out, t)
+    out
+}
+
+/// Which case of `_MetadataKind` a type is.
+priv fn kind_of(raw: u64) -> Option<u64> {
+    for i in 0..KINDS.len() { if KINDS[i] == raw { return .Some(i) } }
+    .None
+}
+
+pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
+    let (_, run, n) = TABLE[i]
+    match run {
+        .Mangled => {
+            let name = swift.mangling.of(f.x(0))
+            if name.is_empty() {
+                f.set(0, 0)
+                f.set(1, 0)
+            } else { swift.text.ret(f, name) }
+        }
+        .MangledForC => give_text(f, swift.mangling.of(f.x(0)))
+        .NameForC => give_text(f, if (f.x(1) & 1) != 0 { swift.show.type_path(f.x(0)) } else { swift.show.type_name(f.x(0)) })
+        // The app's word for a `dynamic` function holds the function to call. Nothing replaces any
+        // here, so that is always the one that asks, which goes on by itself for the answer 0.
+        .Replacement => f.ret(if k.r64(f.x(0)) == f.x(1) { 0 } else { k.r64(f.x(0)) })
+        .Original => f.ret(k.r64(f.x(0)))
+        .SameDeclaration => f.ret_bool(swift.types.canonical(f.x(0)) == swift.types.canonical(f.x(1)))
+        .Fields => {
+            let (t, options, function, context) = (f.x(0), k.r32(f.x(1)).to_u64(), f.x(2), f.x(3))
+            if (swift.meta.class_of(t) != 0) != ((options & CLASS_TYPE) != 0) { return f.ret(0) }
+            let kind = heap.alloc(16)
+            k.w64(kind + NO_NAME, 0)
+            let good = true
+            for s in all(t) {
+                k.w8(kind, (kind_of(swift.abi.kind(s.type_)) ?? UNKNOWN).to_u8())
+                if good { good = goes_on(function, context, [if s.name != 0 { s.name } else { kind + NO_NAME }, s.offset, s.type_, kind]) }
+            }
+            heap.free(kind)
+            f.ret_bool(good)
+        }
+        .FieldPaths => {
+            let (t, options, function, context) = (f.x(0), k.r32(f.x(1)).to_u64(), f.x(2), f.x(3))
+            if swift.meta.class_of(t) != 0 || (options & CLASS_TYPE) != 0 { return f.ret(0) }
+            let nameless = heap.alloc(8)
+            k.w64(nameless, 0)
+            let good = true
+            for s in all(t) {
+                if !good { break }
+                let leads = match swift.abi.kind(s.type_) {
+                    swift.abi.STRUCT | swift.abi.CLASS | swift.abi.OPTIONAL | swift.abi.ENUM | swift.abi.TUPLE | swift.abi.EXISTENTIAL | swift.abi.EXISTENTIAL_METATYPE => s.strong
+                    _ => false
+                }
+                if !leads {
+                    good = (options & IGNORE_UNKNOWN) != 0
+                    continue
+                }
+                let path = swift.keypaths.stored(t, s.type_, s.offset, s.mutable)
+                good = goes_on(function, context, [if s.name != 0 { s.name } else { nameless }, path])
+                objc.release(path)
+            }
+            heap.free(nameless)
+            f.ret_bool(good)
+        }
+        .PathAt => f.ret(swift.keypaths.stored(f.x(0), f.x(1), f.x(2), false))
+        .Count => f.ret(all(f.x(0)).len())
+        .FieldType => {
+            let s = one(f)
+            let to = f.x(2)
+            k.w64(to, s.name)
+            // Nobody has to free the name.
+            k.w64(to + 8, 0)
+            k.w8(to + 16, if s.strong { 1 } else { 0 })
+            k.w8(to + 17, if s.mutable { 1 } else { 0 })
+            f.ret(s.type_)
+        }
+        .FieldOffset => f.ret(one(f).offset)
+        .KindFromRaw => {
+            let kind = kind_of(f.x(0))
+            k.w8(f.x(8), (kind ?? 0).to_u8())
+            swift.values.set_case(f.x(8), if kind is .None { 1 } else { 0 }, swift.meta.optional(swift.meta.apply(METADATA_KIND, [])))
+        }
+        .KindRaw => f.ret(KINDS[k.r8(f.x20()).to_u64()])
+        .Options => k.w32(f.x(8), if n == 0 { (f.x(0) & 0xffff_ffff).to_u32() } else { n.to_u32() })
+        .OptionsRaw => f.ret(k.r32(f.x20()).to_u64())
+    }
+}
+
+/// Text for the runtime's own interface, which keeps it forever; nothing for no text.
+priv fn give_text(f: frame.Frame, s: str) needs { guest.App } {
+    f.set(0, if s.is_empty() { 0 } else { world.static_str(s) })
+    f.set(1, s.len())
+}
+
+/// Field x1 of the type in x0.
+priv fn one(f: frame.Frame) -> Stored needs { guest.App } {
+    let list = all(f.x(0))
+    if f.x(1) >= list.len() { swift.stops.fatal("internal error: index > recursiveChildCount") }
+    list[f.x(1)]
+}
+
+/// Calls a closure that says whether there is to be more.
+priv fn goes_on(function: u64, context: u64, x: [u64]) -> bool needs { guest.App } {
+    let c = swift.code.Call.to(function)
+    for i in 0..x.len() { c.x(i, x[i]) }
+    c.self_(context)
+    c.run()
+    let out = (c.got(0) & 1) != 0
+    c.done()
+    out
+}
+
+const TYPES: [(u64, swift.types.Type); 2] = [
+    (swift.show.FIELDS, swift.types.Type { name: "s17_EachFieldOptionsV", has: "rawValue:s6UInt32V", holds: "RawValue=s6UInt32V Element=s17_EachFieldOptionsV ArrayLiteralElement=s17_EachFieldOptionsV", resilient: true })
+    (swift.show.FIELDS, swift.types.Type { name: "s13_MetadataKindO", has: "class struct enum optional foreignClass opaque tuple function existential metatype objcClassWrapper existentialMetatype heapLocalVariable heapGenericLocalVariable errorObject unknown", holds: "RawValue=Su", resilient: true })
+]
+
+const CONFORMANCES: [swift.witness.Conformance; 8] = [
+    swift.witness.Conformance { name: "s17_EachFieldOptionsVSQs", of: "s17_EachFieldOptionsV", to: "SQ" }
+    swift.witness.Conformance { name: "s17_EachFieldOptionsVSYs", of: "s17_EachFieldOptionsV", to: "SY" }
+    swift.witness.Conformance { name: "s17_EachFieldOptionsVs9OptionSets", of: "s17_EachFieldOptionsV", to: "s9OptionSetP" }
+    swift.witness.Conformance { name: "s17_EachFieldOptionsVs10SetAlgebras", of: "s17_EachFieldOptionsV", to: "s10SetAlgebraP" }
+    swift.witness.Conformance { name: "s17_EachFieldOptionsVs25ExpressibleByArrayLiterals", of: "s17_EachFieldOptionsV", to: "s25ExpressibleByArrayLiteralP" }
+    swift.witness.Conformance { name: "s13_MetadataKindOSQs", of: "s13_MetadataKindO", to: "SQ" }
+    swift.witness.Conformance { name: "s13_MetadataKindOSHs", of: "s13_MetadataKindO", to: "SH" }
+    swift.witness.Conformance { name: "s13_MetadataKindOSYs", of: "s13_MetadataKindO", to: "SY" }
+]
+
+/// Names without `_$s`; see [[swift.parts]].
+const TABLE: [(str, Fn, u64); 18] = [
+    ("s16_mangledTypeNameySSSgypXpF", .Mangled, 0)
+    ("s13_forEachField2of7options4bodySbypXp_s01_bC7OptionsVSbSPys4Int8VG_SiypXps13_MetadataKindOtXEtF", .Fields, 0)
+    ("s24_forEachFieldWithKeyPath2of7options4bodySbxm_s01_bC7OptionsVSbSPys4Int8VG_s07PartialeF0CyxGtXEtlF", .FieldPaths, 0)
+    ("s25_createOffsetBasedKeyPath4root5value6offsets03AnydE0CypXp_ypXpSitF", .PathAt, 0)
+    ("_swift_reflectionMirror_recursiveCount", .Count, 0)
+    ("_swift_reflectionMirror_recursiveChildMetadata", .FieldType, 0)
+    ("_swift_reflectionMirror_recursiveChildOffset", .FieldOffset, 0)
+    ("_swift_getMangledTypeName", .MangledForC, 0)
+    ("_swift_getTypeName", .NameForC, 0)
+    ("_swift_getFunctionReplacement", .Replacement, 0)
+    ("_swift_getOrigOfReplaceable", .Original, 0)
+    ("_swift_compareTypeContextDescriptors", .SameDeclaration, 0)
+    ("s13_MetadataKindO8rawValueABSgSu_tcfC", .KindFromRaw, 0)
+    ("s13_MetadataKindO8rawValueSuvg", .KindRaw, 0)
+    ("s17_EachFieldOptionsV8rawValueABs6UInt32V_tcfC", .Options, 0)
+    ("s17_EachFieldOptionsV8rawValues6UInt32Vvg", .OptionsRaw, 0)
+    ("s17_EachFieldOptionsV9classTypeABvgZ", .Options, CLASS_TYPE)
+    ("s17_EachFieldOptionsV13ignoreUnknownABvgZ", .Options, IGNORE_UNKNOWN)
+]

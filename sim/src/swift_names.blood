@@ -35,11 +35,16 @@ pub enum Node {
     Opaque(u64)
     /// What an `any P<A>` demands.
     Shape(u64)
+    /// `repeat each T`: a pack whose members stand here one by one.
+    Spread(u64)
     /// `y`: an empty list, and `_`: the first element of one.
     Empty
     First
     /// Something about a function or a parameter, by its operator.
     Mark(u8)
+    /// The global actor a function runs on, and the type of the errors it throws.
+    Actor(u64)
+    Thrown(u64)
     /// Parts of names that do not change which type is meant.
     Conformance
 }
@@ -170,6 +175,16 @@ priv fn top_is_type(r: Reader) -> bool {
     n > 0 && (r.stack[n - 1] is .Type(_) || r.stack[n - 1] is .Nominal { .. })
 }
 
+/// Pops a type, or all those a `repeat` stands for, back to front.
+priv fn pop_types(mut r: Reader, mut out: Vec<u64>) needs { std.Unsafe, k.Sys, k.Call } {
+    let n = r.stack.len()
+    if n > 0 && r.stack[n - 1] is .Spread(pack) {
+        let _ = pop(mut r)
+        let all = swift.packs.members(pack)
+        for i in 0..all.len() { out.push(all[all.len() - 1 - i]) }
+    } else { out.push(pop_type(mut r)) }
+}
+
 /// Pushes a node and gives it the next substitution number.
 priv fn push_known(mut r: Reader, move n: Node) {
     r.known.push(n.clone())
@@ -290,8 +305,11 @@ priv fn step(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
         'X' => special(mut r)
         'Y' => {
             let what = next(mut r)
-            if what == 'c' || what == 'K' { let _ = pop_type(mut r) }
-            push(mut r, .Mark(what))
+            match what {
+                'c' => push(mut r, .Actor(pop_type(mut r)))
+                'K' => push(mut r, .Thrown(pop_type(mut r)))
+                _ => push(mut r, .Mark(what))
+            }
         }
         'K' | 'z' | 'd' | 'h' | 'n' | 'k' => push(mut r, .Mark(c))
         '_' => push(mut r, .First)
@@ -317,8 +335,7 @@ priv fn step(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
 priv fn identifier(mut r: Reader) {
     let reuse = false
     if accept(mut r, '0') {
-        // Names outside ASCII, in Punycode.
-        if accept(mut r, '0') { r.bad = true }
+        if accept(mut r, '0') { return in_punycode(mut r) }
         reuse = true
     }
     let name: str = ""
@@ -345,6 +362,22 @@ priv fn identifier(mut r: Reader) {
         if !reuse { break }
     }
     push_known(mut r, .Ident(name))
+}
+
+/// A name with other letters than ASCII's, whose length behind `00` is that of its Punycode.
+priv fn in_punycode(mut r: Reader) {
+    let n = natural(mut r) ?? 0
+    let _ = accept(mut r, '_')
+    if n == 0 || r.at + n > r.text.len() {
+        r.bad = true
+        return
+    }
+    let code = std.text.from_utf8_lossy(r.text.view_of()[r.at..(r.at + n)])
+    r.at += n
+    match foundation.from_punycode(code, '_', 'A') {
+        .Some(letters) => push_known(mut r, .Ident(std.text.from_utf8_lossy(swift.unicode.text(letters))))
+        .None => { r.bad = true }
+    }
 }
 
 priv fn find_words(mut r: Reader, from: u64, n: u64) {
@@ -598,6 +631,12 @@ priv fn bound(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
                 for a in outer { all.push(a) }
             }
             for a in arguments { all.push(a) }
+            // A pack where one type is wanted means a type for each of its members.
+            let one: Vec<u64> = [if swift.packs.wanted(d, i) { 0 } else { all[i] } for i in 0..all.len()]
+            if swift.packs.spread(one) is .Some(n) {
+                push_known(mut r, .Type(swift.packs.of([swift.meta.generic(d, swift.packs.turn(all, i)) for i in 0..n])))
+                return
+            }
             push_known(mut r, .Nominal { d, arguments: all })
         }
         _ => { r.bad = true }
@@ -653,7 +692,8 @@ priv fn standard(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
     }
     if c == 'g' {
         let t = pop_type(mut r)
-        push_known(mut r, .Type(if r.bad { 0 } else { swift.meta.optional(t) }))
+        let whole = if r.bad { 0 } else if swift.packs.is(t) { swift.packs.of([swift.meta.optional(m) for m in swift.packs.members(t)]) } else { swift.meta.optional(t) }
+        push_known(mut r, .Type(whole))
         return
     }
     let name: str = "S"
@@ -747,7 +787,8 @@ priv fn argument(mut r: Reader, depth: u64, at: u64) -> u64 needs { std.Unsafe }
         r.bad = true
         return 0
     }
-    k.r64(r.env.arguments + i * 8)
+    let shapes = if r.env.environment != 0 || r.env.context == 0 { 0 } else { swift.abi.generics(r.env.context).shapes }
+    k.r64(r.env.arguments + (shapes + i) * 8)
 }
 
 const NONE: u64 = 0xffff
@@ -807,6 +848,8 @@ priv fn archetype(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
             let base = pop_type(mut r)
             member(mut r, base, true)
         }
+        'P' => pack(mut r)
+        'p' => repeated(mut r)
         'x' => member(mut r, 0, false)
         'X' => member(mut r, 0, true)
         'o' => {
@@ -850,17 +893,51 @@ priv fn tuple(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
     if !pop_mark(mut r, .Empty) {
         while !r.bad {
             let first = pop_mark(mut r, .First)
-            r.hows.push(pop_how(mut r))
+            let how = pop_how(mut r)
             let m = r.stack.len()
-            labels.push(if m > 0 && r.stack[m - 1] is .Ident(_) { pop_ident(mut r) } else { "" })
-            parts.push(pop_type(mut r))
+            let label = if m > 0 && r.stack[m - 1] is .Ident(_) { pop_ident(mut r) } else { "" }
+            let before = parts.len()
+            pop_types(mut r, mut parts)
+            for i in before..parts.len() {
+                r.hows.push(how)
+                // Only the first that a `repeat` stands for has its label.
+                labels.push(if i + 1 == parts.len() { label.clone() } else { "" })
+            }
             if first { break }
         }
     }
     parts.reverse()
     labels.reverse()
     r.hows.reverse()
-    push(mut r, .Type(if r.bad { 0 } else { swift.meta.tuple(parts, std.text.join(labels, " ")) }))
+    let named = std.text.join(labels, " ")
+    let all = if r.bad { 0 } else if swift.packs.spread(parts) is .Some(n) { swift.packs.of([swift.meta.tuple(swift.packs.turn(parts, i), named) for i in 0..n]) } else if parts.len() == 1 && labels[0].is_empty() { parts[0] } else { swift.meta.tuple(parts, named) }
+    push(mut r, .Type(all))
+}
+
+/// `Pack{Int, String}` as an argument: the types are on the stack like the elements of a tuple.
+priv fn pack(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let parts: Vec<u64> = []
+    if !pop_mark(mut r, .Empty) {
+        while !r.bad {
+            let first = pop_mark(mut r, .First)
+            pop_types(mut r, mut parts)
+            if first { break }
+        }
+    }
+    parts.reverse()
+    push(mut r, .Type(if r.bad { 0 } else { swift.packs.of(parts) }))
+}
+
+/// `repeat P`: the pattern P, already worked out for each member, and behind it the pack that says
+/// how many there are.
+priv fn repeated(mut r: Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    let many = pop_type(mut r)
+    let pattern = pop_type(mut r)
+    if r.bad || !swift.packs.is(many) {
+        r.bad = true
+        return
+    }
+    push(mut r, .Spread(if swift.packs.is(pattern) { pattern } else { swift.packs.of([pattern for _ in 0..swift.packs.count(many)]) }))
 }
 
 /// What stands behind a parameter's type about how it is passed, as the flags of function types say
@@ -883,33 +960,41 @@ priv fn pop_how(mut r: Reader) -> u32 {
 
 /// What a function takes and returns: `y` is nothing, a tuple its elements.
 priv fn function(mut r: Reader, convention: u64, escaping: bool) needs { std.Unsafe, k.Sys, k.Call } {
-    let flags = convention << 16 | (if escaping { swift.meta.ESCAPES } else { 0 })
+    let out = swift.meta.Function { flags: convention << 16 | (if escaping { swift.meta.ESCAPES } else { 0 }), result: 0, parameters: [] }
     // Before these are the parameters, whose own marks say how they are passed.
-    while r.stack.len() > 0 && r.stack[r.stack.len() - 1] is .Mark(m) && m != 'z' && m != 'h' && m != 'n' && m != 'd' && m != 'k' {
-        match m {
-            'K' => { flags |= 1u64 << 24 }
-            'a' => { flags |= 1u64 << 29 }
-            'b' => { flags |= 1u64 << 30 }
-            _ => {}
+    while r.stack.len() > 0 {
+        match r.stack[r.stack.len() - 1] {
+            .Actor(t) => { out.actor = t }
+            .Thrown(t) => {
+                out.flags |= swift.show.THROWS
+                out.thrown = t
+            }
+            .Mark(m) => match m {
+                'z' | 'h' | 'n' | 'd' | 'k' => break
+                'K' => { out.flags |= swift.show.THROWS }
+                'a' => { out.flags |= swift.show.ASYNC }
+                'b' => { out.flags |= swift.show.SENDABLE }
+                'A' => { out.more |= swift.meta.ANY_ISOLATION }
+                _ => {}
+            }
+            _ => break
         }
         let _ = pop(mut r)
     }
-    let parameters: Vec<u64> = []
-    let hows: Vec<u32> = []
     if !pop_mark(mut r, .Empty) {
         let how = pop_how(mut r)
         let t = pop_type(mut r)
         if !r.bad && swift.abi.kind(t) == swift.abi.TUPLE {
-            for i in 0..swift.meta.tuple_count(t) { parameters.push(swift.meta.tuple_type(t, i)) }
-            hows = r.hows.clone()
+            for i in 0..swift.meta.tuple_count(t) { out.parameters.push(swift.meta.tuple_type(t, i)) }
+            out.hows = r.hows.clone()
         } else {
-            parameters.push(t)
-            hows.push(how)
+            out.parameters.push(t)
+            out.hows.push(how)
         }
     }
-    let result = if pop_mark(mut r, .Empty) { swift.meta.tuple([], "") } else { pop_type(mut r) }
-    if hows.len() != parameters.len() { hows = [] }
-    push(mut r, .Type(if r.bad { 0 } else { swift.meta.function(flags, result, parameters, hows) }))
+    out.result = if pop_mark(mut r, .Empty) { swift.meta.tuple([], "") } else { pop_type(mut r) }
+    if out.hows.len() != out.parameters.len() { out.hows = [] }
+    push(mut r, .Type(if r.bad { 0 } else { out.metadata() }))
 }
 
 // ---- the names Objective-C knows ----
