@@ -1,0 +1,557 @@
+/// NSXMLParser: reads a document from its beginning to its end and tells its delegate what comes.
+///
+/// `read_xml` is the reading itself; it knows nothing of objects and gives back a list of what it
+/// found, up to the first mistake. How text is cut into pieces is libxml2's way, which is behind
+/// Apple's parser: an app that forgets to put them together works only as long as they are the same.
+///
+///     NSXMLParser    +8 allowed addresses   +16 error   +24 delegate   +32 namespaces?
+///                    +40 report prefixes?   +48 outside entities?   +56 which of them
+///                    +64 the document, an NSData   +72 where the parser is in it   +80 stopped?
+namespace foundation
+
+/// What a parser finds.
+@derive(Eq, Show, Copy)
+pub enum Found { Start, End, Characters, Cdata, Comment, Instruction, Prefix, PrefixEnd, Entity, OutsideEntity, Element, Fault }
+
+@derive(Eq, Show)
+pub struct Finding {
+    what: Found
+    /// A name without its prefix; for a prefix, itself.
+    name: str = ""
+    /// The namespace's address, and the name as it is written; only when namespaces are asked for.
+    uri: Option<str> = .None
+    full: Option<str> = .None
+    text: str = ""
+    attributes: Vec<(str, str)> = []
+    /// What libxml2 calls the mistake.
+    code: u64 = 0
+    /// How far the document is read.
+    at: u64
+}
+
+// libxml2's numbers for what can be wrong.
+const X_EMPTY: u64 = 4
+const X_END: u64 = 5
+const X_BAD_NUMBER: u64 = 8
+const X_BAD_CHARACTER: u64 = 9
+const X_NO_SEMICOLON: u64 = 23
+const X_UNKNOWN_ENTITY: u64 = 26
+const X_LESS_IN_VALUE: u64 = 38
+const X_NO_QUOTE: u64 = 39
+const X_VALUE_OPEN: u64 = 40
+const X_NO_VALUE: u64 = 41
+const X_TWICE: u64 = 42
+const X_COMMENT_OPEN: u64 = 45
+const X_INSTRUCTION_OPEN: u64 = 47
+const X_DOCTYPE_OPEN: u64 = 61
+const X_CDATA_END: u64 = 62
+const X_CDATA_OPEN: u64 = 63
+const X_SPACE: u64 = 65
+const X_NAME: u64 = 68
+const X_GREATER: u64 = 73
+const X_WRONG_END: u64 = 76
+const X_NOT_CLOSED: u64 = 77
+const X_NO_NAMESPACE: u64 = 201
+/// Apple's own: the delegate had enough.
+const X_STOPPED: u64 = 512
+
+priv struct Xml {
+    b: Vec<u8>
+    at: u64 = 0
+    out: Vec<Finding> = []
+    /// The elements that are open, and how many prefixes each brought.
+    open: Vec<(str, u64)> = []
+    prefixes: Vec<(str, str)> = []
+    entities: Vec<(str, str)> = []
+    namespaces: bool
+    failed: bool = false
+}
+
+/// Reads a document in UTF-8.
+pub fn read_xml(b: [u8], namespaces: bool) -> Vec<Finding> {
+    let x = Xml { b: b.to_vec(), namespaces }
+    xml_document(mut x)
+    x.out
+}
+
+priv fn Xml.found(mut x: Xml, what: Found, name: str, text: str) { x.out.push(Finding { what, name: name.clone(), text: text.clone(), at: x.at }) }
+priv fn Xml.fault(mut x: Xml, code: u64) {
+    if x.failed { return }
+    x.failed = true
+    x.out.push(Finding { what: .Fault, code, at: x.at })
+}
+priv fn Xml.done(x: Xml) -> bool { x.at >= x.b.len() }
+priv fn Xml.peek(x: Xml) -> u8 { if x.at < x.b.len() { x.b[x.at] } else { 0 } }
+priv fn Xml.next(mut x: Xml) -> u8 {
+    let c = x.peek()
+    x.at += 1
+    c
+}
+priv fn Xml.here(x: Xml, want: str) -> bool {
+    for i in 0..want.len() { if x.at + i >= x.b.len() || x.b[x.at + i] != want.byte(i) { return false } }
+    true
+}
+/// Passes `want` if it is next.
+priv fn Xml.takes(mut x: Xml, want: str) -> bool {
+    let yes = x.here(want)
+    if yes { x.at += want.len() }
+    yes
+}
+priv fn Xml.blanks(mut x: Xml) -> bool {
+    let from = x.at
+    while !x.done() && is_blank_byte(x.peek()) { x.at += 1 }
+    x.at > from
+}
+priv fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// Everything up to `end`, which is passed too; none if it never comes.
+priv fn Xml.up_to(mut x: Xml, end: str) -> Option<str> {
+    let from = x.at
+    while !x.done() {
+        if x.here(end) {
+            let t = std.text.from_utf8_lossy(x.b[from..x.at])
+            x.at += end.len()
+            return .Some(t)
+        }
+        x.at += 1
+    }
+    .None
+}
+
+priv fn begins_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || c >= 0x80 }
+priv fn is_in_name(c: u8) -> bool { begins_name(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' }
+/// The name that is next, empty if there is none.
+priv fn Xml.name(mut x: Xml) -> str {
+    let from = x.at
+    if x.done() || !begins_name(x.peek()) { return "" }
+    while !x.done() && is_in_name(x.peek()) { x.at += 1 }
+    std.text.from_utf8_lossy(x.b[from..x.at])
+}
+
+priv fn xml_document(mut x: Xml) {
+    if x.b.is_empty() { return x.fault(X_EMPTY) }
+    if x.here("<?xml") && x.b.len() > 5 && is_blank_byte(x.b[5]) { if x.up_to("?>") is .None { return x.fault(X_INSTRUCTION_OPEN) } }
+    let rooted = false
+    while !x.failed {
+        let _ = x.blanks()
+        if x.done() {
+            if !rooted { x.fault(X_EMPTY) }
+            return
+        }
+        if x.here("<!--") || x.here("<?") { xml_aside(mut x) } else if !rooted && x.here("<!DOCTYPE") { xml_doctype(mut x) } else if rooted || !x.here("<") { return x.fault(if rooted { X_END } else { X_EMPTY }) } else {
+            xml_content(mut x)
+            rooted = true
+        }
+    }
+}
+
+/// Comments and instructions, which may stand anywhere.
+priv fn xml_aside(mut x: Xml) {
+    if x.takes("<!--") {
+        if x.up_to("-->") is .Some(t) { x.found(.Comment, "", t) } else { x.fault(X_COMMENT_OPEN) }
+        return
+    }
+    let _ = x.takes("<?")
+    let name = x.name()
+    if name.is_empty() { return x.fault(46) }
+    let _ = x.blanks()
+    if x.up_to("?>") is .Some(t) { x.found(.Instruction, name, t) } else { x.fault(X_INSTRUCTION_OPEN) }
+}
+
+/// `<!DOCTYPE …>`: of what it declares, only entities matter here.
+priv fn xml_doctype(mut x: Xml) {
+    let _ = x.takes("<!DOCTYPE")
+    while !x.done() {
+        if x.takes(">") { return }
+        if x.takes("[") {
+            while !x.done() && !x.takes("]") {
+                if x.here("<!--") || x.here("<?") { xml_aside(mut x) } else if x.takes("<!ENTITY") { xml_entity(mut x) } else if x.takes("<!ELEMENT") {
+                    let _ = x.blanks()
+                    let name = x.name()
+                    if x.up_to(">") is .Some(t) { x.found(.Element, name, t.trim()) }
+                } else if x.here("<!") { if x.up_to(">") is .None { return x.fault(X_DOCTYPE_OPEN) } } else { x.at += 1 }
+                if x.failed { return }
+            }
+        } else if x.peek() == '"' || x.peek() == '\'' {
+            let quote = x.next()
+            if x.up_to(if quote == '"' { "\"" } else { "'" }) is .None { return x.fault(X_DOCTYPE_OPEN) }
+        } else { x.at += 1 }
+    }
+    x.fault(X_DOCTYPE_OPEN)
+}
+
+priv fn xml_entity(mut x: Xml) {
+    let _ = x.blanks()
+    // Those with a percent sign are for the declarations themselves.
+    if x.here("%") {
+        let _ = x.up_to(">")
+        return
+    }
+    let name = x.name()
+    let _ = x.blanks()
+    if x.peek() != '"' && x.peek() != '\'' {
+        if x.up_to(">") is .Some(t) { x.found(.OutsideEntity, name, t) }
+        return
+    }
+    let quote = x.next()
+    let value = x.up_to(if quote == '"' { "\"" } else { "'" }) ?? return x.fault(X_VALUE_OPEN)
+    let _ = x.up_to(">")
+    // The first declaration counts.
+    if !has_key(x.entities, name) { x.entities.push((name.clone(), value.clone())) }
+    x.found(.Entity, name, value)
+}
+
+/// The root element and all that is in it.
+priv fn xml_content(mut x: Xml) {
+    xml_start(mut x)
+    while !x.failed && !x.open.is_empty() {
+        if x.done() { return x.fault(X_NOT_CLOSED) }
+        if x.here("</") { xml_end(mut x) } else if x.here("<!--") || x.here("<?") { xml_aside(mut x) } else if x.takes("<![CDATA[") {
+            if x.up_to("]]>") is .Some(t) { x.found(.Cdata, "", t) } else { x.fault(X_CDATA_OPEN) }
+        } else if x.here("<") { xml_start(mut x) } else if x.here("&") {
+            if xml_reference(mut x) is .Some(t) { xml_replacement(mut x, t) }
+        } else { xml_text_run(mut x) }
+    }
+}
+
+/// Text up to the next tag or reference. libxml2 reads plain ASCII in one go, ends that at the
+/// first other letter, and takes all the rest together, 300 bytes at a time.
+priv fn xml_text_run(mut x: Xml) {
+    let from = x.at
+    while !x.done() && x.peek() < 0x80 && x.peek() != '<' && x.peek() != '&' && x.peek() != '\r' { x.at += 1 }
+    if x.at > from { return x.found(.Characters, "", std.text.from_utf8_lossy(x.b[from..x.at])) }
+    if x.peek() == '\r' {
+        // Lines end in one way only.
+        x.at += 1
+        if x.peek() == '\n' { return }
+        return x.found(.Characters, "", "\n")
+    }
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !x.done() && x.peek() != '<' && x.peek() != '&' && (part.len() < 300 || (x.peek() & 0xc0) == 0x80) {
+        let c = x.next()
+        if c == '\r' { if x.peek() != '\n' { part.push_byte('\n') } } else { part.push_byte(c) }
+    }
+    x.found(.Characters, "", part.into_str_lossy())
+}
+
+/// What an entity of the document stands for may have tags in it; then it is read like the rest.
+priv fn xml_replacement(mut x: Xml, t: str) {
+    if !t.contains("<") || t == "<" { return x.found(.Characters, "", t) }
+    let all = x.b[0..x.at].to_vec()
+    all.push_str(t)
+    all.push_bytes(x.b[x.at..])
+    x.b = all
+}
+
+/// `&…;`: a character by number, one of the five known to all, or one the document declares.
+priv fn xml_reference(mut x: Xml) -> Option<str> {
+    let _ = x.takes("&")
+    if x.takes("#") {
+        let sixteen = x.takes("x")
+        let n: u32 = 0
+        let from = x.at
+        while !x.done() && x.peek() != ';' {
+            let c = x.peek()
+            let d = std.enc.hex_nibble(c) ?? 16
+            if d < (if sixteen { 16 } else { 10 }) && n < 0x20_0000 { n = n * (if sixteen { 16 } else { 10 }) + d.to_u32() } else {
+                x.fault(X_BAD_NUMBER)
+                return .None
+            }
+            x.at += 1
+        }
+        if x.at == from || !x.takes(";") {
+            x.fault(X_BAD_NUMBER)
+            return .None
+        }
+        if n == 0 || n > 0x10_ffff || is_surrogate(n) || (n < 0x20 && n != 9 && n != 10 && n != 13) {
+            x.fault(X_BAD_CHARACTER)
+            return .None
+        }
+        let v: Vec<u16> = []
+        push_unit(mut v, n)
+        return .Some(std.utf16.utf16_to_utf8_lossy(v))
+    }
+    let name = x.name()
+    if name.is_empty() {
+        x.fault(X_NAME)
+        return .None
+    }
+    if !x.takes(";") {
+        x.fault(X_NO_SEMICOLON)
+        return .None
+    }
+    match name {
+        "amp" => return .Some("&")
+        "lt" => return .Some("<")
+        "gt" => return .Some(">")
+        "quot" => return .Some("\"")
+        "apos" => return .Some("'")
+        _ => {}
+    }
+    for e in x.entities { if e.0 == name { return .Some(e.1.clone()) } }
+    x.fault(X_UNKNOWN_ENTITY)
+    .None
+}
+
+priv fn has_key(pairs: [(str, str)], key: str) -> bool {
+    for p in pairs { if p.0 == key { return true } }
+    false
+}
+
+/// The value of an attribute: blanks of every kind are spaces in it.
+priv fn xml_value_text(mut x: Xml) -> Option<str> {
+    let quote = x.peek()
+    if quote != '"' && quote != '\'' {
+        x.fault(X_NO_QUOTE)
+        return .None
+    }
+    x.at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        if x.done() {
+            x.fault(X_VALUE_OPEN)
+            return .None
+        }
+        let c = x.peek()
+        if c == quote {
+            x.at += 1
+            return .Some(out.into_str_lossy())
+        }
+        if c == '<' {
+            x.fault(X_LESS_IN_VALUE)
+            return .None
+        }
+        if c == '&' {
+            out.push_str(xml_reference(mut x) ?? return .None)
+            continue
+        }
+        x.at += 1
+        if c == '\r' && x.peek() == '\n' { continue }
+        out.push_byte(if is_blank_byte(c) { ' ' } else { c })
+    }
+    .None
+}
+
+/// The prefix of a name, empty if it has none, and the rest.
+priv fn split_name(name: str) -> (str, str) { if (try name.find(":")).ok() is .Some(i) { (name[0..i].clone(), name[(i + 1)..].clone()) } else { ("", name.clone()) } }
+
+priv fn Xml.address_of(x: Xml, prefix: str) -> Option<str> {
+    let i = x.prefixes.len()
+    while i > 0 {
+        i -= 1
+        if x.prefixes[i].0 == prefix { return .Some(x.prefixes[i].1.clone()) }
+    }
+    if prefix == "xml" { .Some("http://www.w3.org/XML/1998/namespace") } else { .None }
+}
+
+priv fn xml_start(mut x: Xml) {
+    let _ = x.takes("<")
+    let name = x.name()
+    if name.is_empty() { return x.fault(X_NAME) }
+    let attributes: Vec<(str, str)> = []
+    let brought: u64 = 0
+    let empty = false
+    while true {
+        let spaced = x.blanks()
+        if x.done() { return x.fault(X_NOT_CLOSED) }
+        if x.takes(">") { break }
+        if x.takes("/>") {
+            empty = true
+            break
+        }
+        if !spaced { return x.fault(X_SPACE) }
+        let key = x.name()
+        if key.is_empty() { return x.fault(X_NAME) }
+        let _ = x.blanks()
+        if !x.takes("=") { return x.fault(X_NO_VALUE) }
+        let _ = x.blanks()
+        let value = xml_value_text(mut x) ?? return
+        if has_key(attributes, key) { return x.fault(X_TWICE) }
+        if x.namespaces && (key == "xmlns" || key.starts_with("xmlns:")) {
+            let prefix = if key == "xmlns" { "" } else { key[6..].clone() }
+            x.prefixes.push((prefix.clone(), value.clone()))
+            brought += 1
+            x.found(.Prefix, prefix, value)
+        } else { attributes.push((key, value)) }
+    }
+    let (uri, full, short) = named_in(mut x, name)
+    if x.failed { return }
+    if x.namespaces {
+        for a in attributes {
+            let (prefix, _) = split_name(a.0)
+            if !prefix.is_empty() && x.address_of(prefix) is .None { return x.fault(X_NO_NAMESPACE) }
+        }
+    }
+    x.out.push(Finding { what: .Start, name: short, uri, full, attributes, at: x.at })
+    x.open.push((name, brought))
+    if empty { close_element(mut x) }
+}
+
+/// The address, the whole name and the short one of an element, as the delegate gets them.
+priv fn named_in(mut x: Xml, name: str) -> (Option<str>, Option<str>, str) {
+    if !x.namespaces { return (.None, .None, name.clone()) }
+    let (prefix, short) = split_name(name)
+    let uri = x.address_of(prefix)
+    if uri is .None && !prefix.is_empty() { x.fault(X_NO_NAMESPACE) }
+    (.Some(uri ?? ""), .Some(name.clone()), short)
+}
+
+priv fn close_element(mut x: Xml) {
+    let (name, brought) = (try x.open.pop()).ok() ?? return
+    let (uri, full, short) = named_in(mut x, name)
+    x.out.push(Finding { what: .End, name: short, uri, full, at: x.at })
+    for _ in 0..brought { if (try x.prefixes.pop()).ok() is .Some(p) { x.found(.PrefixEnd, p.0, "") } }
+}
+
+priv fn xml_end(mut x: Xml) {
+    let _ = x.takes("</")
+    let name = x.name()
+    let _ = x.blanks()
+    if name != x.open[x.open.len() - 1].0 { return x.fault(X_WRONG_END) }
+    if !x.takes(">") { return x.fault(X_GREATER) }
+    close_element(mut x)
+}
+
+/// The encoding a document says it has, in small letters, or nothing.
+pub fn xml_encoding(b: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 200)])
+    if !head.starts_with("<?xml") { return "" }
+    let line = head[0..(find_in(head, "?>") ?? return "")].clone()
+    let at = find_in(line, "encoding") ?? return ""
+    let rest = line[(at + 8)..].trim()
+    if !rest.starts_with("=") { return "" }
+    let value = rest[1..].trim()
+    if value.len() < 2 { return "" }
+    let quote = value[0..1].clone()
+    let end = find_in(value[1..].clone(), quote) ?? return ""
+    std.text.ascii_lower_str(value[1..(end + 1)].clone())
+}
+
+// ---- the class ----
+
+/// The document as UTF-8, whatever it was written in.
+priv fn xml_bytes(data: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let b = data_bytes(data)
+    let n = b.len()
+    if n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return b[3..].to_vec() }
+    let encoding = if n >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) { UTF16 } else {
+        match xml_encoding(b) {
+            "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => return b
+            name => encoding_named(name)
+        }
+    }
+    let s = decode(data_at(data), n, encoding)
+    if s == 0 { return b }
+    std.bytes.of_str(text(objc.autorelease(s)))
+}
+
+/// Foundation's number for an encoding by the name documents use.
+priv fn encoding_named(name: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match name {
+        "iso-8859-1" | "latin1" => LATIN1
+        "utf-16" => UTF16
+        "utf-16le" => UTF16_LE
+        "utf-16be" => UTF16_BE
+        "windows-1252" | "cp1252" => 12
+        "iso-8859-2" => 9
+        "windows-1251" => 11
+        "windows-1250" => 15
+        "shift_jis" => 8
+        "euc-jp" => 3
+        _ => UTF8
+    }
+}
+
+/// Sends the delegate a message with up to three arguments, if it wants it.
+priv fn tell_reader(p: u64, method: str, arguments: [u64]) needs { std.Unsafe, k.Sys, k.Call } {
+    let to = slot(p, 3)
+    let s = objc.sel(method)
+    if !objc.responds(to, s) { return }
+    let x: [u64; 8] = [to, s, p, 0, 0, 0, 0, 0]
+    for i in 0..arguments.len() { x[i + 3] = arguments[i] }
+    let _ = guest.call8(stubs.MSG_SEND, x)
+}
+
+priv fn parser_error(p: u64, code: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let e = new_error("NSXMLParserErrorDomain", code.to_i64(), 0, "")
+    objc.release(slot(p, 2))
+    put(p, 2, e)
+    tell_reader(p, "parser:parseErrorOccurred:", [e])
+}
+
+priv fn run_parser(p: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(p, 8) == 0 { return false }
+    let b = xml_bytes(slot(p, 8))
+    let all = read_xml(b, slot(p, 4) != 0)
+    // What stands before the root is only looked at when there is a root.
+    if !b.is_empty() { tell_reader(p, "parserDidStartDocument:", []) }
+    let prefixes = slot(p, 5) != 0
+    for e in all {
+        put(p, 9, e.at)
+        let (name, content) = (string(e.name), string(e.text))
+        let (uri, full) = (string_or_nil(e.uri), string_or_nil(e.full))
+        match e.what {
+            .Start => {
+                let d = objc.autorelease(new(DICTIONARY_M))
+                for a in e.attributes { put_text(d, a.0, string(a.1)) }
+                tell_reader(p, "parser:didStartElement:namespaceURI:qualifiedName:attributes:", [name, uri, full, d])
+            }
+            .End => tell_reader(p, "parser:didEndElement:namespaceURI:qualifiedName:", [name, uri, full])
+            .Characters => tell_reader(p, "parser:foundCharacters:", [content])
+            .Cdata => if objc.responds(slot(p, 3), objc.sel("parser:foundCDATA:")) { tell_reader(p, "parser:foundCDATA:", [objc.autorelease(new_data(std.bytes.of_str(e.text)))]) } else { tell_reader(p, "parser:foundCharacters:", [content]) }
+            .Comment => tell_reader(p, "parser:foundComment:", [content])
+            .Instruction => tell_reader(p, "parser:foundProcessingInstructionWithTarget:data:", [name, content])
+            .Prefix => if prefixes { tell_reader(p, "parser:didStartMappingPrefix:toURI:", [name, content]) }
+            .PrefixEnd => if prefixes { tell_reader(p, "parser:didEndMappingPrefix:", [name]) }
+            .Entity => tell_reader(p, "parser:foundInternalEntityDeclarationWithName:value:", [name, content])
+            .OutsideEntity => tell_reader(p, "parser:foundExternalEntityDeclarationWithName:publicID:systemID:", [name, 0, content])
+            .Element => tell_reader(p, "parser:foundElementDeclarationWithName:model:", [name, content])
+            .Fault => {
+                parser_error(p, e.code)
+                return false
+            }
+        }
+        if slot(p, 10) != 0 {
+            parser_error(p, X_STOPPED)
+            return false
+        }
+    }
+    tell_reader(p, "parserDidEndDocument:", [])
+    true
+}
+
+priv fn place_of_parser(p: u64) -> (u64, u64) needs { std.Unsafe, k.Sys, k.Call } { if slot(p, 8) == 0 { (0, 0) } else { line_and_column(xml_bytes(slot(p, 8)), slot(p, 9)) } }
+
+@derive(Copy, Eq)
+priv enum XmlFn { WithData, WithUrl, WithStream, Parse, Stop, Line, Column, Id }
+
+const XML_TABLE: [(str, XmlFn); 9] = [
+    ("-[NSXMLParser initWithData:]", .WithData)
+    ("-[NSXMLParser initWithContentsOfURL:]", .WithUrl)
+    ("-[NSXMLParser initWithStream:]", .WithStream)
+    ("-[NSXMLParser parse]", .Parse)
+    ("-[NSXMLParser abortParsing]", .Stop)
+    ("-[NSXMLParser lineNumber]", .Line)
+    ("-[NSXMLParser columnNumber]", .Column)
+    ("-[NSXMLParser publicID]", .Id)
+    ("-[NSXMLParser systemID]", .Id)
+]
+
+priv fn xml_name(i: u64) -> str { XML_TABLE[i].0.clone() }
+
+priv fn call_xml(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
+    let me = f.x(0)
+    match XML_TABLE[index].1 {
+        .WithData => put(me, 8, copy_of(f.x(2)))
+        .WithUrl => if contents(f.x(2)) is .Some(b) { put(me, 8, new_data(b)) } else {
+            objc.release(me)
+            f.ret(0)
+        }
+        .WithStream => put(me, 8, new_data(all_of_stream(f.x(2))))
+        .Parse => f.ret_bool(run_parser(me))
+        .Stop => put(me, 10, 1)
+        .Line => f.ret(place_of_parser(me).0)
+        .Column => f.ret(place_of_parser(me).1)
+        .Id => f.ret(0)
+    }
+}
