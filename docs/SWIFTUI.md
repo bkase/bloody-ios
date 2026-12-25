@@ -887,7 +887,10 @@ as fast (`swiftui.animation.merge`). SwiftUI's usual spring is not a formula but
 and address, or some numbers). For every picture on the way the part's `on_the_way` is asked for the
 drawing with the data in between; colors, widths and points of the same kind of drawing move
 without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot be compared follow each
-other.
+other. A fade that is overtaken by the next one is not drawn inside of it: `draw.overtaken` keeps the
+drawings side by side, each with its share, and forgets those that nobody sees any more. Whatever you
+keep for a movement that can be interrupted for ever has to end like that; an app left alone for ten
+minutes shows it (script: `run 60000`, `list A`, `memory`, `run 540000`, `list B`, `memory`).
 
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
@@ -1259,8 +1262,8 @@ Rules that were measured, and that are easy to break:
 
 ## 22. Symbols
 
-`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` find the 6,147 names that iOS
-18.6 has. Every one is measured and drawn: 2,424 have a drawing (or are another name for one), 3,723 are
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all that we
+found iOS 18.6 to have. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
 made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
 from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
 level, how much of it is covered, colors, steps and labels.
@@ -1308,8 +1311,9 @@ two symbols look the same unless they are the same thing.
 
 What was measured, and is easy to break:
 
-- Lines grow with the weight, but not into each other: `heavier` gives each as much as there is room
-  between it and its neighbours, so a heavy bar code still has bars.
+- Lines grow with the weight, but not into each other: `heavier` measures how far each is from its
+  neighbours and from itself, and gives it as much as there is room. So a heavy bar code still has bars,
+  the "!" in a badge its point and a hand its finger. Lines that meet get at least 40 % of the growth.
 - What stands in a circle is as large as it is by what it is (`INNER_SIZES`): letters, signs and
   arrows differ. Its lines are thinner than those of the same symbol alone.
 - Which level a part has is measured for each symbol; a filled one can have others than its outline
