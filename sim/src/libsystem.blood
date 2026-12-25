@@ -30,7 +30,7 @@ pub enum Fn {
     UnfairTrylock, SemaphoreCreate, SemaphoreWait, SemaphoreSignal, DispatchRelease,
     DispatchRetain, DispatchTime, DispatchOnce, DispatchOnceF, AvailabilityCheck, DyldImageCount,
     DyldImageHeader, DyldImageName, DyldImageSlide, Dlsym, Dlopen, Dlclose, DlopenHeader, SectionData, Dladdr, Dlerror,
-    UnwindBacktrace
+    UnwindBacktrace, LogCreate, LogEnabled, LogWrite, LogDebug, LogError, LogFault, Freopen, Scan
 }
 
 priv struct Entry {
@@ -39,7 +39,7 @@ priv struct Entry {
 }
 
 /// Names as the linker spells them; an empty one is only reached by number.
-const TABLE: [Entry; 168] = [
+const TABLE: [Entry; 176] = [
     Entry { name: "", run: .YieldNow }
     Entry { name: "", run: .Startup }
     Entry { name: "", run: .Exited }
@@ -208,6 +208,14 @@ const TABLE: [Entry; 168] = [
     Entry { name: "_dladdr", run: .Dladdr }
     Entry { name: "_dlerror", run: .Dlerror }
     Entry { name: "__Unwind_Backtrace", run: .UnwindBacktrace }
+    Entry { name: "_os_log_create", run: .LogCreate }
+    Entry { name: "_os_log_type_enabled", run: .LogEnabled }
+    Entry { name: "__os_log_impl", run: .LogWrite }
+    Entry { name: "__os_log_debug_impl", run: .LogDebug }
+    Entry { name: "__os_log_error_impl", run: .LogError }
+    Entry { name: "__os_log_fault_impl", run: .LogFault }
+    Entry { name: "_freopen", run: .Freopen }
+    Entry { name: "_sscanf", run: .Scan }
 ]
 
 /// Functions that are the same on both systems and never look at our state: the app calls the
@@ -225,6 +233,13 @@ const MATH: [str; 46] = [
     "pow", "sqrt", "cbrt", "hypot", "fmod", "floor", "ceil", "round", "trunc", "rint", "nearbyint", "fabs", "expm1", "log1p"
     "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f", "expf", "logf", "powf", "sqrtf", "fmodf", "floorf", "ceilf"
     "roundf", "truncf", "ldexp"
+]
+
+/// Functions of the calendar, which need no more than the same: our time zone is GMT, whatever the
+/// host's is. With each goes the host's function that serves it.
+const CALENDAR: [(str, str); 6] = [
+    ("_gmtime", "gmtime"), ("_gmtime_r", "gmtime_r"), ("_localtime", "gmtime"), ("_localtime_r", "gmtime_r")
+    ("_timegm", "timegm"), ("_mktime", "timegm")
 ]
 
 const EPERM: u32 = 1
@@ -251,8 +266,9 @@ pub fn symbols(mut out: Map<str, u64>) needs { std.Unsafe, k.Sys } {
     for i in 0..TABLE.len() {
         if !TABLE[i].name.is_empty() { out.insert(TABLE[i].name.clone(), stubs.import(api.number(api.SYSTEM, i))) }
     }
-    for n in DIRECT { host_symbol(mut out, n) }
-    for n in MATH { host_symbol(mut out, n) }
+    for n in DIRECT { host_symbol(mut out, "_$n", n) }
+    for n in MATH { host_symbol(mut out, "_$n", n) }
+    for n in CALENDAR { host_symbol(mut out, n.0, n.1) }
     out.insert("__tlv_bootstrap", stubs.TLV_GET)
     let guard = world.statics(8)
     k.w64(guard, 0x5bd1_e995_a7c3_4100)
@@ -270,12 +286,28 @@ pub fn symbols(mut out: Map<str, u64>) needs { std.Unsafe, k.Sys } {
     out.insert("dyld_stub_binder", stubs.import(number(.Abort)))
 }
 
-priv fn host_symbol(mut out: Map<str, u64>, name: str) needs { std.Unsafe, k.Sys } {
+priv fn host_symbol(mut out: Map<str, u64>, name: str, theirs: str) needs { std.Unsafe, k.Sys } {
+    let p = host_function(theirs)
+    if p != 0 { out.insert(name.clone(), p) }
+}
+
+/// Where a function of the host's libc is.
+pub fn host_function(name: str) -> u64 needs { std.Unsafe, k.Sys } {
     let at = heap.alloc(64)
     k.put_cstr(at, name)
     let p = k.Sys.dlsym(0, at)
     heap.free(at)
-    if p != 0 { out.insert("_$name", p) }
+    p
+}
+
+/// `sscanf` by the host's `vsscanf`. Apple passes every argument behind the format on the stack,
+/// 8 bytes each; the host's list of arguments can say just that.
+priv fn scan(text: u64, format: u64, args: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let list = heap.zalloc(32)
+    k.w64(list, args)
+    let n = guest.call(host_function("vsscanf"), text, format, list, 0)
+    heap.free(list)
+    n
 }
 
 priv fn fail_with(f: frame.Frame, code: u32) needs { std.Unsafe } {
@@ -433,6 +465,17 @@ priv fn put_timespec(at: u64, ns: u64) needs { std.Unsafe } {
 priv fn after(ns: u64) -> u64 needs { std.Unsafe } {
     let t = sched.now()
     if ns >= world.FOREVER - t { world.FOREVER } else { t + ns }
+}
+
+/// What `if #available` asks: whether our iOS is at least as new as each of the `count` pairs of a
+/// platform and a version (`major << 16 | minor << 8 | patch`) at `pairs`.
+priv fn is_new_enough(count: u64, pairs: u64) -> bool needs { std.Unsafe } {
+    let ours = foundation.version_numbers()
+    let version = ours[0] << 16 | ours[1] << 8 | ours[2]
+    for i in 0..count & 0xffff_ffff {
+        if version < k.r32(pairs + i * 8 + 4).to_u64() { return false }
+    }
+    true
 }
 
 /// Runs `init` once per control word. `done` is what the word holds afterwards.
@@ -856,7 +899,7 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
         .DispatchOnce => once(f.x(0), world.FOREVER, k.r64(f.x(1) + 16), f.x(1))
         .DispatchOnceF => once(f.x(0), world.FOREVER, f.x(2), f.x(1))
 
-        .AvailabilityCheck => f.ret(1)
+        .AvailabilityCheck => f.ret_bool(is_new_enough(f.x(0), f.x(1)))
         .DyldImageCount => f.ret(k.r64(world.NIMAGES))
         .DyldImageHeader => f.ret(if f.x(0) < k.r64(world.NIMAGES) { loader.image_base(f.x(0)) } else { 0 })
         .DyldImageName => f.ret(if f.x(0) < k.r64(world.NIMAGES) { loader.image_path(f.x(0)) } else { 0 })
@@ -874,6 +917,14 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
         .Dladdr => f.ret(0)
         .Dlerror => f.ret(0)
         .UnwindBacktrace => f.ret(5)
+        .LogCreate => f.ret(objc.create(objc.find("NSObject"), 0))
+        .LogEnabled => f.ret_bool(oslog.enabled())
+        .LogWrite => oslog.write("", f.x(3), f.x(4))
+        .LogDebug => oslog.write("debug", f.x(3), f.x(4))
+        .LogError => oslog.write("error", f.x(3), f.x(4))
+        .LogFault => oslog.write("fault", f.x(3), f.x(4))
+        .Freopen => f.ret(f.x(2))
+        .Scan => f.ret(scan(f.x(0), f.x(1), f.stack()))
     }
 }
 
