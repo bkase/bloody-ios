@@ -1,0 +1,593 @@
+/// How SQLite writes a row or a key: a header with a *serial type* for each column, then the values
+/// one after the other (https://sqlite.org/fileformat2.html#record_format). Records are read where
+/// they lie, on a page of the database, and never copied for it.
+///
+///     serial type   0 NULL, 1–6 integers of 1, 2, 3, 4, 6 and 8 bytes, 7 a double, 8 and 9 the
+///                   numbers 0 and 1; even from 12 on a blob of (type-12)/2 bytes, odd from 13 on
+///                   text of (type-13)/2 bytes
+///
+/// An *order* says how the keys of an index are compared. Whoever makes one keeps it for as long as
+/// a cursor uses it:
+///
+///     +0  columns that are compared (4 bytes)   +4 encoding of text (4 bytes)
+///     +8  for each column: collation (8 bytes), [[DESCENDING]] and [[NULLS_LAST]] (8 bytes)
+///
+/// A collation is one of the three below 16, or the address of one of the app's:
+///
+///     +0 its C function   +8 the argument that gets   +16 the encoding it wants
+namespace sqlite.record
+
+pub const BINARY: u64 = 0
+pub const NOCASE: u64 = 1
+pub const RTRIM: u64 = 2
+pub const COLLATION_BYTES: u64 = 24
+
+pub const DESCENDING: u64 = 1
+/// NULLs go where they would not go by themselves: last if ascending, first if descending.
+pub const NULLS_LAST: u64 = 2
+
+pub const NULL_TYPE: u64 = 0
+pub const REAL_TYPE: u64 = 7
+/// Answered by [[Fields.next]] behind the last column. No file has it: 10 and 11 are reserved.
+pub const NO_COLUMN: u64 = 10
+
+// ---- numbers of variable length ----
+
+/// The number at `at` and how many bytes it takes, 1 to 9. The bytes behind it must be readable.
+@inline
+pub fn varint(at: u64) -> (u64, u64) needs { std.Unsafe } {
+    let a = k.r8(at)
+    if a < 0x80 { return (a.to_u64(), 1) }
+    let b = k.r8(at + 1)
+    if b < 0x80 { return (((a & 0x7f).to_u64() << 7) | b.to_u64(), 2) }
+    long_varint(at)
+}
+priv fn long_varint(at: u64) -> (u64, u64) needs { std.Unsafe } {
+    let v: u64 = 0
+    for i in 0u64..8 {
+        let b = k.r8(at + i)
+        v = (v << 7) | (b & 0x7f).to_u64()
+        if b < 0x80 { return (v, i + 1) }
+    }
+    ((v << 8) | k.r8(at + 8).to_u64(), 9)
+}
+
+pub fn varint_bytes(v: u64) -> u64 {
+    if v < 0x80 { return 1 }
+    let n: u64 = 2
+    let rest = v >> 14
+    while rest != 0 && n < 9 {
+        n += 1
+        rest = rest >> 7
+    }
+    n
+}
+
+/// Writes a number and says how many bytes it took.
+pub fn put_varint(to: u64, v: u64) -> u64 needs { std.Unsafe } {
+    if v < 0x80 {
+        k.w8(to, v.to_u8())
+        return 1
+    }
+    let n = varint_bytes(v)
+    let rest = v
+    let i = n
+    if n == 9 {
+        // The ninth byte has all its eight bits.
+        k.w8(to + 8, rest.to_u8())
+        rest = rest >> 8
+        i = 8
+    }
+    let last = i == n
+    while i > 0 {
+        i -= 1
+        let more: u8 = if last { 0 } else { 0x80 }
+        k.w8(to + i, (rest & 0x7f).to_u8() | more)
+        rest = rest >> 7
+        last = false
+    }
+    n
+}
+
+// ---- numbers with the largest byte first ----
+
+@inline
+pub fn be16(at: u64) -> u64 needs { std.Unsafe } { k.r16(at).swap_bytes().to_u64() }
+@inline
+pub fn be32(at: u64) -> u64 needs { std.Unsafe } { k.r32(at).swap_bytes().to_u64() }
+@inline
+pub fn be64(at: u64) -> u64 needs { std.Unsafe } { k.r64(at).swap_bytes() }
+@inline
+pub fn put_be16(at: u64, v: u64) needs { std.Unsafe } { k.w16(at, v.to_u16().swap_bytes()) }
+@inline
+pub fn put_be32(at: u64, v: u64) needs { std.Unsafe } { k.w32(at, v.to_u32().swap_bytes()) }
+@inline
+pub fn put_be64(at: u64, v: u64) needs { std.Unsafe } { k.w64(at, v.swap_bytes()) }
+
+// ---- values ----
+
+/// How many bytes a value of this serial type takes in the record.
+@inline
+pub fn serial_bytes(t: u64) -> u64 {
+    if t >= 12 { return (t - 12) / 2 }
+    match t {
+        0 | 8 | 9 | 10 | 11 => 0
+        5 => 6
+        6 | 7 => 8
+        _ => t
+    }
+}
+
+/// The smallest serial type for an integer. `small` is whether the types 8 and 9 may be used, which
+/// schema format 4 allows and older ones do not.
+pub fn serial_of_int(v: i64, small: bool) -> u64 {
+    let u = if v < 0 { ~v.to_u64() } else { v.to_u64() }
+    if u <= 127 { return if small && (v == 0 || v == 1) { 8 + v.to_u64() } else { 1 } }
+    if u <= 0x7fff { return 2 }
+    if u <= 0x7f_ffff { return 3 }
+    if u <= 0x7fff_ffff { return 4 }
+    if u <= 0x7fff_ffff_ffff { 5 } else { 6 }
+}
+
+@inline
+pub fn is_int(t: u64) -> bool { t != 0 && t <= 9 && t != 7 }
+@inline
+pub fn is_text(t: u64) -> bool { t >= 13 && (t & 1) == 1 }
+@inline
+pub fn is_blob(t: u64) -> bool { t >= 12 && (t & 1) == 0 }
+
+/// The integer of serial type 1 to 6, 8 or 9 whose bytes are at `at`.
+pub fn int_at(t: u64, at: u64) -> i64 needs { std.Unsafe } {
+    match t {
+        1 => k.r8(at).to_i8().to_i64()
+        2 => k.r16(at).swap_bytes().to_i16().to_i64()
+        3 => (k.r8(at).to_i8().to_i64() << 16) | be16(at + 1).to_i64()
+        4 => k.r32(at).swap_bytes().to_i32().to_i64()
+        5 => (k.r16(at).swap_bytes().to_i16().to_i64() << 32) | be32(at + 2).to_i64()
+        6 => be64(at).to_i64()
+        9 => 1
+        _ => 0
+    }
+}
+/// Writes an integer as serial type `t`; how many bytes it took.
+pub fn put_int(to: u64, t: u64, v: i64) -> u64 needs { std.Unsafe } {
+    let u = v.to_u64()
+    match t {
+        1 => k.w8(to, u.to_u8())
+        2 => put_be16(to, u)
+        3 => {
+            k.w8(to, (u >> 16).to_u8())
+            put_be16(to + 1, u)
+        }
+        4 => put_be32(to, u)
+        5 => {
+            put_be16(to, u >> 32)
+            put_be32(to + 2, u)
+        }
+        6 => put_be64(to, u)
+        _ => {}
+    }
+    serial_bytes(t)
+}
+
+/// The double whose bytes are at `at`. A NaN counts as NULL wherever a record is read.
+@inline
+pub fn real_at(at: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(be64(at)) }
+@inline
+pub fn put_real(to: u64, v: f64) needs { std.Unsafe } { put_be64(to, v.to_bits()) }
+
+/// One value of a record: its serial type, and where its bytes are.
+@derive(Copy)
+pub struct Value {
+    pub t: u64
+    pub at: u64
+    pub n: u64
+}
+
+/// Walks the columns of a record from the first on. `bad` is set if the record is not one.
+@derive(Copy)
+pub struct Fields {
+    pub head: u64
+    pub head_end: u64
+    pub body: u64
+    pub end: u64
+    pub bad: bool
+}
+
+pub fn fields(at: u64, n: u64) -> Fields needs { std.Unsafe } {
+    if n == 0 { return Fields { head: at, head_end: at, body: at, end: at, bad: true } }
+    let (h, m) = varint(at)
+    let bad = h > n || h < m
+    let head_end = if bad { at + m } else { at + h }
+    Fields { head: at + m, head_end, body: head_end, end: at + n, bad }
+}
+
+/// The next column, or one of type [[NO_COLUMN]] when there is none.
+pub fn Fields.next(mut f: Fields) -> Value needs { std.Unsafe } {
+    if f.head >= f.head_end { return Value { t: NO_COLUMN, at: 0, n: 0 } }
+    let (t, m) = varint(f.head)
+    f.head += m
+    let n = serial_bytes(t)
+    if n > f.end - f.body || f.head > f.head_end || t == 10 || t == 11 {
+        f.bad = true
+        f.head = f.head_end
+        return Value { t: NO_COLUMN, at: 0, n: 0 }
+    }
+    let at = f.body
+    f.body += n
+    Value { t, at, n }
+}
+
+// ---- orders ----
+
+/// Room for an order of so many columns.
+pub fn order_bytes(columns: u64) -> u64 { 8 + columns * 16 }
+
+/// A new order, which the caller gives back with `heap.free`. For each column its collation and flags.
+pub fn new_order(columns: [(u64, u64)], encoding: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = heap.alloc(order_bytes(columns.len()))
+    k.w32(o, columns.len().to_u32())
+    k.w32(o + 4, encoding.to_u32())
+    for i in 0..columns.len() {
+        k.w64(o + 8 + i * 16, columns[i].0)
+        k.w64(o + 16 + i * 16, columns[i].1)
+    }
+    o
+}
+
+@inline
+priv fn sign(less: bool, more: bool) -> i64 { if less { -1 } else if more { 1 } else { 0 } }
+
+/// Compares an integer with a double without losing what a double cannot hold.
+pub fn compare_int_real(i: i64, r: f64) -> i64 {
+    if r.is_nan() { return 1 }
+    if r < -9223372036854775808.0 { return 1 }
+    if r >= 9223372036854775808.0 { return -1 }
+    let y = r.to_i64()
+    if i != y { return sign(i < y, i > y) }
+    let d = i.to_f64()
+    sign(d < r, d > r)
+}
+
+/// Compares bytes; where one is the start of the other, the shorter comes first.
+pub fn compare_bytes(a: u64, an: u64, b: u64, bn: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    let c = k.Sys.memcmp(a, b, std.num.min(an, bn))
+    if c != 0 { return if c < 0 { -1 } else { 1 } }
+    sign(an < bn, an > bn)
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Compares two texts of the same encoding by a collation. The app's own may run its code.
+pub fn compare_text(collation: u64, encoding: u64, a: u64, an: u64, b: u64, bn: u64) -> i64 needs { guest.App } {
+    if collation == BINARY { return compare_bytes(a, an, b, bn) }
+    let wants = if collation == NOCASE || collation == RTRIM { sqlite.codes.UTF8 } else { plain_encoding(k.r64(collation + 16)) }
+    if wants != encoding {
+        let (x, xn) = recode(a, an, encoding, wants)
+        let (y, yn) = recode(b, bn, encoding, wants)
+        let c = collate(collation, x, xn, y, yn)
+        heap.free(x)
+        heap.free(y)
+        return c
+    }
+    collate(collation, a, an, b, bn)
+}
+priv fn collate(collation: u64, a: u64, an: u64, b: u64, bn: u64) -> i64 needs { guest.App } {
+    match collation {
+        BINARY => compare_bytes(a, an, b, bn)
+        NOCASE => {
+            for i in 0..std.num.min(an, bn) {
+                let (x, y) = (lower(k.r8(a + i)), lower(k.r8(b + i)))
+                if x != y { return if x < y { -1 } else { 1 } }
+            }
+            sign(an < bn, an > bn)
+        }
+        RTRIM => compare_bytes(a, without_spaces(a, an), b, without_spaces(b, bn))
+        _ => guest.call8(k.r64(collation), [k.r64(collation + 8), an, a, bn, b, 0, 0, 0]).to_i32().to_i64()
+    }
+}
+priv fn without_spaces(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let m = n
+    while m > 0 && k.r8(at + m - 1) == ' ' { m -= 1 }
+    m
+}
+
+/// One of the three encodings a file can have, for any of the numbers functions are declared with.
+pub fn plain_encoding(e: u64) -> u64 { if e == sqlite.codes.UTF16 || e == sqlite.codes.UTF16_ALIGNED { sqlite.codes.UTF16LE } else { e } }
+
+/// Compares two values of columns: NULL, then numbers, then text, then blobs.
+pub fn compare_values(a: Value, b: Value, collation: u64, encoding: u64) -> i64 needs { guest.App } {
+    if is_int(a.t) && is_int(b.t) {
+        let (x, y) = (int_at(a.t, a.at), int_at(b.t, b.at))
+        return sign(x < y, x > y)
+    }
+    if is_text(a.t) && is_text(b.t) { return if collation == BINARY { compare_bytes(a.at, a.n, b.at, b.n) } else { compare_text(collation, encoding, a.at, a.n, b.at, b.n) } }
+    let (p, q) = (rank(a), rank(b))
+    if p != q { return if p < q { -1 } else { 1 } }
+    match p {
+        0 => 0
+        1 => if a.t == REAL_TYPE && b.t == REAL_TYPE {
+            let (x, y) = (real_at(a.at), real_at(b.at))
+            sign(x < y, x > y)
+        } else if a.t == REAL_TYPE { -compare_int_real(int_at(b.t, b.at), real_at(a.at)) } else { compare_int_real(int_at(a.t, a.at), real_at(b.at)) }
+        _ => compare_bytes(a.at, a.n, b.at, b.n)
+    }
+}
+/// 0 for NULL, 1 for numbers, 2 for text, 3 for blobs.
+priv fn rank(v: Value) -> u64 needs { std.Unsafe } {
+    if v.t >= 12 { return if (v.t & 1) == 1 { 2 } else { 3 } }
+    if v.t == 0 || (v.t == REAL_TYPE && real_at(v.at).is_nan()) { 0 } else { 1 }
+}
+
+/// Is the record at `a` before (-1) or behind (1) the one at `b`, by the first columns of both that
+/// `order` has? If all that both have are equal, the answer is `tie`.
+pub fn compare(order: u64, a: u64, an: u64, b: u64, bn: u64, tie: i64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    let (x, y) = (fields(a, an), fields(b, bn))
+    let encoding = k.r32(order + 4).to_u64()
+    for i in 0..k.r32(order).to_u64() {
+        let (v, w) = (x.next(), y.next())
+        if v.t == NO_COLUMN || w.t == NO_COLUMN { break }
+        let c = compare_values(v, w, k.r64(order + 8 + i * 16), encoding)
+        if c == 0 { continue }
+        let flags = k.r64(order + 16 + i * 16)
+        let turned = (flags & DESCENDING) != 0
+        if (flags & NULLS_LAST) != 0 && (rank(v) == 0 || rank(w) == 0) { turned = !turned }
+        return if turned { -c } else { c }
+    }
+    if x.bad || y.bad { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT } }
+    tie
+}
+
+// ---- encodings ----
+
+/// The same text in another encoding: a new block of the heap and how many bytes of it are text.
+/// Two bytes behind the text are zero. What is no text becomes U+FFFD.
+pub fn recode(at: u64, n: u64, from: u64, to: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    if from == to {
+        let same = heap.alloc(n + 2)
+        let _ = k.Sys.memcpy(same, at, n)
+        k.w8(same + n, 0)
+        k.w8(same + n + 1, 0)
+        return (same, n)
+    }
+    // Two bytes of UTF-16 are at most three of UTF-8, and one of UTF-8 at most two of UTF-16.
+    let out = heap.alloc(n * 2 + 6)
+    let end = at + n
+    let p = at
+    let q = out
+    while p < end {
+        let c: u32 = 0
+        if from == sqlite.codes.UTF8 {
+            let (d, m) = char_at(p, end)
+            c = d
+            p += m
+        } else {
+            if p + 1 >= end { break }
+            c = unit_at(p, from)
+            p += 2
+            if c >= 0xd800 && c < 0xe000 && p + 1 < end {
+                let low = unit_at(p, from)
+                p += 2
+                c = (low & 0x3ff) + ((c & 0x3f) << 10) + (((c & 0x3c0) + 0x40) << 10)
+            }
+        }
+        q += put_char(q, c, to)
+    }
+    k.w8(q, 0)
+    k.w8(q + 1, 0)
+    (out, q - out)
+}
+priv fn unit_at(p: u64, encoding: u64) -> u32 needs { std.Unsafe } {
+    let u = k.r16(p)
+    (if encoding == sqlite.codes.UTF16BE { u.swap_bytes() } else { u }).to_u32()
+}
+
+/// The character of UTF-8 at `p` and its bytes, reading it as leniently as SQLite does.
+pub fn char_at(p: u64, end: u64) -> (u32, u64) needs { std.Unsafe } {
+    let b = k.r8(p)
+    if b < 0xc0 { return (b.to_u32(), 1) }
+    let c = (if b < 0xe0 { b & 0x1f } else if b < 0xf0 { b & 0x0f } else if b < 0xf8 { b & 0x07 } else if b < 0xfc { b & 0x03 } else { b & 0x01 }).to_u32()
+    let q = p + 1
+    while q < end && (k.r8(q) & 0xc0) == 0x80 {
+        c = ((c & 0x3ff_ffff) << 6) | (k.r8(q) & 0x3f).to_u32()
+        q += 1
+    }
+    if c < 0x80 || (c & 0xffff_f800) == 0xd800 || (c & 0xffff_fffe) == 0xfffe { c = 0xfffd }
+    (c, q - p)
+}
+
+/// Writes a character; how many bytes it took.
+pub fn put_char(q: u64, c: u32, encoding: u64) -> u64 needs { std.Unsafe } {
+    if encoding == sqlite.codes.UTF8 {
+        if c < 0x80 {
+            k.w8(q, c.to_u8())
+            return 1
+        }
+        if c < 0x800 {
+            k.w8(q, 0xc0 | ((c >> 6) & 0x1f).to_u8())
+            k.w8(q + 1, 0x80 | (c & 0x3f).to_u8())
+            return 2
+        }
+        if c < 0x1_0000 {
+            k.w8(q, 0xe0 | ((c >> 12) & 0x0f).to_u8())
+            k.w8(q + 1, 0x80 | ((c >> 6) & 0x3f).to_u8())
+            k.w8(q + 2, 0x80 | (c & 0x3f).to_u8())
+            return 3
+        }
+        k.w8(q, 0xf0 | ((c >> 18) & 0x07).to_u8())
+        k.w8(q + 1, 0x80 | ((c >> 12) & 0x3f).to_u8())
+        k.w8(q + 2, 0x80 | ((c >> 6) & 0x3f).to_u8())
+        k.w8(q + 3, 0x80 | (c & 0x3f).to_u8())
+        return 4
+    }
+    if c < 0x1_0000 {
+        put_unit(q, c, encoding)
+        return 2
+    }
+    put_unit(q, 0xd800 | (((c - 0x1_0000) >> 10) & 0x3ff), encoding)
+    put_unit(q + 2, 0xdc00 | (c & 0x3ff), encoding)
+    4
+}
+priv fn put_unit(q: u64, u: u32, encoding: u64) needs { std.Unsafe } {
+    let v = u.to_u16()
+    k.w16(q, if encoding == sqlite.codes.UTF16BE { v.swap_bytes() } else { v })
+}
+
+// ---- the executor's values ----
+
+// A value outside of a record, as the executor keeps it: 32 bytes of the app's memory. Text is
+// always UTF-8 there. The words from +16 on are the executor's own.
+pub const V_KIND: u64 = 0
+/// How many bytes a text or blob has.
+pub const V_BYTES: u64 = 4
+/// An integer, the bits of a double, or the address of a text or blob.
+pub const V_WORD: u64 = 8
+pub const VALUE_BYTES: u64 = 32
+
+// Kinds, as `sqlite3_column_type` numbers them.
+pub const INTEGER: u64 = 1
+pub const REAL: u64 = 2
+pub const TEXT: u64 = 3
+pub const BLOB: u64 = 4
+pub const NULL: u64 = 5
+
+@inline
+priv fn kind(v: u64) -> u64 needs { std.Unsafe } { k.r8(v + V_KIND).to_u64() }
+@inline
+priv fn word(v: u64) -> u64 needs { std.Unsafe } { k.r64(v + V_WORD) }
+
+/// How many bytes a text of UTF-8 has in another encoding.
+priv fn recoded_bytes(at: u64, n: u64, encoding: u64) -> u64 needs { std.Unsafe } {
+    if encoding == sqlite.codes.UTF8 { return n }
+    let out: u64 = 0
+    let p = at
+    while p < at + n {
+        let (c, m) = char_at(p, at + n)
+        p += m
+        out += if c < 0x1_0000 { 2 } else { 4 }
+    }
+    out
+}
+
+/// The serial type of a value. A NaN is stored as NULL, and a double without a fraction as itself:
+/// turning it into an integer is a matter of the column's affinity, not of the record.
+priv fn serial_of(v: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe } {
+    match kind(v) {
+        INTEGER => serial_of_int(word(v).to_i64(), small)
+        REAL => if std.f64.from_bits(word(v)).is_nan() { NULL_TYPE } else { REAL_TYPE }
+        TEXT => recoded_bytes(word(v), k.r32(v + V_BYTES).to_u64(), encoding) * 2 + 13
+        BLOB => k.r32(v + V_BYTES).to_u64() * 2 + 12
+        _ => NULL_TYPE
+    }
+}
+
+/// How many bytes a header takes whose types take `types` bytes: it counts itself too.
+priv fn head_bytes(types: u64) -> u64 {
+    let m = varint_bytes(types)
+    if varint_bytes(types + m) > m { types + m + 1 } else { types + m }
+}
+
+/// How many bytes the record of `count` values at `values` will take.
+pub fn encoded_size(values: u64, count: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe } {
+    let (types, body) = (0u64, 0u64)
+    for i in 0..count {
+        let t = serial_of(values + i * VALUE_BYTES, encoding, small)
+        types += varint_bytes(t)
+        body += serial_bytes(t)
+    }
+    head_bytes(types) + body
+}
+
+/// Writes the record of `count` values to `to`, which has room for [[encoded_size]]; its length.
+/// `small` is whether the file's schema format is 4, so that 0 and 1 need no bytes.
+pub fn encode(values: u64, count: u64, to: u64, encoding: u64, small: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let types: u64 = 0
+    for i in 0..count { types += varint_bytes(serial_of(values + i * VALUE_BYTES, encoding, small)) }
+    let head = head_bytes(types)
+    let p = to + put_varint(to, head)
+    let q = to + head
+    for i in 0..count {
+        let v = values + i * VALUE_BYTES
+        let t = serial_of(v, encoding, small)
+        p += put_varint(p, t)
+        if t < 12 {
+            q += if t == REAL_TYPE {
+                put_be64(q, word(v))
+                8
+            } else { put_int(q, t, word(v).to_i64()) }
+            continue
+        }
+        let n = k.r32(v + V_BYTES).to_u64()
+        if kind(v) == TEXT && encoding != sqlite.codes.UTF8 {
+            let r = word(v)
+            while r < word(v) + n {
+                let (c, m) = char_at(r, word(v) + n)
+                r += m
+                q += put_char(q, c, encoding)
+            }
+        } else {
+            let _ = k.Sys.memcpy(q, word(v), n)
+            q += n
+        }
+    }
+    q - to
+}
+
+/// Turns one column of a record into a value at `to`: kind, bytes and word are written. A blob, or
+/// text of a UTF-8 file, stays where it is. True if the text had to be recoded: then its bytes are
+/// a block of the heap that is the caller's now.
+pub fn decode(c: Value, to: u64, encoding: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if c.t >= 12 {
+        let text = (c.t & 1) == 1
+        k.w8(to + V_KIND, (if text { TEXT } else { BLOB }).to_u8())
+        if text && encoding != sqlite.codes.UTF8 {
+            let (at, n) = recode(c.at, c.n, encoding, sqlite.codes.UTF8)
+            k.w32(to + V_BYTES, n.to_u32())
+            k.w64(to + V_WORD, at)
+            return true
+        }
+        k.w32(to + V_BYTES, c.n.to_u32())
+        k.w64(to + V_WORD, c.at)
+        return false
+    }
+    k.w32(to + V_BYTES, 0)
+    if is_int(c.t) {
+        k.w8(to + V_KIND, INTEGER.to_u8())
+        k.w64(to + V_WORD, int_at(c.t, c.at).to_u64())
+        return false
+    }
+    let real = c.t == REAL_TYPE && !real_at(c.at).is_nan()
+    k.w8(to + V_KIND, (if real { REAL } else { NULL }).to_u8())
+    k.w64(to + V_WORD, if real { be64(c.at) } else { 0 })
+    false
+}
+
+/// Compares two of the executor's values, as `ORDER BY` and `=` do once affinities are applied.
+pub fn compare_cells(a: u64, b: u64, collation: u64) -> i64 needs { guest.App } {
+    let (x, y) = (kind(a), kind(b))
+    if x == INTEGER && y == INTEGER {
+        let (i, j) = (word(a).to_i64(), word(b).to_i64())
+        return sign(i < j, i > j)
+    }
+    let (p, q) = (cell_rank(a), cell_rank(b))
+    if p != q { return if p < q { -1 } else { 1 } }
+    if p == 0 { return 0 }
+    if p == 1 {
+        if x == INTEGER { return compare_int_real(word(a).to_i64(), std.f64.from_bits(word(b))) }
+        if y == INTEGER { return -compare_int_real(word(b).to_i64(), std.f64.from_bits(word(a))) }
+        let (i, j) = (std.f64.from_bits(word(a)), std.f64.from_bits(word(b)))
+        return sign(i < j, i > j)
+    }
+    let (an, bn) = (k.r32(a + V_BYTES).to_u64(), k.r32(b + V_BYTES).to_u64())
+    if p == 3 { compare_bytes(word(a), an, word(b), bn) } else { compare_text(collation, sqlite.codes.UTF8, word(a), an, word(b), bn) }
+}
+priv fn cell_rank(v: u64) -> u64 needs { std.Unsafe } {
+    match kind(v) {
+        INTEGER => 1
+        REAL => if std.f64.from_bits(word(v)).is_nan() { 0 } else { 1 }
+        TEXT => 2
+        BLOB => 3
+        _ => 0
+    }
+}
