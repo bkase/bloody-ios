@@ -610,6 +610,28 @@ enum { UIAlertControllerStyleActionSheet, UIAlertControllerStyleAlert };
 @end
 extern NSString *const UIPageViewControllerOptionInterPageSpacingKey;
 
+// ---- wheels ----
+
+@class UIPickerView;
+@protocol UIPickerViewDataSource <NSObject>
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)picker;
+- (NSInteger)pickerView:(UIPickerView *)picker numberOfRowsInComponent:(NSInteger)column;
+@end
+@protocol UIPickerViewDelegate <NSObject>
+@optional
+- (CGFloat)pickerView:(UIPickerView *)picker rowHeightForComponent:(NSInteger)column;
+- (NSString *)pickerView:(UIPickerView *)picker titleForRow:(NSInteger)row forComponent:(NSInteger)column;
+- (UIView *)pickerView:(UIPickerView *)picker viewForRow:(NSInteger)row forComponent:(NSInteger)column reusingView:(UIView *)old;
+- (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)column;
+@end
+@interface UIPickerView : UIView
+@property (nonatomic, weak) id<UIPickerViewDataSource> dataSource;
+@property (nonatomic, weak) id<UIPickerViewDelegate> delegate;
+- (NSInteger)selectedRowInComponent:(NSInteger)column;
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)column animated:(BOOL)animated;
+- (void)reloadAllComponents;
+@end
+
 // ---- the application ----
 
 @class UIApplication;
