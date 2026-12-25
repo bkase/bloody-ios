@@ -12,9 +12,19 @@ priv struct Inspection {
     said: Vec<str>
     /// Whether a page has been come by, one byte each.
     seen: Vec<u8>
-    /// What is being looked at, before every complaint: "Tree 2 page 5 cell 0: ".
-    about: str
+    /// What is being looked at is said before every complaint: "Tree 2 page 5 cell 0: ". On an
+    /// interior page SQLite does not always say which cell it means, and so neither do we.
+    place: u64
+    root: u64
+    page: u64
+    cell: u64
 }
+
+const NO_PLACE: u64 = 0
+const AT_FREE_LIST: u64 = 1
+const AT_PAGE: u64 = 2
+const AT_CELL: u64 = 3
+const AT_RIGHT_CHILD: u64 = 4
 
 /// More levels than any tree has: every interior page of a good one has two children.
 const MOST_DEPTH: u64 = 200
@@ -22,7 +32,13 @@ const MOST_DEPTH: u64 = 200
 priv fn Inspection.say(mut i: Inspection, what: str) {
     if i.left == 0 { return }
     i.left -= 1
-    i.said.push("${i.about}$what")
+    i.said.push(match i.place {
+        AT_FREE_LIST => "Freelist: $what"
+        AT_PAGE => "Tree ${i.root} page ${i.page}: $what"
+        AT_CELL => "Tree ${i.root} page ${i.page} cell ${i.cell}: $what"
+        AT_RIGHT_CHILD => "Tree ${i.root} page ${i.page} right child: $what"
+        _ => what.clone()
+    })
 }
 
 /// Notes that a page is used. False if it cannot be, or is for something else already.
@@ -85,73 +101,73 @@ priv fn Inspection.chain(mut i: Inspection, first: u64, count: u64) needs { gues
         if !i.use_page(n) { break }
         left -= 1
         let next = sqlite.record.be32(look(i.s, n)?)
-        if left > 0 { i.look_at_map(next, IS_LATER, n) }
+        if left != 0 { i.look_at_map(next, IS_LATER, n) }
         n = next
     }
     if left != 0 && i.said.len() == was { i.say("overflow list length is ${count.to_i64() - left} but should be $count") }
 }
 
-/// Page `n` of the tree at `root` and all below it. `highest` is the rowid that comes behind it, and
-/// becomes the first one on it; the last one may be equal to the bound that its parent gives. Returns
-/// how many levels it has.
-priv fn Inspection.tree_page(mut i: Inspection, root: u64, n: u64, mut highest: i64, level: u64) -> u64 needs { guest.App } fails { Fault } {
+/// Page `n` of the tree and all below it. `highest` is the rowid that comes behind it, and becomes the
+/// first one on it; the last one may be equal to the bound that its parent gives. Returns how many
+/// levels are below it.
+priv fn Inspection.tree_page(mut i: Inspection, n: u64, mut highest: i64, level: u64) -> u64 needs { guest.App } fails { Fault } {
+    if n == 0 || !i.use_page(n) { return 0 }
+    let (place, page, cell) = (i.place, i.page, i.cell)
+    let depth = i.page_and_below(n, mut highest, level)?
+    i.place = place
+    i.page = page
+    i.cell = cell
+    depth
+}
+priv fn Inspection.page_and_below(mut i: Inspection, n: u64, mut highest: i64, level: u64) -> u64 needs { guest.App } fails { Fault } {
     let s = i.s
-    let before = i.about.clone()
-    let may_equal = true
-    if !i.use_page(n) { return 0 }
-    i.about = "Tree $root page $n: "
-    let at = look(s, n) catch { Fault { code } => {
-        i.say("unable to get the page. error code=$code")
-        i.about = before
-        return 0
-    } }
-    let p = page_at(s, n, at) catch { Fault { .. } => {
+    i.place = AT_PAGE
+    i.page = n
+    let p = page_at(s, n, look(s, n)?) catch { Fault { .. } => {
         i.say("btreeInitPage() returns error code 11")
-        i.about = before
         return 0
     } }
     let sound = try { free_bytes(s, p)? <= k.r64(s + S_SIZE) } catch { Fault { .. } => false }
     if level > MOST_DEPTH || !sound {
         i.say("free space corruption")
-        i.about = before
         return 0
     }
+    i.place = AT_CELL
     let usable = k.r64(s + S_USABLE)
     let top = content_start(p)
     let depth: u64 = 0
+    let may_be_equal = true
     let used: Vec<(u64, u64)> = []
     if !p.is_leaf() {
-        i.about = "Tree $root page $n right child: "
         let last = sqlite.record.be32(p.head + H_LAST)
-        i.look_at_map(last, IS_TREE, n)
-        depth = i.tree_page(root, last, mut highest, level + 1)?
-        may_equal = false
+        if k.r64(s + S_AUTO_VACUUM) != 0 {
+            i.place = AT_RIGHT_CHILD
+            i.look_at_map(last, IS_TREE, n)
+        }
+        depth = i.tree_page(last, mut highest, level + 1)?
+        may_be_equal = false
     }
     let j = p.cells
     let whole = true
     while j > 0 && i.left > 0 {
         j -= 1
-        i.about = "Tree $root page $n cell $j: "
+        i.cell = j
         let off = sqlite.record.be16(p.list() + j * 2)
         if off < top || off > usable - 4 {
             i.say("Offset $off out of range $top..${usable - 4}")
             whole = false
             continue
         }
-        let x = read_cell(s, p.kind, p.at + off, p.at + 0x2_0000 + usable) catch { Fault { .. } => {
-            i.say("Extends off end of page")
-            whole = false
-            continue
-        } }
+        let x = parse_cell(s, p.kind, p.at + off)
         if off + x.size > usable {
             i.say("Extends off end of page")
             whole = false
             continue
         }
         if p.is_table() {
-            if (if may_equal { x.rowid > highest } else { x.rowid >= highest }) { i.say("Rowid ${x.rowid} out of order") }
+            if (if may_be_equal { x.rowid > highest } else { x.rowid >= highest }) { i.say("Rowid ${x.rowid} out of order") }
             highest = x.rowid
-            may_equal = false
+            may_be_equal = false
         }
         if x.here < x.bytes {
             i.look_at_map(x.overflow(), IS_CHAIN, n)
@@ -160,8 +176,8 @@ priv fn Inspection.tree_page(mut i: Inspection, root: u64, n: u64, mut highest: 
         if !p.is_leaf() {
             let below = sqlite.record.be32(x.at)
             i.look_at_map(below, IS_TREE, n)
-            let d = i.tree_page(root, below, mut highest, level + 1)?
-            may_equal = false
+            let d = i.tree_page(below, mut highest, level + 1)?
+            may_be_equal = false
             if d != depth {
                 i.say("Child page depth differs")
                 depth = d
@@ -169,10 +185,9 @@ priv fn Inspection.tree_page(mut i: Inspection, root: u64, n: u64, mut highest: 
         }
         used.push((off, off + x.size))
     }
-    i.about = ""
+    i.place = NO_PLACE
     if whole && i.left > 0 { i.look_at_room(p, move used) }
-    i.about = before
-    depth + 1
+    if p.is_leaf() { 0 } else { depth + 1 }
 }
 
 /// Is every byte of the page's contents either in one cell or in one free block, but for the stray ones?
@@ -185,10 +200,13 @@ priv fn Inspection.look_at_room(mut i: Inspection, p: Page, move used: Vec<(u64,
     used.sort()
     let last = content_start(p)
     let stray: u64 = 0
-    for (from, end) in used {
+    for j in 0..used.len() {
+        let (from, end) = used[j]
         if from < last {
             i.say("Multiple uses for byte $from of page ${p.n}")
-            return
+            // SQLite goes on to the sum if this was the last piece.
+            if j + 1 < used.len() { return }
+            break
         }
         stray += from - last
         last = end
@@ -201,16 +219,16 @@ priv fn Inspection.look_at_room(mut i: Inspection, p: Page, move used: Vec<(u64,
 priv fn inspect(s: u64, roots: [u64], most: u64, partial: bool) -> Vec<str> needs { guest.App } fails { Fault } {
     let pages = k.r64(s + S_PAGES)
     if pages == 0 { return [] }
-    let i = Inspection { s, left: most, said: [], seen: Vec.filled<u8>(pages + 1, 0), about: "" }
+    let i = Inspection { s, left: most, said: [], seen: Vec.filled<u8>(pages + 1, 0), place: NO_PLACE, root: 0, page: 0, cell: 0 }
     let lock = lock_page(s)
     if lock <= pages { i.seen[lock] = 1 }
     let head = look(s, 1)?
     let largest = sqlite.record.be32(head + LARGEST_ROOT)
     let incremental = sqlite.record.be32(head + 64)
     if !partial {
-        i.about = "Freelist: "
+        i.place = AT_FREE_LIST
         i.free_list(sqlite.record.be32(head + FREE_PAGES))?
-        i.about = ""
+        i.place = NO_PLACE
     }
     if k.r64(s + S_AUTO_VACUUM) != 0 {
         if !partial {
@@ -224,7 +242,8 @@ priv fn inspect(s: u64, roots: [u64], most: u64, partial: bool) -> Vec<str> need
         if r == 0 { continue }
         if r > 1 && !partial { i.look_at_map(r, IS_ROOT, 0) }
         let highest = std.i64.MAX
-        let _ = i.tree_page(r, r, mut highest, 0)?
+        i.root = r
+        let _ = i.tree_page(r, mut highest, 0)?
     }
     if partial { return i.said }
     for n in 1..pages + 1 {

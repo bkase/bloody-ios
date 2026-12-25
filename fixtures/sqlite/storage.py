@@ -494,7 +494,108 @@ def turns(o, seed, folder, steps):
     c.close()
 
 
-KINDS = dict(write=write, turns=turns)
+def spoil(r, b, size):
+    """Changes a few bytes of a file. Page 1, which has the schema, is left alone half of the time."""
+    b = bytearray(b)
+    first = r.choice([0, size]) if len(b) > size else 0
+    for _ in range(r.choice([1, 1, 2, 5])):
+        k = r.randrange(9)
+        n = r.randrange(first // size, len(b) // size) * size
+        head = n + (100 if n == 0 else 0)
+        if k < 2:
+            b[r.randrange(first, len(b))] ^= 1 << r.randrange(8)
+        elif k == 2:
+            b[r.randrange(first, len(b))] = r.randrange(256)
+        elif k < 5:
+            # The header of a page and its list of cells.
+            b[head + r.randrange(24)] = r.choice([0, 1, 255, r.randrange(256)])
+        elif k == 5:
+            at = r.randrange(n, n + size)
+            for i in range(at, min(at + r.randrange(40), len(b))):
+                b[i] = r.choice([0, 255])
+        elif k == 6:
+            # One page in the place of another.
+            m = r.randrange(first // size, len(b) // size) * size
+            b[n : n + size] = b[m : m + size]
+        elif k == 7:
+            # A page number that points somewhere else.
+            at = r.randrange(n, n + size - 4)
+            b[at : at + 4] = struct.pack(">I", r.randrange(len(b) // size + 2))
+        elif r.random() < 0.2:
+            del b[r.randrange(1, len(b)) :]
+            if len(b) < first + size:
+                break
+    return bytes(b)
+
+
+def complaints(path):
+    """What the real one finds wrong with a file, but for what the rows say, and in which order it
+    looks at the trees. (Python's module loses the rows before an error, so this asks the program.)"""
+    trees = subprocess.run(["sqlite3", path, "EXPLAIN PRAGMA integrity_check(1000)"], capture_output=True, text=True, errors="replace")
+    trees = [l.split("[")[1].split("]")[0].split(",") for l in trees.stdout.split("\n") if " IntegrityCk " in l]
+    out = subprocess.run(["sqlite3", path, "PRAGMA integrity_check(1000)"], capture_output=True, text=True, errors="replace").stdout
+    skip = ("***", "row ", "wrong # of", "non-unique", "NULL value", "NUMERIC value", "TEXT value", "rowid not at end", "database disk", "ok")
+    return trees[0] if trees else [], [l for l in out.split("\n") if l and not l.startswith(skip)]
+
+
+def damage(o, seed, folder, steps):
+    """A good file of the real one, and then many bad ones made of it."""
+    r = random.Random(seed)
+    host = f"{folder}/d.db"
+    for x in ["", "-wal", "-journal", "-shm"]:
+        if os.path.exists(host + x):
+            os.remove(host + x)
+    c = sqlite3.connect(host, isolation_level=None)
+    size = r.choice([512, 512, 1024, 1024, 4096])
+    c.execute(f"PRAGMA page_size={size}")
+    c.execute(f"PRAGMA auto_vacuum={r.choice([0, 0, 1, 2])}")
+    c.execute("CREATE TABLE t(a,b,c)")
+    c.execute("CREATE INDEX x ON t(a,b)")
+    c.execute("CREATE TABLE w(a NOT NULL,b,c,PRIMARY KEY(a)) WITHOUT ROWID")
+    d = Known(o, r, host)
+    for name, kind, order, what, table in [("t", "table", None, "table", "t"), ("x", "t", Order("bb"), "index", "t"), ("w", "without", Order("b"), "table", "w")]:
+        t = Tree(name, 0, "", kind, order)
+        t.what, t.table = what, table
+        d.trees.append(t)
+    d.learn_roots(c)
+    c.execute("BEGIN")
+    for _ in range(r.randrange(20, 400)):
+        d.real(c, d.step())
+    c.execute("COMMIT")
+    c.close()
+    good = open(host, "rb").read()
+    trees = d.copy()
+    for i in range(20):
+        bad = spoil(r, good, size)
+        with open(host, "wb") as f:
+            f.write(bad)
+        d.trees = [copy.copy(t) for t in trees]
+        for t in d.trees:
+            t.rows = dict(t.rows)
+        o.do("wipe ~/d.db")
+        o.do(f"put {host} ~/d.db", "open 0 ~/d.db")
+        begun = o.ask("begin 0 1")[0]
+        if begun == [] and len(bad) >= size and bad[:size] == good[:size]:
+            order, want = complaints(host)
+            got = [g for g in o.ask("check 0 " + " ".join(order))[0] if g != "ok"]
+            if order and got != want:
+                shutil.copy(host, "/tmp/damaged.db")
+                n = [a == b for a, b in zip(got + [""], want + ["", ""])].index(False)
+                got, want = got[n:], want[n:]
+                raise Wrong(f"damage {i}: our check says\n  " + "\n  ".join(got[:6]) + "\nand the real one\n  " + "\n  ".join(want[:6]))
+        else:
+            o.ask("check 0 1 " + " ".join(str(t.root) for t in d.trees))
+        o.ask(*[f"rows 0 {t.root}" if t.kind == "table" else f"keys 0 {t.root} {'bbb' if t.what == 'index' else 'b'}" for t in d.trees])
+        for t in d.trees:
+            v = random_value(r, 100)
+            o.ask(f"find 0 {t.root} - {r.randrange(5)} {r.randrange(3000)}" if t.kind == "table" else f"find 0 {t.root} {'bbb' if t.what == 'index' else 'b'} {r.randrange(5)} {token(v)}")
+        o.ask("commit 0", "begin 0 2")
+        for _ in range(30):
+            o.ask(*d.ours(d.step()))
+        o.ask("table 0", f"vacuum 0 {r.randrange(3)}", f"clear 0 {d.trees[0].root}", f"drop 0 {d.trees[2].root}", "commit 0", "rollback 0", "close 0")
+
+
+KINDS = dict(write=write, turns=turns, damage=damage)
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
