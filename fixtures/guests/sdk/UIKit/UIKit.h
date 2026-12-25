@@ -647,6 +647,148 @@ typedef NS_ENUM(NSInteger, UIDatePickerStyle) { UIDatePickerStyleAutomatic, UIDa
 - (void)setDate:(NSDate *)date animated:(BOOL)animated;
 @end
 
+// ---- collections ----
+
+@class UICollectionView, UICollectionViewLayout, UICollectionViewLayoutAttributes, NSCollectionLayoutSection;
+typedef NS_ENUM(NSInteger, UICollectionViewScrollDirection) { UICollectionViewScrollDirectionVertical, UICollectionViewScrollDirectionHorizontal };
+typedef NS_OPTIONS(NSUInteger, UICollectionViewScrollPosition) { UICollectionViewScrollPositionNone = 0, UICollectionViewScrollPositionTop = 1, UICollectionViewScrollPositionCenteredVertically = 2, UICollectionViewScrollPositionBottom = 4, UICollectionViewScrollPositionLeft = 8, UICollectionViewScrollPositionCenteredHorizontally = 16, UICollectionViewScrollPositionRight = 32 };
+extern NSString *const UICollectionElementKindSectionHeader;
+extern NSString *const UICollectionElementKindSectionFooter;
+extern const CGSize UICollectionViewFlowLayoutAutomaticSize;
+@interface NSIndexPath (BloodyItems)
++ (NSIndexPath *)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
+@property (nonatomic, readonly) NSInteger item;
+@end
+@interface UICollectionReusableView : UIView
+@property (nonatomic, readonly) NSString *reuseIdentifier;
+- (void)prepareForReuse;
+- (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes;
+@end
+@interface UICollectionViewCell : UICollectionReusableView
+@property (nonatomic, readonly) UIView *contentView;
+@property (nonatomic, getter=isSelected) BOOL selected;
+@property (nonatomic, getter=isHighlighted) BOOL highlighted;
+@property (nonatomic, strong) UIView *backgroundView, *selectedBackgroundView;
+@property (nonatomic, copy) id contentConfiguration;
+@end
+@interface UICollectionViewListCell : UICollectionViewCell
+- (id)defaultContentConfiguration;
+@end
+@interface UICollectionViewLayoutAttributes : NSObject <NSCopying>
++ (instancetype)layoutAttributesForCellWithIndexPath:(NSIndexPath *)path;
+@property (nonatomic) CGRect frame;
+@property (nonatomic) CGPoint center;
+@property (nonatomic) CGSize size;
+@property (nonatomic) CGAffineTransform transform;
+@property (nonatomic) CGFloat alpha;
+@property (nonatomic) NSInteger zIndex;
+@property (nonatomic, strong) NSIndexPath *indexPath;
+@end
+@protocol UICollectionViewDataSource <NSObject>
+- (NSInteger)collectionView:(UICollectionView *)view numberOfItemsInSection:(NSInteger)section;
+- (UICollectionViewCell *)collectionView:(UICollectionView *)view cellForItemAtIndexPath:(NSIndexPath *)path;
+@optional
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)view;
+- (UICollectionReusableView *)collectionView:(UICollectionView *)view viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)path;
+@end
+@protocol UICollectionViewDelegate <UIScrollViewDelegate>
+@optional
+- (BOOL)collectionView:(UICollectionView *)view shouldSelectItemAtIndexPath:(NSIndexPath *)path;
+- (void)collectionView:(UICollectionView *)view didSelectItemAtIndexPath:(NSIndexPath *)path;
+- (void)collectionView:(UICollectionView *)view didDeselectItemAtIndexPath:(NSIndexPath *)path;
+@end
+@protocol UICollectionViewDelegateFlowLayout <UICollectionViewDelegate>
+@optional
+- (CGSize)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)path;
+- (CGSize)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout referenceSizeForHeaderInSection:(NSInteger)section;
+@end
+@interface UICollectionViewLayout : NSObject
+@property (nonatomic, readonly) UICollectionView *collectionView;
+@property (nonatomic, readonly) CGSize collectionViewContentSize;
+- (void)invalidateLayout;
+- (void)prepareLayout;
+- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)path;
+- (void)registerClass:(Class)cls forDecorationViewOfKind:(NSString *)kind;
+@end
+@interface UICollectionViewFlowLayout : UICollectionViewLayout
+@property (nonatomic) CGFloat minimumLineSpacing, minimumInteritemSpacing;
+@property (nonatomic) CGSize itemSize, estimatedItemSize, headerReferenceSize, footerReferenceSize;
+@property (nonatomic) UICollectionViewScrollDirection scrollDirection;
+@property (nonatomic) UIEdgeInsets sectionInset;
+@property (nonatomic) BOOL sectionHeadersPinToVisibleBounds, sectionFootersPinToVisibleBounds;
+@end
+@interface UICollectionView : UIScrollView
+- (instancetype)initWithFrame:(CGRect)frame collectionViewLayout:(UICollectionViewLayout *)layout;
+@property (nonatomic, weak) id<UICollectionViewDataSource> dataSource;
+@property (nonatomic, strong) UICollectionViewLayout *collectionViewLayout;
+@property (nonatomic) BOOL allowsSelection, allowsMultipleSelection;
+- (void)registerClass:(Class)cls forCellWithReuseIdentifier:(NSString *)identifier;
+- (void)registerClass:(Class)cls forSupplementaryViewOfKind:(NSString *)kind withReuseIdentifier:(NSString *)identifier;
+- (__kindof UICollectionViewCell *)dequeueReusableCellWithReuseIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)path;
+- (__kindof UICollectionReusableView *)dequeueReusableSupplementaryViewOfKind:(NSString *)kind withReuseIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)path;
+- (void)reloadData;
+- (void)insertItemsAtIndexPaths:(NSArray<NSIndexPath *> *)paths;
+- (void)deleteItemsAtIndexPaths:(NSArray<NSIndexPath *> *)paths;
+- (void)moveItemAtIndexPath:(NSIndexPath *)path toIndexPath:(NSIndexPath *)to;
+- (void)performBatchUpdates:(void (^)(void))updates completion:(void (^)(BOOL finished))completion;
+- (void)scrollToItemAtIndexPath:(NSIndexPath *)path atScrollPosition:(UICollectionViewScrollPosition)place animated:(BOOL)animated;
+- (NSInteger)numberOfItemsInSection:(NSInteger)section;
+- (UICollectionViewCell *)cellForItemAtIndexPath:(NSIndexPath *)path;
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)path;
+@property (nonatomic, readonly) NSArray<NSIndexPath *> *indexPathsForSelectedItems;
+@property (nonatomic, readonly) NSArray<__kindof UICollectionViewCell *> *visibleCells;
+@end
+@interface UICollectionViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate>
+- (instancetype)initWithCollectionViewLayout:(UICollectionViewLayout *)layout;
+@property (nonatomic, strong) UICollectionView *collectionView;
+@end
+@interface NSCollectionLayoutDimension : NSObject
++ (instancetype)fractionalWidthDimension:(CGFloat)f;
++ (instancetype)fractionalHeightDimension:(CGFloat)f;
++ (instancetype)absoluteDimension:(CGFloat)f;
++ (instancetype)estimatedDimension:(CGFloat)f;
+@end
+@interface NSCollectionLayoutSize : NSObject
++ (instancetype)sizeWithWidthDimension:(NSCollectionLayoutDimension *)w heightDimension:(NSCollectionLayoutDimension *)h;
+@end
+@interface NSCollectionLayoutItem : NSObject
++ (instancetype)itemWithLayoutSize:(NSCollectionLayoutSize *)size;
+@property (nonatomic) NSDirectionalEdgeInsets contentInsets;
+@end
+@interface NSCollectionLayoutGroup : NSCollectionLayoutItem
++ (instancetype)horizontalGroupWithLayoutSize:(NSCollectionLayoutSize *)size subitems:(NSArray<NSCollectionLayoutItem *> *)items;
++ (instancetype)verticalGroupWithLayoutSize:(NSCollectionLayoutSize *)size subitem:(NSCollectionLayoutItem *)item count:(NSInteger)count;
+@end
+@interface NSCollectionLayoutBoundarySupplementaryItem : NSCollectionLayoutItem
++ (instancetype)boundarySupplementaryItemWithLayoutSize:(NSCollectionLayoutSize *)size elementKind:(NSString *)kind alignment:(NSInteger)alignment;
+@property (nonatomic) BOOL pinToVisibleBounds;
+@end
+@interface NSCollectionLayoutDecorationItem : NSCollectionLayoutItem
++ (instancetype)backgroundDecorationItemWithElementKind:(NSString *)kind;
+@end
+@interface UICollectionLayoutListConfiguration : NSObject
+- (instancetype)initWithAppearance:(NSInteger)appearance;
+@end
+@protocol NSCollectionLayoutContainer <NSObject>
+@property (nonatomic, readonly) CGSize contentSize;
+@end
+@protocol NSCollectionLayoutEnvironment <NSObject>
+@property (nonatomic, readonly) id<NSCollectionLayoutContainer> container;
+@end
+@interface NSCollectionLayoutSection : NSObject
++ (instancetype)sectionWithGroup:(NSCollectionLayoutGroup *)group;
++ (instancetype)sectionWithListConfiguration:(UICollectionLayoutListConfiguration *)c layoutEnvironment:(id<NSCollectionLayoutEnvironment>)e;
+@property (nonatomic) NSDirectionalEdgeInsets contentInsets;
+@property (nonatomic) CGFloat interGroupSpacing;
+@property (nonatomic) NSInteger orthogonalScrollingBehavior;
+@property (nonatomic, copy) NSArray<NSCollectionLayoutBoundarySupplementaryItem *> *boundarySupplementaryItems;
+@property (nonatomic, copy) NSArray<NSCollectionLayoutDecorationItem *> *decorationItems;
+@end
+@interface UICollectionViewCompositionalLayout : UICollectionViewLayout
+- (instancetype)initWithSectionProvider:(NSCollectionLayoutSection * (^)(NSInteger section, id<NSCollectionLayoutEnvironment> environment))provider;
+@end
+
 // ---- the application ----
 
 @class UIApplication;
