@@ -865,6 +865,8 @@ needed.
 | screens and covers that zoom out of a view, what lies behind a screen | `swiftui.zooms`, `swiftui.grounds` |
 | bars at the bottom and over the keyboard for views that are in no stack | `swiftui.loose` |
 | `UINavigationBar.appearance()` and the like, for SwiftUI's bars too | `uikit_looks` |
+| titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
+| in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
 | links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
 
 A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
@@ -896,14 +898,22 @@ What other parts use of it:
 - `swiftui.life.put_ahead(n)`, `put_first(n)`, `depart_first()`: for the few places where Apple's order
   of `onAppear`, `onDisappear` and `onChange` is not the usual one.
 
+- `swiftui.sharing.with_rename(env, function, context)`: an environment whose `rename` does this.
+- `keyboard.expect(may_be_large, before, is_empty)` and `Traits.waits` are for a field whose return key
+  is gray until something is written in it, as that of every search is.
+
 Rules that were measured, and that are easy to break:
 
 - A destination is evaluated one round after its value has come to the path, when `onChange` of the
   path has run. After the button back it is the other way round: the screen below appears first.
 - The first screen's `onDisappear` runs when the push is over for the eye, 0.5 s after it began; its
   state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
-- A tab is evaluated when it first shows, and keeps its state. The page style evaluates all pages at
-  once, but only the one that shows appears.
+- Whatever goes away with screens or tabs behind it: these hear that they come and go once more, first
+  the covered screens of a stack, then what shows, then the first screen again (`swiftui.farewell`).
+  What has never been on the stage of a new stack comes only when what it replaces has gone
+  (`swiftui.life.hold_back`).
+- A tab is evaluated when it first shows, and keeps its state. So does a page of the page style, as
+  far as the number of pages and their tags can be known without it (`swiftui.paging.rests`).
 - A bar shows its background only while something is behind it. The first screen has no bar if there
   is nothing to say in it, further ones always have.
 - Bars are UIKit's: of a gradient that an app wants behind one they show only the first color, of
