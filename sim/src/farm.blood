@@ -4,6 +4,18 @@
 /// its own way. Copies report through a small page both sides can see.
 namespace farm
 
+/// What the copies do, and how we know that they did it right.
+pub enum Job {
+    /// The console test app `workers`: it reads `tap` and `show` and prints its numbers.
+    Console
+    /// Any app with a screen: taps what is labelled `tap`, and then something must be labelled
+    /// `expect`, where `#` stands for the number of taps so far.
+    Screen { tap: str, expect: str }
+}
+
+/// How often copy `i` taps at first. Neighbours differ, so that copies cannot be mixed up unseen.
+priv fn taps_of(job: Job, i: u64) -> u64 { if job is .Console { i % 40 } else { i % 5 } }
+
 /// Shared by the parent and every copy: a command word, then 64 bytes per copy.
 const ROW: u64 = 64
 const FUTEX: i64 = 98
@@ -62,13 +74,28 @@ priv fn report(row: u64, round: u64, line: str) needs { std.Unsafe } {
     k.w64(row + ROUND, round)
 }
 
-/// One copy's whole life: `taps` taps, 50 ms of app time, then wait; one more tap when told; then wait to be ended.
-priv fn copy(shared: u64, i: u64, taps: u64) needs { std.Unsafe, k.Sys, k.Call } {
+/// Taps `more` times in an app with a screen and reports how many taps it shows.
+priv fn tap_screen(row: u64, round: u64, tap: str, expect: str, before: u64, more: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let good = true
+    for _ in 0..more { good = script.tap(tap) && good }
+    let n = before + more
+    k.w64(row + COUNT, if good && script.found(expect.replace("#", "$n")) { n } else { world.FOREVER })
+    k.w64(row + ROUND, round)
+}
+
+/// One copy's whole life: `taps` taps, then wait; one more tap when told; then wait to be ended.
+priv fn copy(shared: u64, i: u64, job: Job) needs { std.Unsafe, k.Sys, k.Call } {
     let row = shared + (i + 1) * ROW
-    let input: str = ""
-    for _ in 0..taps { input.push("tap\n") }
-    let _ = drive(input, 50_000_000)
-    report(row, 1, drive("show\n", 0))
+    let taps = taps_of(job, i)
+    match job {
+        .Console => {
+            let input: str = ""
+            for _ in 0..taps { input.push("tap\n") }
+            let _ = drive(input, 50_000_000)
+            report(row, 1, drive("show\n", 0))
+        }
+        .Screen { tap, expect } => tap_screen(row, 1, tap, expect, 0, taps)
+    }
     let seen: u32 = 0
     while true {
         let now = k.r32(shared)
@@ -78,7 +105,12 @@ priv fn copy(shared: u64, i: u64, taps: u64) needs { std.Unsafe, k.Sys, k.Call }
             continue
         }
         seen = now
-        if now == 1 { report(row, 2, drive("tap\nshow\n", 0)) }
+        if now == 1 {
+            match job {
+                .Console => report(row, 2, drive("tap\nshow\n", 0))
+                .Screen { tap, expect } => tap_screen(row, 2, tap, expect, taps, 1)
+            }
+        }
         if now == 2 { k.Sys.exit_now(0) }
     }
 }
@@ -135,15 +167,27 @@ priv fn check(mut c: Check, ok: bool, what: str) {
     if !ok { c.ok = false }
 }
 
-/// Runs `n` copies of the test app at once and checks both the answers and the cost.
-pub fn stress(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio } {
+/// Runs `n` copies of the app at once and checks both the answers and the cost.
+pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio } {
     let c = Check { ok: true, lines: [] }
     k.w64(world.OUT_MODE, 1)
     let _ = drive("", 100_000_000)
-    let base = drive("show\n", 0)
-    let .Some(start) = shown(base) else {
-        std.sys.Stdio.eprintln("bloody: the app does not answer `show`: $base")
-        return false
+    let start = Shown { count: 0, ticks: [], live: 0 }
+    match job {
+        .Console => {
+            let base = drive("show\n", 0)
+            start = shown(base) ?? {
+                std.sys.Stdio.eprintln("bloody: the app does not answer `show`: $base")
+                return false
+            }
+        }
+        .Screen { tap: _, expect } => {
+            script.settle(500)
+            if !script.found(expect.replace("#", "0")) {
+                std.sys.Stdio.eprintln("bloody: the app does not show ${expect.replace("#", "0")} before the first tap")
+                return false
+            }
+        }
     }
     let t0 = std.perf.now_ns()
     let frozen = snapshot.freeze()
@@ -157,7 +201,7 @@ pub fn stress(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std
     let t2 = std.perf.now_ns()
     for i in 0..n {
         let pid = snapshot.split()
-        if pid == 0 { copy(shared, i, i % 40) }
+        if pid == 0 { copy(shared, i, job) }
         if pid < 0 { break }
         pids.push(pid)
     }
@@ -165,22 +209,25 @@ pub fn stress(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std
     check(mut c, pids.len() == n, "${pids.len()} of $n copies started")
     let finished = all_done(shared, pids.len(), 1)
     let t4 = std.perf.now_ns()
-    check(mut c, finished, "every copy ran its own input for 50 ms of app time")
+    check(mut c, finished, "every copy played its own input")
     let after = proc_kb(std.sys.Fs.read_text("/proc/meminfo") ?? "", "MemAvailable:")
 
     let wrong: u64 = 0
     for i in 0..pids.len() {
         let row = shared + (i + 1) * ROW
-        if k.r64(row + COUNT) != start.count + i % 40 { wrong += 1 }
+        if k.r64(row + COUNT) != start.count + taps_of(job, i) { wrong += 1 }
+        if !(job is .Console) { continue }
         // Same schedule in every copy: the four worker threads carried on from where they were.
         for j in 0..4u64 {
             if k.r64(row + TICKS + j * 8) != k.r64(shared + ROW + TICKS + j * 8) { wrong += 1 }
         }
         if k.r64(row + LIVE) != start.live + i % 40 { wrong += 1 }
     }
-    let went = k.r64(shared + ROW + TICKS) - start.ticks[0]
-    check(mut c, wrong == 0, "$wrong wrong answers; threads carried on ($went ticks in 50 ms)")
-    check(mut c, went >= 49 && went <= 51, "the 1 ms worker ticked $went times")
+    check(mut c, wrong == 0, "$wrong wrong answers")
+    if job is .Console {
+        let went = k.r64(shared + ROW + TICKS) - start.ticks[0]
+        check(mut c, went >= 49 && went <= 51, "threads carried on: the 1 ms worker ticked $went times in 50 ms")
+    }
 
     let private: u64 = 0
     let tables: u64 = 0
@@ -209,7 +256,7 @@ pub fn stress(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std
     let t6 = std.perf.now_ns()
     let wrong2: u64 = 0
     for i in 0..pids.len() {
-        if k.r64(shared + (i + 1) * ROW + COUNT) != start.count + i % 40 + 1 { wrong2 += 1 }
+        if k.r64(shared + (i + 1) * ROW + COUNT) != start.count + taps_of(job, i) + 1 { wrong2 += 1 }
     }
     check(mut c, again && wrong2 == 0, "one more tap in all ${pids.len()} at once: $wrong2 wrong, ${(t6 - t5) / 1_000_000} ms")
 

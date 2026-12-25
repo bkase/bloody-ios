@@ -296,7 +296,7 @@ def main(b):
     received()
     b.key("r")
     check("R restarts", received() == [{"kind": "restart", "node": 1}])
-    do("reload", ms=212.4)
+    do("reload", ms=212)
     b.key("?")
     b.move(5, 5)
     time.sleep(0.2)

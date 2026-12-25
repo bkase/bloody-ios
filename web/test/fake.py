@@ -156,7 +156,7 @@ class Simulator:
     def __init__(self):
         self.lock = threading.RLock()
         self.nodes, self.next, self.received, self.clients = {}, 1, [], []
-        self.reloads, self.reload_ms, self.error = 0, 0.0, None
+        self.reloads, self.reload_ms, self.error = 0, 0, ""
         self.add(NOBODY, App())
 
     def add(self, parent, app, **cost):
@@ -167,8 +167,8 @@ class Simulator:
 
     def status(self):
         kb = sum(n.private_kb for n in self.nodes.values())
-        return b"\x07" + json.dumps({"app": "Counter", "version": "1.0", "reloads": self.reloads, "reload_ms": self.reload_ms,
-                                     "nodes": len(self.nodes), "private_kb": kb, "error": self.error}).encode()
+        return b"\x07" + json.dumps({"app": "Counter", "version": self.reloads + 1, "reloads": self.reloads, "reload_ms": self.reload_ms,
+                                     "nodes": len(self.nodes), "private_kb": kb, "building": False, "error": self.error}).encode()
 
     def tell(self, message):
         for c in list(self.clients):
@@ -270,7 +270,7 @@ class Simulator:
                     n.app.count = n.id
                     self.show(n)
             elif what == "reload":
-                self.reloads, self.reload_ms = self.reloads + 1, float(args.get("ms", 212.4))
+                self.reloads, self.reload_ms = self.reloads + 1, int(args.get("ms", 212))
                 self.tell(self.status())
             elif what == "error":
                 self.error = args.get("text")
