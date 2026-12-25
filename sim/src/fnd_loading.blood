@@ -9,22 +9,29 @@
 ///                           +48 how many tasks it has had   +56 is it invalid?
 ///     its configuration     +8 headers   +40 timeout
 ///     a task                +8 session   +16 request   +24 completion block   +32 error
-///                           +40 response   +48 delegate   +56 description, then the words below
+///                           +40 response   +48 delegate   +56 description   +64 progress, then
+///                           the words below
 ///     NSURLResponse         +8 URL   +16 MIME type   +24 headers   +32 length   +40 status
 namespace foundation
 
 // Words of a task that are numbers; the priority is a `float`.
-const T_STATE: u64 = 8
-const T_NUMBER: u64 = 9
-const T_KIND: u64 = 10
-const T_PRIORITY: u64 = 11
-const T_RECEIVED: u64 = 12
+const T_STATE: u64 = 9
+const T_NUMBER: u64 = 10
+const T_KIND: u64 = 11
+const T_PRIORITY: u64 = 12
+const T_RECEIVED: u64 = 13
+/// Whether it is on its way, and may have come while the app held it.
+const T_WAY: u64 = 14
 
 // NSURLSessionTaskState.
 const T_RUNNING: u64 = 0
 const T_SUSPENDED: u64 = 1
 const T_CANCELING: u64 = 2
 const T_COMPLETED: u64 = 3
+
+const NOT_SENT: u64 = 0
+const ON_THE_WAY: u64 = 1
+const HELD_AT_THE_END: u64 = 2
 
 const DATA_TASK: u64 = 0
 const DOWNLOAD_TASK: u64 = 1
@@ -213,6 +220,7 @@ priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     } else {
         put(t, 4, if cancelled { load_error(url, CANCELLED_ERROR, "cancelled") } else { loading_error(url) })
     }
+    show_loaded(t)
     let block = slot(t, 3)
     let delegate = if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) }
     if block != 0 {
@@ -233,6 +241,30 @@ priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if data != 0 && slot(t, T_KIND) == DOWNLOAD_TASK && objc.responds(delegate, landed) { let _ = guest.call8(stubs.MSG_SEND, [delegate, landed, session, t, downloaded(data), 0, 0, 0]) }
     let completed = objc.sel("URLSession:task:didCompleteWithError:")
     if objc.responds(delegate, completed) { let _ = guest.call8(stubs.MSG_SEND, [delegate, completed, session, t, slot(t, 4), 0, 0, 0]) }
+}
+
+/// How far a task is, in hundredths. Made when somebody asks.
+priv fn progress_of(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, 8) == 0 {
+        let p = new_progress(100)
+        put(t, 8, p)
+        put(p, G_KIND, new_string(G_FILE))
+        let sends = slot(t, T_KIND) == UPLOAD_TASK
+        set_progress_info(p, string(G_OPERATION), string(if sends { "NSProgressFileOperationKindUploading" } else { "NSProgressFileOperationKindDownloading" }))
+        set_progress_info(p, string(G_URL), slot(slot(t, 2), 1))
+        if slot(t, T_STATE) == T_COMPLETED { show_loaded(t) } else { put(p, G_TASK, objc.retain(t)) }
+    }
+    slot(t, 8)
+}
+
+/// Tells a task's progress how it ended. From then on stopping the one does nothing to the other.
+priv fn show_loaded(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let p = slot(t, 8)
+    if p == 0 { return }
+    keep(p, G_TASK, 0)
+    if slot(t, 4) != 0 { return }
+    for key in [G_BYTES_DONE, G_BYTES] { set_progress_info(p, string(key), objc.autorelease(new_int(slot(t, T_RECEIVED).to_i64()))) }
+    set_units(p, 100, 100)
 }
 
 /// An invalid session lets go of its delegate, once none of its tasks needs that any more.
@@ -270,11 +302,19 @@ priv fn downloaded(data: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
 priv fn resume(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) != T_SUSPENDED { return }
     put(t, T_STATE, T_RUNNING)
+    if slot(t, T_WAY) == ON_THE_WAY { return }
+    put(t, T_WAY, ON_THE_WAY)
     dispatch.after_function(dispatch.global(0), DELAY, stubs.import(loading_number(.Arrived)), objc.retain(t))
 }
 
 /// The time has come: hand the task over to the delegate queue.
 priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, T_STATE) == T_SUSPENDED {
+        // The next `-resume` sends it again.
+        put(t, T_WAY, HELD_AT_THE_END)
+        objc.release(t)
+        return
+    }
     let queue = slot(slot(t, 1), 3)
     let on = if queue == 0 { 0 } else if queue == single(MAIN_OPERATIONS) { dispatch.main_queue() } else { slot(queue, 3) }
     if on != 0 { dispatch.async_function(on, stubs.import(loading_number(.Finish)), t) } else {
@@ -286,7 +326,7 @@ priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
 
 priv fn cancel_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) == T_COMPLETED || slot(t, T_STATE) == T_CANCELING { return }
-    let waiting = slot(t, T_STATE) == T_SUSPENDED
+    let waiting = slot(t, T_WAY) != ON_THE_WAY
     put(t, T_STATE, T_CANCELING)
     // One that never started has nobody on the way who would finish it.
     if waiting { dispatch.async_function(dispatch.global(0), stubs.import(loading_number(.Arrived)), objc.retain(t)) }
@@ -306,10 +346,10 @@ priv enum LoadFn {
     None, Arrived, Finish, Nothing, Itself, Word(u64), SetCopy(u64), Number(u64), SetNumber(u64), Real, SetReal,
     RNew, RInit, RInitPolicy, RCopy, RMutable, RHeader, RSetHeader, RAddHeader, RSetHeaders, RPage, RSetPage,
     CDefault, SShared, SNew, SNewDelegate, SData, SDownload, SUpload, SUploadPlain, SDataPlain, SDownloadPlain, SInvalidate, STasks, STasksByKind, SFlush, SResume,
-    TResume, TCancel, TSuspend, TSetDelegate, TPriority, TSetPriority, TCancelForLater, Decided, OName, OInit, OHeader, StatusText
+    TResume, TCancel, TSuspend, TProgress, TSetDelegate, TPriority, TSetPriority, TCancelForLater, Decided, OName, OInit, OHeader, StatusText
 }
 
-const LOAD_TABLE: [(str, LoadFn); 124] = [
+const LOAD_TABLE: [(str, LoadFn); 125] = [
     ("", .None)
     ("", .Arrived)
     ("", .Finish)
@@ -405,6 +445,7 @@ const LOAD_TABLE: [(str, LoadFn); 124] = [
     ("-[NSURLSessionTask resume]", .TResume)
     ("-[NSURLSessionTask cancel]", .TCancel)
     ("-[NSURLSessionTask suspend]", .TSuspend)
+    ("-[NSURLSessionTask progress]", .TProgress)
     ("-[NSURLSessionTask state]", .Number(T_STATE))
     ("-[NSURLSessionTask error]", .Word(4))
     ("-[NSURLSessionTask response]", .Word(5))
@@ -552,7 +593,8 @@ pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call }
 
         .TResume => resume(me)
         .TCancel => cancel_task(me)
-        .TSuspend => {}
+        .TSuspend => if slot(me, T_STATE) == T_RUNNING { put(me, T_STATE, T_SUSPENDED) }
+        .TProgress => f.ret(progress_of(me))
         .TSetDelegate => keep(me, 6, f.x(2))
         .TPriority => f.set_s(0, k.rf32(me + T_PRIORITY * 8))
         .TSetPriority => k.wf32(me + T_PRIORITY * 8, f.s(0))

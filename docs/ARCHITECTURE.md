@@ -36,7 +36,9 @@ saves the argument registers in a `Frame` and calls `h_gate(number, frame)`.
 - `symbols(mut out)`, which adds names (functions and data) to the linker's map,
 - `call(index, f)`, one `match` over `Fn`.
 
-Register a new library in `api.blood` (constant, `call`, `symbols`, `name`). In a handler,
+Register a new library in `api.blood` (constant, `call`, `symbols`, `name`). There can be 256, and one
+outside the rows in `api.USED` has no stubs. While an app is linked only the names it imports are put
+together: long tables ask `links.wants` first (`links.blood`). In a handler,
 `f.x(i)` reads integer argument i, `f.d(i)` a double, `f.stack()` is where stack and variadic
 arguments start, `f.ret(v)` / `f.ret_d(v)` answer, `f.x(8)` is where a large struct result goes,
 `f.x20()` is Swift's `self`, and `f.jump(address)` continues in the app instead of returning.
