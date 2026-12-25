@@ -24,7 +24,11 @@ once() { # app, arguments
 }
 
 run() {
-    if grep -q '^// args: ' "$here/$1.m"; then
+    # `// explore: 4`: the explorer walks through it until it has seen so many screens.
+    most=$(sed -n 's|^// explore: ||p' "$here/$1.m")
+    if [ -n "$most" ]; then
+        { cd "$root" && timeout 30 build/bloody explore "build/guests/$1" --screens "$most" </dev/null 2>&1; echo "exit $?"; } | grep -v ' is at http\|^each try' | sed 's/ in [0-9]* ms.*//'
+    elif grep -q '^// args: ' "$here/$1.m"; then
         grep '^// args: ' "$here/$1.m" | sed 's|^// args: ||' | while read -r args; do
             echo "-- $args"
             once "$1" "$args"
