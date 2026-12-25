@@ -958,6 +958,11 @@ Rules that were measured, and that are easy to break:
   state stays. A `task` of a covered screen is cancelled then, and starts again when it comes back.
 - Whatever goes away with screens or tabs behind it: these hear that they come and go once more, first
   the covered screens of a stack, then what shows, then the first screen again (`swiftui.farewell`).
+  What it had presented hears after all others that it goes (`swiftui.life.late`).
+- When a window, a pushed screen or a sheet is new, the modifiers around all that it shows hear first that
+  they appear, then the views inside, the last one first. They go in the same order. The rows of a new
+  list come after everything else that comes, and after what went; those of a list go from the first to
+  the last (`swiftui.life`, `swiftui.rows.goers`).
   What has never been on the stage of a new stack comes only when what it replaces has gone
   (`swiftui.life.hold_back`).
 - A tab is evaluated when it first shows, and keeps its state. So does a page of the page style, as
