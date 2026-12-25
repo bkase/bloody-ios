@@ -1245,8 +1245,8 @@ Rules that were measured, and that are easy to break:
 
 ## 22. Symbols
 
-`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` find the 6,147 names that iOS
-18.6 has. Every one is measured and drawn: 2,424 have a drawing (or are another name for one), 3,723 are
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all that we
+found iOS 18.6 to have. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
 made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
 from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
 level, how much of it is covered, colors, steps and labels.
