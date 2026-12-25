@@ -1,0 +1,285 @@
+/// CommonCrypto, C's way to digests, codes and ciphers: `CC_SHA256`, `CCHmac`, `CCCrypt`, keys made
+/// of passwords, wrapped keys. [[clib]] has the names, because the functions are in libSystem.
+///
+/// A digest or code that is given its text in pieces lives in the app's own struct, which the app may
+/// copy. A `CCCryptorRef` is a block of ours.
+///
+/// Of the ciphers AES is here in every way to chain blocks. The old ones (DES, 3DES, RC4, CAST,
+/// Blowfish) are not: asking for one fails with `kCCUnimplemented` and says so in the log.
+namespace common_crypto
+
+@derive(Copy, Eq, Show)
+pub enum Fn {
+    Digest, Start, More, End
+    Code, CodeStart, CodeMore, CodeEnd
+    Crypt, Create, CreateWith, Update, Final, Release, Reset, OutputLength
+    Stretch, Rounds, Wrap, Unwrap, WrappedSize
+}
+
+/// The digests as the rows of [[clib]] number them.
+const DIGESTS: [digests.Kind; 6] = [.Md5, .Sha1, .Sha224, .Sha256, .Sha384, .Sha512]
+/// And as `CCHmac` does, and `CCKeyDerivationPBKDF` from 1 on.
+const CODES: [digests.Kind; 6] = [.Sha1, .Md5, .Sha256, .Sha384, .Sha512, .Sha224]
+const STRETCHES: [digests.Kind; 5] = [.Sha1, .Sha224, .Sha256, .Sha384, .Sha512]
+
+// What can go wrong.
+const PARAMETER: i64 = -4300
+const TOO_SMALL: i64 = -4301
+const NOT_WHOLE: i64 = -4303
+const NOT_DECODED: i64 = -4304
+const UNKNOWN: i64 = -4305
+const KEY_SIZE: i64 = -4310
+
+/// A code that is running, in the app's `CCHmacContext` of 384 bytes: which one, the digest of the
+/// inside, and the key for the outside.
+const CODE_KIND: u64 = 0
+const CODE_STATE: u64 = 8
+const CODE_KEY: u64 = 216
+const INNER: u8 = 0x36
+const OUTER: u8 = 0x5c
+
+// ---- ciphers ----
+
+// How blocks are chained, by CommonCrypto's numbers.
+const EACH: u64 = 1
+const CHAIN: u64 = 2
+const COUNT: u64 = 4
+const PAD: u64 = 1
+const AES: u64 = 0
+
+/// The words of a cryptor: whether it unlocks, whether it pads, the way of chaining, the key and its
+/// length, the block before (or the counter), and the bytes that do not fill a block yet.
+const UNLOCKS: u64 = 0
+const PADS: u64 = 8
+const MODE: u64 = 16
+const KEY_LENGTH: u64 = 24
+const KEY: u64 = 32
+const LAST: u64 = 64
+const FIRST: u64 = 80
+const WAITING: u64 = 96
+const WAITS: u64 = 104
+const CRYPTOR_BYTES: u64 = 120
+
+/// Makes a cryptor at `o`; what is wrong, or 0.
+fn start(o: u64, unlocks: bool, mode: u64, cipher: u64, pads: bool, key: u64, bytes: u64, iv: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    if cipher != AES || (mode != EACH && mode != CHAIN && mode != COUNT) {
+        api.report("cipher $cipher of CommonCrypto, chained in way $mode")
+        return UNKNOWN
+    }
+    if !ciphers.is_key(bytes) { return KEY_SIZE }
+    if key == 0 { return PARAMETER }
+    k.w64(o + UNLOCKS, if unlocks { 1 } else { 0 })
+    k.w64(o + PADS, if pads && mode != COUNT { 1 } else { 0 })
+    k.w64(o + MODE, mode)
+    k.w64(o + KEY_LENGTH, bytes)
+    k.put_bytes(o + KEY, k.bytes(key, bytes))
+    k.w64(o + WAITING, 0)
+    set_first(o, iv)
+    0
+}
+fn set_first(o: u64, iv: u64) needs { std.Unsafe, k.Sys } {
+    let v: Vec<u8> = if iv == 0 { [0u8 for _ in 0..16] } else { k.bytes(iv, 16) }
+    k.put_bytes(o + LAST, v)
+    k.put_bytes(o + FIRST, v)
+}
+
+/// Works on more text and gives what can already be said.
+fn go_on(o: u64, text: [u8]) -> Vec<u8> needs { std.Unsafe, k.Sys } {
+    let a = ciphers.Aes.new(k.bytes(o + KEY, k.r64(o + KEY_LENGTH)))
+    let all = k.bytes(o + WAITS, k.r64(o + WAITING))
+    if k.r64(o + MODE) == COUNT {
+        // The block that is used up in part waits as bytes that were already given out.
+        let used = all.len()
+        let pad = [0u8 for _ in 0..used]
+        pad.append_copy(text.to_vec())
+        let counter = k.bytes(o + LAST, 16)
+        let out = a.stream(counter, pad, 16)
+        let whole = pad.len() / 16
+        k.put_bytes(o + LAST, advanced(counter, whole))
+        k.w64(o + WAITING, pad.len() % 16)
+        return out[used..].to_vec()
+    }
+    all.append_copy(text.to_vec())
+    let unlocks = k.r64(o + UNLOCKS) != 0
+    let n = all.len() / 16 * 16
+    // The last block may be the one that says how much was filled in.
+    if unlocks && k.r64(o + PADS) != 0 && n == all.len() && n > 0 { n -= 16 }
+    let part = all[0..n]
+    let out: Vec<u8> = if k.r64(o + MODE) == EACH { a.each(part, !unlocks) } else {
+        let last = k.bytes(o + LAST, 16)
+        let made = if unlocks { a.unchain(mut last, part) } else { a.chain(mut last, part) }
+        k.put_bytes(o + LAST, last)
+        made
+    }
+    k.put_bytes(o + WAITS, all[n..])
+    k.w64(o + WAITING, all.len() - n)
+    out
+}
+/// A counter so many blocks later.
+fn advanced(counter: [u8], by: u64) -> Vec<u8> {
+    let out = counter.to_vec()
+    let carry = by
+    for j in 0..16 {
+        let i = 15 - j
+        let sum = out[i].to_u64() + (carry & 255)
+        out[i] = (sum & 255).to_u8()
+        carry = (carry >> 8) + (sum >> 8)
+    }
+    out
+}
+
+/// What comes after the last of the text, or what is wrong.
+fn finish(o: u64) -> (Vec<u8>, i64) needs { std.Unsafe, k.Sys } {
+    if k.r64(o + MODE) == COUNT { return ([], 0) }
+    let left = k.r64(o + WAITING)
+    let unlocks = k.r64(o + UNLOCKS) != 0
+    if k.r64(o + PADS) == 0 { return ([], if left == 0 { 0 } else { NOT_WHOLE }) }
+    if !unlocks {
+        let fill = 16 - left
+        return (go_on(o, [fill.to_u8() for _ in 0..fill]), 0)
+    }
+    if left != 16 { return ([], NOT_WHOLE) }
+    k.w64(o + PADS, 0)
+    k.w64(o + WAITING, 0)
+    let out = go_on(o, k.bytes(o + WAITS, 16))
+    let fill = out[15].to_u64()
+    if fill == 0 || fill > 16 { return ([], NOT_DECODED) }
+    for i in 16 - fill..16 { if out[i].to_u64() != fill { return ([], NOT_DECODED) } }
+    (out[0..16 - fill].to_vec(), 0)
+}
+/// How many bytes can come out for so many more.
+fn output_length(o: u64, more: u64, last: bool) -> u64 needs { std.Unsafe } {
+    let n = k.r64(o + WAITING) + more
+    if k.r64(o + MODE) == COUNT { return more }
+    if last && k.r64(o + PADS) != 0 && k.r64(o + UNLOCKS) == 0 { (n / 16 + 1) * 16 } else { n / 16 * 16 }
+}
+
+/// Puts what came out where the app wants it, if there is room.
+fn deliver(v: [u8], to: u64, room: u64, moved: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    if moved != 0 { k.w64(moved, v.len()) }
+    if v.len() > room { return TOO_SMALL }
+    k.put_bytes(to, v)
+    0
+}
+
+fn digest_at(at: u64, d: digests.Kind) -> digests.Running needs { std.Unsafe, k.Sys } { digests.Running.at(at, d) }
+
+/// `n` is the number of the digest for the first four.
+pub fn call(what: Fn, n: u64, f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    let d = DIGESTS[n]
+    match what {
+        .Digest => {
+            k.put_bytes(f.x(2), digests.of(d, k.bytes(f.x(0), f.x(1) & 0xffff_ffff)))
+            f.ret(f.x(2))
+        }
+        .Start => {
+            digests.Running.new(d).save(f.x(0))
+            f.ret(1)
+        }
+        .More => {
+            let r = digest_at(f.x(0), d)
+            r.feed(k.bytes(f.x(1), f.x(2) & 0xffff_ffff))
+            r.save(f.x(0))
+            f.ret(1)
+        }
+        .End => {
+            k.put_bytes(f.x(0), digest_at(f.x(1), d).finish())
+            f.ret(1)
+        }
+
+        .Code => {
+            let c = f.x(0) & 0xffff_ffff
+            if c < CODES.len() { k.put_bytes(f.x(5), digests.keyed(CODES[c], k.bytes(f.x(1), f.x(2)), k.bytes(f.x(3), f.x(4)))) }
+        }
+        .CodeStart => {
+            let c = std.num.min(f.x(1) & 0xffff_ffff, CODES.len() - 1)
+            let key = k.bytes(f.x(2), f.x(3))
+            let r = digests.Running.new(CODES[c])
+            r.feed(digests.pad(CODES[c], key, INNER))
+            k.w64(f.x(0) + CODE_KIND, c)
+            r.save(f.x(0) + CODE_STATE)
+            k.put_bytes(f.x(0) + CODE_KEY, digests.pad(CODES[c], key, OUTER))
+        }
+        .CodeMore => {
+            let at = f.x(0) + CODE_STATE
+            let r = digest_at(at, CODES[k.r64(f.x(0) + CODE_KIND)])
+            r.feed(k.bytes(f.x(1), f.x(2)))
+            r.save(at)
+        }
+        .CodeEnd => {
+            let c = CODES[k.r64(f.x(0) + CODE_KIND)]
+            let outer = k.bytes(f.x(0) + CODE_KEY, c.block())
+            outer.append_copy(digest_at(f.x(0) + CODE_STATE, c).finish())
+            k.put_bytes(f.x(1), digests.of(c, outer))
+        }
+
+        .Crypt => {
+            // op, cipher, options, key and length, the first block, text and length; then on the
+            // stack where to, how much room, and where to say how much it was.
+            let o = heap.zalloc(CRYPTOR_BYTES)
+            let options = f.x(2) & 0xffff_ffff
+            let wrong = start(o, f.x(0) & 1 != 0, if options & 2 != 0 { EACH } else { CHAIN }, f.x(1) & 0xffff_ffff, options & PAD != 0, f.x(3), f.x(4), f.x(5))
+            if wrong == 0 {
+                let out = go_on(o, k.bytes(f.x(6), f.x(7)))
+                let (rest, late) = finish(o)
+                out.append_copy(rest)
+                wrong = if late != 0 { late } else { deliver(out, k.r64(f.stack()), k.r64(f.stack() + 8), k.r64(f.stack() + 16)) }
+            }
+            heap.free(o)
+            f.ret_i(wrong)
+        }
+        .Create => {
+            let options = f.x(2) & 0xffff_ffff
+            f.ret_i(create(f.x(6), f.x(0) & 1 != 0, if options & 2 != 0 { EACH } else { CHAIN }, f.x(1) & 0xffff_ffff, options & PAD != 0, f.x(3), f.x(4), f.x(5)))
+        }
+        // op, way, cipher, padding, first block, key and length, a second key; on the stack its
+        // length, rounds, options and where to.
+        .CreateWith => f.ret_i(create(k.r64(f.stack() + 16), f.x(0) & 1 != 0, f.x(1) & 0xffff_ffff, f.x(2) & 0xffff_ffff, f.x(3) & 0xffff_ffff == 1, f.x(5), f.x(6), f.x(4)))
+        .Update => {
+            if output_length(f.x(0), f.x(2), false) > f.x(4) + 16 { return f.ret_i(TOO_SMALL) }
+            f.ret_i(deliver(go_on(f.x(0), k.bytes(f.x(1), f.x(2))), f.x(3), f.x(4), f.x(5)))
+        }
+        .Final => {
+            let (rest, wrong) = finish(f.x(0))
+            f.ret_i(if wrong != 0 { wrong } else { deliver(rest, f.x(1), f.x(2), f.x(3)) })
+        }
+        .Release => {
+            heap.free(f.x(0))
+            f.ret(0)
+        }
+        .Reset => {
+            set_first(f.x(0), f.x(1))
+            k.w64(f.x(0) + WAITING, 0)
+            f.ret(0)
+        }
+        .OutputLength => f.ret(output_length(f.x(0), f.x(1), f.x(2) & 1 != 0))
+
+        .Stretch => {
+            let which = f.x(5) & 0xffff_ffff
+            if f.x(0) & 0xffff_ffff != 2 || which == 0 || which > STRETCHES.len() || f.x(6) & 0xffff_ffff == 0 { return f.ret_i(PARAMETER) }
+            k.put_bytes(f.x(7), digests.stretched(STRETCHES[which - 1], k.bytes(f.x(1), f.x(2)), k.bytes(f.x(3), f.x(4)), f.x(6) & 0xffff_ffff, k.r64(f.stack())))
+            f.ret(0)
+        }
+        // About as many as an iPhone does in so many milliseconds.
+        .Rounds => f.ret((f.x(5) & 0xffff_ffff) * 4000)
+        .Wrap => {
+            if !ciphers.is_key(f.x(4)) || f.x(6) < 16 || f.x(6) % 8 != 0 { return f.ret_i(PARAMETER) }
+            let room = k.r64(f.stack())
+            let v = ciphers.wrap(k.bytes(f.x(3), f.x(4)), k.bytes(f.x(5), f.x(6)))
+            f.ret_i(deliver(v, f.x(7), k.r64(room), room))
+        }
+        .Unwrap => {
+            if !ciphers.is_key(f.x(4)) { return f.ret_i(PARAMETER) }
+            let room = k.r64(f.stack())
+            let v = ciphers.unwrap(k.bytes(f.x(3), f.x(4)), k.bytes(f.x(5), f.x(6)))
+            f.ret_i(if v.is_empty() { NOT_DECODED } else { deliver(v, f.x(7), k.r64(room), room) })
+        }
+        .WrappedSize => f.ret(if n == 0 { f.x(1) + 8 } else { std.num.max(f.x(1), 8) - 8 })
+    }
+}
+fn create(to: u64, unlocks: bool, mode: u64, cipher: u64, pads: bool, key: u64, bytes: u64, iv: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    let o = heap.zalloc(CRYPTOR_BYTES)
+    let wrong = start(o, unlocks, mode, cipher, pads, key, bytes, iv)
+    if wrong != 0 { heap.free(o) } else { k.w64(to, o) }
+    wrong
+}

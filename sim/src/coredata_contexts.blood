@@ -57,6 +57,7 @@ pub fn start(o: u64, concurrency: u64) needs { guest.App } {
 fn connect(o: u64, stores: u64) needs { guest.App } {
     if engine(o) != 0 { leave(o) }
     k.w64(o + ENGINE, store.context.new_context(stores, o, 0))
+    store.undo.set_manager(engine(o), kits.objects.get(o, "undoManager"))
 }
 fn leave(o: u64) needs { guest.App } {
     let x = engine(o)
@@ -98,6 +99,11 @@ pub fn set_parent(o: u64, parent: u64) needs { guest.App } {
     kits.objects.put(o, "persistentStoreCoordinator", kits.objects.get(parent, "persistentStoreCoordinator"))
     k.w64(engine(o) + store.context.X_PARENT, engine(parent))
     seq.push(engine(parent) + store.context.X_CHILDREN, engine(o))
+}
+/// `undoManager = …`.
+pub fn set_undo(o: u64, manager: u64) needs { guest.App } {
+    store.undo.set_manager(engine(o), manager)
+    kits.objects.put(o, "undoManager", manager)
 }
 /// The model behind a context, or 0.
 pub fn model(o: u64) -> u64 needs { std.Unsafe, k.Sys } { kits.objects.get(kits.objects.get(o, "persistentStoreCoordinator"), "managedObjectModel") }
@@ -208,6 +214,7 @@ pub fn process(o: u64) needs { guest.App } {
     let x = engine(o)
     if x == 0 { return }
     stop_timer(x)
+    store.undo.close(x)
     if seq.len(x + X_NEWS) == 0 || k.r64(x + X_BUSY) != 0 { return }
     k.w64(x + X_BUSY, 1)
     let _ = objc.retain(o)
@@ -222,7 +229,7 @@ pub fn process(o: u64) needs { guest.App } {
             store.context.set_state(r, 0, ANY_NEWS)
             let gone = (state & (store.context.GONE | store.context.DELETED)) != 0
             // What came and went at once was never there.
-            if gone && (state & store.context.NEW) != 0 { continue }
+            if gone && ((state & store.context.NEW) != 0 || (state & store.context.LOST) == 0) { continue }
             if !gone && (state & (store.context.NEW | store.context.LOST)) == 0 && store.context.thing(r) == 0 { continue }
             let thing = store.context.need_thing(r)
             if gone { news.deleted.push(thing) } else if (state & store.context.NEW) != 0 { news.inserted.push(thing) } else if (state & store.context.OTHER) != 0 { news.updated.push(thing) } else { news.refreshed.push(thing) }
@@ -237,10 +244,23 @@ pub fn process(o: u64) needs { guest.App } {
     objc.release(o)
 }
 /// Posts one of the notifications with sets of objects.
-fn post(o: u64, name: str, news: News) needs { guest.App } {
+fn post(o: u64, name: str, news: News) needs { guest.App } { post_with(o, name, news, []) }
+fn post_with(o: u64, name: str, news: News, more: [(str, u64)]) needs { guest.App } {
+    if !foundation.is_heard(foundation.string(name), o) { return }
     let facts: Vec<(u64, u64)> = [(foundation.string("managedObjectContext"), o)]
+    for (key, v) in more { if v != 0 { facts.push((foundation.string(key), v)) } }
     for (key, list) in [("inserted", news.inserted.clone()), ("updated", news.updated.clone()), ("deleted", news.deleted.clone()), ("refreshed", news.refreshed.clone())] {
         if !list.is_empty() { facts.push((foundation.string(key), objc.autorelease(foundation.new_set(list)))) }
+    }
+    foundation.post(foundation.string(name), o, objc.autorelease(foundation.new_dictionary(facts)))
+}
+
+/// The same with ids for objects, of what was saved or merged.
+fn post_ids(o: u64, name: str, news: store.context.Saved) needs { guest.App } {
+    if news.is_empty() || !foundation.is_heard(foundation.string(name), o) { return }
+    let facts: Vec<(u64, u64)> = [(foundation.string("managedObjectContext"), o)]
+    for (key, list) in [("inserted_objectIDs", news.inserted.clone()), ("updated_objectIDs", news.updated.clone()), ("deleted_objectIDs", news.deleted.clone())] {
+        if !list.is_empty() { facts.push((foundation.string(key), objc.autorelease(foundation.new_set([objc.autorelease(coredata.ids.new(store.context.container(engine(o)), id)) for id in list])))) }
     }
     foundation.post(foundation.string(name), o, objc.autorelease(foundation.new_dictionary(facts)))
 }
@@ -255,7 +275,7 @@ pub fn changed(o: u64, state: u64, not: u64) -> u64 needs { guest.App } {
     out
 }
 pub fn registered(o: u64) -> u64 needs { guest.App } {
-    let list = [store.context.thing(r) for r in store.context.all_records(engine(o)) if store.context.thing(r) != 0]
+    let list = [store.context.thing(r) for r in store.context.all_records(engine(o)) if store.context.thing(r) != 0 && !store.context.is(r, store.context.GONE)]
     objc.autorelease(foundation.new_set(list))
 }
 /// The object with an id if the context has it: borrowed, or 0.
@@ -302,9 +322,24 @@ pub fn delete(o: u64, thing: u64) needs { guest.App } {
     for other in work { objc.release(other) }
 }
 pub fn rollback(o: u64) needs { guest.App } {
-    store.context.rollback(engine(o))
+    let x = engine(o)
+    let list = [r for r in store.context.changes(x) if !store.context.is(r, store.context.INSERTED)]
+    let events = [if store.context.is(r, store.context.DELETED) { UNDO_DELETION } else { ROLLED_BACK } for r in list]
+    for r in list { let _ = objc.retain(r) }
+    store.context.rollback(x)
+    for i in 0..list.len() {
+        awake_again(list[i], events[i])
+        objc.release(list[i])
+    }
     process(o)
 }
+// NSSnapshotEventType.
+pub const UNDO_INSERTION: u64 = 2
+pub const UNDO_DELETION: u64 = 4
+pub const UNDO_UPDATE: u64 = 8
+const ROLLED_BACK: u64 = 16
+/// Tells an object that it has old values again.
+pub fn awake_again(r: u64, event: u64) needs { guest.App } { if store.context.thing(r) != 0 { let _ = guest.send(store.context.thing(r), objc.sel("awakeFromSnapshotEvents:"), event, 0) } }
 /// `-reset`: whatever the app still holds is of no use.
 pub fn reset(o: u64) needs { guest.App } {
     let x = engine(o)
@@ -359,13 +394,17 @@ pub fn save(o: u64) -> (u64, Vec<u64>) needs { guest.App } {
     }
     let told = News { inserted: things(list, store.context.INSERTED, 0), updated: things(list, store.context.CHANGED, store.context.INSERTED | store.context.DELETED), deleted: things(list, store.context.DELETED, 0), refreshed: [] }
     post(o, "NSManagingContextWillSaveChangesNotification", told)
+    sign(o, x)
     let saved = store.context.save(x)
     for group in [told.deleted.clone(), told.inserted.clone(), told.updated.clone()] { for thing in group { let _ = guest.send(thing, objc.sel("didSave"), 0, 0) } }
-    post(o, "NSManagingContextDidSaveChangesNotification", told)
+    post_with(o, "NSManagingContextDidSaveChangesNotification", told, [("newChangeToken", if store.context.is_logged(x) { coredata.history.current(kits.objects.get(o, "persistentStoreCoordinator"), 0) } else { 0 })])
+    post_ids(o, "NSManagedObjectContextDidSaveObjectIDsNotification", saved)
     process(o)
     for group in [told.deleted.clone(), told.inserted.clone(), told.updated.clone()] { for thing in group { objc.release(thing) } }
     (0, saved.inserted)
 }
+/// Tells the engine who saves, for the history.
+pub fn sign(o: u64, x: u64) needs { guest.App } { if store.context.is_logged(x) { store.context.sign(x, kits.objects.text(o, "transactionAuthor"), kits.objects.text(o, "name")) } }
 /// The objects of changed records in some state, held.
 fn things(list: [u64], state: u64, not: u64) -> Vec<u64> needs { guest.App } { [store.context.need_thing(r) for r in list if store.context.is(r, state) && !store.context.is(r, not)] }
 
@@ -546,6 +585,7 @@ fn merge(o: u64, news: store.context.Saved) needs { guest.App } {
     }
     store.context.merge(x, news)
     process(o)
+    post_ids(o, "NSManagedObjectContextDidMergeChangesObjectIDsNotification", news)
     for r in held { objc.release(r) }
 }
 /// `-mergeChangesFromContextDidSaveNotification:` and `+mergeChangesFromRemoteContextSave:intoContexts:`:
