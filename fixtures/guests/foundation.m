@@ -361,6 +361,39 @@ static void predicates(void) {
     say("text", [NSPredicate predicateWithFormat:@"age > %d and name == %@", 3, @"x"].predicateFormat);
 }
 
+@interface Account : NSObject
+@property double balance;
+@property (retain) Person *owner;
+@property (copy) NSString *first, *last;
+@property CGRect frame;
+@property (readonly) NSString *full;
+@end
+@implementation Account
++ (NSSet *)keyPathsForValuesAffectingFull { return [NSSet setWithObjects:@"first", @"last", nil]; }
+- (NSString *)full { return [NSString stringWithFormat:@"%@ %@", _first, _last]; }
+- (void)dealloc { [_owner release]; [_first release]; [_last release]; [super dealloc]; }
+@end
+@interface Listener : NSObject
+@end
+@implementation Listener
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)o change:(NSDictionary *)c context:(void *)context {
+    printf("%s changed%s from %s to %s, context %ld\n", path.UTF8String, c[@"notificationIsPrior"] ? " soon" : "", [[c[NSKeyValueChangeOldKey] description] UTF8String], [[c[NSKeyValueChangeNewKey] description] UTF8String], (long)context);
+}
+@end
+
+static void observing(void) {
+    title("observing");
+    Account *a = [[[Account alloc] init] autorelease]; Listener *l = [[[Listener alloc] init] autorelease]; a.first = @"Ann"; a.last = @"Lee"; a.owner = [Person named:@"Bob" age:3];
+    [a addObserver:l forKeyPath:@"balance" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld context:(void *)1];
+    [a addObserver:l forKeyPath:@"full" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionInitial context:(void *)2];
+    [a addObserver:l forKeyPath:@"owner.name" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld context:(void *)3];
+    [a addObserver:l forKeyPath:@"frame" options:NSKeyValueObservingOptionNew context:(void *)4];
+    a.balance = 12.5; [a setValue:@20 forKey:@"balance"]; a.last = @"Gray"; a.owner.name = @"Rob"; a.owner = [Person named:@"Zoe" age:4]; a.owner.name = @"Zoey"; a.frame = CGRectMake(1, 2, 3, 4);
+    printf("still an %s, kind %s, balance %g, width %g\n", NSStringFromClass([a class]).UTF8String, yn([a isKindOfClass:[Account class]]), a.balance, a.frame.size.width);
+    for (NSString *path in @[@"balance", @"full", @"owner.name", @"frame"]) [a removeObserver:l forKeyPath:path];
+    a.balance = 1; a.first = @"x"; a.owner.name = @"y"; printf("quiet again\n");
+}
+
 static void core(void) {
     title("CoreFoundation");
     CFStringRef s = CFStringCreateWithCString(NULL, "core", kCFStringEncodingUTF8);
@@ -384,6 +417,7 @@ int main(int argc, char **argv) {
     @autoreleasepool { documents(); }
     @autoreleasepool { theApp(); }
     @autoreleasepool { predicates(); }
+    @autoreleasepool { observing(); }
     @autoreleasepool { core(); }
     printf("\npeople left %d\n", alivePeople);
     return 0;

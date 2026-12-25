@@ -6,6 +6,7 @@
 #   sh fixtures/guests/check.sh foundation      one
 #   sh fixtures/guests/check.sh --accept NAME   takes what it prints now as right; read the diff!
 #
+# If there is a folder NAME.app, the app runs from a bundle made of it.
 # A line `// args: …` at the top of an app asks for a run with those arguments; several lines, several
 # runs.
 set -u
@@ -17,7 +18,9 @@ if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected'
 
 # Runs an app once: its output, then how it ended. Where an object lies is nobody's business.
 once() { # app, arguments
-    { timeout 30 "$root/build/bloody" run "$root/build/guests/$1" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x[0-9a-f]\{8,\}/0x…/g'
+    app="$root/build/guests/$1"
+    [ -d "$app.app" ] && app="$app.app"
+    { timeout 30 "$root/build/bloody" run "$app" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {
@@ -33,6 +36,11 @@ failed=0
 for g in "$@"; do
     sh "$here/build.sh" "$g" >/dev/null || { echo "FAIL $g: does not build"; failed=1; continue; }
     out="$root/build/guests/$g.out"
+    if [ -d "$here/$g.app" ]; then
+        /bin/rm -rf "$root/build/guests/$g.app"
+        cp -R "$here/$g.app" "$root/build/guests/$g.app"
+        cp "$root/build/guests/$g" "$root/build/guests/$g.app/$g"
+    fi
     run "$g" >"$out"
     if [ $accept = yes ]; then cp "$out" "$here/$g.expected"; echo "accepted $g"; continue; fi
     if diff -u "$here/$g.expected" "$out"; then echo "ok   $g ($(wc -l <"$out") lines)"; else echo "FAIL $g"; failed=1; fi
