@@ -484,9 +484,15 @@ Only one thing is presented at a time at each level: whoever comes second waits 
 | `swiftui_popovers` | a bubble with an arrow, which is a card of another form (`presentationCompactAdaptation(.popover)`) |
 | `swiftui_alerts` | alerts and dialogs; `plan` and `order` say where everything goes and are UIKit's too |
 | `swiftui_menus`, `swiftui_entries` | menus beside a button; every view in a menu becomes an entry |
-| `swiftui_lifts`, `swiftui_rowmenus` | `contextMenu`, for a view or for the rows of a list |
+| `swiftui_lifts`, `swiftui_rowmenus`, `swiftui_piles` | `contextMenu`, for a view, for the rows of a list, or for several selected rows at once |
 | `swiftui_openers`, `swiftui_groups` | `Menu`, `ControlGroup` |
-| `swiftui_dialogs` | files and photos: sheets that say they are not there and end with "Cancel" |
+| `swiftui_dialogs`, `swiftui_photos` | files and photos: sheets that say they are not there and end with "Cancel"; the types of the photo library |
+
+UIKit's are made of the same pieces, so that both look the same: `uikit_alerts` takes its plan from
+`swiftui.alerts.plan`, `uikit_sheets` its heights, springs and stepping back from `swiftui.sheets`,
+`uikit_bubbles` its place from `swiftui.popovers`, `uikit_menus` places and glass from `swiftui.menus`,
+`uikit_lifts` (`UIContextMenuInteraction`) where things go from `swiftui.lifts.places`. `uikit_pickers`
+has the controllers that show files, photos, fonts and colors.
 
 For other parts:
 
@@ -498,6 +504,36 @@ For other parts:
 - `swiftui.sheets.is_in_bubble(item)`: a bar in a popover is lower.
 - `symbols.said(name)` is what UIKit calls a symbol; menus have those names.
 - Glass (`swiftui.panels.glaze`) and its lines (`line_ops`) are the same for alerts, menus and bubbles.
+- `swiftui.presentation.shade_screen(true)` takes the hue out of the tint of the screen itself; in UIKit
+  `uikit.shown_tint(view)` is the tint as it is just now.
+
+### When the app hears what
+
+Measured on Apple's, and the same here (`PreOrder`, `PreKeys`, `PreAlerts` in `fixtures/swift`):
+
+- A binding that turns off starts the movement; the views in a sheet disappear, and `onDismiss` runs,
+  when it is out of sight: 550 ms later for a sheet, 522 ms for a cover, 415 ms for an alert or a
+  dialog.
+- A button in an alert or a dialog sends it away *first*. Its action and the binding (told twice) come
+  when it is gone (`swiftui.presentation.leave_first`, `finish`). A finger that drags a sheet away tells
+  the binding at once.
+- The keyboard goes under a sheet, a cover, a dialog and an alert. Under an alert the field loses its
+  focus; under the others it keeps that and cannot be typed into (`keyboard.sleep`). When what lies
+  over it goes, the keyboard comes back in the same moment (`keyboard.wake`), and the focus when it is
+  gone, before the action of the button. With a popover or a menu the keyboard stays.
+- The screen loses the hue of its tint while something lies over it that has to be dealt with. A sheet
+  keeps its own, whatever comes over that.
+
+### Where menus and lifted views go
+
+- The menu of a button goes down in the upper half of the screen and up in the lower one, at the edge
+  of the button that is nearer to the edge of the screen; the items are the other way round when it
+  goes up, unless the app says `menuOrder(.fixed)`. In a bar only an icon leaves out the room around it.
+- A view that is held grows by 26 points, at most by 15 %, or shrinks to the screen less 16 at each
+  side. The menu is below it in the upper half of the screen and above in the lower one; below a
+  preview of the app's own if it fits. The view makes room if the menu fits nowhere. Their edges are one
+  below the other at the side of the screen that the view is on, or in the middle, and on the left for
+  whatever begins at the edge of the screen (`swiftui.lifts.places`, `PreAlign`).
 
 ## 10. Example: something that moves (`animation(_:value:)`)
 
@@ -682,7 +718,8 @@ Mistakes that cost time:
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
   "Cancel" works, and `onCancellation` or `.failure(userCancelled)` reaches the app); keyboard
   shortcuts in menus are accepted and not shown, as on a phone; `PresentationSizing` is asked nothing,
-  as in a compact width; a popover of an iPad does not exist, neither SwiftUI's nor UIKit's.
+  as in a compact width. Quick Look says "No Preview" for every file. Titles of tiles in menus are not
+  hyphenated.
 - Fields: `findNavigator`, `writingToolsBehavior` and `focusEffectDisabled` are accepted and do nothing;
   there is no autocorrection, no suggestions above the keys, and no emoji keyboard. A `.focusable()`
   view takes the keys when the app's state says so, which on Apple's phones it never does.
