@@ -579,6 +579,30 @@ enum { UIAlertControllerStyleActionSheet, UIAlertControllerStyleAlert };
 @property (nonatomic, readonly) NSArray<UITextField *> *textFields;
 @end
 
+// ---- pages ----
+
+@class UIPageViewController;
+@protocol UIPageViewControllerDataSource <NSObject>
+- (UIViewController *)pageViewController:(UIPageViewController *)pages viewControllerBeforeViewController:(UIViewController *)page;
+- (UIViewController *)pageViewController:(UIPageViewController *)pages viewControllerAfterViewController:(UIViewController *)page;
+@optional
+- (NSInteger)presentationCountForPageViewController:(UIPageViewController *)pages;
+- (NSInteger)presentationIndexForPageViewController:(UIPageViewController *)pages;
+@end
+@protocol UIPageViewControllerDelegate <NSObject>
+@optional
+- (void)pageViewController:(UIPageViewController *)pages willTransitionToViewControllers:(NSArray<UIViewController *> *)next;
+- (void)pageViewController:(UIPageViewController *)pages didFinishAnimating:(BOOL)finished previousViewControllers:(NSArray<UIViewController *> *)before transitionCompleted:(BOOL)turned;
+@end
+@interface UIPageViewController : UIViewController
+- (instancetype)initWithTransitionStyle:(NSInteger)style navigationOrientation:(NSInteger)way options:(NSDictionary *)options;
+@property (nonatomic, weak) id<UIPageViewControllerDataSource> dataSource;
+@property (nonatomic, weak) id<UIPageViewControllerDelegate> delegate;
+@property (nonatomic, readonly) NSArray<UIViewController *> *viewControllers;
+- (void)setViewControllers:(NSArray<UIViewController *> *)pages direction:(NSInteger)direction animated:(BOOL)animated completion:(void (^)(BOOL finished))done;
+@end
+extern NSString *const UIPageViewControllerOptionInterPageSpacingKey;
+
 // ---- the application ----
 
 @class UIApplication;
