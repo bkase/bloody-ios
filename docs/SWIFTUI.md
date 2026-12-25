@@ -885,7 +885,10 @@ as fast (`swiftui.animation.merge`). SwiftUI's usual spring is not a formula but
 and address, or some numbers). For every picture on the way the part's `on_the_way` is asked for the
 drawing with the data in between; colors, widths and points of the same kind of drawing move
 without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot be compared follow each
-other.
+other. A fade that is overtaken by the next one is not drawn inside of it: `draw.overtaken` keeps the
+drawings side by side, each with its share, and forgets those that nobody sees any more. Whatever you
+keep for a movement that can be interrupted for ever has to end like that; an app left alone for ten
+minutes shows it (script: `run 60000`, `list A`, `memory`, `run 540000`, `list B`, `memory`).
 
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
@@ -1101,6 +1104,9 @@ What other parts use of it:
   behind a bordered button; `press(i, on)` makes a button look pressed. `OFF_KEY` in an environment is the
   color of buttons in there that cannot be used (`AS_OTHERS`: they look like the others); `VALUE_KEY` says that a view is
   the title of a menu's button or the value in a link, where a `Label` looks another way.
+- `swiftui.controls.dress(n, c, made, strong)` gives a button's label its environment; `is_default(env)`: is it
+  the button that Return presses (`keyboardShortcut(.defaultAction)`)? Its letters are semibold then, unless the label
+  or a style of the app's says something about them; a button that is a row or stands in a bar does not change.
 - `swiftui.beside.size/arrange/place` for a control with a label in front of it; `beside.called(i, slot)` is
   the name under which it is found, also when its label is hidden or it stands in a `LabeledContent`.
   `beside.more_for_rows(env, ph)` is the odd third of a point that a menu picker asks a row for.
@@ -1110,7 +1116,9 @@ What other parts use of it:
   controls follow it, as Apple's do because they are UIKit's.
 - `panes.on(layer)` and `next(name, rect)`: layers for a drawing that is made anew every time, such as a
   month; the first piece gets the layer the first piece had last time, and so on.
-- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows.
+- `wheels`: a cylinder with rows that a finger can throw, for whatever draws the rows. How high the rows are
+  and how high the wheel is decides how far around it each is (`seen`, `turn_to_reach`, `window` take both).
+  A `UIPickerView` lower than 216 points has rows of 24, unless its delegate says it; SwiftUI's stay as they are.
 - `swiftui.colors.accent_in(env)` is `Color.accentColor`: what `accentColor(_:)` said, else the tint *around*
   the innermost list, page or `TabView`, which mark their insides with `swiftui.styles.hosted(env)`. A tint
   that is set in there colors controls and not that color.
@@ -1127,6 +1135,9 @@ What other parts use of it:
   what `backgroundStyle` has said instead; under a style of the app's all levels look the same.
 - `swiftui.colors.in_scheme(env, dark)` is the environment of a window or sheet that is dark; `.colorScheme(…)` on a
   view changes only the colors in it, not what is the window's (materials, plates of `UIKit`).
+- `swiftui.styles.Place.used_for`: in front of a material `.primary` and the levels below it look different in
+  `SHAPES`, in `LETTERS` (also lines: anything stroked) and in `SYMBOLS`; a `Canvas` paints as if there were none
+  (`DRAWINGS`).
 - `swiftui.spacing.apart(s)` and `stacked(above, below)`: what a control asks of its neighbours in a stack that has
   other views at its ends.
 - `layer.PIECE`: a layer that belongs to the layer it is in, and is freed with it. `panes` set it for what they make;
@@ -1137,6 +1148,12 @@ What other parts use of it:
 - `swiftui.nodes.borrow(object)` marks a `@State` that a closure of a view further out reads
   (`ForEach(items.indices) { items[$0] }`): a branch on its way out does not hear of its changes any more, or
   it would ask for an item that is gone.
+- `swiftui.spoken.widen(l, content, r)`: for accessibility the element `l` is as large as `r`, counted from the corner
+  of the layer that holds the layers of `content`. Frames there: a plain button, or one of a style of the app's, is as
+  large as what there is to see of its label, any other at least as its layout; a shape as large as its path; the
+  picture in the icon of a `Label` that has a background is as large as that.
+- `swiftui.spacing.Edge.symbol`: a picture in a stack is as far from what is below it as it reaches below its line
+  (`symbols.less_air` takes away what grows with the letters); `spacing.NONE` where there is none.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
@@ -1258,8 +1275,8 @@ Rules that were measured, and that are easy to break:
 
 ## 22. Symbols
 
-`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` find the 6,147 names that iOS
-18.6 has. Every one is measured and drawn: 2,424 have a drawing (or are another name for one), 3,723 are
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all that we
+found iOS 18.6 to have. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
 made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
 from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
 level, how much of it is covered, colors, steps and labels.
@@ -1307,8 +1324,9 @@ two symbols look the same unless they are the same thing.
 
 What was measured, and is easy to break:
 
-- Lines grow with the weight, but not into each other: `heavier` gives each as much as there is room
-  between it and its neighbours, so a heavy bar code still has bars.
+- Lines grow with the weight, but not into each other: `heavier` measures how far each is from its
+  neighbours and from itself, and gives it as much as there is room. So a heavy bar code still has bars,
+  the "!" in a badge its point and a hand its finger. Lines that meet get at least 40 % of the growth.
 - What stands in a circle is as large as it is by what it is (`INNER_SIZES`): letters, signs and
   arrows differ. Its lines are thinner than those of the same symbol alone.
 - Which level a part has is measured for each symbol; a filled one can have others than its outline

@@ -1,0 +1,391 @@
+/// Which pages are free, and which page points at which.
+///
+/// Free pages are in a chain of *trunk* pages, each with the numbers of others (its *leaves*):
+/// page 1 names the first trunk and how many free pages there are in all.
+///
+/// A database with auto_vacuum also has *map pages*, which say for every page what it is and who
+/// points at it, so that a page at the end of the file can move into a hole
+/// (https://sqlite.org/fileformat2.html#pointer_map_or_ptrmap_pages).
+namespace sqlite.store
+
+// Offsets in the header of the file.
+const FIRST_TRUNK: u64 = 32
+const FREE_PAGES: u64 = 36
+const LARGEST_ROOT: u64 = 52
+
+// What a page is, in the map.
+const IS_ROOT: u64 = 1
+const IS_FREE: u64 = 2
+/// The first page of an overflow chain, of a cell on the page that the map names.
+const IS_CHAIN: u64 = 3
+/// A later one: the map names the one before.
+const IS_LATER: u64 = 4
+const IS_TREE: u64 = 5
+
+/// The page with the bytes that locks are put on by the real SQLite. It holds nothing.
+priv fn lock_page(s: u64) -> u64 needs { std.Unsafe } { 0x4000_0000 / k.r64(s + S_SIZE) + 1 }
+
+/// The map page that has the entry of page `n`; `n` itself if that is a map page.
+priv fn map_page(s: u64, n: u64) -> u64 needs { std.Unsafe } {
+    if n < 2 { return 0 }
+    let each = k.r64(s + S_USABLE) / 5 + 1
+    let m = (n - 2) / each * each + 2
+    if m == lock_page(s) { m + 1 } else { m }
+}
+/// Is this a page that never holds anything of the database's?
+priv fn is_special(s: u64, n: u64) -> bool needs { std.Unsafe } { n == lock_page(s) || (k.r64(s + S_AUTO_VACUUM) != 0 && map_page(s, n) == n) }
+
+priv fn map_entry(s: u64, n: u64, at: u64) -> u64 needs { std.Unsafe } fails { Fault } {
+    let m = map_page(s, n)
+    if m == 0 || n <= m || (n - m - 1) * 5 + 5 > k.r64(s + S_USABLE) { fail corrupt() }
+    at + (n - m - 1) * 5
+}
+priv fn mapped(s: u64, n: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let e = map_entry(s, n, look(s, map_page(s, n))?)?
+    let kind = k.r8(e).to_u64()
+    if kind < IS_ROOT || kind > IS_TREE { fail corrupt() }
+    (kind, sqlite.record.be32(e + 1))
+}
+/// Notes what page `n` is, if this database has a map.
+priv fn note_page(s: u64, n: u64, kind: u64, parent: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if k.r64(s + S_AUTO_VACUUM) == 0 { return }
+    let m = map_page(s, n)
+    let e = map_entry(s, n, look(s, m)?)?
+    if k.r8(e).to_u64() == kind && sqlite.record.be32(e + 1) == parent { return }
+    let w = map_entry(s, n, own(s, m)?)?
+    k.w8(w, kind.to_u8())
+    sqlite.record.put_be32(w + 1, parent)
+}
+/// Notes page `n` as the parent of all its children and overflow chains.
+priv fn note_children(s: u64, n: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if k.r64(s + S_AUTO_VACUUM) == 0 { return }
+    let p = page(s, n)?
+    for i in 0..p.cells {
+        let x = cell(s, p, i)?
+        if x.here < x.bytes { note_page(s, x.overflow(), IS_CHAIN, n)? }
+        if !p.is_leaf() { note_page(s, sqlite.record.be32(x.at), IS_TREE, n)? }
+    }
+    if !p.is_leaf() { note_page(s, child(s, p, p.cells)?, IS_TREE, n)? }
+}
+
+// ---- getting pages ----
+
+/// A page of nothing but zeros to be written to, whatever was on it.
+priv fn own_blank(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let size = k.r64(s + S_SIZE)
+    if is_changed(s, n) {
+        let at = own(s, n)?
+        let _ = k.Sys.memset(at, 0, size)
+        return at
+    }
+    let e = changed_entry(s, n)
+    let at = heap.zalloc(size)
+    let level = last_serial(s)
+    if level != 0 { remember_old(s, n, k.r32(e + 4), 0) }
+    k.w64(e + 8, at)
+    k.w32(e + 4, level.to_u32())
+    stamp(s)
+    at
+}
+
+/// A page that nobody uses: a free one, or a new one at the end of the file. The caller writes all of
+/// it and notes in the map what it is.
+priv fn new_page(s: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let head = look(s, 1)?
+    let free = sqlite.record.be32(head + FREE_PAGES)
+    if free == 0 { return add_page(s)? }
+    if free >= k.r64(s + S_PAGES) { fail corrupt() }
+    let trunk = sqlite.record.be32(head + FIRST_TRUNK)
+    let t = look(s, trunk)?
+    let leaves = sqlite.record.be32(t + 4)
+    let n = trunk
+    let w = own(s, 1)?
+    sqlite.record.put_be32(w + FREE_PAGES, free - 1)
+    if leaves == 0 { sqlite.record.put_be32(w + FIRST_TRUNK, sqlite.record.be32(t)) } else {
+        if leaves > k.r64(s + S_USABLE) / 4 - 2 { fail corrupt() }
+        n = sqlite.record.be32(t + 8 + (leaves - 1) * 4)
+        sqlite.record.put_be32(own(s, trunk)? + 4, leaves - 1)
+    }
+    if n < 2 || n > k.r64(s + S_PAGES) { fail corrupt() }
+    n
+}
+/// Makes the database a page longer.
+priv fn add_page(s: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let n = k.r64(s + S_PAGES) + 1
+    while is_special(s, n) {
+        if n != lock_page(s) {
+            k.w64(s + S_PAGES, n)
+            let _ = own_blank(s, n)?
+        }
+        n += 1
+    }
+    if n > k.r64(s + S_MOST_PAGES) { fail Fault { code: sqlite.codes.FULL } }
+    k.w64(s + S_PAGES, n)
+    n
+}
+
+/// Page `n` holds nothing any more.
+priv fn free_page(s: u64, n: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if n < 2 || n > k.r64(s + S_PAGES) { fail corrupt() }
+    let head = own(s, 1)?
+    let free = sqlite.record.be32(head + FREE_PAGES)
+    let trunk = sqlite.record.be32(head + FIRST_TRUNK)
+    sqlite.record.put_be32(head + FREE_PAGES, free + 1)
+    note_page(s, n, IS_FREE, 0)?
+    if free != 0 {
+        let leaves = sqlite.record.be32(look(s, trunk)? + 4)
+        // Old versions of SQLite took a trunk with the last six places filled for damaged.
+        if leaves < k.r64(s + S_USABLE) / 4 - 8 {
+            let t = own(s, trunk)?
+            sqlite.record.put_be32(t + 4, leaves + 1)
+            sqlite.record.put_be32(t + 8 + leaves * 4, n)
+            return
+        }
+    }
+    let at = own_blank(s, n)?
+    sqlite.record.put_be32(at, if free == 0 { 0 } else { trunk })
+    sqlite.record.put_be32(head + FIRST_TRUNK, n)
+}
+
+/// Frees the overflow pages of a cell.
+priv fn free_chain(s: u64, x: Cell) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if x.here == x.bytes { return }
+    let room = k.r64(s + S_USABLE) - 4
+    let count = (x.bytes - x.here + room - 1) / room
+    let n = x.overflow()
+    for i in 0..count {
+        let next = if i + 1 < count { sqlite.record.be32(look(s, n)?) } else { 0 }
+        free_page(s, n)?
+        n = next
+    }
+}
+
+/// Takes page `want` out of the chain of free pages; false if it is not in there.
+priv fn take_free_page(s: u64, want: u64) -> bool needs { std.Unsafe, k.Sys } fails { Fault } {
+    let head = look(s, 1)?
+    let free = sqlite.record.be32(head + FREE_PAGES)
+    let trunk = sqlite.record.be32(head + FIRST_TRUNK)
+    let before: u64 = 0
+    let left = free
+    while trunk != 0 && left != 0 {
+        let t = look(s, trunk)?
+        let leaves = sqlite.record.be32(t + 4)
+        if leaves > k.r64(s + S_USABLE) / 4 - 2 { fail corrupt() }
+        let found = trunk == want
+        if found {
+            let next = sqlite.record.be32(t)
+            if leaves != 0 {
+                // Its first leaf becomes the trunk.
+                next = sqlite.record.be32(t + 8)
+                let moved = own(s, next)?
+                let old = look(s, trunk)?
+                sqlite.record.put_be32(moved, sqlite.record.be32(old))
+                sqlite.record.put_be32(moved + 4, leaves - 1)
+                let _ = k.Sys.memcpy(moved + 8, old + 12, (leaves - 1) * 4)
+            }
+            if before == 0 { sqlite.record.put_be32(own(s, 1)? + FIRST_TRUNK, next) } else { sqlite.record.put_be32(own(s, before)?, next) }
+        } else {
+            for i in 0..leaves {
+                if sqlite.record.be32(t + 8 + i * 4) != want { continue }
+                let w = own(s, trunk)?
+                sqlite.record.put_be32(w + 8 + i * 4, sqlite.record.be32(w + 8 + (leaves - 1) * 4))
+                sqlite.record.put_be32(w + 4, leaves - 1)
+                found = true
+                break
+            }
+        }
+        if found {
+            sqlite.record.put_be32(own(s, 1)? + FREE_PAGES, free - 1)
+            return true
+        }
+        left -= 1
+        before = trunk
+        trunk = sqlite.record.be32(t)
+    }
+    false
+}
+
+// ---- moving pages ----
+
+/// Moves what is on page `from` to page `to`, which is unused, and tells who points at it.
+priv fn move_page(s: u64, from: u64, to: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    let (kind, parent) = mapped(s, from)?
+    if kind == IS_FREE || from < 3 { fail corrupt() }
+    let w = own_blank(s, to)?
+    let _ = k.Sys.memcpy(w, look(s, from)?, k.r64(s + S_SIZE))
+    if kind == IS_CHAIN || kind == IS_LATER {
+        let next = sqlite.record.be32(w)
+        if next != 0 { note_page(s, next, IS_LATER, to)? }
+    } else { note_children(s, to)? }
+    if kind != IS_ROOT {
+        redirect(s, parent, kind, from, to)?
+        note_page(s, to, kind, parent)?
+    }
+}
+/// Page `parent` points at `to` where it pointed at `from`.
+priv fn redirect(s: u64, parent: u64, kind: u64, from: u64, to: u64) needs { std.Unsafe, k.Sys } fails { Fault } {
+    if kind == IS_LATER {
+        let at = own(s, parent)?
+        if sqlite.record.be32(at) != from { fail corrupt() }
+        return sqlite.record.put_be32(at, to)
+    }
+    let p = own_page(s, parent)?
+    for i in 0..p.cells {
+        let x = cell(s, p, i)?
+        let at = if kind == IS_TREE { x.at } else if x.here < x.bytes { x.data + x.here } else { 0 }
+        if at != 0 && (kind == IS_CHAIN || !p.is_leaf()) && sqlite.record.be32(at) == from { return sqlite.record.put_be32(at, to) }
+    }
+    if kind != IS_TREE || p.is_leaf() || sqlite.record.be32(p.head + H_LAST) != from { fail corrupt() }
+    sqlite.record.put_be32(p.head + H_LAST, to)
+}
+
+/// How many pages the database has once `free` of its pages are gone, and the map pages for them.
+priv fn size_without(s: u64, free: u64) -> u64 needs { std.Unsafe } fails { Fault } {
+    let was = k.r64(s + S_PAGES)
+    let each = k.r64(s + S_USABLE) / 5
+    if free >= was { fail corrupt() }
+    let maps = (free + map_page(s, was) + each - was) / each
+    if free + maps >= was { fail corrupt() }
+    let n = was - free - maps
+    if was > lock_page(s) && n < lock_page(s) { n -= 1 }
+    while is_special(s, n) { n -= 1 }
+    n
+}
+
+/// A free page that is not behind page `most`, taken out of the chain.
+priv fn take_hole(s: u64, most: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } {
+    let trunk = sqlite.record.be32(look(s, 1)? + FIRST_TRUNK)
+    let left = k.r64(s + S_PAGES)
+    while trunk != 0 && left != 0 {
+        let t = look(s, trunk)?
+        let leaves = sqlite.record.be32(t + 4)
+        if leaves > k.r64(s + S_USABLE) / 4 - 2 { fail corrupt() }
+        let hole = if trunk <= most { trunk } else { 0 }
+        for i in 0..leaves {
+            if hole != 0 { break }
+            let n = sqlite.record.be32(t + 8 + i * 4)
+            if n <= most { hole = n }
+        }
+        if hole != 0 {
+            if !take_free_page(s, hole)? { fail corrupt() }
+            return hole
+        }
+        left -= 1
+        trunk = sqlite.record.be32(t)
+    }
+    fail corrupt()
+}
+
+/// Every free page that is not behind page `most`. The chain is empty afterwards.
+priv fn take_all_holes(s: u64, most: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } fails { Fault } {
+    let out: Vec<u64> = []
+    let head = own(s, 1)?
+    let trunk = sqlite.record.be32(head + FIRST_TRUNK)
+    let left = k.r64(s + S_PAGES)
+    while trunk != 0 {
+        let t = look(s, trunk)?
+        let leaves = sqlite.record.be32(t + 4)
+        if left == 0 || leaves > k.r64(s + S_USABLE) / 4 - 2 { fail corrupt() }
+        for i in 0..leaves {
+            let n = sqlite.record.be32(t + 8 + i * 4)
+            if n <= most { out.push(n) }
+        }
+        if trunk <= most { out.push(trunk) }
+        left -= 1
+        trunk = sqlite.record.be32(t)
+    }
+    sqlite.record.put_be32(head + FIRST_TRUNK, 0)
+    sqlite.record.put_be32(head + FREE_PAGES, 0)
+    out
+}
+
+/// auto_vacuum = FULL: a commit leaves no free pages.
+priv fn vacuum_at_commit(s: u64) needs { guest.App } fails { Fault } {
+    let free = sqlite.record.be32(look(s, 1)? + FREE_PAGES)
+    if free != 0 { let _ = vacuum_pages(s, free)? }
+}
+/// Takes `count` free pages off the end of the file, moving what is there into holes; how many went.
+priv fn vacuum_pages(s: u64, count: u64) -> u64 needs { guest.App } fails { Fault } {
+    let free = sqlite.record.be32(look(s, 1)? + FREE_PAGES)
+    let n = std.num.min(count, free)
+    if n == 0 { return 0 }
+    save_cursors(s, 0, 0)
+    let least = size_without(s, free)?
+    let all = n == free
+    let holes = if all { take_all_holes(s, least)? } else { [] }
+    let left = n
+    while k.r64(s + S_PAGES) > least && (all || left > 0) {
+        let last = k.r64(s + S_PAGES)
+        if !is_special(s, last) {
+            left -= if all { 0 } else { 1 }
+            let (kind, _) = mapped(s, last)?
+            if kind == IS_FREE { if !all && !take_free_page(s, last)? { fail corrupt() } } else {
+                let hole = if all { (try holes.pop()).ok() ?? 0 } else { take_hole(s, least)? }
+                if hole == 0 || hole >= last { fail corrupt() }
+                move_page(s, last, hole)?
+            }
+        }
+        k.w64(s + S_PAGES, last - 1)
+    }
+    while is_special(s, k.r64(s + S_PAGES)) { k.w64(s + S_PAGES, k.r64(s + S_PAGES) - 1) }
+    n
+}
+
+// ---- trees ----
+
+/// A page for the root of a new tree. With a map all roots come before all other pages, so whoever
+/// is in the next one's place moves.
+priv fn new_root(s: u64, kind: u64) -> u64 needs { guest.App } fails { Fault } {
+    let n: u64 = 0
+    if k.r64(s + S_AUTO_VACUUM) == 0 { n = new_page(s)? } else {
+        save_cursors(s, 0, 0)
+        n = sqlite.record.be32(look(s, 1)? + LARGEST_ROOT) + 1
+        while is_special(s, n) { n += 1 }
+        if n > k.r64(s + S_PAGES) { n = add_page(s)? } else if !take_free_page(s, n)? {
+            let to = new_page(s)?
+            move_page(s, n, to)?
+        }
+        sqlite.record.put_be32(own(s, 1)? + LARGEST_ROOT, n)
+        note_page(s, n, IS_ROOT, 0)?
+    }
+    empty_page(s, own_blank(s, n)?, n, kind)
+    n
+}
+
+/// Frees everything below a page, and the page unless it is the root; how many entries there were.
+priv fn clear_below(s: u64, n: u64, level: u64) -> u64 needs { guest.App } fails { Fault } {
+    if level >= MOST_LEVELS { fail corrupt() }
+    let p = page(s, n)?
+    let sum = if p.is_leaf() || !p.is_table() { p.cells } else { 0 }
+    for i in 0..p.cells {
+        free_chain(s, cell(s, p, i)?)?
+        if !p.is_leaf() { sum += clear_below(s, child(s, p, i)?, level + 1)? }
+    }
+    if !p.is_leaf() { sum += clear_below(s, child(s, p, p.cells)?, level + 1)? }
+    if level == 0 {
+        empty_page(s, own_blank_tree(s, n)?, n, if p.is_table() { TABLE_LEAF } else { INDEX_LEAF })
+    } else { free_page(s, n)? }
+    sum
+}
+/// Page 1 keeps the header of the file.
+priv fn own_blank_tree(s: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } fails { Fault } { if n == 1 { own(s, 1)? } else { own_blank(s, n)? } }
+
+/// Frees the root of a tree that is empty. Answers which root has moved into its place, or 0.
+priv fn drop_root(s: u64, root: u64) -> u64 needs { guest.App } fails { Fault } {
+    if k.r64(s + S_AUTO_VACUUM) == 0 {
+        free_page(s, root)?
+        return 0
+    }
+    let largest = sqlite.record.be32(look(s, 1)? + LARGEST_ROOT)
+    if root > largest { fail corrupt() }
+    if root != largest {
+        save_cursors(s, 0, 0)
+        move_page(s, largest, root)?
+        note_page(s, root, IS_ROOT, 0)?
+    }
+    free_page(s, largest)?
+    let next = largest - 1
+    while is_special(s, next) { next -= 1 }
+    sqlite.record.put_be32(own(s, 1)? + LARGEST_ROOT, next)
+    if root == largest { 0 } else { largest }
+}
