@@ -21,7 +21,7 @@ int main(void) {
         UNMutableNotificationContent *m = [[UNMutableNotificationContent alloc] init]; printf("'%s' '%s' %d %ld\n", [[m title] UTF8String], [[m body] UTF8String], [m badge] == nil, [m interruptionLevel]); [m setTitle:@"Hello"];
         [c getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) { printf("status %ld %ld\n", [s authorizationStatus], [s alertSetting]); }]; wait_for(0.1);
         UNNotificationRequest *(^want)(id, double, BOOL) = ^(id name, double s, BOOL again) { return [UNNotificationRequest requestWithIdentifier:name content:m trigger:[UNTimeIntervalNotificationTrigger triggerWithTimeInterval:s repeats:again]]; };
-        [c addNotificationRequest:want(@"early", 1, NO) withCompletionHandler:^(id e) { printf("refused %d\n", e != nil); }]; wait_for(0.1);
+        [c addNotificationRequest:want(@"early", 1, NO) withCompletionHandler:^(id e) { printf("dropped %d\n", e == nil); }]; wait_for(0.1);
         [c requestAuthorizationWithOptions:7 completionHandler:^(BOOL yes, id e) { printf("allowed %d %d\n", yes, e == nil); }]; [c getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) { printf("status %ld %ld\n", [s authorizationStatus], [s alertSetting]); }]; wait_for(0.1);
         for (id name in [NSArray arrayWithObjects:@"one", @"quiet", @"gone", nil]) [c addNotificationRequest:want(name, 2, NO) withCompletionHandler:nil]; [c addNotificationRequest:want(@"every", 60, YES) withCompletionHandler:^(id e) { printf("added %d\n", e == nil); }];
         [c removePendingNotificationRequestsWithIdentifiers:[NSArray arrayWithObject:@"gone"]]; [m setTitle:@"Changed"];
