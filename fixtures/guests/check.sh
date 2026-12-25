@@ -6,6 +6,9 @@
 #   sh fixtures/guests/check.sh foundation      one
 #   sh fixtures/guests/check.sh --accept NAME   takes what it prints now as right; read the diff!
 #
+# What a C++ app (NAME.cpp) should print is not up to us: --accept builds the same source for this
+# machine with LLVM's C++ library and takes what that prints.
+#
 # If there is a folder NAME.app, the app runs from a bundle made of it.
 # A line `// args: …` at the top of an app asks for a run with those arguments; several lines, several
 # runs.
@@ -20,12 +23,13 @@ if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected'
 once() { # app, arguments
     app="build/guests/$1"
     [ -d "$root/$app.app" ] && app="$app.app"
-    { cd "$root" && timeout 30 build/bloody run "$app" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
+    { cd "$root" && timeout 30 ${RUN-build/bloody run} "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {
-    if grep -q '^// args: ' "$here/$1.m"; then
-        grep '^// args: ' "$here/$1.m" | sed 's|^// args: ||' | while read -r args; do
+    source=$(ls "$here/$1".[mc]* | grep -v expected | head -1)
+    if grep -q '^// args: ' "$source"; then
+        grep '^// args: ' "$source" | sed 's|^// args: ||' | while read -r args; do
             echo "-- $args"
             once "$1" "$args"
         done
@@ -34,6 +38,11 @@ run() {
 
 failed=0
 for g in "$@"; do
+    if [ $accept = yes ] && [ -f "$here/$g.cpp" ]; then
+        sh "$here/build.sh" --linux "$g" && RUN="" ENDING=.linux run "$g" >"$here/$g.expected"
+        echo "accepted $g, as it is on Linux"
+        continue
+    fi
     sh "$here/build.sh" "$g" >/dev/null || { echo "FAIL $g: does not build"; failed=1; continue; }
     out="$root/build/guests/$g.out"
     if [ -d "$here/$g.app" ]; then
