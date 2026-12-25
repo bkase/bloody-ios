@@ -44,6 +44,41 @@ static int alivePeople;
 - (id)objectAtIndex:(NSUInteger)i { return @(i * i); }
 @end
 
+@interface Alphabet : NSString
+@end
+@implementation Alphabet
+- (NSUInteger)length { return 3; }
+- (unichar)characterAtIndex:(NSUInteger)i { return 'x' + i; }
+@end
+@interface Pair : NSDictionary
+@end
+@implementation Pair
+- (NSUInteger)count { return 2; }
+- (id)objectForKey:(id)k { return [@{@"a": @1, @"b": @2} objectForKey:k]; }
+- (NSEnumerator *)keyEnumerator { return @[@"a", @"b"].objectEnumerator; }
+@end
+@interface Stack : NSMutableArray { NSMutableArray *inner; }
+@end
+@implementation Stack
+- (instancetype)init { if ((self = [super init])) inner = [[NSMutableArray alloc] init]; return self; }
+- (void)dealloc { [inner release]; [super dealloc]; }
+- (NSUInteger)count { return inner.count; }
+- (id)objectAtIndex:(NSUInteger)i { return inner[i]; }
+- (void)insertObject:(id)o atIndex:(NSUInteger)i { [inner insertObject:o atIndex:i]; }
+- (void)removeObjectAtIndex:(NSUInteger)i { [inner removeObjectAtIndex:i]; }
+- (void)addObject:(id)o { [inner addObject:o]; }
+- (void)removeLastObject { [inner removeLastObject]; }
+- (void)replaceObjectAtIndex:(NSUInteger)i withObject:(id)o { inner[i] = o; }
+@end
+
+static void subclasses(void) {
+    title("an app's own strings, arrays and dictionaries");
+    Alphabet *s = [[[Alphabet alloc] init] autorelease]; say("string", s); say("upper", s.uppercaseString); say("appended", [@"w" stringByAppendingString:s]);
+    printf("equal %s %s, as key %s, utf8 %s\n", yn([s isEqualToString:@"xyz"]), yn([@"xyz" isEqualToString:s]), yn([@{s: @1} objectForKey:@"xyz"] != nil), s.UTF8String);
+    Pair *d = [[[Pair alloc] init] autorelease]; say("dictionary", d); printf("equal %s %s, b is %d\n", yn([d isEqual:@{@"a": @1, @"b": @2}]), yn([@{@"a": @1, @"b": @2} isEqual:d]), [d[@"b"] intValue]); for (id k in d) printf("%s ", [k UTF8String]); printf("\n");
+    Stack *m = [[[Stack alloc] init] autorelease]; [m addObject:@3]; [m addObjectsFromArray:@[@1, @2]]; [m sortUsingSelector:@selector(compare:)]; m[0] = @"zero"; [m insertObjects:@[@"i"] atIndexes:[NSIndexSet indexSetWithIndex:1]]; say("array", m); printf("second %s", [m[1] UTF8String]); [m removeAllObjects]; printf(", then %lu\n", m.count);
+}
+
 static void strings(void) {
     title("strings");
     NSString *s = @"Hello, World";
@@ -443,6 +478,7 @@ static void core(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool { strings(); }
+    @autoreleasepool { subclasses(); }
     @autoreleasepool { numbers(); }
     @autoreleasepool { arrays(); }
     @autoreleasepool { tables(); }
