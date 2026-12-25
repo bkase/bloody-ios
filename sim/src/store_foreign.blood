@@ -1,0 +1,392 @@
+/// Stores made elsewhere: an app may bring one along that was filled on a Mac or a phone, and opens it
+/// where it is or copies it to its own folder first. Such a file is SQLite's, with the tables that Core
+/// Data makes; SwiftData's are the same.
+///
+///     Z_METADATA      the store's UUID and its metadata, a property list
+///     Z_PRIMARYKEY    the entities: number, name, number of the parent, the last row number given out
+///     ZTRIP           the rows of an entity and of all that inherit from it: Z_PK number, Z_ENT entity,
+///                     Z_OPT how often saved, then `Z` and the name in capitals for every attribute and
+///                     every relationship to one. `Z_FOK_…` is the place in the ordered other side
+///     Z_2TAGS         a relationship of many to many: entity 2's `tags`, with one column for either side,
+///                     each called after the property that leads to it
+///
+/// Here such a file is translated into what [[store.file]] writes, in one go. The first save writes the
+/// app's file anew in our own format; one that belongs to the app's bundle stays as it is.
+namespace store.foreign
+
+const HEAD: str = "SQLite format 3"
+
+pub fn is_one(bytes: [u8]) -> bool { bytes.len() >= 100 && std.text.from_utf8_lossy(bytes[..HEAD.len()]) == HEAD }
+
+struct Table {
+    root: u64
+    columns: Vec<str>
+}
+struct Entity {
+    number: u64
+    name: str
+    parent: u64
+    last: u64
+}
+struct File {
+    s: u64
+    tables: Map<str, Table>
+    entities: Vec<Entity>
+    uuid: str
+    facts: Vec<u8>
+}
+
+/// The entry that [[store.file]] would have written for a file with these kinds; without any, only what
+/// the file says about itself. Nothing if it is not one of Core Data's.
+pub fn entry(path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.App } {
+    let name = sqlite.names.read(path, sqlite.codes.OPEN_READONLY) catch { _ => return .None }
+    let s = sqlite.store.open(name) catch { _ => return .None }
+    let out = try translated(s, path, kinds)
+    sqlite.store.rollback(s, false)
+    sqlite.store.close(s)
+    match out {
+        .Ok(found) => found
+        .Err(e) => {
+            api.report("a store that cannot be read: SQLite's code ${e.code}")
+            .None
+        }
+    }
+}
+
+fn translated(s: u64, path: str, kinds: [u64]) -> Option<Vec<u8>> needs { guest.App } fails { sqlite.store.Fault } {
+    sqlite.store.begin(s, sqlite.store.READ)?
+    let file = File { s, tables: Map.new(), entities: [], uuid: "", facts: [] }
+    walk(s, 1) { _, row => if row.len() >= 5 && text(row[0]) == "table" { file.tables.insert(text(row[1]), Table { root: sqlite.record.int_at(row[3].t, row[3].at).to_u64(), columns: columns_in(text(row[4])) }) } }?
+    if !file.tables.contains("Z_PRIMARYKEY") || !file.tables.contains("Z_METADATA") { return .None }
+    walk(s, root_of(file, "Z_PRIMARYKEY")) { n, row => if row.len() >= 4 { file.entities.push(Entity { number: n.to_u64(), name: text(row[1]), parent: whole(row[2]), last: whole(row[3]) }) } }?
+    walk(s, root_of(file, "Z_METADATA")) { _, row => if row.len() >= 3 {
+        file.uuid = text(row[1])
+        file.facts = k.bytes(row[2].at, row[2].n)
+    } }?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('U')
+    put_name(mut out, file.uuid)
+    put_facts(mut out, file.facts)
+    if kinds.is_empty() {
+        for i in 0..file.entities.len() {
+            out.push_byte('K')
+            store.codec.put_count(mut out, i)
+            put_name(mut out, file.entities[i].name)
+            put_name(mut out, UNKNOWN)
+            store.codec.put_count(mut out, 0)
+        }
+        return .Some(out.into_vec())
+    }
+    put_rows(mut out, file, path, kinds)?
+    .Some(out.into_vec())
+}
+/// The version of an entity in such a file, where it cannot be compared with ours.
+pub const UNKNOWN: str = "?"
+
+/// Goes over the rows of a table: the number of each and its columns.
+fn walk(s: u64, root: u64, see: (i64, [sqlite.record.Value]) -> ()) needs { guest.App } fails { sqlite.store.Fault } {
+    let c = sqlite.store.open_cursor(s, root, 0, false)?
+    defer { sqlite.store.close_cursor(c) }
+    let more = sqlite.store.first(c)?
+    while more {
+        let r = sqlite.store.record(c)?
+        let f = sqlite.record.fields(r.at, r.n)
+        let row: Vec<sqlite.record.Value> = []
+        let v = f.next()
+        while v.t != sqlite.record.NO_COLUMN {
+            row.push(v)
+            v = f.next()
+        }
+        see(sqlite.store.rowid(c)?, row)
+        more = sqlite.store.next(c)?
+    }
+}
+fn text(v: sqlite.record.Value) -> str needs { std.Unsafe, k.Sys } { if sqlite.record.is_text(v.t) { std.text.from_utf8_lossy(k.bytes(v.at, v.n)) } else { "" } }
+fn whole(v: sqlite.record.Value) -> u64 needs { std.Unsafe } { if sqlite.record.is_int(v.t) { sqlite.record.int_at(v.t, v.at).to_u64() } else { 0 } }
+
+/// The names of the columns in what made a table: `CREATE TABLE ZTRIP ( Z_PK INTEGER PRIMARY KEY, ZNAME VARCHAR )`.
+fn columns_in(sql: str) -> Vec<str> {
+    let from = (try sql.find("(")).ok() ?? return []
+    let out: Vec<str> = []
+    let deep: u64 = 0
+    let word: str = ""
+    let done = false
+    for i in (from + 1)..sql.len() {
+        let c = sql.byte(i)
+        if c == '(' { deep += 1 }
+        if c == ')' {
+            if deep == 0 { break }
+            deep -= 1
+        }
+        if c == ',' && deep == 0 {
+            if !word.is_empty() { out.push(word) }
+            word = ""
+            done = false
+        } else if c == ' ' { if !word.is_empty() { done = true } } else if !done && c != '"' { word = "$word${sql[i..(i + 1)]}" }
+    }
+    if !word.is_empty() { out.push(word) }
+    // Rules about several columns stand behind them.
+    [w.clone() for w in out if w != "PRIMARY" && w != "CONSTRAINT" && w != "UNIQUE"]
+}
+fn root_of(file: File, name: str) -> u64 { match (try file.tables.get(name)).ok() {
+    .Some(t) => t.root
+    .None => 0
+} }
+
+/// The metadata as [[store.file]] keeps it: an archive rather than a property list.
+fn put_facts(mut out: std.bytes.Bytes, plist: [u8]) needs { guest.App } {
+    let facts = foundation.plist_object(plist)
+    if facts == 0 { return }
+    let archive = guest.tell(part.class("NSKeyedArchiver"), "archivedDataWithRootObject:", [facts])
+    out.push_byte('M')
+    store.codec.put_bytes(mut out, foundation.data_bytes(archive))
+}
+fn put_name(mut out: std.bytes.Bytes, s: str) { store.codec.put_bytes(mut out, std.bytes.of_str(s)) }
+
+// ---- rows ----
+
+/// One of the app's kinds and where the file has it: the entity with those it inherits from, the table,
+/// and for each column of the kind its place in the rows and the place of its order, from 1 on, or 0.
+struct Source {
+    kind: u64
+    entities: Vec<u64>
+    table: str
+    places: Vec<u64>
+    orders: Vec<u64>
+}
+/// A row by its table and number.
+fn row_key(table: str, n: u64) -> str { "$table $n" }
+
+fn put_rows(mut out: std.bytes.Bytes, file: File, path: str, kinds: [u64]) needs { guest.App } fails { sqlite.store.Fault } {
+    let sources = [source(file, kind) for kind in kinds]
+    let names: Vec<str> = []
+    for one in sources { if !one.table.is_empty() && !names.contains(one.table) { names.push(one.table.clone()) } }
+    // Which kind the rows are of, as only the entity in the row says for one that others inherit from.
+    let whose: Map<str, u64> = Map.new()
+    for name in names {
+        let at = place(file, name, "Z_ENT")
+        walk(file.s, root_of(file, name)) { n, row => if owner(sources, name, row, at) is .Some(i) { whose.insert(row_key(name, n.to_u64()), i) } }?
+    }
+    let lists = Lists { kinds: kinds.to_vec(), sources, whose, all: Map.new() }
+    for name in names { gather(file, mut lists, name)? }
+    gather_joined(file, mut lists)?
+    for i in 0..kinds.len() {
+        out.push_byte('K')
+        store.codec.put_count(mut out, i)
+        put_name(mut out, store.kind_name(kinds[i]))
+        put_name(mut out, UNKNOWN)
+        store.codec.put_count(mut out, store.count(kinds[i]))
+        for j in 0..store.count(kinds[i]) {
+            put_name(mut out, store.column_name(store.nth(kinds[i], j)))
+            store.codec.put_count(mut out, store.sort(store.nth(kinds[i], j)))
+        }
+        out.push_byte('N')
+        store.codec.put_count(mut out, i)
+        let last: u64 = 0
+        for e in file.entities { if !lists.sources[i].entities.is_empty() && e.number == lists.sources[i].entities[0] { last = e.last } }
+        store.codec.put_count(mut out, last)
+    }
+    let folder = support(path)
+    for name in names {
+        let at = place(file, name, "Z_ENT")
+        walk(file.s, root_of(file, name)) { n, row => if owner(lists.sources, name, row, at) is .Some(i) { put_row(mut out, lists, folder, i, n.to_u64(), row) } }?
+    }
+}
+
+fn source(file: File, kind: u64) -> Source needs { guest.App } {
+    let out = Source { kind, entities: [], table: "", places: [], orders: [] }
+    let name: str = ""
+    for e in file.entities { if out.entities.is_empty() && store.is_called(kind, e.name) {
+        out.entities.push(e.number)
+        name = e.name.clone()
+        let parent = e.parent
+        while parent != 0 && out.entities.len() < 64 {
+            out.entities.push(parent)
+            let next: u64 = 0
+            for p in file.entities { if p.number == parent {
+                name = p.name.clone()
+                next = p.parent
+            } }
+            parent = next
+        }
+    } }
+    if out.entities.is_empty() || !file.tables.contains(column("", name)) { return out }
+    out.table = column("", name)
+    for j in 0..store.count(kind) {
+        let c = store.nth(kind, j)
+        out.places.push(place(file, out.table, column("", store.column_name(c))))
+        if out.places[j] == 0 && k.r64(c + store.C_ORIGINAL) != 0 { out.places[j] = place(file, out.table, column("", k.cstr(k.r64(c + store.C_ORIGINAL)))) }
+        out.orders.push(place(file, out.table, column("_FOK_", store.column_name(c))))
+    }
+    out
+}
+/// `Z` and a name in capitals.
+fn column(before: str, name: str) -> str { "Z$before${std.text.ascii_upper_str(name)}" }
+/// Where a table has a column, from 1 on, or 0.
+fn place(file: File, table: str, name: str) -> u64 {
+    if (try file.tables.get(table)).ok() is .Some(t) { for i in 0..t.columns.len() { if t.columns[i] == name { return i + 1 } } }
+    0
+}
+fn at(row: [sqlite.record.Value], place: u64) -> sqlite.record.Value { if place == 0 || place > row.len() { sqlite.record.Value { t: 0, at: 0, n: 0 } } else { row[place - 1] } }
+
+/// Which of the kinds a row is of. Entities without a kind in this app are left out.
+fn owner(sources: [Source], table: str, row: [sqlite.record.Value], ent: u64) -> Option<u64> needs { std.Unsafe } {
+    let e = whole(at(row, ent))
+    for i in 0..sources.len() { if sources[i].table == table && (sources[i].entities[0] == e || ent == 0) { return .Some(i) } }
+    .None
+}
+
+// ---- relationships ----
+
+/// What the rows say about the other sides of relationships: for a kind, a row and a column the rows
+/// there, each with its place, number and kind.
+struct Lists {
+    kinds: Vec<u64>
+    sources: Vec<Source>
+    whose: Map<str, u64>
+    all: Map<str, Vec<(i64, u64, u64)>>
+}
+fn list_key(i: u64, n: u64, name: str) -> str { "$i $n $name" }
+fn Lists.add(mut l: Lists, table: str, n: u64, name: str, order: i64, other: (u64, u64)) {
+    let i = (try l.whose.get(row_key(table, n))).ok() ?? return
+    let key = list_key(i, n, name)
+    let had = (try l.all.get(key)).ok() ?? []
+    let new = had.clone()
+    new.push((order, other.0, other.1))
+    l.all.insert(key, new)
+}
+
+/// Each row that belongs to another one is in the other's list.
+fn gather(file: File, mut l: Lists, table: str) needs { guest.App } fails { sqlite.store.Fault } {
+    let ent = place(file, table, "Z_ENT")
+    // Kind, column of the rows, place of the order, table of the others, name of their property.
+    let ways: Vec<(u64, u64, u64, str, str)> = []
+    for i in 0..l.sources.len() {
+        if l.sources[i].table != table { continue }
+        for j in 0..store.count(l.kinds[i]) {
+            let c = store.nth(l.kinds[i], j)
+            if store.sort(c) != store.TO_ONE || l.sources[i].places[j] == 0 || store.inverse(c) == 0 || store.sort(store.inverse(c)) != store.TO_MANY { continue }
+            ways.push((i, l.sources[i].places[j], l.sources[i].orders[j], table_of(l, store.target(c)), store.column_name(store.inverse(c))))
+        }
+    }
+    // One of many without a property that leads back has a column of its own: `Z2STOPS` for entity 2's `stops`.
+    for i in 0..l.sources.len() {
+        for j in 0..store.count(l.kinds[i]) {
+            let c = store.nth(l.kinds[i], j)
+            if store.sort(c) != store.TO_MANY || store.inverse(c) != 0 || store.target(c) == 0 || table_of(l, store.target(c)) != table { continue }
+            for e in l.sources[i].entities {
+                let p = place(file, table, column("$e", store.column_name(c)))
+                if p != 0 { for of in 0..l.sources.len() { if l.sources[of].table == table { ways.push((of, p, place(file, table, column("_FOK_$e", store.column_name(c))), l.sources[i].table.clone(), store.column_name(c))) } } }
+            }
+        }
+    }
+    if ways.is_empty() { return }
+    walk(file.s, root_of(file, table)) { n, row => if owner(l.sources, table, row, ent) is .Some(i) {
+        for (of, p, order, others, name) in ways {
+            let to = whole(at(row, p))
+            if of == i && to != 0 { l.add(others, to, name, if order == 0 { n } else { whole(at(row, order)).to_i64() }, (n.to_u64(), i)) }
+        }
+    } }?
+}
+fn table_of(l: Lists, kind: u64) -> str {
+    for one in l.sources { if one.kind == kind { return one.table.clone() } }
+    ""
+}
+
+/// Relationships of many to many have tables of their own, called after one of the two sides.
+fn gather_joined(file: File, mut l: Lists) needs { guest.App } fails { sqlite.store.Fault } {
+    let done: Vec<str> = []
+    for i in 0..l.sources.len() { for j in 0..store.count(l.kinds[i]) {
+        let c = store.nth(l.kinds[i], j)
+        if store.sort(c) != store.TO_MANY || store.inverse(c) != 0 && store.sort(store.inverse(c)) != store.TO_MANY { continue }
+        let name = store.column_name(c)
+        let back = if store.inverse(c) == 0 { "" } else { store.column_name(store.inverse(c)) }
+        let entities = l.sources[i].entities.clone()
+        for e in entities {
+            let table = column("_$e", name)
+            if !file.tables.contains(table) || done.contains(table) { continue }
+            done.push(table.clone())
+            let columns = ((try file.tables.get(table)).ok() ?? Table { root: 0, columns: [] }).columns
+            // The side that is called after the property leading back holds the rows that have the property.
+            let mine: u64 = 0
+            for at in 0..columns.len() { if mine == 0 && !back.is_empty() && columns[at] == column("_$e", back) { mine = at + 1 } }
+            let theirs: u64 = 0
+            for at in 0..columns.len() { if at + 1 != mine && !columns[at].starts_with("Z_FOK_") && theirs == 0 && (mine != 0 || columns[at].ends_with(std.text.ascii_upper_str(name))) { theirs = at + 1 } }
+            for at in 0..columns.len() { if mine == 0 && at + 1 != theirs && !columns[at].starts_with("Z_FOK_") { mine = at + 1 } }
+            let orders = [column("_FOK${columns[theirs - 1][1..]}", ""), column("_FOK${columns[mine - 1][1..]}", "")]
+            let (order, order_back) = (place(file, table, orders[0]), place(file, table, orders[1]))
+            let (here, there) = (l.sources[i].table.clone(), table_of(l, store.target(c)))
+            walk(file.s, root_of(file, table)) { n, row => {
+                let (a, b) = (whole(at(row, mine)), whole(at(row, theirs)))
+                if (try l.whose.get(row_key(there, b))).ok() is .Some(of) { l.add(here, a, name, if order == 0 { n } else { whole(at(row, order)).to_i64() }, (b, of)) }
+                if !back.is_empty() { if (try l.whose.get(row_key(here, a))).ok() is .Some(of) { l.add(there, b, back, if order_back == 0 { n } else { whole(at(row, order_back)).to_i64() }, (a, of)) } }
+            } }?
+        }
+    } }
+}
+
+fn put_row(mut out: std.bytes.Bytes, l: Lists, folder: str, i: u64, n: u64, row: [sqlite.record.Value]) needs { guest.App } {
+    out.push_byte('P')
+    store.codec.put_count(mut out, i)
+    store.codec.put_count(mut out, n)
+    let kind = l.kinds[i]
+    for j in 0..store.count(kind) {
+        let c = store.nth(kind, j)
+        let p = l.sources[i].places[j]
+        if store.sort(c) == store.VALUE {
+            if p == 0 || at(row, p).t == 0 { out.push_byte(0) } else {
+                out.push_byte(1)
+                put_value(mut out, at(row, p), c, folder)
+            }
+            continue
+        }
+        out.push_byte(1)
+        if store.sort(c) == store.TO_ONE {
+            let to = whole(at(row, p))
+            if (try l.whose.get(row_key(table_of(l, store.target(c)), to))).ok() is .Some(of) {
+                store.codec.put_count(mut out, 1)
+                store.codec.put_count(mut out, to)
+                store.codec.put_count(mut out, of + 1)
+            } else { store.codec.put_count(mut out, 0) }
+            continue
+        }
+        let all = ((try l.all.get(list_key(i, n, store.column_name(c)))).ok() ?? []).clone()
+        all.sort()
+        store.codec.put_count(mut out, all.len())
+        for (_, to, of) in all {
+            store.codec.put_count(mut out, to)
+            store.codec.put_count(mut out, of + 1)
+        }
+    }
+}
+
+// ---- values ----
+
+/// Where a store keeps large data: `.Trips_SUPPORT/_EXTERNAL_DATA` beside `Trips.sqlite`.
+fn support(path: str) -> str {
+    let cut = (path.rfind("/") ?? 0) + 1
+    let name = path[cut..]
+    "${path[..cut]}.${name[..(name.rfind(".") ?? name.len())]}_SUPPORT/_EXTERNAL_DATA/"
+}
+
+fn put_value(mut out: std.bytes.Bytes, v: sqlite.record.Value, c: u64, folder: str) needs { guest.App } {
+    if sqlite.record.is_int(v.t) { return store.codec.put_whole(mut out, sqlite.record.int_at(v.t, v.at).to_u64()) }
+    if v.t == sqlite.record.REAL_TYPE {
+        out.push_byte(store.codec.NUMBER)
+        return out.push_u64_le(sqlite.record.real_at(v.at).to_bits())
+    }
+    let bytes = k.bytes(v.at, v.n)
+    if sqlite.record.is_text(v.t) {
+        out.push_byte(store.codec.TEXT)
+        return store.codec.put_bytes(mut out, bytes)
+    }
+    out.push_byte(store.codec.DATA)
+    if !is_beside(c) || bytes.is_empty() { return store.codec.put_bytes(mut out, bytes) }
+    // The first byte says whether the rest is the data or the name of the file with it.
+    if bytes[0] != BESIDE { return store.codec.put_bytes(mut out, bytes[1..]) }
+    let name = std.text.from_utf8_lossy([b for b in bytes[1..] if b != 0])
+    store.codec.put_bytes(mut out, foundation.read_file("$folder$name") ?? [])
+}
+const BESIDE: u8 = 2
+/// May the data of this attribute lie in files of their own?
+fn is_beside(c: u64) -> bool needs { guest.App } { store.flavor(k.r64(c + store.C_KIND)) == store.MANAGED && (kits.objects.get(k.r64(c + store.C_ABOUT), "allowsExternalBinaryDataStorage") & 1) != 0 }
