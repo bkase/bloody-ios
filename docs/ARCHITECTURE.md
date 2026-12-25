@@ -205,6 +205,11 @@ up. Whoever needs to know that an `ObservableObject` is about to change calls
 
 What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to stderr.
 
+### What apps keep (`predicates*.blood`, `store*.blood`, `swiftdata*.blood`, `coredata*.blood`)
+
+SwiftData and Core Data are two faces of one engine whose rows, files included, are in the app's memory.
+[STORE.md](STORE.md) explains it, and how to add to it.
+
 ### Debug builds
 
 Xcode's debug build of `NAME.app` is a small executable that links `NAME.debug.dylib`, which has
