@@ -175,9 +175,11 @@ static void fill(UIView *view, UILayoutGuide *guide, CGFloat inset) {
 @end
 
 @interface TouchView : UIView
-@property (nonatomic, copy) void (^touched)(NSString *);
+@property (nonatomic, strong) void (^touched)(NSString *);
 @end
 @implementation TouchView
+// Written out, because a synthesized setter wants blocks to be NSObjects, which is Foundation's part.
+- (void)setTouched:(void (^)(NSString *))touched { _touched = touched; }
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event { self.touched(@"Touched"); }
 - (void)drawRect:(CGRect)rect {
     CGContextRef c = UIGraphicsGetCurrentContext();
