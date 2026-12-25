@@ -9,6 +9,9 @@
 ///         'P' number of a kind, number of the row, for each column whether it is set and its value
 ///         'D' number of a kind, number of the row
 ///         'N' number of a kind, the last number given out
+///         'T' a transaction of [[store.history]]: number, date, author, name, how many changes; for each its number,
+///             sort, row, and for an update the columns by their numbers, for a deletion the values that are kept
+///         'L' the last numbers of a transaction and of a change
 ///
 /// Relationships are written as kind and number. Kinds are numbered in the file in the order in
 /// which they appear there; what they are called finds them again, and columns are found by their
@@ -23,10 +26,8 @@ const HEAD: str = "bloody.store 1\n"
 const SMALL: u64 = 0x1_0000
 
 /// The bytes of the entry that a save is writing, as an NSMutableData, kept here because the app
-/// may run in between; see [[begin]].
+/// may run in between.
 const PENDING: u64 = store.ROOT + 40
-
-pub fn begin(s: u64) needs { std.Unsafe } { let _ = s }
 
 fn is_kept(s: u64) -> bool needs { std.Unsafe, k.Sys } { !store.tables.path(s).is_empty() }
 
@@ -63,9 +64,13 @@ fn row_entry(mut out: std.bytes.Bytes, s: u64, t: u64, n: u64, b: u64) needs { g
     out.push_byte('P')
     store.codec.put_count(mut out, number)
     store.codec.put_count(mut out, n)
+    put_values(mut out, s, kind, b)
+}
+/// The values of a block in the order of the kind's columns; it may be 0, which has none.
+fn put_values(mut out: std.bytes.Bytes, s: u64, kind: u64, b: u64) needs { guest.App } {
     for i in 0..store.count(kind) {
         let c = store.nth(kind, i)
-        if !store.is_set(b, c) || store.has(c, store.EPHEMERAL) {
+        if b == 0 || !store.is_set(b, c) || store.has(c, store.EPHEMERAL) {
             out.push_byte(0)
             continue
         }
@@ -104,6 +109,35 @@ pub fn write_deleted(t: u64, n: u64) needs { guest.App } {
     store.codec.put_count(mut out, number)
     store.codec.put_count(mut out, n)
     add(s, out)
+}
+
+pub fn write_transaction(s: u64, t: u64) needs { guest.App } {
+    if !is_kept(s) { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    transaction_entry(mut out, s, t)
+    add(s, out)
+}
+fn transaction_entry(mut out: std.bytes.Bytes, s: u64, t: u64) needs { guest.App } {
+    let list = [store.history.change(t, i) for i in 0..store.history.changes(t)]
+    // No kind may be described in the middle of it.
+    for c in list { let _ = describe(mut out, s, store.kind_of(c.id)) }
+    out.push_byte('T')
+    store.codec.put_count(mut out, store.history.number(t))
+    out.push_u64_le(store.history.date(t).to_bits())
+    for at in [store.history.AUTHOR, store.history.NAME] { store.codec.put_bytes(mut out, store.history.text(t, at) ?? "") }
+    store.codec.put_count(mut out, list.len())
+    for c in list {
+        let kind = store.kind_of(c.id)
+        store.codec.put_count(mut out, c.number)
+        out.push_byte(c.sort.to_u8())
+        put_id(mut out, s, c.id)
+        if c.sort == store.history.UPDATED {
+            let columns = store.history.columns(c)
+            store.codec.put_count(mut out, columns.len())
+            for column in columns { store.codec.put_count(mut out, k.r64(column + store.C_INDEX)) }
+        }
+        if c.sort == store.history.DELETED { put_values(mut out, s, kind, c.what) }
+    }
 }
 
 /// The number of a kind in the file, which is described there first if it was not yet.
@@ -173,6 +207,12 @@ fn contents(s: u64) -> std.bytes.Bytes needs { guest.App } {
             let b = store.tables.block_at(t, j)
             if b != 0 { row_entry(mut body, s, t, store.tables.number_at(t, j), b) }
         }
+    }
+    for i in 0..store.history.count(s) { transaction_entry(mut body, s, store.history.nth(s, i)) }
+    if store.history.last(s) != 0 {
+        body.push_byte('L')
+        store.codec.put_count(mut body, store.history.last(s))
+        store.codec.put_count(mut body, store.history.last_change(s))
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 32)
     out.push_str(HEAD)
@@ -269,11 +309,7 @@ fn read_one(s: u64, mut r: store.codec.Reader, kinds: [u64], mut known: Vec<Desc
             if i >= known.len() { return false }
             let d = known[i]
             let b = if s == 0 || d.kind == 0 { 0 } else { store.new_block(d.kind) }
-            for j in 0..d.columns.len() {
-                if r.byte() == 0 { continue }
-                let c = if b == 0 { 0 } else { d.columns[j] }
-                read_column(mut r, b, c, d.sorts[j], kinds, known)
-            }
+            read_values(mut r, b, d, kinds, known)
             if b != 0 {
                 store.fill_missing(b)
                 store.tables.put_row(store.tables.add_table(s, d.kind), n, b)
@@ -290,9 +326,50 @@ fn read_one(s: u64, mut r: store.codec.Reader, kinds: [u64], mut known: Vec<Desc
             let n = r.count()
             if s != 0 && i < known.len() && known[i].kind != 0 { store.tables.set_last(store.tables.add_table(s, known[i].kind), n) }
         }
+        'T' => {
+            let n = r.count()
+            let when = f64.from_bits(r.word())
+            let (author, name) = (r.text(), r.text())
+            let t = if s == 0 { 0 } else { store.history.put(s, n, when, if author.is_empty() { 0 } else { store.tables.known_text(author) }, if name.is_empty() { 0 } else { store.tables.known_text(name) }) }
+            for _ in 0..r.count() { if !read_change(mut r, s, t, kinds, known) { return false } }
+        }
+        'L' => {
+            let n = r.count()
+            let last = r.count()
+            if s != 0 { store.history.go_on(s, n, last) }
+        }
         _ => return false
     }
     r.good()
+}
+/// One change of a transaction. One of a kind that this version of the app has no more is left out.
+fn read_change(mut r: store.codec.Reader, s: u64, t: u64, kinds: [u64], known: [Described]) -> bool needs { guest.App } {
+    let number = r.count()
+    let sort = r.byte().to_u64()
+    let row = r.count()
+    let i = r.count()
+    if i == 0 || i > known.len() { return false }
+    let d = known[i - 1]
+    let c = store.history.Change { number, sort, id: if d.kind == 0 { 0 } else { store.id(d.kind, row) }, what: 0 }
+    if sort == store.history.UPDATED {
+        let head = heap.zalloc(8)
+        for _ in 0..r.count() {
+            let j = r.count()
+            if j < d.columns.len() && d.columns[j] != 0 { seq.push(head, d.columns[j]) }
+        }
+        c.what = k.r64(head)
+        heap.free(head)
+    }
+    if sort == store.history.DELETED {
+        c.what = if d.kind == 0 { 0 } else { store.new_block(d.kind) }
+        read_values(mut r, c.what, d, kinds, known)
+    }
+    if c.id != 0 && t != 0 { store.history.put_change(s, t, c) }
+    r.good()
+}
+/// The values of a row into a block, or past them if it is 0.
+fn read_values(mut r: store.codec.Reader, b: u64, d: Described, kinds: [u64], known: [Described]) needs { guest.App } {
+    for j in 0..d.columns.len() { if r.byte() != 0 { read_column(mut r, b, if b == 0 { 0 } else { d.columns[j] }, d.sorts[j], kinds, known) } }
 }
 
 /// Reads what a row has for one column into a block, or past it if `c` is 0 or does not fit.
