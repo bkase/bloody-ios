@@ -7,8 +7,10 @@
 ///
 /// Keep the renderer: it remembers glyphs, shadows and scaled pictures between calls.
 ///
-/// Every shape becomes rows of covered pixels (`cover.blood`), and a [[Paint]] colors them. Upright rectangles without rounding are moved to whole pixels, as Core Animation
-/// does: neighbours that touch in points must not show a seam at odd scales.
+/// Every shape becomes rows of covered pixels (`cover.blood`), and an ink colors them
+/// (`ink.blood`). Upright rectangles without rounding are moved to whole pixels, as Core Animation
+/// does: neighbours that touch in points must not show a seam at odd scales. Groups that need a
+/// picture of their own are in `filter.blood`.
 namespace draw
 
 pub struct Renderer {
@@ -25,6 +27,8 @@ pub struct Renderer {
     // Work space, kept to save allocations.
     priv cells: Cells
     priv outline: Outline
+    /// The area of the line along `outline`.
+    priv edge: Outline
     priv path: Vec<f32>
     priv row: Vec<Span>
     priv line: Vec<Placed>
@@ -89,20 +93,6 @@ priv struct State {
     round: bool
 }
 
-/// What a shape is filled with.
-@derive(Copy)
-priv enum Paint {
-    Color { pixel: u32 }
-    /// The ramp's color at `start + across·x + down·y`, 0 to 1.
-    Ramp { start: f32, across: f32, down: f32 }
-    /// The blurred backdrop.
-    Glass
-    /// A picture of `sized`, with the matrix from pixels to the picture.
-    Picture { index: u64, back: Matrix }
-    /// A shadow of `shades`, `w × h` pixels in full, with the matrix from pixels to it.
-    Shadow { index: u64, back: Matrix, w: f32, h: f32, pixel: u32 }
-}
-
 pub fn Renderer.new() -> Renderer {
     let faces: Vec<Option<Face>> = []
     for _ in 0..FACES.len() { faces.push(.None) }
@@ -117,6 +107,7 @@ pub fn Renderer.new() -> Renderer {
         corners: []
         cells: Cells.new()
         outline: Outline.new()
+        edge: Outline.new()
         path: []
         row: []
         line: []
@@ -135,8 +126,23 @@ pub fn Renderer.add_font(mut r: Renderer, i: u64, move file: Vec<u8>) fails { Ma
     r.atlas.clear()
 }
 
-/// Adds the picture that [[Op.Image]] calls `hash`, from the bytes of a PNG file.
-pub fn Renderer.add_image(mut r: Renderer, hash: u64, file: [u8]) fails { Malformed } { r.images.insert(hash, read_png(file)?) }
+/// Adds the picture that [[Op.Image]] calls `hash`, from the bytes of a PNG file, or from a list,
+/// which is drawn now with the fonts and pictures there are.
+pub fn Renderer.add_image(mut r: Renderer, hash: u64, file: [u8]) fails { Malformed } {
+    if !is_list(file) {
+        r.images.insert(hash, read_png(file)?)
+        return
+    }
+    let list = decode(file)?
+    // As sharp as a phone's screen, or as fits in memory.
+    let most = (MOST_SIZED / (list.width * list.height + 1.0)).sqrt()
+    let scale: f32 = if most < 3.0 { most } else { 3.0 }
+    let (w, h) = list.pixel_size(scale)
+    if w == 0 || h == 0 || w * h > MOST_SIZED.to_u64() * 2 { fail Malformed {} }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    r.render(list, scale, 0, mut pixels)
+    r.images.insert(hash, Image { w, h, pixels })
+}
 
 pub fn Renderer.has_image(r: Renderer, hash: u64) -> bool { r.images.contains(hash) }
 
@@ -186,15 +192,35 @@ priv fn play(mut r: Renderer, ops: [Op], from: u64, to: u64, start: State, area:
                     i = end + 1
                     continue
                 }
-                if inner.round { save_corners(mut r, inner, w, h, radius, area, px) }
+                if inner.round {
+                    r.path.clear()
+                    add_rounded(mut r.path, 0.0, 0.0, w, h, radius, false)
+                    r.outline.set(r.path, m)
+                    save_corners(mut r, inner, false, area, px)
+                }
                 if opacity < 0.999 {
                     let part = (opacity * 255.0 + 0.5).to_u32()
                     if alone(ops, i + 1, end) { inner.alpha = by_255(inner.alpha, part) } else {
-                        group(mut r, ops, i + 1, end, inner, part, area, mut px)
+                        faded_group(mut r, ops, i + 1, end, inner, part, area, mut px)
                         leave(mut r, inner, area, mut px)
                         i = end + 1
                         continue
                     }
+                }
+                outer.push(s)
+                s = inner
+            }
+            .Group { opacity, blend, filters } => {
+                let end = matching(ops, i, to)
+                if opacity >= 0.002 || blends_around(blend) { group(mut r, ops, i + 1, end, s, opacity, blend, filters, area, mut px) }
+                i = end + 1
+                continue
+            }
+            .Clip { path, even_odd } => {
+                let inner = clipped_to(mut r, s, path, even_odd, area, px)
+                if inner.x0 >= inner.x1 || inner.y0 >= inner.y1 {
+                    i = matching(ops, i, to) + 1
+                    continue
                 }
                 outer.push(s)
                 s = inner
@@ -214,21 +240,17 @@ priv fn play(mut r: Renderer, ops: [Op], from: u64, to: u64, start: State, area:
             }
             .Text { x, y, size, weight, color, text } => write_text(mut r, s, x, y, size, weight, pixel(color), text, area, mut px)
             .Path { points, stroke, color } => {
-                r.outline.set(points, s.m)
-                let line = stroke * s.m.stretch()
-                let b = r.outline.bounds(if stroke > 0.0 { line * MITER_LIMIT / 2.0 } else { 0.0 })
-                if begin(mut r, s, b) {
-                    if stroke > 0.0 { r.outline.stroke(line, mut r.cells) } else { r.outline.fill(mut r.cells) }
-                    paint_cells(mut r, s, .Color(pixel(color)), area, mut px)
-                }
+                if stroke > 0.0 { along(mut r, s, points, plain_line(points, stroke), .Color { color }, area, mut px) } else { inside_of(mut r, s, points, false, .Color { color }, area, mut px) }
             }
+            .Fill { path, even_odd, paint } => inside_of(mut r, s, path, even_odd, paint, area, mut px)
+            .Stroke { path, line, paint } => along(mut r, s, path, line, paint, area, mut px)
             .Gradient { x, y, w, h, radius, x0, y0, x1, y1, from: first, to: last } => {
-                if set_ramp(mut r, s.m, x + x0 * w, y + y0 * h, x + x1 * w, y + y1 * h, first, last) is .Some(p) { rounded(mut r, s, x, y, w, h, radius, p, area, mut px) }
+                if plain_gradient(mut r, s.m, x + x0 * w, y + y0 * h, x + x1 * w, y + y1 * h, first, last) is .Some(p) { rounded(mut r, s, x, y, w, h, radius, p, area, mut px) }
             }
             .Blur { x, y, w, h, radius, sigma, tint } => {
                 let b = seen(s, s.m.bounds(x, y, w, h))
                 if b.0 < b.2 && b.1 < b.3 {
-                    r.backdrop.take(px, area, b.0, b.1, b.2, b.3, width_of_blur(sigma * s.m.stretch()), pixel(tint))
+                    r.backdrop.take(px, area, b.0, b.1, b.2, b.3, width_of_blur(sigma * s.m.stretch()), .None, pixel(tint))
                     rounded(mut r, s, x, y, w, h, radius, .Glass, area, mut px)
                 }
             }
@@ -261,11 +283,14 @@ priv fn leave(mut r: Renderer, s: State, area: Area, mut px: [u8]) {
     }
 }
 
-/// The `Pop` that belongs to the `Push` at `at`.
+/// True for the operations that a `Pop` ends.
+priv fn opens(op: Op) -> bool { op is .Push { .. } | .Group { .. } | .Clip { .. } }
+
+/// The `Pop` that belongs to the operation at `at`.
 priv fn matching(ops: [Op], at: u64, to: u64) -> u64 {
     let depth: u64 = 0
     for i in at..to {
-        if ops[i] is .Push { .. } { depth += 1 }
+        if opens(ops[i]) { depth += 1 }
         if ops[i] is .Pop {
             depth -= 1
             if depth == 0 { return i }
@@ -278,10 +303,21 @@ priv fn matching(ops: [Op], at: u64, to: u64) -> u64 {
 priv fn alone(ops: [Op], from: u64, to: u64) -> bool {
     let n: u64 = 0
     for i in from..to {
-        if !(ops[i] is .Push { .. } | .Pop) { n += 1 }
+        if !(ops[i] is .Push { .. } | .Clip { .. } | .Pop) { n += 1 }
         if n > 1 { return false }
     }
     true
+}
+
+/// Draws what an [[Op.Group]] holds, in the cheapest way that looks right.
+priv fn group(mut r: Renderer, ops: [Op], from: u64, to: u64, s: State, opacity: f32, blend: u32, filters: [Filter], area: Area, mut px: [u8]) {
+    let mixes = ops[from..to].any({ op => op is .Group { blend: b, .. } && b != NORMAL })
+    if blend != NORMAL || !filters.is_empty() || mixes {
+        alone_first(mut r, ops, from, to, s, opacity, blend, filters, area, mut px)
+        return
+    }
+    let part = by_255((opacity * 255.0 + 0.5).to_u32(), s.alpha)
+    if part == 255 || alone(ops, from, to) { play(mut r, ops, from, to, State { alpha: part, round: false, ..s }, area, mut px) } else { faded_group(mut r, ops, from, to, State { alpha: 255, round: false, ..s }, part, area, mut px) }
 }
 
 /// Draws a group that is partly transparent as a whole. Where its children overlap, only the
@@ -289,7 +325,7 @@ priv fn alone(ops: [Op], from: u64, to: u64) -> bool {
 /// Instead the group is drawn opaque over a copy of what is there, and the original is moved
 /// toward the copy by the group's opacity: the same result, and glass inside still has something
 /// to blur.
-priv fn group(mut r: Renderer, ops: [Op], from: u64, to: u64, s: State, part: u32, area: Area, mut px: [u8]) {
+priv fn faded_group(mut r: Renderer, ops: [Op], from: u64, to: u64, s: State, part: u32, area: Area, mut px: [u8]) {
     let (x0, y0, x1, y1) = seen(s, extent(ops, from, to, s.m))
     if x0 >= x1 || y0 >= y1 { return }
     let own = Area { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
@@ -308,35 +344,77 @@ priv fn group(mut r: Renderer, ops: [Op], from: u64, to: u64, s: State, part: u3
 
 /// A rectangle around everything the operations draw, not smaller than needed.
 priv fn extent(ops: [Op], from: u64, to: u64, start: Matrix) -> Bounds {
-    let out = Bounds { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    let out = NOTHING
     let m = start
-    let outer: Vec<Matrix> = []
-    for i in from..to {
-        let b: Bounds = match ops[i] {
-            .Push { x, y, w, h, a, b, c, d, .. } => {
-                outer.push(m)
+    let limit = Bounds { x0: -1.0e9, y0: -1.0e9, x1: 1.0e9, y1: 1.0e9 }
+    let outer: Vec<(Matrix, Bounds)> = []
+    let i = from
+    while i < to {
+        i += 1
+        let b: Bounds = match ops[i - 1] {
+            .Push { x, y, w, h, a, b, c, d, clip, .. } => {
+                outer.push((m, limit))
                 m = m.moved(x + w / 2.0, y + h / 2.0).then_inside(Matrix { a, b, c, d, x: 0.0, y: 0.0 }).moved(-w / 2.0, -h / 2.0)
+                if clip { limit = common(limit, m.bounds(0.0, 0.0, w, h)) }
+                continue
+            }
+            .Clip { path, .. } => {
+                outer.push((m, limit))
+                limit = common(limit, around(path, m))
                 continue
             }
             .Pop => {
-                if (try outer.pop()).ok() is .Some(before) { m = before }
+                if (try outer.pop()).ok() is .Some(before) {
+                    m = before.0
+                    limit = before.1
+                }
                 continue
+            }
+            .Group { filters, .. } => {
+                let end = matching(ops, i - 1, to)
+                let inner = extent(ops, i, end, m)
+                i = end + 1
+                if inner.x0 >= inner.x1 { continue }
+                grown(inner, spread_of(filters, m))
             }
             .Rect { x, y, w, h, .. } | .Border { x, y, w, h, .. } | .Gradient { x, y, w, h, .. } | .Blur { x, y, w, h, .. } | .Image { x, y, w, h, .. } => m.bounds(x, y, w, h)
             .Shadow { x, y, w, h, blur, .. } => m.bounds(x - blur * 3.0, y - blur * 3.0, w + blur * 6.0, h + blur * 6.0)
             // No character is wider than one and a half times the size.
             .Text { x, y, size, text, .. } => m.bounds(x - size, y - size * 1.5, size * 1.5 * (text.len() + 1).to_f32(), size * 2.5)
-            .Path { points, stroke, .. } => {
-                let o = Outline.new()
-                o.set(points, m)
-                o.bounds(stroke * m.stretch() * MITER_LIMIT / 2.0)
-            }
+            .Path { points, stroke, .. } => grown(around(points, m), stroke * m.stretch() * MITER_LIMIT / 2.0)
+            .Fill { path, .. } => around(path, m)
+            .Stroke { path, line, .. } => grown(around(path, m), line.reach() * longest(m))
         }
         // One pixel of room for smooth edges and for moving to whole pixels.
-        out.x0 = std.num.min(out.x0, b.x0 - 1.0)
-        out.y0 = std.num.min(out.y0, b.y0 - 1.0)
-        out.x1 = std.num.max(out.x1, b.x1 + 1.0)
-        out.y1 = std.num.max(out.y1, b.y1 + 1.0)
+        let c = common(grown(b, 1.0), limit)
+        if c.x0 >= c.x1 || c.y0 >= c.y1 { continue }
+        out = Bounds { x0: std.num.min(out.x0, c.x0), y0: std.num.min(out.y0, c.y0), x1: std.num.max(out.x1, c.x1), y1: std.num.max(out.y1, c.y1) }
+    }
+    out
+}
+
+const NOTHING: Bounds = Bounds { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+
+priv fn grown(b: Bounds, by: f32) -> Bounds { Bounds { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+
+priv fn common(b: Bounds, c: Bounds) -> Bounds { Bounds { x0: std.num.max(b.x0, c.x0), y0: std.num.max(b.y0, c.y0), x1: std.num.min(b.x1, c.x1), y1: std.num.min(b.y1, c.y1) } }
+
+/// The longest that a length of 1 becomes in any direction, or a bit more.
+priv fn longest(m: Matrix) -> f32 { (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt() }
+
+/// A rectangle around a path and the points that pull at its curves.
+priv fn around(path: [f32], m: Matrix) -> Bounds {
+    let out = NOTHING
+    let i: u64 = 0
+    while i < path.len() {
+        let n = piece_length(path, i) ?? break
+        let j = i + 1
+        while j < i + n {
+            let (x, y) = m.apply(path[j], path[j + 1])
+            out = Bounds { x0: std.num.min(out.x0, x), y0: std.num.min(out.y0, y), x1: std.num.max(out.x1, x), y1: std.num.max(out.y1, y) }
+            j += 2
+        }
+        i += n
     }
     out
 }
@@ -352,12 +430,19 @@ priv fn clipped(s: State, w: f32, h: f32, radius: f32) -> State {
     State { x0, y0, x1, y1, round, ..s }
 }
 
-/// Remembers the pixels that a rounded or turned clip leaves out of its rectangle.
-priv fn save_corners(mut r: Renderer, s: State, w: f32, h: f32, radius: f32, area: Area, px: [u8]) {
-    r.path.clear()
-    add_rounded(mut r.path, 0.0, 0.0, w, h, radius, false)
-    r.outline.set(r.path, s.m)
+/// The state with everything outside a path cut away.
+priv fn clipped_to(mut r: Renderer, s: State, path: [f32], even_odd: bool, area: Area, px: [u8]) -> State {
+    r.outline.set(path, s.m)
+    let (x0, y0, x1, y1) = seen(s, r.outline.bounds(0.0))
+    let inner = State { x0, y0, x1, y1, round: true, ..s }
+    if x0 < x1 && y0 < y1 { save_corners(mut r, inner, even_odd, area, px) }
+    inner
+}
+
+/// Remembers the pixels in the state's rectangle that the clip in `r.outline` leaves out.
+priv fn save_corners(mut r: Renderer, s: State, even_odd: bool, area: Area, px: [u8]) {
     r.cells.start(s.x0, s.y0, s.x1, s.y1)
+    r.cells.even_odd = even_odd
     r.outline.fill(mut r.cells)
     r.cells.sort()
     let k = (try r.spare_corners.pop()).ok() ?? Corners.new()
@@ -390,11 +475,45 @@ priv fn begin(mut r: Renderer, s: State, b: Bounds) -> bool {
     true
 }
 
+/// Fills a path.
+priv fn inside_of(mut r: Renderer, s: State, path: [f32], even_odd: bool, paint: Paint, area: Area, mut px: [u8]) {
+    r.outline.set(path, s.m)
+    let b = r.outline.bounds(0.0)
+    if !begin(mut r, s, b) { return }
+    let ink = ink_for(mut r, paint, s, b, area, px) ?? return
+    r.cells.even_odd = even_odd
+    r.outline.fill(mut r.cells)
+    paint_cells(mut r, s, ink, area, mut px)
+}
+
+/// Draws a line along a path. Its width is that of the points it is drawn in: a layer that is
+/// stretched one way stretches the line with it. So edges are found before that, at a size near
+/// the final one.
+priv fn along(mut r: Renderer, s: State, path: [f32], line: Line, paint: Paint, area: Area, mut px: [u8]) {
+    let size = s.m.stretch()
+    if !(size > 1.0e-6) { return }
+    let here = line.scaled(size)
+    let even = (s.m.a - s.m.d).abs() + (s.m.b + s.m.c).abs() < 1.0e-3 * size
+    if even { r.outline.set_for_line(path, s.m, here.width / 2.0) } else { r.outline.set_for_line(path, Matrix.scale(size), here.width / 2.0) }
+    r.outline.stroked(here, if even { Matrix.scale(1.0) } else { s.m.then_inside(Matrix.scale(1.0 / size)) }, mut r.edge)
+    let b = r.edge.bounds(0.0)
+    if !begin(mut r, s, b) { return }
+    let ink = ink_for(mut r, paint, s, b, area, px) ?? return
+    r.edge.fill(mut r.cells)
+    paint_cells(mut r, s, ink, area, mut px)
+}
+
+/// The line of an [[Op.Path]], which knows two kinds.
+priv fn plain_line(path: [f32], width: f32) -> Line {
+    let round = !path.is_empty() && path[0] == ROUND
+    Line { cap: if round { ROUND_CAP } else { BUTT }, join: if round { ROUND_JOIN } else { MITER }, ..Line.of(width) }
+}
+
 /// Fills a rectangle whose corners may be rounded.
-priv fn rounded(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radius: f32, paint: Paint, area: Area, mut px: [u8]) {
+priv fn rounded(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radius: f32, ink: Ink, area: Area, mut px: [u8]) {
     let b = s.m.bounds(x, y, w, h)
     if radius <= 0.0 && s.m.upright() {
-        box(mut r, s, on_pixels(b), paint, area, mut px)
+        box(mut r, s, on_pixels(b), ink, area, mut px)
         return
     }
     if !begin(mut r, s, b) { return }
@@ -402,22 +521,22 @@ priv fn rounded(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radiu
     add_rounded(mut r.path, x, y, w, h, radius, false)
     r.outline.set(r.path, s.m)
     r.outline.fill(mut r.cells)
-    paint_cells(mut r, s, paint, area, mut px)
+    paint_cells(mut r, s, ink, area, mut px)
 }
 
 /// Fills an upright rectangle given in pixels.
-priv fn box(mut r: Renderer, s: State, b: Bounds, paint: Paint, area: Area, mut px: [u8]) {
+priv fn box(mut r: Renderer, s: State, b: Bounds, ink: Ink, area: Area, mut px: [u8]) {
     let (x0, y0, x1, y1) = seen(s, b)
     if x0 >= x1 || y0 >= y1 { return }
     let whole = b.x0 == b.x0.floor() && b.x1 == b.x1.floor() && b.y0 == b.y0.floor() && b.y1 == b.y1.floor()
-    if whole && paint is .Color(c) {
+    if whole && ink is .Color(c) {
         let color = faded(c, s.alpha)
         for y in y0..y1 { fill_run(mut px, place(area, x0, y), (x1 - x0).to_u64(), color) }
         return
     }
     r.cells.start(x0, y0, x1, y1)
     r.cells.polygon([Point { x: b.x0, y: b.y0 }, Point { x: b.x1, y: b.y0 }, Point { x: b.x1, y: b.y1 }, Point { x: b.x0, y: b.y1 }])
-    paint_cells(mut r, s, paint, area, mut px)
+    paint_cells(mut r, s, ink, area, mut px)
 }
 
 /// A line inside the edge of a rectangle.
@@ -436,8 +555,8 @@ priv fn border(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radius
     r.path.clear()
     add_rounded(mut r.path, x, y, w, h, radius, false)
     // The inner edge runs parallel to the outer one.
-    let inside = std.num.min(radius, std.num.min(w, h) / 2.0) - width
-    add_rounded(mut r.path, x + width, y + width, w - 2.0 * width, h - 2.0 * width, std.num.max(inside, 0.0), true)
+    let inside = if is_round(std.num.min(w, h) / 2.0, radius) { radius } else { std.num.max(radius - width, 0.0) }
+    add_rounded(mut r.path, x + width, y + width, w - 2.0 * width, h - 2.0 * width, inside, true)
     r.outline.set(r.path, s.m)
     r.outline.fill(mut r.cells)
     paint_cells(mut r, s, .Color(color), area, mut px)
@@ -445,390 +564,20 @@ priv fn border(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radius
 
 /// Colors the shape collected in `cells`.
 @overflow(wrap)
-priv fn paint_cells(mut r: Renderer, s: State, paint: Paint, area: Area, mut px: [u8]) {
+priv fn paint_cells(mut r: Renderer, s: State, ink: Ink, area: Area, mut px: [u8]) {
     r.cells.sort()
     let (_, top, _, bottom) = r.cells.limits()
     for y in top..bottom {
         r.cells.row(y, mut r.row)
         if r.row.is_empty() { continue }
         let line = place(area, area.x, y)
-        if paint is .Color(c) {
+        if ink is .Color(c) {
             for t in r.row { fill_run(mut px, line + (t.x - area.x).to_u64(), t.n.to_u64(), faded(c, by_255(t.cover, s.alpha))) }
             continue
         }
         let x0 = r.row[0].x
         let last = r.row[r.row.len() - 1]
-        color_row(mut r, paint, y, x0, last.x + last.n)
+        color_row(mut r, ink, y, x0, last.x + last.n)
         for t in r.row { copy_run(mut px, line + (t.x - area.x).to_u64(), r.colors, (t.x - x0).to_u64(), t.n.to_u64(), by_255(t.cover, s.alpha)) }
     }
-}
-
-/// Works out the paint's colors for the pixels `x0` to `x1` of a row, into `r.colors`.
-@overflow(wrap)
-priv fn color_row(mut r: Renderer, paint: Paint, y: i32, x0: i32, x1: i32) {
-    let n = (x1 - x0).to_u64()
-    while r.colors.len() < n * 4 { r.colors.push(0) }
-    let fy = y.to_f32() + 0.5
-    let fx = x0.to_f32() + 0.5
-    match paint {
-        .Color(c) => fill_run(mut r.colors, 0, n, c)
-        .Glass => r.backdrop.row(y, x0, x1, mut r.colors)
-        .Ramp { start, across, down } => {
-            let top = (RAMP_STEPS - 1).to_f32()
-            let t = (start + across * fx + down * fy) * top + 0.5
-            let step = across * top
-            for i in 0..n {
-                // Conversion stops at zero by itself.
-                let k = std.num.min((t + step * i.to_f32()).to_u64(), RAMP_STEPS - 1)
-                store(mut r.colors, i, r.ramp[k])
-            }
-        }
-        .Picture { index, back } => {
-            for i in 0..n {
-                let (u, v) = back.apply(fx + i.to_f32(), fy)
-                store(mut r.colors, i, sampled(r.sized[index].image, u, v))
-            }
-        }
-        .Shadow { index, back, w, h, pixel: p } => {
-            for i in 0..n {
-                let (u, v) = back.apply(fx + i.to_f32(), fy)
-                store(mut r.colors, i, faded(p, r.shades[index].at(u, v, w, h)))
-            }
-        }
-    }
-}
-
-// ---- gradients ----
-
-const RAMP_STEPS: u64 = 1024
-
-/// Fills the ramp with the colors from `first` to `last` and answers the paint for a gradient
-/// between two points. Colors are mixed after multiplying by alpha: fading to transparent does
-/// not pass through black.
-priv fn set_ramp(mut r: Renderer, m: Matrix, x0: f32, y0: f32, x1: f32, y1: f32, first: u32, last: u32) -> Option<Paint> {
-    let back = m.inverse() ?? return .None
-    let p = pixel(first)
-    let q = pixel(last)
-    r.ramp.clear()
-    for i in 0..RAMP_STEPS {
-        let t = i.to_f32() / (RAMP_STEPS - 1).to_f32()
-        let c: u32 = 0
-        for shift in [0u32, 8, 16, 24] {
-            let a = ((p >> shift) & 255).to_f32()
-            let b = ((q >> shift) & 255).to_f32()
-            c |= (a + (b - a) * t + 0.5).to_u32() << shift
-        }
-        r.ramp.push(c)
-    }
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let long = dx * dx + dy * dy
-    if long < 1.0e-9 { return .Some(.Color(q)) }
-    .Some(.Ramp { start: ((back.x - x0) * dx + (back.y - y0) * dy) / long, across: (back.a * dx + back.b * dy) / long, down: (back.c * dx + back.d * dy) / long })
-}
-
-// ---- shadows ----
-
-/// A blur's deviation in pixels, within what makes sense. Past 400 no eye can tell the
-/// difference, and the work grows with it.
-priv fn width_of_blur(sigma: f32) -> f32 { if sigma < 400.0 { std.num.max(sigma, 0.0) } else { 400.0 } }
-
-/// How much of the shadow is at a point, when its full size is `w × h`.
-@overflow(wrap)
-priv fn Shade.at(s: Shade, x: f32, y: f32, w: f32, h: f32) -> u32 {
-    let u = shade_place(x, w, s.w, s.cut_x) - 0.5
-    let v = shade_place(y, h, s.h, s.cut_y) - 0.5
-    if u < -0.5 || v < -0.5 || u > s.w.to_f32() || v > s.h.to_f32() { return 0 }
-    let i = std.num.max(u, 0.0).to_u64()
-    let j = std.num.max(v, 0.0).to_u64()
-    let tu = std.num.max(u - i.to_f32(), 0.0)
-    let tv = std.num.max(v - j.to_f32(), 0.0)
-    let i1 = std.num.min(i + 1, s.w - 1)
-    let j1 = std.num.min(j + 1, s.h - 1)
-    let i0 = std.num.min(i, s.w - 1)
-    let j0 = std.num.min(j, s.h - 1)
-    let top = s.cover[j0 * s.w + i0].to_f32() * (1.0 - tu) + s.cover[j0 * s.w + i1].to_f32() * tu
-    let bottom = s.cover[j1 * s.w + i0].to_f32() * (1.0 - tu) + s.cover[j1 * s.w + i1].to_f32() * tu
-    (top * (1.0 - tv) + bottom * tv + 0.5).to_u32()
-}
-
-/// Where a distance along the full shadow lies in the one kept without its middle.
-priv fn shade_place(x: f32, full: f32, kept: u64, cut: u64) -> f32 {
-    let c = cut.to_f32()
-    if x < c { return x }
-    let from_end = full - x
-    if from_end < kept.to_f32() - c { kept.to_f32() - from_end } else { c }
-}
-
-priv fn shadow(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: u32, area: Area, mut px: [u8]) {
-    let soft = blur * s.m.stretch()
-    if !(soft < FAR) { return }
-    if soft < 0.3 {
-        rounded(mut r, s, x, y, w, h, radius, .Color(color), area, mut px)
-        return
-    }
-    let sigma = std.num.min(soft, MOST_SHADE_BLUR)
-    // Pixels of the kept shadow for each point of the list.
-    let grow = sigma / blur
-    let as_it_is = s.m.upright() && sigma == soft
-    let pw = (if as_it_is { w * s.m.a } else { w * grow }).round()
-    let ph = (if as_it_is { h * s.m.d } else { h * grow }).round()
-    if !(pw >= 1.0 && pw < FAR && ph >= 1.0 && ph < FAR && near(s.m.moved(x, y))) { return }
-    let reach = shadow_reach(sigma)
-    let index = shade_for(mut r, pw, ph, std.num.min(std.num.min(radius * grow, MOST_SHADE_RADIUS), std.num.min(pw, ph) / 2.0), sigma)
-    if !as_it_is {
-        // The shadow in its own pixels, turned with the layer.
-        let size = 1.0 / grow
-        let margin = reach.to_f32() * size
-        let to_page = s.m.then_inside(Matrix { a: size, b: 0.0, c: 0.0, d: size, x: x - margin, y: y - margin })
-        let full_w = pw + 2.0 * reach.to_f32()
-        let full_h = ph + 2.0 * reach.to_f32()
-        let back = to_page.inverse() ?? return
-        r.path.clear()
-        add_rounded(mut r.path, 0.0, 0.0, full_w, full_h, 0.0, false)
-        r.outline.set(r.path, to_page)
-        if !begin(mut r, s, r.outline.bounds(0.0)) { return }
-        r.outline.fill(mut r.cells)
-        paint_cells(mut r, s, .Shadow { index, back, w: full_w, h: full_h, pixel: color }, area, mut px)
-        return
-    }
-    let b = s.m.bounds(x, y, w, h)
-    let left = b.x0.round().to_i32() - reach
-    let top = b.y0.round().to_i32() - reach
-    let full_w = pw.to_i32() + 2 * reach
-    let full_h = ph.to_i32() + 2 * reach
-    let ink = faded(color, s.alpha)
-    let x0 = std.num.max(left, s.x0)
-    let x1 = std.num.min(left + full_w, s.x1)
-    if x0 >= x1 { return }
-    for v in std.num.max(top, s.y0)..std.num.min(top + full_h, s.y1) {
-        let line = kept_place(v - top, full_h, r.shades[index].h, r.shades[index].cut_y) * r.shades[index].w
-        shade_run(r.shades[index], line, x0 - left, x1 - x0, full_w, ink, mut px, place(area, x0, v))
-    }
-}
-
-/// Which kept row or column shows at `x` of the full shadow.
-@inline
-priv fn kept_place(x: i32, full: i32, kept: u64, cut: u64) -> u64 {
-    if x < cut.to_i32() { return x.to_u64() }
-    let from_end = full - x
-    if from_end <= kept.to_i32() - cut.to_i32() { (kept.to_i32() - from_end).to_u64() } else { cut }
-}
-
-/// Lays `n` pixels of a shadow's row over the picture, from `x` of the full shadow on.
-priv fn shade_run(shade: Shade, line: u64, x: i32, n: i32, full: i32, ink: u32, mut px: [u8], at: u64) {
-    let cut = shade.cut_x.to_i32()
-    // Where the right part begins in the full shadow; between it and the left all is the same.
-    let right = full - (shade.w.to_i32() - cut)
-    let end = x + n
-    let a = std.num.min(cut, end)
-    if x < a { mask_run(mut px, at, shade.cover, line + x.to_u64(), (a - x).to_u64(), ink) }
-    let lo = std.num.max(x, cut)
-    let hi = std.num.min(end, right)
-    if lo < hi { fill_run(mut px, at + (lo - x).to_u64(), (hi - lo).to_u64(), faded(ink, shade.cover[line + shade.cut_x].to_u32())) }
-    let from = std.num.max(x, right)
-    if from < end { mask_run(mut px, at + (from - x).to_u64(), shade.cover, line + (from - right).to_u64() + shade.cut_x, (end - from).to_u64(), ink) }
-}
-
-priv fn shade_for(mut r: Renderer, w: f32, h: f32, radius: f32, sigma: f32) -> u64 {
-    for i in 0..r.shades.len() {
-        if r.shades[i].fits(w, h, radius, sigma) { return i }
-    }
-    let bytes: u64 = 0
-    for s in r.shades { bytes += s.cover.len() }
-    if r.shades.len() >= MOST_SHADES || bytes > SHADE_BYTES { r.shades.clear() }
-    r.shades.push(Shade.new(w, h, radius, sigma, mut r.cells, mut r.outline))
-    r.shades.len() - 1
-}
-
-// ---- text ----
-
-/// The loaded face that comes closest to what iOS would use.
-priv fn face_near(r: Renderer, size: f32, weight: u32) -> Option<u64> {
-    let want = face_for(size.to_f64(), weight)
-    let best: Option<u64> = .None
-    let least: u32 = std.u32.MAX
-    for i in 0..r.faces.len() {
-        if r.faces[i] is .None { continue }
-        let a = FACES[i].weight
-        let b = FACES[want].weight
-        let off = (if a > b { a - b } else { b - a }) + (if FACES[i].display == FACES[want].display { 0 } else { 50 })
-        if off < least {
-            least = off
-            best = .Some(i)
-        }
-    }
-    best
-}
-
-/// One line of text. Glyphs start at quarters of a pixel across, so spacing stays even, and at
-/// whole pixels down, so that horizontal strokes stay sharp.
-priv fn write_text(mut r: Renderer, s: State, x: f32, y: f32, size: f32, weight: u32, color: u32, text: str, area: Area, mut px: [u8]) {
-    if (color >> 24) == 0 || size <= 0.0 { return }
-    let index = face_near(r, size, weight) ?? return
-    // The lowest and highest any letter reaches, to skip lines that are scrolled away.
-    let (_, top, _, bottom) = seen(s, s.m.bounds(x, y - size * 1.5, 1.0, size * 2.5))
-    if s.m.upright() && top >= bottom || !(size < FAR) || !near(s.m.moved(x, y)) { return }
-    let line = std.mem.take(mut r.line)
-    line.clear()
-    let units: f32 = 1.0
-    if r.faces[index] is .Some(face) {
-        provide { Table.Of(face.words.view_of()) } {
-            units = metric(UNITS).to_f32()
-            let pen = Pen.new(size.to_f64())
-            for c in text.chars() {
-                if pen.set(c) is .Some((g, at)) { line.push(Placed { glyph: g, x: at.to_f32() }) }
-            }
-        }
-    }
-    let height = size * s.m.a
-    if s.m.upright() && s.m.a == s.m.d && height <= MOST_GLYPH {
-        let ink = faded(color, s.alpha)
-        let (left, base) = s.m.apply(x, y)
-        // Sizes a sixteenth of a pixel apart look the same and share their glyphs.
-        let sixteenths = std.num.max((height * 16.0).round().to_u64(), 1)
-        let before = Glyph { at: 0, w: 0, h: 0, left: 0, top: 0 }
-        for g in line {
-            if g.glyph == 0 {
-                stand_in(mut r, s, x + g.x, y, size, color, area, mut px)
-                continue
-            }
-            let quarters = ((left + g.x * s.m.a) * 4.0).round().to_i64()
-            let glyph = cached(mut r, index, g.glyph, sixteenths, (quarters & 3).to_u64(), units)
-            if glyph.w == 0 { continue }
-            glyph.left += (quarters >> 2).to_i32()
-            glyph.top += base.round().to_i32()
-            if before.left + before.w > glyph.left {
-                beside(mut r, glyph, before, ink >> 24)
-                stamp(s, Glyph { at: 0, ..glyph }, r.joined, ink, area, mut px)
-            } else { stamp(s, glyph, r.atlas, ink, area, mut px) }
-            before = glyph
-        }
-    } else {
-        for g in line {
-            if g.glyph == 0 {
-                stand_in(mut r, s, x + g.x, y, size, color, area, mut px)
-                continue
-            }
-            r.path.clear()
-            if r.faces[index] is .Some(face) { face.outline(g.glyph, s.m.then_inside(Matrix { a: size / units, b: 0.0, c: 0.0, d: -size / units, x: x + g.x, y }), mut r.path) }
-            r.outline.set(r.path, Matrix.scale(1.0))
-            if !begin(mut r, s, r.outline.bounds(0.0)) { continue }
-            r.outline.fill(mut r.cells)
-            paint_cells(mut r, s, .Color(color), area, mut px)
-        }
-    }
-    r.line = line
-}
-
-/// The glyph's cover at this size and quarter pixel, from the cache or made now.
-priv fn cached(mut r: Renderer, face: u64, g: u32, sixteenths: u64, quarter: u64, units: f32) -> Glyph {
-    let key = face | (quarter << 3) | (g.to_u64() << 5) | (sixteenths << 21)
-    if r.glyphs.get_cloned(key) is .Some(known) { return known }
-    let scale = sixteenths.to_f32() / 16.0 / units
-    r.path.clear()
-    if r.faces[face] is .Some(f) { f.outline(g, Matrix { a: scale, b: 0.0, c: 0.0, d: -scale, x: quarter.to_f32() / 4.0, y: 0.0 }, mut r.path) }
-    r.outline.set(r.path, Matrix.scale(1.0))
-    let b = r.outline.bounds(0.0)
-    let x0 = b.x0.floor().to_i32()
-    let y0 = b.y0.floor().to_i32()
-    let x1 = b.x1.ceil().to_i32()
-    let y1 = b.y1.ceil().to_i32()
-    let glyph = Glyph { at: r.atlas.len(), w: x1 - x0, h: y1 - y0, left: x0, top: y0 }
-    if !r.path.is_empty() && x1 > x0 && y1 > y0 {
-        r.cells.start(x0, y0, x1, y1)
-        r.outline.fill(mut r.cells)
-        r.cells.sort()
-        for y in y0..y1 {
-            r.cells.row(y, mut r.row)
-            let from = r.atlas.len()
-            for _ in x0..x1 { r.atlas.push(0) }
-            for t in r.row {
-                for i in 0..t.n { r.atlas[from + (t.x - x0 + i).to_u64()] = t.cover.to_u8() }
-            }
-        }
-    } else {
-        glyph.w = 0
-        glyph.h = 0
-    }
-    r.glyphs.insert(key, glyph)
-    glyph
-}
-
-/// Puts a glyph on the page. Its place is already counted in pixels of the page.
-@overflow(wrap)
-priv fn stamp(s: State, g: Glyph, covers: [u8], ink: u32, area: Area, mut px: [u8]) {
-    let x0 = std.num.max(g.left, s.x0)
-    let x1 = std.num.min(g.left + g.w, s.x1)
-    if x0 >= x1 { return }
-    for y in std.num.max(g.top, s.y0)..std.num.min(g.top + g.h, s.y1) { mask_run(mut px, place(area, x0, y), covers, g.at + ((y - g.top) * g.w + x0 - g.left).to_u64(), (x1 - x0).to_u64(), ink) }
-}
-
-/// Letters may touch, as the two bars of "tt" do in headlines. Where each covers half of a pixel,
-/// painting one after the other would leave a quarter of what is behind: a thin line through the
-/// bar. This writes the cover of `g` into `r.joined`, changed where `p` has been painted already
-/// so that together they cover the sum of both. `alpha` is that of the ink.
-@overflow(wrap)
-priv fn beside(mut r: Renderer, g: Glyph, p: Glyph, alpha: u32) {
-    r.joined.clear()
-    r.joined.push_bytes(r.atlas.view_of()[g.at..(g.at + (g.w * g.h).to_u64())])
-    let x0 = std.num.max(g.left, p.left)
-    let x1 = std.num.min(g.left + g.w, p.left + p.w)
-    for y in std.num.max(g.top, p.top)..std.num.min(g.top + g.h, p.top + p.h) {
-        for x in x0..x1 {
-            let i = ((y - g.top) * g.w + x - g.left).to_u64()
-            let there = r.atlas[p.at + ((y - p.top) * p.w + x - p.left).to_u64()].to_u32()
-            if there == 0 { continue }
-            let more = std.num.min(r.joined[i].to_u32(), 255 - there)
-            r.joined[i] = (more * 255 / (255 - by_255(there, std.num.min(alpha, 254)))).to_u8()
-        }
-    }
-}
-
-/// What shows for a character the font does not have, such as an emoji: a soft square in the
-/// color of the text.
-priv fn stand_in(mut r: Renderer, s: State, x: f32, y: f32, size: f32, color: u32, area: Area, mut px: [u8]) { rounded(mut r, s, x + size * 0.06, y - size * 0.78, size * 0.88, size * 0.88, size * 0.25, .Color(faded(color, 77)), area, mut px) }
-
-// ---- pictures ----
-
-priv fn picture(mut r: Renderer, s: State, x: f32, y: f32, w: f32, h: f32, hash: u64, area: Area, mut px: [u8]) {
-    let b = s.m.bounds(x, y, w, h)
-    let (sx0, sy0, sx1, sy1) = seen(s, b)
-    if sx0 >= sx1 || sy0 >= sy1 || !(w > 0.0 && h > 0.0) { return }
-    let across = (s.m.a * s.m.a + s.m.b * s.m.b).sqrt()
-    let down = (s.m.c * s.m.c + s.m.d * s.m.d).sqrt()
-    let pw = std.num.max((w * across).round(), 1.0)
-    let ph = std.num.max((h * down).round(), 1.0)
-    if s.m.upright() && pw * ph <= MOST_SIZED {
-        let e = on_pixels(b)
-        let x0 = e.x0.floor().to_i32()
-        let y0 = e.y0.floor().to_i32()
-        let iw = std.num.max(e.x1.ceil().to_i32() - x0, 1)
-        let ih = std.num.max(e.y1.ceil().to_i32() - y0, 1)
-        let index = sized_for(mut r, hash, iw.to_u64(), ih.to_u64()) ?? return
-        let left = std.num.max(x0, s.x0)
-        let right = std.num.min(x0 + iw, s.x1)
-        if left >= right { return }
-        for v in std.num.max(y0, s.y0)..std.num.min(y0 + ih, s.y1) { copy_run(mut px, place(area, left, v), r.sized[index].image.pixels, ((v - y0) * iw + left - x0).to_u64(), (right - left).to_u64(), s.alpha) }
-        return
-    }
-    // Turned, or enlarged so much that a copy would be too big: look up every pixel. That skips
-    // most of a picture that is shown smaller, so it is shrunk first.
-    let (mw, mh) = if r.images.get_view(hash) is .Some(m) { (m.w.to_f32(), m.h.to_f32()) } else { return }
-    let sw = std.num.min(pw, mw)
-    let sh = std.num.min(ph, mh)
-    let to_page = s.m.then_inside(Matrix { a: w / sw, b: 0.0, c: 0.0, d: h / sh, x, y })
-    let back = to_page.inverse() ?? return
-    let index = sized_for(mut r, hash, sw.to_u64(), sh.to_u64()) ?? return
-    rounded(mut r, s, x, y, w, h, 0.0, .Picture { index, back }, area, mut px)
-}
-
-/// The picture at this size, as an index into `r.sized`.
-priv fn sized_for(mut r: Renderer, hash: u64, w: u64, h: u64) -> Option<u64> {
-    for i in 0..r.sized.len() {
-        if r.sized[i].hash == hash && r.sized[i].image.w == w && r.sized[i].image.h == h { return .Some(i) }
-    }
-    let image = if r.images.get_view(hash) is .Some(m) { m.resized(w, h) } else { return .None }
-    r.sized.push(Sized { hash, image })
-    .Some(r.sized.len() - 1)
 }
