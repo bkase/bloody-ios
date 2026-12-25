@@ -36,7 +36,9 @@ saves the argument registers in a `Frame` and calls `h_gate(number, frame)`.
 - `symbols(mut out)`, which adds names (functions and data) to the linker's map,
 - `call(index, f)`, one `match` over `Fn`.
 
-Register a new library in `api.blood` (constant, `call`, `symbols`, `name`). In a handler,
+Register a new library in `api.blood` (constant, `call`, `symbols`, `name`). There can be 256, and one
+outside the rows in `api.USED` has no stubs. While an app is linked only the names it imports are put
+together: long tables ask `links.wants` first (`links.blood`). In a handler,
 `f.x(i)` reads integer argument i, `f.d(i)` a double, `f.stack()` is where stack and variadic
 arguments start, `f.ret(v)` / `f.ret_d(v)` answer, `f.x(8)` is where a large struct result goes,
 `f.x20()` is Swift's `self`, and `f.jump(address)` continues in the app instead of returning.
@@ -157,6 +159,26 @@ other freely. Adding to a part touches no other file.
 
 [SWIFTUI.md](SWIFTUI.md) explains how a SwiftUI view becomes a picture, and how to add a view, a
 modifier, a control, a container and so on, with an example of each.
+
+### Tasks, Combine, logs (`swift_task*.blood`, `swift_flow.blood`, `oslog.blood`)
+
+A Swift task (`swift.task`) is a heap object. While it waits, all there is of it is a function and
+a context to go on with: no thread, no stack. So a fork copies sleeping tasks like any other
+data, and they cost no CPU. Ready tasks run on a few green threads, those of the main actor on the
+main thread (`swift.executor`). `swift_async.blood` explains how one of our functions can be
+`async`: its row in a part's table starts with `~`, and it ends in `finish`, `leave` or `call`.
+
+Combine is a chain of *steps* (`swift.flow`), one per operator; values go down it and demands go
+up. Whoever needs to know that an `ObservableObject` is about to change calls
+`swift.flow.watch_object(object, code, me)`, and `unwatch` when it no longer matters.
+
+What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to stderr.
+
+### Debug builds
+
+Xcode's debug build of `NAME.app` is a small executable that links `NAME.debug.dylib`, which has
+the app, and looks up its entry point there. The loader takes both as they are (`loader.blood`);
+the previews such a build carries are declared in `swiftui_previews.blood`, and nobody shows them.
 
 `fixtures/swiftui/missing.sh APP.app` lists what an app imports that nobody has yet.
 `fixtures/swift/check.sh` runs small Swift programs and compares what they print with what they
