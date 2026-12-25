@@ -1,0 +1,123 @@
+/// The calling convention of Swift's async functions, as our own code sees it.
+///
+/// An async function gets a context in x22: a block of memory whose first word is the caller's
+/// context and whose second is the function to go on with. It never returns a result; it jumps to
+/// that function with the results in x0 and up, a thrown error or 0 in x20, and its own context
+/// still in x22. A plain return means something else: "this task has to wait, thread, find
+/// something better to do".
+///
+/// So one of ours is an ordinary function of a part that ends in [[finish]], in [[leave]], or in
+/// [[call]] for the next step. What it must remember between steps is in its context, at [[OWN]].
+/// Its row in the part's table starts with `~`, which also gives it the record the app wants to
+/// see: how large a context to make, and where the code is.
+namespace swift.async
+
+pub const PARENT: u64 = 0
+pub const RESUME: u64 = 8
+/// Where a function of ours keeps its own words, and how many bytes it has for them.
+pub const OWN: u64 = 16
+const CONTEXT_BYTES: u32 = 256
+
+// ---- records ----
+
+// The app reaches the code by a 32-bit distance from the record, so both live in the same region.
+const RECORDS: u64 = swift.code.ASYNC
+const MOST: u64 = swift.code.ASYNC_BYTES / 8 - 1
+
+/// The record of one of our async functions, made when first asked for.
+pub fn pointer(code: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let have = swift.table.get(swift.table.ASYNC, [code])
+    if have != 0 { return have }
+    // The first word counts them.
+    if swift.table.get(swift.table.ASYNC, [0]) == 0 {
+        let _ = k.Sys.mprotect(RECORDS, swift.code.ASYNC_BYTES, k.PROT_RW)
+        let _ = swift.table.add(swift.table.ASYNC, [0], RECORDS)
+    }
+    let n = k.r64(RECORDS)
+    if n == MOST { k.die("too many async functions") }
+    let at = RECORDS + 8 + n * 8
+    k.w32(at, code.wrapping_sub(at).to_u32())
+    k.w32(at + 4, CONTEXT_BYTES)
+    k.w64(RECORDS, n + 1)
+    let _ = swift.table.add(swift.table.ASYNC, [code], at)
+    at
+}
+
+/// The code a record stands for.
+pub fn code_of(record: u64) -> u64 needs { std.Unsafe } { k.relative(record) }
+
+// ---- leaving a function of ours ----
+
+/// Goes on in the caller. Results are in the frame.
+pub fn finish(f: frame.Frame) needs { std.Unsafe } { leave(f, 0) }
+
+/// Goes on in the caller, which sees `error` thrown. It owns the error now.
+pub fn leave(f: frame.Frame, error: u64) needs { std.Unsafe } {
+    f.set_x20(error)
+    f.jump(k.r64(f.x22() + RESUME))
+}
+
+/// Calls the app's async function `record` with the arguments already in the frame's x0 and up.
+/// `me` is its `self`, or a closure's context. When it is done, our function `then` goes on; it
+/// must start with [[back]].
+pub fn call(f: frame.Frame, record: u64, me: u64, then: u64) needs { std.Unsafe, k.Sys } {
+    let c = swift.task.alloc(std.num.max(k.r32(record + 4).to_u64(), OWN))
+    k.w64(c + PARENT, f.x22())
+    k.w64(c + RESUME, then)
+    f.set_x22(c)
+    f.set_x20(me)
+    f.jump(code_of(record))
+}
+
+/// Calls `record` as the last thing we do: its result and error are ours.
+pub fn call_and_leave(f: frame.Frame, record: u64, me: u64) needs { std.Unsafe, k.Sys } { call(f, record, me, stubs.import(api.number(api.ASYNC, AFTER))) }
+
+/// First thing in a function that goes on after a [[call]]: puts our own context back and gives
+/// the error that was thrown, or 0.
+pub fn back(f: frame.Frame) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = f.x22()
+    f.set_x22(k.r64(c + PARENT))
+    swift.task.dealloc(c)
+    f.x20()
+}
+
+/// A word of our own in the context, number `i`.
+pub fn get(f: frame.Frame, i: u64) -> u64 needs { std.Unsafe } { k.r64(f.x22() + OWN + i * 8) }
+pub fn put(f: frame.Frame, i: u64, v: u64) needs { std.Unsafe } { k.w64(f.x22() + OWN + i * 8, v) }
+
+// ---- calling the method of a protocol ----
+
+// An app that knows only a protocol calls its async methods through us, because the context has
+// to have the size the method asks for, not the one it saw.
+const THUNKS: u64 = swift.task.ROOT + 96
+const NTHUNKS: u64 = swift.task.ROOT + 104
+const MOST_THUNKS: u64 = 256
+/// What a finished method goes back to.
+const AFTER: u64 = MOST_THUNKS
+
+/// Code that calls entry `slot` of the witness table in register `table`. The same for the same
+/// two, however often it is asked for.
+pub fn thunk(table: u64, slot: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if k.r64(THUNKS) == 0 { k.w64(THUNKS, world.statics(MOST_THUNKS * 8)) }
+    let what = table << 32 | slot
+    let n = k.r64(NTHUNKS)
+    for i in 0..n {
+        if k.r64(k.r64(THUNKS) + i * 8) == what { return stubs.import(api.number(api.ASYNC, i)) }
+    }
+    if n == MOST_THUNKS { k.die("too many async protocol methods") }
+    k.w64(k.r64(THUNKS) + n * 8, what)
+    k.w64(NTHUNKS, n + 1)
+    stubs.import(api.number(api.ASYNC, n))
+}
+
+pub fn thunk_name(i: u64) -> str { if i == AFTER { "after an async method" } else { "async method $i" } }
+
+pub fn call_thunk(i: u64, f: frame.Frame) needs { std.Unsafe, k.Sys } {
+    if i == AFTER {
+        leave(f, back(f))
+        return
+    }
+    let what = k.r64(k.r64(THUNKS) + i * 8)
+    let table = f.x(what >> 32)
+    call_and_leave(f, k.r64(table + (what & 0xffff_ffff) * 8), f.x20())
+}

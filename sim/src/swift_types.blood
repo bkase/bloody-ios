@@ -41,11 +41,14 @@ pub struct Type {
 ///                         to what
 ///     ^AA4View            a protocol this one inherits from
 ///     4body4BodyQzvg:1    a method; its witness table arrives in register x1
+///     ~4next…:2           an async method; see [[swift.async]]
 ///
 /// What our own types do for a method is in a library's table as `=PROTOCOL.method`, such as
 /// `=ST.12makeIterator0B0QzyF`: one function that looks at the type it is called for.
 pub struct Protocol {
     pub name: str
+    /// What the protocol is called in Swift, if that is not in the mangled name.
+    pub called: str = ""
     pub wants: str = ""
 }
 
@@ -233,7 +236,9 @@ priv fn protocol_named(name: str) -> u64 needs { std.Unsafe, k.Sys } {
 pub fn declare(t: Type, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let b: [u8] = t.name
     let last = b[b.len() - 1]
-    let sort = if last == 'C' { swift.abi.CLASS_TYPE } else if last == 'O' || t.name == "Sq" { swift.abi.ENUM_TYPE } else { swift.abi.STRUCT_TYPE }
+    // `Sc` and a letter are the short names of what belongs to concurrency.
+    let short = b.len() == 3 && t.name.starts_with("Sc")
+    let sort = if short && t.name != "ScM" { swift.abi.STRUCT_TYPE } else if last == 'C' || short { swift.abi.CLASS_TYPE } else if last == 'O' || t.name == "Sq" { swift.abi.ENUM_TYPE } else { swift.abi.STRUCT_TYPE }
     let parts = if t.has.is_empty() { [] } else { t.has.split(" ") }
     let fixed: u64 = if sort == swift.abi.CLASS_TYPE { 44 } else { 28 }
     let extra = if t.of.is_empty() { 0 } else { 8 + header_bytes(t.of) }
@@ -242,7 +247,7 @@ pub fn declare(t: Type, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
     if t.resilient { k.w64(d - RESILIENT, 1) }
     remember(t.name, d)
     if !t.holds.is_empty() { k.w64(d - HOLDS, world.static_str(t.holds)) }
-    k.w64(d - SYMBOL, if t.symbol.is_empty() { k.r64(d - PATH) } else { world.static_str(t.symbol) })
+    k.w64(d - SYMBOL, world.static_str(if t.symbol.is_empty() { abbreviated(t.name) } else { t.symbol.clone() }))
     let (own, cut) = if t.called.is_empty() { last_part(t.name) } else { (t.called.clone(), 0u64) }
     k.w32(d, sort | swift.abi.UNIQUE | (if t.of.is_empty() { 0 } else { swift.abi.GENERIC }))
     point(d + 4, container(t.name[0..cut]))
@@ -316,7 +321,7 @@ pub fn declare_protocol(p: Protocol) -> u64 needs { std.Unsafe, k.Sys } {
     let wants = if p.wants.is_empty() { [] } else { p.wants.split(" ") }
     let d = world.statics(HEAD + 24 + wants.len() * REQUIREMENT) + HEAD
     remember(p.name, d)
-    let (own, cut) = last_part(p.name)
+    let (own, cut) = if p.called.is_empty() { last_part(p.name) } else { (p.called.clone(), 0u64) }
     k.w32(d, swift.abi.PROTOCOL | swift.abi.UNIQUE | 0x3_0000)
     point(d + 4, container(p.name[0..cut]))
     point(d + 8, world.static_str(own))
@@ -345,7 +350,7 @@ pub fn defaults(p: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let name = k.cstr(k.r64(p - PATH))
     let at = world.statics(wants.len() * 8 + 8)
     for i in 0..wants.len() {
-        let w = wants[i]
+        let w: str = if wants[i].starts_with("~") { wants[i][1..].clone() } else { wants[i].clone() }
         if w.is_empty() || requirement_kind(p, i) != METHOD & 0xf { continue }
         let method: str = w[0..(w.find(":") ?? w.len())].clone()
         let code = swift.table.get(swift.table.WITNESS_CODE, [swift.table.text_key("$name.$method")])
@@ -390,24 +395,88 @@ pub fn associated_type(p: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
 pub fn slot(p: u64, method: str) -> u64 needs { std.Unsafe, k.Sys } {
     let wants = k.cstr(k.r64(p - KIND)).split(" ")
     for i in 0..wants.len() {
-        if wants[i].starts_with(method) { return i + 1 }
+        if wants[i].starts_with(method) || (wants[i].starts_with("~") && wants[i][1..].starts_with(method)) { return i + 1 }
     }
     k.die("no requirement $method of ${path(p)}")
     0
 }
 
 /// For entry `i` of a witness table of one of our protocols, which holds the conformance of an
-/// associated type: the protocol that one conforms to. `&4BodyAC_AaB` ends in its name, or in
+/// associated type, or the same type's conformance to a protocol this one inherits from: which
+/// protocol that is. `&4BodyAC_AaB` ends in its name, or in
 /// `AaB` if it is the same protocol again, so what follows `:` says it once more in full.
 pub fn wanted_conformance(p: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } {
     if !ours(p) || i == 0 { return 0 }
     let wants = k.cstr(k.r64(p - KIND)).split(" ")
-    if i > wants.len() || requirement_kind(p, i - 1) != ASSOCIATED_CONFORMANCE { return 0 }
+    if i > wants.len() || (requirement_kind(p, i - 1) != ASSOCIATED_CONFORMANCE && requirement_kind(p, i - 1) != BASE) { return 0 }
     let cut = wants[i - 1].find(":") ?? 0
     if cut == 0 { 0 } else { find(wants[i - 1][(cut + 1)..]) }
 }
 
 // ---- symbols ----
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+/// A mangled name the way symbols spell it: a word that occurred before is one letter, its number
+/// among all words so far. `11Observation20ObservationRegistrarV` gives
+/// `11Observation0A9RegistrarV`. The rules are those of ManglingUtils.h in the Swift repository.
+pub fn abbreviated(path: str) -> str {
+    let b: [u8] = path
+    let words: Vec<str> = []
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            out.push(path[i..(i + 1)])
+            i += 1
+            continue
+        }
+        let n: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            n = n * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        // Not a length after all, but part of a name that is abbreviated already.
+        if n == 0 || i + n > b.len() { return path.clone() }
+        out.push(abbreviate(path[i..(i + n)], mut words))
+        i += n
+    }
+    out
+}
+
+/// One identifier with its length, or with its known words replaced. New words join the list.
+priv fn abbreviate(name: str, mut words: Vec<str>) -> str {
+    let b: [u8] = name
+    // Where the known words are, and their numbers.
+    let found: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    for i in 0..(b.len() + 1) {
+        let ends = i == b.len() || b[i] == '_' || (i > 0 && !is_upper(b[i - 1]) && is_upper(b[i]))
+        if start is .Some(s) {
+            if ends {
+                let word: str = name[s..i].clone()
+                let n: u64 = 0
+                while n < words.len() && words[n] != word { n += 1 }
+                if n < words.len() { found.push((s, n)) } else if word.len() >= 2 && n < 26 { words.push(move word) }
+                start = .None
+            }
+        }
+        if start is .None && i < b.len() && b[i] != '_' && (b[i] < '0' || b[i] > '9') { start = .Some(i) }
+    }
+    if found.is_empty() { return "${name.len()}$name" }
+    let out: str = "0"
+    let at: u64 = 0
+    for j in 0..found.len() {
+        let (s, n) = found[j]
+        if s > at { out.push("${s - at}${name[at..s]}") }
+        at = s + words[n].len()
+        // The last of several in a row is in upper case.
+        let more = j + 1 < found.len() && found[j + 1].0 == at
+        out.push(std.text.from_utf8_lossy([(if more { 'a' } else { 'A' }) + n.to_u8()]))
+    }
+    if at < name.len() { out.push("${name.len() - at}${name[at..]}") } else { out.push("0") }
+    out
+}
 
 priv fn add_thunk(table_at: u64, slot: u64) -> u64 needs { std.Unsafe, k.Sys } {
     if k.r64(THUNKS) == 0 { k.w64(THUNKS, world.statics(MOST_THUNKS * 8)) }
@@ -480,15 +549,23 @@ priv fn protocol_symbols(mut out: Map<str, u64>, d: u64, name: str) needs { std.
         match requirement_kind(d, i) {
             ASSOCIATED_TYPE => {
                 let cut = rest.find("@") ?? rest.len()
-                out.insert(if cut < rest.len() { "_$$s${rest[(cut + 1)..]}Tl" } else { "_$$s${rest.len()}$rest${name}Tl" }, at)
+                out.insert(if cut < rest.len() { "_$$s${rest[(cut + 1)..]}Tl" } else { "_$$s${abbreviated("${rest.len()}$rest$name")}Tl" }, at)
             }
             ASSOCIATED_CONFORMANCE => {
                 let cut = rest.find(":") ?? rest.len()
                 out.insert("_$$s$name${rest[0..cut]}Tn", at)
             }
-            BASE => out.insert("_$$s$name${rest}Tb", at)
+            BASE => out.insert("_$$s$name${rest[0..(rest.find(":") ?? rest.len())]}Tb", at)
             _ => {
                 let cut = wants[i].find(":") ?? wants[i].len()
+                if wants[i].starts_with("~") {
+                    let method: str = wants[i][1..cut].clone()
+                    let code = swift.async.thunk(std.num.parse_u64(wants[i][(cut + 1)..]) ?? 0, i + 1)
+                    out.insert("_$$s$name${method}Tq", at)
+                    out.insert("_$$s$name${method}Tj", code)
+                    out.insert("_$$s$name${method}TjTu", swift.async.pointer(code))
+                    continue
+                }
                 let method: str = wants[i][0..cut].clone()
                 out.insert("_$$s$name${method}Tq", at)
                 if cut < wants[i].len() {
