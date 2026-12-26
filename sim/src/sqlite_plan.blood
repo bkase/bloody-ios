@@ -1,0 +1,1081 @@
+/// How a query gets at its rows.
+///
+/// The conditions of a `WHERE` are taken apart into [[Term]]s; for each table all useful [[Way]]s to
+/// go through it are made, with what they are expected to cost; and the cheapest order of tables is
+/// looked for by keeping, table after table, only the few best beginnings ([[choose]]). All numbers
+/// are ten times logarithms to the base 2, so that costs are multiplied by adding.
+///
+/// The guesses are SQLite's own as its documents describe them, for a query without `ORDER BY` shows
+/// in the order of its rows which way was taken, and apps have got used to that.
+namespace sqlite
+
+/// A condition that all rows must meet.
+@derive(Copy)
+pub struct Term {
+    pub e: u64
+    /// How it narrows down a column, `T_EQ` and so on; 0 if it cannot. `T_OR` may use several indexes.
+    pub op: u32 = 0
+    pub cursor: i32 = -1
+    /// The column, [[ROW]], or [[EXPRESSION]] for `place` of `index`.
+    pub column: i32 = 0
+    pub index: u64 = 0
+    pub place: u64 = 0
+    pub left: u64 = 0
+    pub right: u64 = 0
+    /// Tables that its other side reads, and that all of it reads.
+    pub needs: u64 = 0
+    pub all: u64 = 0
+    /// Only made to find rows: another term says it already.
+    pub derived: bool = false
+    pub coded: bool = false
+    /// The term it was made of, and how many others must be done for that one to be.
+    pub parent: i32 = -1
+    pub children: i32 = 0
+    /// How likely it is, or 1 if nobody knows.
+    pub chance: i32 = 1
+    /// It has a subquery that runs for each row: last.
+    pub heavy: bool = false
+}
+
+/// A way through one table.
+pub struct Way {
+    pub table: u64
+    /// Tables that must have a row before.
+    pub needs: u64 = 0
+    /// The index, or 0 for the table itself.
+    pub index: u64 = 0
+    pub flags: u32 = 0
+    /// Terms in the order of the index: those that say which value, then lower and upper bound.
+    pub terms: Vec<i32> = []
+    pub equal: u64 = 0
+    pub lower: bool = false
+    pub upper: bool = false
+    /// For looking at whether two ways give the same order.
+    pub sort: u64 = 0
+    pub setup: i32 = 0
+    pub run: i32 = 0
+    pub out: i32 = 0
+    /// For virtual tables: what the module chose.
+    pub plan_number: i32 = 0
+    pub plan_text: u64 = 0
+    pub ordered: i32 = 0
+    /// For each argument the term it comes from, and whether the module checks it by itself.
+    pub omit: u64 = 0
+    pub in_mask: u64 = 0
+}
+
+/// By the rowid.
+pub const WAY_ROW: u32 = 1
+pub const WAY_INDEX: u32 = 2
+/// Everything that is needed is in the index.
+pub const WAY_COVERING: u32 = 4
+/// At most one row.
+pub const WAY_ONE: u32 = 8
+pub const WAY_OR: u32 = 0x10
+pub const WAY_AUTOMATIC: u32 = 0x20
+pub const WAY_VIRTUAL: u32 = 0x40
+pub const WAY_IN: u32 = 0x80
+pub const WAY_RANGE: u32 = 0x100
+/// Text of a virtual table's plan that we have to give back.
+pub const WAY_FREE_TEXT: u32 = 0x200
+
+/// Expressions of indexes, with their columns those of table -1.
+@derive(Copy)
+pub struct IndexTerm {
+    pub table: u64
+    pub index: u64
+    pub place: u64
+    pub e: u64
+}
+
+pub struct Plan {
+    pub from: u64
+    pub n: u64
+    pub terms: Vec<Term> = []
+    pub ways: Vec<Way> = []
+    pub order: u64 = 0
+    pub results: u64 = 0
+    pub flags: u32 = 0
+    pub limit: i64 = -1
+    /// How often the whole query runs.
+    pub times: i32 = 0
+    pub index_terms: Vec<IndexTerm> = []
+    /// The answer: ways in the order of the loops; how many terms of the order that gives; which go
+    /// backwards; how many rows.
+    pub path: Vec<Way> = []
+    pub satisfied: i32 = 0
+    pub backwards: u64 = 0
+    pub rows: i32 = 0
+    pub distinct: u32 = 0
+    /// One of the tables is virtual: its module may know more kinds of conditions.
+    pub has_virtual: bool = false
+}
+
+/// The order asked for is a grouping: any order of its terms will do.
+pub const WF_GROUP: u32 = 1
+/// The same for `DISTINCT`.
+pub const WF_DISTINCT: u32 = 2
+pub const WF_WANT_DISTINCT: u32 = 4
+/// Only the first row of the order is wanted.
+pub const WF_FIRST: u32 = 8
+/// Rows will be changed, one or several, while they are gone through.
+pub const WF_CHANGE: u32 = 0x10
+/// A part of an OR.
+pub const WF_PART: u32 = 0x20
+/// The rows of a RIGHT JOIN that had no partner.
+pub const WF_UNMATCHED: u32 = 0x40
+pub const WF_LIMITED: u32 = 0x80
+pub const WF_KEEP_OPEN: u32 = 0x100
+
+pub const DISTINCT_NO: u32 = 0
+pub const DISTINCT_UNIQUE: u32 = 1
+pub const DISTINCT_ORDERED: u32 = 2
+pub const DISTINCT_UNORDERED: u32 = 3
+
+/// The bit of the table with this cursor, or 0 for one of another query.
+pub fn Plan.bit(p: Plan, cursor: i32) -> u64 needs { std.Unsafe } {
+    for i in 0..p.n { if k.r32(item(p.from, i) + F_CURSOR).to_i32() == cursor { return 1u64 << i } }
+    0
+}
+/// The tables an expression reads.
+pub fn Plan.mask(p: Plan, e: u64) -> u64 needs { std.Unsafe } {
+    if e == 0 { return 0 }
+    let m: u64 = 0
+    let _ = any_in(e, { x =>
+        match op_of(x) {
+            X_COLUMN | X_AGG_COLUMN | X_IF_ROW => { m = m | p.bit(k.r32(x + E_CURSOR).to_i32()) }
+            _ => {}
+        }
+        false
+    })
+    m
+}
+
+// ---- Terms ------------------------------------------------------------------------------------------------------
+
+/// Adds each part of `a AND b AND …`.
+pub fn add_conditions(mut b: Build, mut p: Plan, e: u64) needs { guest.App } fails { Bad } {
+    if e == 0 { return }
+    if op_of(e) == T_AND {
+        add_conditions(mut b, mut p, k.r64(e + E_LEFT))?
+        add_conditions(mut b, mut p, k.r64(e + E_RIGHT))?
+        return
+    }
+    let _ = add_term(mut b, mut p, e, false, -1)?
+}
+
+/// What an index could look for: a column of one of the tables, or an expression an index is on.
+priv fn side(p: Plan, e: u64) -> Option<(i32, i32, u64, u64)> needs { std.Unsafe, k.Sys } {
+    let x = bare(e)
+    if x == 0 { return .None }
+    if op_of(x) == X_COLUMN && has_flag(x, EF_RESOLVED) && !has_flag(x, EF_FIXED_COLUMN) {
+        let cursor = k.r32(x + E_CURSOR).to_i32()
+        if p.bit(cursor) != 0 { return .Some((cursor, k.r32(x + E_COLUMN).to_i32(), 0u64, 0u64)) }
+        return .None
+    }
+    for t in p.index_terms {
+        let cursor = k.r32(item(p.from, t.table) + F_CURSOR).to_i32()
+        if compare_exprs(x, t.e, cursor) == 0 { return .Some((cursor, EXPRESSION, t.index, t.place)) }
+    }
+    .None
+}
+
+/// `a < b` as `b > a`.
+priv fn turned(op: u32) -> u32 {
+    match op {
+        T_LT => T_GT
+        T_LE => T_GE
+        T_GT => T_LT
+        T_GE => T_LE
+        _ => op
+    }
+}
+
+/// A copy of a condition's node, for another one made of it: which join it is of stays.
+priv fn made_of(mut b: Build, e: u64, op: u32, left: u64, right: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let x = expr_new(b.trees, op, left, right)
+    set_flag(x, k.r32(e + E_FLAGS) & (EF_OUTER_ON | EF_INNER_ON))
+    k.w32(x + E_JOIN, k.r32(e + E_JOIN))
+    x
+}
+
+priv fn add_term(mut b: Build, mut p: Plan, e: u64, derived: bool, parent: i32) -> u64 needs { guest.App } fails { Bad } {
+    let at = p.terms.len()
+    let t = Term { e, derived, parent, all: p.mask(e) }
+    let op = op_of(e)
+    let left = if has_flag(e, EF_INT) { 0u64 } else { k.r64(e + E_LEFT) }
+    let right = if has_flag(e, EF_INT) { 0u64 } else { k.r64(e + E_RIGHT) }
+    // The condition of an outer join is about its table even if it does not name it, and cannot
+    // be used before all tables to the left of that have their rows.
+    let after: u64 = 0
+    if has_flag(e, EF_OUTER_ON) {
+        let own = p.bit(k.r32(e + E_JOIN).to_i32())
+        t.all = t.all | own
+        if own != 0 { after = own - 1 }
+    }
+    t.heavy = has_flag(e, EF_SUBQUERY) && any_in(e, { x => has_flag(x, EF_CORRELATED) })
+    if op == X_FUNCTION && is_hint(k.r32(e + E_COLUMN)) { t.chance = hint_chance(e) }
+    p.terms.push(t)
+    match op {
+        T_EQ | T_LT | T_LE | T_GT | T_GE | X_IS | T_IN | X_ISNULL => {
+            if values_of(left) == 1 {
+                let one = side(p, left)
+                let other: Option<(i32, i32, u64, u64)> = if op == T_IN || op == X_ISNULL { .None } else { side(p, right) }
+                if one is .Some(c) {
+                    let (cursor, column, index, place) = c
+                    t.cursor = cursor
+                    t.column = column
+                    t.index = index
+                    t.place = place
+                    t.op = op
+                    t.left = left
+                    t.right = right
+                    let beside: u64 = 0
+                    if op == T_IN {
+                        if has_flag(e, EF_SELECT) { let _ = any_in_select(k.r64(e + E_LIST), { x =>
+                            if op_of(x) == X_COLUMN { beside = beside | p.bit(k.r32(x + E_CURSOR).to_i32()) }
+                            false
+                        }) } else { for i in 0..count(k.r64(e + E_LIST)) { beside = beside | p.mask(k.r64(item(k.r64(e + E_LIST), i))) } }
+                    } else { beside = p.mask(right) }
+                    t.needs = beside | after
+                    p.terms[at] = t
+                }
+                if other is .Some(c) && (op != X_IS || !has_flag(e, EF_OUTER_ON)) {
+                    let (cursor, column, index, place) = c
+                    let swapped = made_of(mut b, e, turned(op), right, left)
+                    set_flag(swapped, (k.r32(e + E_FLAGS) & EF_COMMUTED) ^ EF_COMMUTED)
+                    let u = Term { e: swapped, op: turned(op), cursor, column, index, place, left: right, right: left, needs: p.mask(left) | after, all: t.all, derived: true, parent: at.to_i32() }
+                    if one == .None {
+                        // The same term, turned around.
+                        u.derived = derived
+                        u.parent = parent
+                        u.heavy = t.heavy
+                        p.terms[at] = u
+                    } else {
+                        p.terms[at].children = 1
+                        p.terms.push(u)
+                    }
+                }
+            } else if (op == T_EQ || op == X_IS) && op_of(left) == X_VECTOR && op_of(right) == X_VECTOR {
+                let n = values_of(left)
+                p.terms[at].children = n.to_i32()
+                for i in 0..n { let _ = add_term(mut b, mut p, made_of(mut b, e, op, value_at(mut b, left, i), value_at(mut b, right, i)), true, at.to_i32())? }
+            } else if op != T_IN && op != X_ISNULL && op_of(left) == X_VECTOR && op_of(right) == X_VECTOR {
+                // The first pair bounds the range.
+                let _ = add_term(mut b, mut p, made_of(mut b, e, if op == T_LT { T_LE } else if op == T_GT { T_GE } else { op }, value_at(mut b, left, 0), value_at(mut b, right, 0)), true, -1)?
+            }
+        }
+        T_BETWEEN => {
+            if values_of(left) != 1 { return at }
+            let list = k.r64(e + E_LIST)
+            p.terms[at].children = 2
+            let _ = add_term(mut b, mut p, made_of(mut b, e, T_GE, left, k.r64(item(list, 0))), true, at.to_i32())?
+            let _ = add_term(mut b, mut p, made_of(mut b, e, T_LE, copy_expr(b.trees, left), k.r64(item(list, 1))), true, at.to_i32())?
+        }
+        T_OR => add_or(mut b, mut p, e, at)?
+        X_FUNCTION => if count(k.r64(e + E_LIST)) == 2 && (k.r32(e + E_COLUMN) == DO_LIKE || k.r32(e + E_COLUMN) == DO_GLOB) { add_like(mut b, mut p, e)? }
+        _ => {}
+    }
+    if p.has_virtual { virtual_terms(mut b, mut p, e, after, t.all, at)? }
+    at
+}
+
+/// `likely(x)`: -1; `unlikely(x)`: 1/16; `likelihood(x, p)`: p.
+priv fn hint_chance(e: u64) -> i32 needs { std.Unsafe, k.Sys } {
+    match k.r32(e + E_COLUMN) {
+        DO_LIKELIHOOD => {
+            let n = k.r64(item(k.r64(e + E_LIST), 1))
+            let v = cell.read_real(k.r64(n + E_TEXT), k.r32(n + E_LEN).to_u64())
+            let scaled = (v * 134217728.0).to_u64()
+            log_of(std.num.max(scaled, 1)) - 270
+        }
+        DO_UNLIKELY => log_of(8388608) - 270
+        _ => log_of(125829120) - 270
+    }
+}
+
+/// `x LIKE 'abc%'` lies between 'ABC' and 'abd'.
+priv fn add_like(mut b: Build, mut p: Plan, e: u64) needs { guest.App } fails { Bad } {
+    let list = k.r64(e + E_LIST)
+    let pattern = k.r64(item(list, 0))
+    let x = k.r64(item(list, 1))
+    if op_of(pattern) != T_STRING || op_of(x) != X_COLUMN || !has_flag(x, EF_RESOLVED) { return }
+    let t = k.r64(x + E_TABLE)
+    if is_virtual(t) || affinity_in(x) != cell.A_TEXT { return }
+    let glob = k.r32(e + E_COLUMN) == DO_GLOB
+    let no_case = !glob && !setting(b.db, CONN_CASE_LIKE)
+    if find_function(b.db, k.r64(e + E_TEXT), 2).0.app != 0 { return }
+    let text = k.r64(pattern + E_TEXT)
+    let n: u64 = 0
+    while true {
+        let c = k.r8(text + n)
+        if c == 0 || c >= 0x80 || c == '%' && !glob || c == '_' && !glob || glob && (c == '*' || c == '?' || c == '[') { break }
+        n += 1
+    }
+    if n == 0 { return }
+    let low = expr_new(b.trees, T_STRING, 0, 0)
+    let high = expr_new(b.trees, T_STRING, 0, 0)
+    let from = take(b.trees, n + 1)
+    let to = take(b.trees, n + 1)
+    for i in 0..n {
+        let c = k.r8(text + i)
+        k.w8(from + i, if no_case { upper(c) } else { c })
+        k.w8(to + i, if no_case { lower(c) } else { c })
+    }
+    let last = k.r8(to + n - 1)
+    if last == 0x7f || no_case && last == '@' { return }
+    k.w8(to + n - 1, last + 1)
+    k.w64(low + E_TEXT, from)
+    k.w64(high + E_TEXT, to)
+    k.w32(low + E_LEN, n.to_u32())
+    k.w32(high + E_LEN, n.to_u32())
+    for turn in 0..2u64 {
+        let c = expr_new(b.trees, T_COLLATE, copy_expr(b.trees, x), 0)
+        k.w64(c + E_TEXT, keep_text(b.trees, if no_case { "NOCASE" } else { "BINARY" }))
+        set_flag(c, EF_COLLATE)
+        let _ = add_term(mut b, mut p, made_of(mut b, e, if turn == 0 { T_GE } else { T_LT }, c, if turn == 0 { low } else { high }), true, -1)?
+    }
+}
+
+/// The parts of `a OR b OR …`.
+pub fn alternatives(e: u64) -> Vec<u64> needs { std.Unsafe } {
+    let out: Vec<u64> = []
+    let left: Vec<u64> = [e]
+    while (try left.pop()).ok() is .Some(x) {
+        if op_of(x) == T_OR {
+            left.push(k.r64(x + E_RIGHT))
+            left.push(k.r64(x + E_LEFT))
+        } else { out.push(x) }
+    }
+    out
+}
+
+/// `a = 1 OR a = 2` is `a IN (1, 2)`; others may use an index for each part.
+priv fn add_or(mut b: Build, mut p: Plan, e: u64, at: u64) needs { guest.App } fails { Bad } {
+    let parts = alternatives(e)
+    let same: Option<(i32, i32)> = .None
+    let left: u64 = 0
+    let values: u64 = 0
+    let all_same = true
+    let tables = std.u64.MAX
+    for part in parts {
+        // Which column does this part say something about?
+        let inner = Plan { from: p.from, n: p.n, index_terms: p.index_terms.clone(), has_virtual: p.has_virtual }
+        add_conditions(mut b, mut inner, part)?
+        let m: u64 = 0
+        for t in inner.terms { if t.op != 0 { m = m | p.bit(t.cursor) } }
+        tables = tables & m
+        if !all_same { continue }
+        if op_of(part) != T_EQ && op_of(part) != T_IN || values_of(k.r64(part + E_LEFT)) != 1 {
+            all_same = false
+            continue
+        }
+        let found = false
+        for t in inner.terms {
+            if t.op != T_EQ && (t.op != T_IN || has_flag(t.e, EF_SELECT)) || t.column == EXPRESSION { continue }
+            if same is .Some(c) { if c.0 != t.cursor || c.1 != t.column { continue } }
+            let own = affinity_in(t.left)
+            if t.op == T_EQ {
+                let other = affinity_in(t.right)
+                if other > cell.A_NONE && other != own || says_collation(t.right) { continue }
+            }
+            if (t.needs & p.bit(t.cursor)) != 0 { continue }
+            same = .Some((t.cursor, t.column))
+            left = t.left
+            if t.op == T_EQ { values = append(b.trees, values, copy_expr(b.trees, t.right)) } else {
+                let list = k.r64(t.e + E_LIST)
+                for i in 0..count(list) { values = append(b.trees, values, copy_expr(b.trees, k.r64(item(list, i)))) }
+            }
+            found = true
+            break
+        }
+        if !found { all_same = false }
+    }
+    if all_same && left != 0 {
+        let in = made_of(mut b, e, T_IN, copy_expr(b.trees, left), 0)
+        k.w64(in + E_LIST, values)
+        p.terms[at].children = 1
+        let _ = add_term(mut b, mut p, in, true, at.to_i32())?
+        return
+    }
+    if tables != 0 && tables != std.u64.MAX {
+        p.terms[at].op = T_OR
+        p.terms[at].needs = tables
+    }
+}
+
+/// Notes that a term is done with, and those it was made of.
+pub fn Plan.done(mut p: Plan, i: i32) {
+    let i = i
+    while i >= 0 {
+        let at = i.to_u64()
+        if p.terms[at].coded { return }
+        p.terms[at].coded = true
+        i = p.terms[at].parent
+        if i < 0 { return }
+        p.terms[i.to_u64()].children -= 1
+        if p.terms[i.to_u64()].children != 0 { return }
+    }
+}
+
+// ---- Ways through a table ----------------------------------------------------------------------------------------------
+
+/// May a term narrow down this table: not if it says something about rows that an outer join has
+/// already decided on.
+pub fn may_use(f: u64, t: Term) -> bool needs { std.Unsafe } {
+    let join = k.r32(f + F_JOIN)
+    if (join & (JT_LEFT | JT_LTORJ | JT_RIGHT)) == 0 { return true }
+    if !has_flag(t.e, EF_OUTER_ON | EF_INNER_ON) || k.r32(t.e + E_JOIN) != k.r32(f + F_CURSOR) { return false }
+    (join & (JT_LTORJ | JT_RIGHT)) == 0 || !has_flag(t.e, EF_INNER_ON)
+}
+
+/// Is a comparison made with values as an index keeps them?
+priv fn affinity_fits(own: u8, t: Term) -> bool needs { std.Unsafe } {
+    if t.op == X_ISNULL { return true }
+    let a = compared_as(t)
+    if a < cell.A_TEXT { true } else if a == cell.A_TEXT { own == cell.A_TEXT } else { own >= cell.A_NUMERIC }
+}
+/// The affinity a term's comparison is made with.
+pub fn compared_as(t: Term) -> u8 needs { std.Unsafe } {
+    if t.op == T_IN {
+        if has_flag(t.e, EF_SELECT) { return comparison_affinity(affinity_in(k.r64(item(k.r64(first_of(k.r64(t.e + E_LIST)) + S_COLUMNS), 0))), affinity_in(t.left)) }
+        let a = affinity_in(t.left)
+        return if a <= cell.A_NONE { cell.A_BLOB } else { a }
+    }
+    comparison_affinity(affinity_in(t.left), affinity_in(t.right))
+}
+
+/// Terms that say something about column `place` of an index (or about the rowid), by their numbers.
+priv fn terms_for(mut b: Build, p: Plan, i: u64, x: u64, place: u64) -> Vec<i32> needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let t = k.r64(f + F_TABLE)
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let out: Vec<i32> = []
+    let column = ROW
+    let collation: u64 = 0
+    let own = cell.A_INTEGER
+    if x != 0 {
+        let c = index_column(x, place)
+        column = k.r32(c).to_i32()
+        if column != ROW { collation = b.collation(k.r64(c + IC_COLLATION))? }
+        if column >= 0 {
+            own = k.r8(column_of(t, column) + TC_AFFINITY)
+            if column == pk_of(t) { column = ROW }
+        } else if column == EXPRESSION { own = affinity_in(expression_of(p, x, place)) }
+    }
+    for j in 0..p.terms.len() {
+        let term = p.terms[j]
+        if term.op == 0 || term.op == T_OR || term.cursor != cursor || term.column != column { continue }
+        if column == EXPRESSION && (term.index != x || term.place != place) { continue }
+        if (term.needs & (1u64 << i)) != 0 || !may_use(f, term) { continue }
+        if term.op != X_ISNULL {
+            if !affinity_fits(own, term) { continue }
+            if column != ROW && term_collation(mut b, term)? != collation { continue }
+        }
+        // `x IS y` with an outer join is another matter.
+        if term.op == X_ISNULL && x == 0 { continue }
+        out.push(j.to_i32())
+    }
+    out
+}
+priv fn expression_of(p: Plan, x: u64, place: u64) -> u64 {
+    for t in p.index_terms { if t.index == x && t.place == place { return t.e } }
+    0
+}
+priv fn term_collation(mut b: Build, t: Term) -> u64 needs { guest.App } fails { Bad } {
+    if t.op == T_IN { return b.comparing(t.left, if has_flag(t.e, EF_SELECT) { k.r64(item(k.r64(first_of(k.r64(t.e + E_LIST)) + S_COLUMNS), 0)) } else { 0u64 })? }
+    b.comparing_in(t.e)?
+}
+
+/// Rows of an index for each value of its first `n` columns.
+@inline
+priv fn stat(x: u64, n: u64) -> i32 needs { std.Unsafe } { k.r16(k.r64(x + IX_STAT) + n * 2).to_i16().to_i32() }
+
+/// About how long finding one of `rows` takes.
+priv fn depth_of(rows: i32) -> i32 { if rows <= 10 { 0 } else { log_of(rows.to_u64()) - 33 } }
+
+/// Makes all ways through table `i`, which needs those of `before` to come first.
+priv fn add_ways(mut b: Build, mut p: Plan, i: u64, before: u64) needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let t = k.r64(f + F_TABLE)
+    if is_virtual(t) {
+        virtual_ways(mut b, mut p, i, before)?
+        or_conditions(mut b, mut p, i, before)?
+        return
+    }
+    let rows = k.r16(t + TB_ROWS).to_i16().to_i32()
+    let forced = k.r64(f + F_INDEX)
+    let plain = k.r64(f + F_SELECT) == 0 && k.r32(t + TB_KIND) == TK_TABLE
+    if (k.r32(f + F_FLAGS) & FF_CO_ROUTINE) == 0 && plain {
+        automatic_ways(mut b, mut p, i, before, rows)?
+        if has_rowid(t) && forced == 0 { extend(mut b, mut p, i, 0, Way { table: i, needs: before, flags: WAY_ROW, out: rows }, 0)? }
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 {
+            if (forced == 0 || forced == x) && (k.r32(f + F_FLAGS) & FF_NOT_INDEXED) == 0 && partial_holds(p, x, i) { extend(mut b, mut p, i, x, Way { table: i, needs: before, index: x, flags: WAY_INDEX | (if covers_all(f, x) { WAY_COVERING } else { 0 }), out: stat(x, 0) }, 0)? }
+            x = k.r64(x + IX_NEXT)
+        }
+    } else if (k.r32(f + F_FLAGS) & FF_CO_ROUTINE) == 0 { automatic_ways(mut b, mut p, i, before, rows)? }
+    // Everything, one after the other.
+    if forced == 0 && (has_rowid(t) || !plain) {
+        let way = Way { table: i, needs: before, flags: WAY_ROW, run: rows + 16, out: rows, sort: if p.order != 0 && order_uses(p, f, 0) { 1 } else { 0 } }
+        less_by_terms(mut p, mut way, rows)
+        insert_way(mut p, way)
+    }
+    if plain {
+        let x = k.r64(t + TB_INDEXES)
+        let number: u64 = 1
+        while x != 0 {
+            number += 1
+            let own = x == k.r64(t + TB_PK_INDEX)
+            if !(forced == 0 || forced == x) || ((k.r32(f + F_FLAGS) & FF_NOT_INDEXED) != 0 && !own) || !partial_holds(p, x, i) {
+                x = k.r64(x + IX_NEXT)
+                continue
+            }
+            let covering = covers_all(f, x)
+            let ordered = p.order != 0 && order_uses(p, f, x)
+            let small = k.r16(x + IX_WIDTH) < k.r16(t + TB_WIDTH) && (p.flags & WF_CHANGE) == 0
+            if ordered || forced == x || own || k.r64(x + IX_WHERE) != 0 || covering && small {
+                let size = stat(x, 0)
+                let way = Way { table: i, needs: before, index: x, flags: WAY_INDEX | (if covering { WAY_COVERING } else { 0 }), out: size, sort: if ordered { number } else { 0 } }
+                way.run = size + 1 + (15 * k.r16(x + IX_WIDTH).to_i32()) / std.num.max(k.r16(t + TB_WIDTH).to_i32(), 1)
+                if !covering { way.run = log_add(way.run, size + 16) }
+                less_by_terms(mut p, mut way, size)
+                insert_way(mut p, way)
+            }
+            x = k.r64(x + IX_NEXT)
+        }
+    }
+    if plain && forced == 0 { or_conditions(mut b, mut p, i, before)? }
+}
+priv fn or_conditions(mut b: Build, mut p: Plan, i: u64, before: u64) needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 { return }
+    for j in 0..p.terms.len() {
+        let t = p.terms[j]
+        if t.op == T_OR && (t.needs & (1u64 << i)) != 0 && may_use(f, t) { or_ways(mut b, mut p, i, j, before)? }
+    }
+}
+
+/// Are all columns that the query needs of a table in an index?
+priv fn covers_all(f: u64, x: u64) -> bool needs { std.Unsafe } {
+    let t = k.r64(x + IX_TABLE)
+    if x == k.r64(t + TB_PK_INDEX) { return true }
+    if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 { return false }
+    let used = k.r64(f + F_USED)
+    if pk_of(t) >= 0 { used = used & ~column_bit(pk_of(t)) }
+    (used & ~k.r64(x + IX_HAS)) == 0
+}
+
+/// Does the `WHERE` imply the condition of a partial index?
+priv fn partial_holds(p: Plan, x: u64, i: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let where = expression_of(p, x, PARTIAL)
+    if where == 0 { return k.r64(x + IX_WHERE) == 0 }
+    let f = item(p.from, i)
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let left: Vec<u64> = [where]
+    while (try left.pop()).ok() is .Some(e) {
+        if op_of(e) == T_AND {
+            left.push(k.r64(e + E_LEFT))
+            left.push(k.r64(e + E_RIGHT))
+            continue
+        }
+        let holds = false
+        for t in p.terms {
+            if (k.r32(f + F_JOIN) & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0 && (!has_flag(t.e, EF_OUTER_ON) || k.r32(t.e + E_JOIN).to_i32() != cursor) { continue }
+            if (k.r32(f + F_JOIN) & JT_OUTER) == 0 && has_flag(t.e, EF_OUTER_ON) { continue }
+            if implies(t.e, e, cursor) {
+                holds = true
+                break
+            }
+        }
+        if !holds { return false }
+    }
+    true
+}
+/// The place that stands for an index's condition among [[Plan.index_terms]].
+pub const PARTIAL: u64 = 0xffff
+
+/// Is `e` true whenever `x` is? (Columns of `e` are those of table -1.)
+priv fn implies(x: u64, e: u64, cursor: i32) -> bool needs { std.Unsafe, k.Sys } {
+    if compare_exprs(x, e, cursor) == 0 { return true }
+    if op_of(e) == T_OR && (implies(x, k.r64(e + E_LEFT), cursor) || implies(x, k.r64(e + E_RIGHT), cursor)) { return true }
+    // `c IS NOT NULL` follows from whatever cannot be true of NULL.
+    if op_of(e) == X_NOTNULL { return refuses_null(x, k.r64(e + E_LEFT), cursor) }
+    false
+}
+/// Can `x` not be true if `e` is NULL?
+priv fn refuses_null(x: u64, e: u64, cursor: i32) -> bool needs { std.Unsafe, k.Sys } {
+    if x == 0 { return false }
+    if compare_exprs(x, e, cursor) == 0 { return !(op_of(e) == T_NULL) }
+    match op_of(x) {
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | T_PLUS | T_MINUS | T_BITOR | T_LSHIFT | T_RSHIFT | T_CONCAT | T_STAR | T_SLASH | T_REM | T_BITAND => refuses_null(k.r64(x + E_LEFT), e, cursor) || refuses_null(k.r64(x + E_RIGHT), e, cursor)
+        T_IN => (!has_flag(x, EF_SELECT) && count(k.r64(x + E_LIST)) > 0 || has_flag(x, EF_SELECT)) && refuses_null(k.r64(x + E_LEFT), e, cursor)
+        T_BETWEEN => refuses_null(k.r64(x + E_LEFT), e, cursor)
+        T_COLLATE | X_UPLUS | X_UMINUS | T_BITNOT | T_NOT | X_NOTNULL => refuses_null(k.r64(x + E_LEFT), e, cursor)
+        _ => false
+    }
+}
+
+/// Does the order asked for begin with something of this table that the index (or the rowid) has?
+priv fn order_uses(p: Plan, f: u64, x: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let cursor = k.r32(f + F_CURSOR)
+    for i in 0..count(p.order) {
+        let e = bare(k.r64(item(p.order, i)))
+        if op_of(e) == X_COLUMN && k.r32(e + E_CURSOR) == cursor {
+            let c = k.r32(e + E_COLUMN).to_i32()
+            if c < 0 { return true }
+            if x != 0 { for j in 0..k.r32(x + IX_NKEY).to_u64() { if k.r32(index_column(x, j)).to_i32() == c { return true } } }
+        } else if x != 0 && index_is(x, XF_EXPRESSIONS) {
+            for t in p.index_terms { if t.index == x && t.place != PARTIAL && compare_exprs(e, t.e, cursor.to_i32()) == 0 { return true } }
+        }
+    }
+    false
+}
+
+/// Fewer rows come out than go in, for other conditions say something about them too.
+priv fn less_by_terms(mut p: Plan, mut way: Way, rows: i32) needs { std.Unsafe, k.Sys } {
+    let own = 1u64 << way.table
+    let ready = own | way.needs
+    let reduce: i32 = 0
+    for j in 0..p.terms.len() {
+        let t = p.terms[j]
+        if t.derived { continue }
+        if (t.all & own) == 0 || (t.all & ~ready) != 0 { continue }
+        let used = false
+        for u in way.terms { if u.to_u64() == j || p.terms[u.to_u64()].parent == j.to_i32() { used = true } }
+        if used { continue }
+        if t.chance <= 0 { way.out += t.chance } else {
+            way.out -= 1
+            if (t.op == T_EQ || t.op == X_IS) && t.right != 0 {
+                let by: i32 = 20
+                if int_of(t.right) is .Some(v) { if v >= -1 && v <= 1 { by = 10 } }
+                reduce = std.num.max(reduce, by)
+            }
+        }
+    }
+    if way.out > rows - reduce { way.out = rows - reduce }
+}
+
+/// Adds a way, unless there is one that is better in everything.
+pub fn insert_way(mut p: Plan, way: Way) {
+    let i: u64 = 0
+    while i < p.ways.len() {
+        let w = p.ways[i].clone()
+        if w.table == way.table && w.sort == way.sort && (w.flags & WAY_AUTOMATIC) == (way.flags & WAY_AUTOMATIC) {
+            if (w.needs & way.needs) == w.needs && w.setup <= way.setup && w.run <= way.run && w.out <= way.out { return }
+            if (w.needs & way.needs) == way.needs && w.run >= way.run && w.out >= way.out && w.setup >= way.setup {
+                let _ = try p.ways.remove(i)
+                continue
+            }
+        } else if w.table == way.table && (w.flags & WAY_AUTOMATIC) != 0 && way.equal > 0 && (way.flags & WAY_AUTOMATIC) == 0 && (w.needs & way.needs) == way.needs && w.setup >= way.setup && w.run >= way.run && w.out >= way.out {
+            let _ = try p.ways.remove(i)
+            continue
+        }
+        i += 1
+    }
+    p.ways.push(way.clone())
+}
+
+/// Adds terms for the next column of an index (0: the rowid) to a way, and for those after it.
+priv fn extend(mut b: Build, mut p: Plan, i: u64, x: u64, base: Way, skipped: u64) needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let t = k.r64(f + F_TABLE)
+    let most = if x == 0 { 1u64 } else { k.r32(x + IX_NCOLUMNS).to_u64() }
+    let nkey = if x == 0 { 1u64 } else { k.r32(x + IX_NKEY).to_u64() }
+    if x != 0 && x == k.r64(t + TB_PK_INDEX) { most = nkey }
+    if base.equal >= most { return }
+    let rows = if x == 0 { k.r16(t + TB_ROWS).to_i16().to_i32() } else { stat(x, 0) }
+    let find = depth_of(rows)
+    let _ = skipped
+    for j in terms_for(mut b, p, i, x, base.equal)? {
+        let term = p.terms[j.to_u64()]
+        let used = false
+        for u in base.terms { if u == j { used = true } }
+        if used { continue }
+        // A NULL that cannot be is nothing to look for.
+        if term.op == X_ISNULL && x != 0 {
+            let c = k.r32(index_column(x, base.equal)).to_i32()
+            if c >= 0 && k.r32(column_of(t, c) + TC_NOT_NULL) != 0 { continue }
+        }
+        let way = base.clone()
+        way.needs = (base.needs | term.needs) & ~(1u64 << i)
+        way.terms.push(j)
+        let many: i32 = 0
+        match term.op {
+            T_IN => {
+                way.flags = way.flags | WAY_IN
+                many = if has_flag(term.e, EF_SELECT) { 46 } else { log_of(std.num.max(count(k.r64(term.e + E_LIST)), 1)) }
+                way.equal += 1
+            }
+            T_EQ | X_IS | X_ISNULL => {
+                way.equal += 1
+                let whole = x == 0 || k.r32(index_column(x, base.equal)).to_i32() == ROW || index_is(x, XF_UNIQUE) && way.equal == nkey && (term.op == T_EQ || index_is(x, XF_NOT_NULL))
+                if whole && (way.flags & WAY_IN) == 0 {
+                    way.flags = way.flags | WAY_ONE
+                    for u in way.terms { if p.terms[u.to_u64()].op == X_ISNULL { way.flags = way.flags & ~WAY_ONE } }
+                }
+            }
+            T_GT | T_GE => {
+                if base.lower { continue }
+                way.lower = true
+                way.flags = way.flags | WAY_RANGE
+            }
+            _ => {
+                way.upper = true
+                way.flags = way.flags | WAY_RANGE
+            }
+        }
+        let own_out: i32 = 0
+        if term.op == T_LT || term.op == T_LE || term.op == T_GT || term.op == T_GE {
+            // Each bound leaves a quarter, both together a sixty-fourth.
+            let start = if x == 0 { rows } else { stat(x, way.equal) }
+            let less = start
+            if way.lower { less -= 20 }
+            if way.upper { less -= 20 }
+            if way.lower && way.upper { less -= 20 }
+            own_out = std.num.min(start, std.num.max(less, 10))
+        } else if x == 0 { own_out = 0 } else {
+            own_out = stat(x, way.equal)
+            if term.op == X_ISNULL { own_out += 10 }
+        }
+        let widths = if x == 0 { 15 } else { (15 * k.r16(x + IX_WIDTH).to_i32()) / std.num.max(k.r16(t + TB_WIDTH).to_i32(), 1) }
+        way.run = log_add(find, own_out + 1 + widths)
+        if x != 0 && (way.flags & WAY_COVERING) == 0 { way.run = log_add(way.run, own_out + 16) }
+        // Values of an IN are looked for one by one.
+        let times = base.setup + many
+        way.run += times
+        way.out = own_out + times
+        way.sort = if p.order != 0 && order_uses(p, f, x) { if x == 0 { 1 } else { 2 + place_of(t, x) } } else { 0 }
+        let done = way.clone()
+        done.setup = 0
+        less_by_terms(mut p, mut done, rows + times)
+        insert_way(mut p, done)
+        if term.op == T_GT || term.op == T_GE {
+            // And its upper bound.
+            way.setup = base.setup
+            extend_upper(mut b, mut p, i, x, way, rows, find, widths)?
+        } else if term.op != T_LT && term.op != T_LE && way.equal < most {
+            way.setup = times
+            extend(mut b, mut p, i, x, way, 0)?
+        }
+    }
+    // Without statistics nobody skips over columns.
+}
+priv fn place_of(t: u64, x: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    let y = k.r64(t + TB_INDEXES)
+    while y != 0 && y != x {
+        n += 1
+        y = k.r64(y + IX_NEXT)
+    }
+    n
+}
+priv fn extend_upper(mut b: Build, mut p: Plan, i: u64, x: u64, base: Way, rows: i32, find: i32, widths: i32) needs { guest.App } fails { Bad } {
+    let times = base.setup
+    for j in terms_for(mut b, p, i, x, base.equal)? {
+        let term = p.terms[j.to_u64()]
+        if term.op != T_LT && term.op != T_LE { continue }
+        let way = base.clone()
+        way.needs = (base.needs | term.needs) & ~(1u64 << i)
+        way.terms.push(j)
+        way.upper = true
+        let start = if x == 0 { rows } else { stat(x, way.equal) }
+        let own_out = std.num.min(start, std.num.max(start - 60, 10))
+        way.run = log_add(find, own_out + 1 + widths)
+        if x != 0 && (way.flags & WAY_COVERING) == 0 { way.run = log_add(way.run, own_out + 16) }
+        way.run += times
+        way.out = own_out + times
+        way.setup = 0
+        less_by_terms(mut p, mut way, rows + times)
+        insert_way(mut p, way)
+    }
+}
+
+/// An index made for this query alone, where there is none.
+priv fn automatic_ways(mut b: Build, mut p: Plan, i: u64, before: u64, rows: i32) needs { guest.App } fails { Bad } {
+    let f = item(p.from, i)
+    let t = k.r64(f + F_TABLE)
+    if !setting(b.db, CONN_AUTO_INDEX) || k.r64(f + F_INDEX) != 0 || (k.r32(f + F_FLAGS) & (FF_NOT_INDEXED | FF_RECURSIVE)) != 0 || (p.flags & (WF_PART | WF_UNMATCHED)) != 0 { return }
+    if (k.r32(f + F_JOIN) & JT_RIGHT) != 0 { return }
+    if k.r32(t + TB_KIND) == TK_TABLE && !has_rowid(t) { return }
+    let find = depth_of(rows)
+    for j in 0..p.terms.len() {
+        let term = p.terms[j]
+        if term.op != T_EQ && term.op != X_IS || term.cursor != k.r32(f + F_CURSOR).to_i32() || term.column < 0 { continue }
+        if (term.needs & (1u64 << i)) != 0 || !may_use(f, term) { continue }
+        if !affinity_fits(k.r8(column_of(t, term.column) + TC_AFFINITY), term) { continue }
+        let way = Way { table: i, needs: (before | term.needs) & ~(1u64 << i), flags: WAY_AUTOMATIC | WAY_COVERING | WAY_INDEX, terms: [j.to_i32()], equal: 1 }
+        way.setup = find + rows
+        way.setup = if k.r64(f + F_SELECT) == 0 { way.setup + 28 } else { way.setup - 25 }
+        if way.setup < 0 { way.setup = 0 }
+        way.out = 43
+        way.run = log_add(find, way.out)
+        insert_way(mut p, way)
+    }
+}
+
+/// `a = 1 OR b = 2`: rows by an index for each, together.
+priv fn or_ways(mut b: Build, mut p: Plan, i: u64, j: u64, before: u64) needs { guest.App } fails { Bad } {
+    let parts = alternatives(p.terms[j].e)
+    let done = std.u64.MAX
+    for turn in 0..2u64 {
+        let run: i32 = -1
+        let out: i32 = 0
+        let needs = before
+        let possible = true
+        for part in parts {
+            let inner = Plan { from: p.from, n: p.n, index_terms: p.index_terms.clone(), flags: WF_PART, has_virtual: p.has_virtual }
+            add_conditions(mut b, mut inner, part)?
+            add_ways(mut b, mut inner, i, before)?
+            let best: i64 = -1
+            for w in 0..inner.ways.len() {
+                let way = inner.ways[w].clone()
+                if way.terms.is_empty() || turn == 0 && way.needs != before { continue }
+                if best < 0 || way.run < inner.ways[best.to_u64()].run { best = w.to_i64() }
+            }
+            if best < 0 {
+                possible = false
+                break
+            }
+            let way = inner.ways[best.to_u64()].clone()
+            if run < 0 {
+                run = way.run
+                out = way.out
+            } else {
+                run = log_add(run, way.run)
+                out = log_add(out, way.out)
+            }
+            needs = needs | way.needs
+        }
+        if possible && needs != done {
+            done = needs
+            let way = Way { table: i, needs, flags: WAY_OR, terms: [j.to_i32()], run: run + 1, out }
+            insert_way(mut p, way)
+        }
+    }
+}
+
+// ---- The order of the loops -------------------------------------------------------------------------------------------------
+
+/// Some tables, in an order.
+pub struct Path {
+    pub ways: Vec<u64> = []
+    pub tables: u64 = 0
+    pub rows: i32 = 0
+    pub cost: i32 = 0
+    pub unsorted: i32 = 0
+    /// How many terms of the order it gives, or -1 while nobody can say.
+    pub ordered: i32 = 0
+    pub backwards: u64 = 0
+}
+
+/// Makes the plan: ways for all tables, and the best order.
+pub fn choose(mut b: Build, mut p: Plan) needs { guest.App } fails { Bad } {
+    let before: u64 = 0
+    let right = false
+    let past_right = false
+    let prior: u64 = 0
+    for i in 0..p.n {
+        let join = k.r32(item(p.from, i) + F_JOIN)
+        if (join & (JT_OUTER | JT_CROSS)) != 0 && i > 0 || past_right {
+            if (join & (JT_LTORJ | JT_RIGHT)) != 0 { right = true }
+            before = before | prior
+            past_right = (join & JT_RIGHT) != 0
+        } else if !right { before = 0 }
+        if (join & (JT_LTORJ | JT_RIGHT)) != 0 { right = true }
+        add_ways(mut b, mut p, i, before)?
+        prior = prior | (1u64 << i)
+    }
+    solve(mut b, mut p, 0)?
+    if count(p.order) > 0 { solve(mut b, mut p, if p.rows < 0 { 1 } else { p.rows + 1 })? }
+}
+
+/// What sorting costs that is only half done by the rows' own order.
+priv fn sorting(p: Plan, rows: i32, n: i32, sorted: i32) -> i32 needs { std.Unsafe } {
+    let rows = rows
+    let cost = rows + log_of((count(p.results) + 59) / 30)
+    if sorted > 0 { cost += log_of(((n - sorted) * 100 / n).to_u64()) - 66 }
+    if (p.flags & WF_LIMITED) != 0 {
+        cost += 10
+        if sorted != 0 { cost += 6 }
+        if p.limit > 0 && log_of(p.limit.to_u64()) < rows { rows = log_of(p.limit.to_u64()) }
+    } else if (p.flags & WF_WANT_DISTINCT) != 0 && rows > 10 { rows -= 10 }
+    cost + depth_of(rows)
+}
+
+priv fn solve(mut b: Build, mut p: Plan, sorted_rows: i32) needs { guest.App } fails { Bad } {
+    let most: u64 = if p.n <= 1 { 1 } else if p.n == 2 { 5 } else { 12 }
+    let terms = if sorted_rows == 0 { 0 } else { count(p.order).to_i32() }
+    let paths: Vec<Path> = [Path { rows: std.num.min(p.times, 48), ordered: if terms > 0 { if p.n > 0 { -1 } else { terms } } else { 0 } }]
+    for turn in 0..p.n {
+        let next: Vec<Path> = []
+        for from in paths {
+            for w in 0..p.ways.len() {
+                if (p.ways[w].needs & ~from.tables) != 0 { continue }
+                let bit = 1u64 << p.ways[w].table
+                if (bit & from.tables) != 0 { continue }
+                if (p.ways[w].flags & WAY_AUTOMATIC) != 0 && from.rows < 3 { continue }
+                let unsorted = p.ways[w].run + from.rows
+                if p.ways[w].setup != 0 { unsorted = log_add(p.ways[w].setup, unsorted) }
+                if turn > 0 { unsorted = log_add(unsorted, from.unsorted) }
+                let rows = from.rows + p.ways[w].out
+                let backwards = from.backwards
+                let ordered = from.ordered
+                if ordered < 0 {
+                    let all = from.ways.clone()
+                    all.push(w)
+                    backwards = 0
+                    ordered = order_given(mut b, p, all, p.order, p.flags, mut backwards)?
+                }
+                let cost = unsorted
+                if ordered >= 0 && ordered < terms { cost = log_add(unsorted, sorting(p, sorted_rows, terms, ordered)) + 3 } else { unsorted -= 2 }
+                // Another beginning with the same tables and the same order?
+                let same: i64 = -1
+                for j in 0..next.len() { if next[j].tables == (from.tables | bit) && (next[j].ordered < 0) == (ordered < 0) { same = j.to_i64() } }
+                let made = Path { ways: from.ways.clone(), tables: from.tables | bit, rows, cost, unsorted, ordered, backwards }
+                made.ways.push(w)
+                if same >= 0 {
+                    let old = next[same.to_u64()].clone()
+                    if old.cost < cost || old.cost == cost && (old.rows < rows || old.rows == rows && old.unsorted <= unsorted) { continue }
+                    next[same.to_u64()] = made
+                    continue
+                }
+                if next.len() < most {
+                    next.push(made)
+                    continue
+                }
+                let worst: u64 = 0
+                for j in 1..next.len() { if next[j].cost > next[worst].cost || next[j].cost == next[worst].cost && next[j].unsorted > next[worst].unsorted { worst = j } }
+                if cost < next[worst].cost || cost == next[worst].cost && unsorted < next[worst].unsorted { next[worst] = made }
+            }
+        }
+        if next.is_empty() { b.bad("no query solution")? }
+        paths = next
+    }
+    let best: u64 = 0
+    for j in 1..paths.len() { if paths[j].cost < paths[best].cost { best = j } }
+    let path = paths[best].clone()
+    p.path = []
+    for w in path.ways { p.path.push(p.ways[w].clone()) }
+    p.rows = path.rows
+    p.satisfied = if path.ordered < 0 { 0 } else { path.ordered }
+    p.backwards = path.backwards
+    if (p.flags & WF_WANT_DISTINCT) != 0 && (p.flags & WF_DISTINCT) == 0 && p.distinct == DISTINCT_NO && sorted_rows != 0 {
+        let backwards = p.backwards
+        if order_given(mut b, p, path.ways, p.results, WF_DISTINCT, mut backwards)? == count(p.results).to_i32() { p.distinct = DISTINCT_ORDERED }
+    }
+    if (p.flags & WF_DISTINCT) != 0 && terms > 0 && p.satisfied == terms { p.distinct = DISTINCT_ORDERED }
+}
+
+/// How many terms of an order the rows come in when tables are gone through these ways, one inside
+/// the other; -1 if it could be all, once further tables are known.
+priv fn order_given(mut b: Build, p: Plan, ways: [u64], order: u64, flags: u32, mut backwards: u64) -> i32 needs { guest.App } fails { Bad } {
+    let n = count(order)
+    if n > 60 { return 0 }
+    let all = (1u64 << n) - 1
+    let met: u64 = 0
+    let any_order = (flags & (WF_GROUP | WF_DISTINCT)) != 0
+    let ready: u64 = 0
+    // Tables whose row is settled by what is met so far.
+    let settled: u64 = 0
+    let distinct = true
+    for number in 0..ways.len() {
+        if !distinct || met == all { break }
+        let way = p.ways[ways[number]].clone()
+        let f = item(p.from, way.table)
+        let t = k.r64(f + F_TABLE)
+        let cursor = k.r32(f + F_CURSOR).to_i32()
+        if (way.flags & WAY_VIRTUAL) != 0 {
+            if way.ordered != 0 && order == p.order { met = all }
+            break
+        }
+        // What must be equal to something known has no order to it.
+        for i in 0..n {
+            if (met >> i & 1) != 0 { continue }
+            let e = bare(k.r64(item(order, i)))
+            if op_of(e) != X_COLUMN || k.r32(e + E_CURSOR).to_i32() != cursor { continue }
+            for term in p.terms {
+                if term.op != T_EQ && term.op != X_ISNULL && term.op != X_IS || term.cursor != cursor || term.column != k.r32(e + E_COLUMN).to_i32() || (term.needs & ~ready) != 0 { continue }
+                if !may_use(f, term) { continue }
+                if term.op != X_ISNULL && term.column >= 0 && (term_collation(mut b, term)? != b.comparing(k.r64(item(order, i)), 0)? || !affinity_fits(k.r8(column_of(t, term.column) + TC_AFFINITY), term)) { continue }
+                met = met | (1u64 << i)
+                break
+            }
+        }
+        if (way.flags & WAY_ONE) == 0 {
+            if (way.flags & (WAY_OR | WAY_AUTOMATIC)) != 0 || k.r32(t + TB_KIND) == TK_EPHEMERAL || k.r64(f + F_SELECT) != 0 { return prefix_met(met, n) }
+            let x = way.index
+            let nkey = if x == 0 { 1u64 } else { k.r32(x + IX_NKEY).to_u64() }
+            let columns = if x == 0 { 1u64 } else { k.r32(x + IX_NCOLUMNS).to_u64() }
+            if x != 0 && x == k.r64(t + TB_PK_INDEX) { columns = nkey }
+            distinct = x == 0 || index_is(x, XF_UNIQUE)
+            let reverse = false
+            let reverse_known = false
+            let unique_columns = false
+            for j in 0..columns {
+                let column = if x == 0 { ROW } else { k.r32(index_column(x, j)).to_i32() }
+                if j < way.equal {
+                    let op = p.terms[way.terms[j].to_u64()].op
+                    if op != T_IN {
+                        if op == X_ISNULL { distinct = false }
+                        if column == ROW { unique_columns = true }
+                        continue
+                    }
+                }
+                if column >= 0 && column == pk_of(t) { column = ROW }
+                let descending = x != 0 && (k.r32(index_column(x, j) + IC_FLAGS) & 1) != 0
+                if distinct && column >= 0 && j >= way.equal && k.r32(column_of(t, column) + TC_NOT_NULL) == 0 { distinct = false }
+                if column == EXPRESSION { distinct = false }
+                let hit = false
+                for i in 0..n {
+                    if (met >> i & 1) != 0 { continue }
+                    let one = item(order, i)
+                    let e = bare(k.r64(one))
+                    let same = if column == EXPRESSION { compare_exprs(e, expression_of(p, x, j), cursor) == 0 } else { op_of(e) == X_COLUMN && k.r32(e + E_CURSOR).to_i32() == cursor && k.r32(e + E_COLUMN).to_i32() == column }
+                    if same && column != ROW { same = b.comparing(k.r64(one), 0)? == b.collation(k.r64(index_column(x, j) + IC_COLLATION))? }
+                    if same && !any_order {
+                        if (k.r32(one + I_FLAGS) & IF_NULLS_ODD) != 0 { same = false } else {
+                            let wanted = (k.r32(one + I_FLAGS) & IF_DESC) != 0
+                            if reverse_known { if (reverse != descending) != wanted { same = false } } else {
+                                reverse = descending != wanted
+                                reverse_known = true
+                                if reverse { backwards = backwards | (1u64 << number) }
+                            }
+                        }
+                    }
+                    if same {
+                        met = met | (1u64 << i)
+                        hit = true
+                        break
+                    }
+                    // An order is met from its beginning.
+                    if !any_order { break }
+                }
+                if hit { if column == ROW { unique_columns = true } } else {
+                    if j == 0 || j < nkey { distinct = false }
+                    break
+                }
+            }
+            if unique_columns { distinct = true }
+        }
+        ready = ready | (1u64 << way.table)
+        if distinct {
+            settled = settled | (1u64 << way.table)
+            for i in 0..n {
+                if (met >> i & 1) != 0 { continue }
+                let e = k.r64(item(order, i))
+                let m = p.mask(e)
+                if m == 0 && !is_constant(e) { continue }
+                if (m & ~settled) == 0 { met = met | (1u64 << i) }
+            }
+        }
+    }
+    if met == all { return n.to_i32() }
+    if !distinct { return prefix_met(met, n) }
+    -1
+}
+priv fn prefix_met(met: u64, n: u64) -> i32 {
+    let i: u64 = 0
+    while i < n && (met >> i & 1) != 0 { i += 1 }
+    i.to_i32()
+}

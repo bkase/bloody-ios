@@ -1,0 +1,722 @@
+/// The loops of a query: [[where_begin]] writes them down to where a row is found, [[where_end]] what
+/// goes to the next one. In between the caller writes what is to be done with a row.
+namespace sqlite
+
+/// A loop over the values of an `IN` around the loop over a table.
+@derive(Copy)
+pub struct InLoop {
+    pub cursor: i32
+    pub top: i32
+    pub backwards: bool
+    /// The jump that is taken if there are no values, and the one for a NULL.
+    pub empty: i32
+    pub null: i32
+}
+
+/// The loop over one table.
+pub struct Level {
+    pub way: Way
+    pub source: u64
+    pub cursor: i32
+    pub index_cursor: i32 = -1
+    /// Where `break`, `continue` and the next value of an `IN` are.
+    pub leave: i32
+    pub next: i32
+    pub again: i32
+    /// How to go on: an instruction, its cursor or register, and where to.
+    pub op: u16 = 0
+    pub p1: i32 = 0
+    pub p2: i32 = 0
+    pub ins: Vec<InLoop> = []
+    /// 1 once the outer join has found a partner; where the row is complete.
+    pub partner: i32 = 0
+    pub first: i32 = 0
+    /// For RIGHT JOIN: the rows that had a partner, the subroutine that is the rest of the query.
+    pub matched: i32 = -1
+    pub back: i32 = 0
+    pub rest: i32 = 0
+    pub covers: bool = false
+    pub skip: i32 = 0
+}
+
+pub struct Where {
+    pub plan: Plan
+    pub levels: Vec<Level> = []
+    /// Behind all loops, and on to the next row of the innermost.
+    pub leave: i32 = 0
+    pub next: i32 = 0
+    pub ncovers: u64 = 0
+    pub nexprs: u64 = 0
+}
+
+/// An expression that an index has worked out already.
+@derive(Copy)
+pub struct Known {
+    pub e: u64
+    pub cursor: i32
+    pub index_cursor: i32
+    pub place: i32
+    pub affinity: u8
+}
+
+/// The plan for these tables and conditions.
+pub fn plan_for(mut b: Build, from: u64, condition: u64, order: u64, results: u64, flags: u32, limit: i64) -> Plan needs { guest.App } fails { Bad } {
+    let p = Plan { from, n: count(from), order, results, flags, limit }
+    if p.n > 64 { b.bad("at most 64 tables in a join")? }
+    if limit > 0 { p.flags = p.flags | WF_LIMITED }
+    // What indexes know of expressions and conditions.
+    for i in 0..p.n {
+        let t = k.r64(item(from, i) + F_TABLE)
+        if is_virtual(t) { p.has_virtual = true }
+        if k.r32(t + TB_KIND) != TK_TABLE { continue }
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 {
+            if index_is(x, XF_EXPRESSIONS) { for j in 0..k.r32(x + IX_NKEY).to_u64() {
+                let c = index_column(x, j)
+                if k.r32(c).to_i32() == EXPRESSION { p.index_terms.push(IndexTerm { table: i, index: x, place: j, e: own_expression(mut b, t, k.r64(c + IC_EXPR), IN_INDEX)? }) }
+            } }
+            if k.r64(x + IX_WHERE) != 0 { p.index_terms.push(IndexTerm { table: i, index: x, place: PARTIAL, e: own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)? }) }
+            x = k.r64(x + IX_NEXT)
+        }
+    }
+    add_conditions(mut b, mut p, condition)?
+    // Behind a RIGHT JOIN a row may have come without its left side: the WHERE is for the end.
+    let last_right: u64 = 0
+    for i in 0..p.n { if (k.r32(item(from, i) + F_JOIN) & JT_RIGHT) != 0 { last_right = 1u64 << i } }
+    if last_right != 0 { for j in 0..p.terms.len() { if !has_flag(p.terms[j].e, EF_OUTER_ON) { p.terms[j].all = p.terms[j].all | last_right } } }
+    if (flags & WF_WANT_DISTINCT) != 0 && one_of_each(mut b, p, results)? { p.distinct = DISTINCT_UNIQUE }
+    if one_row_plan(mut b, mut p)? { return p }
+    choose(mut b, mut p)?
+    p
+}
+
+/// The usual question of an app: one table, one row, by its number. No need to think about others.
+priv fn one_row_plan(mut b: Build, mut p: Plan) -> bool needs { guest.App } fails { Bad } {
+    let _ = b.depth
+    if p.n != 1 || (p.flags & (WF_PART | WF_UNMATCHED)) != 0 { return false }
+    let f = item(p.from, 0)
+    let t = k.r64(f + F_TABLE)
+    if k.r32(t + TB_KIND) != TK_TABLE || !has_rowid(t) || k.r64(f + F_SELECT) != 0 || k.r64(f + F_INDEX) != 0 { return false }
+    for j in 0..p.terms.len() {
+        let term = p.terms[j]
+        if term.op == T_EQ && term.column == ROW && term.needs == 0 && !has_flag(term.e, EF_OUTER_ON) {
+            p.path = [Way { table: 0, flags: WAY_ROW | WAY_ONE, terms: [j.to_i32()], equal: 1, run: 33 }]
+            p.rows = 0
+            p.satisfied = count(p.order).to_i32()
+            if (p.flags & WF_WANT_DISTINCT) != 0 && p.distinct == DISTINCT_NO { p.distinct = DISTINCT_UNIQUE }
+            return true
+        }
+    }
+    false
+}
+
+/// Can no two rows of a query be the same, because a unique index says so?
+priv fn one_of_each(mut b: Build, p: Plan, results: u64) -> bool needs { guest.App } fails { Bad } {
+    if p.n != 1 { return false }
+    let f = item(p.from, 0)
+    let t = k.r64(f + F_TABLE)
+    let cursor = k.r32(f + F_CURSOR)
+    if k.r64(f + F_SELECT) != 0 || k.r32(t + TB_KIND) != TK_TABLE { return false }
+    for i in 0..count(results) {
+        let e = bare(k.r64(item(results, i)))
+        if op_of(e) == X_COLUMN && k.r32(e + E_CURSOR) == cursor && k.r32(e + E_COLUMN).to_i32() < 0 { return true }
+    }
+    let x = k.r64(t + TB_INDEXES)
+    while x != 0 {
+        if index_is(x, XF_UNIQUE) && k.r64(x + IX_WHERE) == 0 {
+            let all = true
+            for j in 0..k.r32(x + IX_NKEY).to_u64() {
+                let c = index_column(x, j)
+                let column = k.r32(c).to_i32()
+                let collation = b.collation(k.r64(c + IC_COLLATION))?
+                let there = false
+                for term in p.terms { if term.op == T_EQ && term.needs == 0 && term.cursor == cursor.to_i32() && term.column == column && b.comparing_in(term.e)? == collation { there = true } }
+                for i in 0..count(results) {
+                    let e = bare(k.r64(item(results, i)))
+                    if op_of(e) == X_COLUMN && k.r32(e + E_CURSOR) == cursor && k.r32(e + E_COLUMN).to_i32() == column && column >= 0 && k.r32(column_of(t, column) + TC_NOT_NULL) != 0 && b.comparing(k.r64(item(results, i)), 0)? == collation { there = true }
+                }
+                if !there { all = false }
+            }
+            if all { return true }
+        }
+        x = k.r64(x + IX_NEXT)
+    }
+    false
+}
+
+/// Opens what the plan needs and writes the loops. `opened` cursors of tables are open already.
+pub fn where_begin(mut b: Build, mut p: Plan) -> Where needs { guest.App } fails { Bad } {
+    let w = Where { plan: p.clone(), leave: b.label(), next: 0, ncovers: b.covers.len(), nexprs: b.known.len() }
+    let first_opened = b.here()
+    let _ = first_opened
+    // Conditions that say nothing about the tables come first: they may spare us everything.
+    if (p.flags & WF_UNMATCHED) == 0 { for j in 0..w.plan.terms.len() {
+        let t = w.plan.terms[j]
+        if t.derived || t.all != 0 || t.heavy && p.n > 0 || t.coded { continue }
+        jump_unless(mut b, t.e, w.leave, true)?
+        w.plan.done(j.to_i32())
+    } }
+    for n in 0..w.plan.path.len() { open_level(mut b, mut w, n)? }
+    let ready: u64 = 0
+    for n in 0..w.levels.len() {
+        ready = ready | (1u64 << w.levels[n].way.table)
+        code_level(mut b, mut w, n, ready)?
+    }
+    if w.levels.is_empty() {
+        w.next = w.leave
+        for j in 0..w.plan.terms.len() {
+            let t = w.plan.terms[j]
+            if t.derived || t.coded { continue }
+            jump_unless(mut b, t.e, w.leave, true)?
+        }
+    } else { w.next = w.levels[w.levels.len() - 1].next }
+    w
+}
+
+/// Opens the cursors of one loop.
+priv fn open_level(mut b: Build, mut w: Where, n: u64) needs { guest.App } fails { Bad } {
+    let way = w.plan.path[n].clone()
+    let f = item(w.plan.from, way.table)
+    let t = k.r64(f + F_TABLE)
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let l = Level { way, source: f, cursor, leave: b.label(), next: b.label(), again: 0 }
+    l.again = l.leave
+    let join = k.r32(f + F_JOIN)
+    if n > 0 && (join & JT_LEFT) != 0 && (w.plan.flags & (WF_PART | WF_UNMATCHED)) == 0 { l.partner = b.reg() }
+    let i = k.r32(t + TB_DB).to_u64()
+    let kind = k.r32(t + TB_KIND)
+    if kind == TK_TABLE && k.r64(f + F_SELECT) == 0 {
+        b.use_db(i)
+        // The table itself, unless an index has everything.
+        let covered = (l.way.flags & (WAY_COVERING | WAY_AUTOMATIC)) == WAY_COVERING && l.way.index != 0 && l.way.index != k.r64(t + TB_PK_INDEX) && (w.plan.flags & WF_CHANGE) == 0
+        if (w.plan.flags & (WF_PART | WF_KEEP_OPEN)) == 0 && !covered { open_table(mut b, cursor, t, false)? }
+        if l.way.index != 0 {
+            if l.way.index == k.r64(t + TB_PK_INDEX) { l.index_cursor = cursor } else {
+                l.index_cursor = b.cursor()
+                let _ = b.emit4(O_OPEN_READ, l.index_cursor, k.r32(l.way.index + IX_ROOT).to_i32(), i.to_i32(), index_order(mut b, l.way.index)?, 0)
+            }
+        }
+    } else if kind == TK_VIRTUAL && k.r64(f + F_SELECT) == 0 {
+        if (w.plan.flags & WF_KEEP_OPEN) == 0 { open_virtual_table(mut b, cursor, t)? }
+    }
+    if (join & JT_RIGHT) != 0 && (w.plan.flags & WF_UNMATCHED) == 0 {
+        l.matched = b.cursor()
+        l.back = b.reg()
+        let columns: Vec<(u64, u64)> = []
+        for c in row_key(mut b, t)? { columns.push((c.1, 0u64)) }
+        let _ = b.emit4(O_OPEN_EPHEMERAL, l.matched, columns.len().to_i32(), 0, b.order(columns), 0)
+    }
+    w.levels.push(l)
+}
+
+/// Opens a table under a cursor.
+pub fn open_table(mut b: Build, cursor: i32, t: u64, writes: bool) needs { guest.App } fails { Bad } {
+    let i = k.r32(t + TB_DB).to_u64()
+    if writes { b.write_db(i) } else { b.use_db(i) }
+    let order = if has_rowid(t) { 0u64 } else { index_order(mut b, k.r64(t + TB_PK_INDEX))? }
+    let _ = b.emit4(if writes { O_OPEN_WRITE } else { O_OPEN_READ }, cursor, k.r32(t + TB_ROOT).to_i32(), i.to_i32(), order, 0)
+}
+
+/// What tells the rows of a table apart: the rowid, or the columns of its key, each with its collation.
+pub fn row_key(mut b: Build, t: u64) -> Vec<(i32, u64)> needs { guest.App } fails { Bad } {
+    if has_rowid(t) { return [(ROW, 0u64)] }
+    let out: Vec<(i32, u64)> = []
+    let x = k.r64(t + TB_PK_INDEX)
+    for j in 0..k.r32(x + IX_NKEY).to_u64() {
+        let c = index_column(x, j)
+        out.push((k.r32(c).to_i32(), b.collation(k.r64(c + IC_COLLATION))?))
+    }
+    out
+}
+/// Puts the key of the row a cursor is on into registers.
+pub fn row_key_into(mut b: Build, t: u64, cursor: i32) -> (i32, u64) needs { guest.App } fails { Bad } {
+    let key = row_key(mut b, t)?
+    let r = b.regs(key.len())
+    for j in 0..key.len() {
+        let at = column_to(mut b, t, key[j].0, cursor, r + j.to_i32(), 0)?
+        if at != r + j.to_i32() { let _ = b.emit(O_COPY, at, r + j.to_i32(), 0) }
+    }
+    (r, key.len())
+}
+
+/// Writes one loop: to its next row that meets every condition that can be looked at by now.
+priv fn code_level(mut b: Build, mut w: Where, n: u64, ready: u64) needs { guest.App } fails { Bad } {
+    let way = w.levels[n].way.clone()
+    let f = w.levels[n].source
+    let t = k.r64(f + F_TABLE)
+    let cursor = w.levels[n].cursor
+    let partner = w.levels[n].partner
+    b.forget_spare()
+    explain_level(mut b, mut w, n)?
+    if (way.flags & WAY_AUTOMATIC) != 0 { automatic_index(mut b, mut w, n)? }
+    if partner != 0 { b.int_to(0, partner) }
+    let index_cursor = w.levels[n].index_cursor
+    // While rows come from an index, so do the columns it has.
+    if way.index != 0 && index_cursor != cursor || (way.flags & WAY_AUTOMATIC) != 0 {
+        if (way.flags & WAY_AUTOMATIC) == 0 && (way.flags & WAY_COVERING) != 0 && (w.plan.flags & WF_CHANGE) == 0 { b.covers.push(Cover { cursor, index_cursor, index: way.index, partly: false, nullable: partner != 0 }) }
+        for x in w.plan.index_terms { if x.index == way.index && way.index != 0 && x.place != PARTIAL && (w.plan.flags & WF_CHANGE) == 0 { b.known.push(Known { e: x.e, cursor, index_cursor, place: x.place.to_i32(), affinity: affinity_in(x.e) }) } }
+    }
+    let backwards = (w.plan.backwards >> n & 1) != 0
+    if (k.r32(f + F_FLAGS) & FF_CO_ROUTINE) != 0 && (w.plan.flags & WF_UNMATCHED) == 0 {
+        // Its rows are in registers.
+        let at = b.emit(O_YIELD, k.r32(f + F_RETURN).to_i32(), w.levels[n].leave, 0)
+        w.levels[n].op = O_GOTO
+        w.levels[n].p2 = at
+        // The next row begins with asking for it.
+    } else if (way.flags & WAY_VIRTUAL) != 0 { code_virtual_level(mut b, mut w, n)? } else if (way.flags & WAY_OR) != 0 { code_or_level(mut b, mut w, n)? } else if way.terms.is_empty() && (way.index == 0 || way.index != 0 && index_cursor >= 0) && way.index == 0 {
+        // The row that a recursive query looks at is one alone, in a register.
+        if (k.r32(f + F_FLAGS) & FF_RECURSIVE) != 0 { w.levels[n].op = O_COLUMN_USED } else {
+        let _ = b.emit(if backwards { O_LAST } else { O_REWIND }, cursor, w.levels[n].leave, 0)
+        w.levels[n].op = if backwards { O_PREVIOUS } else { O_NEXT }
+        w.levels[n].p1 = cursor
+        w.levels[n].p2 = b.here()
+        }
+    } else if way.index == 0 && (way.flags & WAY_AUTOMATIC) == 0 { code_rowid_level(mut b, mut w, n, backwards)? } else { code_index_level(mut b, mut w, n, backwards)? }
+    code_terms(mut b, mut w, n, ready, false)?
+    if w.levels[n].matched >= 0 {
+        // This row has a partner. The rest of the query is a subroutine, for those that have none.
+        let (r, m) = row_key_into(mut b, t, cursor)?
+        let known = b.emit4(O_FOUND, w.levels[n].matched, 0, r, m, 0)
+        let record = b.temp()
+        let _ = b.emit(O_MAKE_RECORD, r, m.to_i32(), record)
+        let _ = b.emit(O_INDEX_INSERT, w.levels[n].matched, record, 0)
+        b.give(record)
+        b.land(known)
+        let _ = b.emit(O_BEGIN_SUBROUTINE, 0, w.levels[n].back, 0)
+        w.levels[n].rest = b.here()
+        b.forget_spare()
+    }
+    if partner != 0 {
+        w.levels[n].first = b.here()
+        b.int_to(1, partner)
+    }
+    if partner != 0 || w.levels[n].matched >= 0 { code_terms(mut b, mut w, n, ready, true)? }
+}
+
+/// Checks conditions: those of the join, or, once it is known whether there is a partner, the others.
+priv fn code_terms(mut b: Build, mut w: Where, n: u64, ready: u64, behind: bool) needs { guest.App } fails { Bad } {
+    let partner = w.levels[n].partner != 0
+    let matching = w.levels[n].matched >= 0
+    let cursor = w.levels[n].cursor
+    for turn in 0..2u64 {
+        for j in 0..w.plan.terms.len() {
+            let t = w.plan.terms[j]
+            if t.derived || t.coded || (t.all & ~ready) != 0 || t.heavy != (turn == 1) { continue }
+            if !behind && (partner || matching) && !(has_flag(t.e, EF_OUTER_ON) && k.r32(t.e + E_JOIN).to_i32() == cursor) { continue }
+            jump_unless(mut b, t.e, w.levels[n].next, true)?
+            w.plan.done(j.to_i32())
+        }
+    }
+}
+
+/// The value a term asks for, in register `r`; opens a loop if there are several.
+pub fn equal_value(mut b: Build, mut w: Where, n: u64, j: i32, r: i32, backwards: bool) needs { guest.App } fails { Bad } {
+    let t = w.plan.terms[j.to_u64()]
+    match t.op {
+        X_ISNULL => b.null_to(r)
+        T_IN => {
+            let set = in_set(mut b, t.e, false)?
+            if w.levels[n].ins.is_empty() { w.levels[n].again = b.label() }
+            let empty = b.emit(if backwards { O_LAST } else { O_REWIND }, set.cursor, 0, 0)
+            let top = if set.rows { b.emit(O_ROWID, set.cursor, r, 0) } else { b.emit(O_COLUMN, set.cursor, 0, r) }
+            let null = b.emit(O_IS_NULL, r, 0, 0)
+            w.levels[n].ins.push(InLoop { cursor: set.cursor, top, backwards, empty, null })
+        }
+        _ => value_into(mut b, t.right, r)?
+    }
+    w.plan.done(j)
+}
+
+/// By the rowid: one, or a range.
+priv fn code_rowid_level(mut b: Build, mut w: Where, n: u64, backwards: bool) needs { guest.App } fails { Bad } {
+    let way = w.levels[n].way.clone()
+    let cursor = w.levels[n].cursor
+    if way.equal > 0 {
+        let r = b.reg()
+        equal_value(mut b, mut w, n, way.terms[0], r, backwards)?
+        let _ = b.emit(O_SEEK_ROWID, cursor, w.levels[n].again, r)
+        w.levels[n].op = O_COLUMN_USED
+        return
+    }
+    let start: i32 = -1
+    let end: i32 = -1
+    if way.lower { start = way.terms[0] }
+    if way.upper { end = way.terms[way.terms.len() - 1] }
+    if backwards {
+        let was = start
+        start = end
+        end = was
+    }
+    if start >= 0 {
+        let t = w.plan.terms[start.to_u64()]
+        let r = b.temp()
+        value_into(mut b, t.right, r)?
+        let _ = b.emit(O_IS_NULL, r, w.levels[n].leave, 0)
+        let _ = b.emit4(match t.op {
+            T_GT => O_SEEK_GT
+            T_GE => O_SEEK_GE
+            T_LT => O_SEEK_LT
+            _ => O_SEEK_LE
+        }, cursor, w.levels[n].leave, r, 0, 0)
+        b.give(r)
+        w.plan.done(start)
+    } else { let _ = b.emit(if backwards { O_LAST } else { O_REWIND }, cursor, w.levels[n].leave, 0) }
+    let last = 0
+    if end >= 0 {
+        let t = w.plan.terms[end.to_u64()]
+        last = b.reg()
+        value_into(mut b, t.right, last)?
+        w.plan.done(end)
+    }
+    w.levels[n].op = if backwards { O_PREVIOUS } else { O_NEXT }
+    w.levels[n].p1 = cursor
+    w.levels[n].p2 = b.here()
+    if end >= 0 {
+        let t = w.plan.terms[end.to_u64()]
+        let r = b.temp()
+        let _ = b.emit(O_ROWID, cursor, r, 0)
+        let _ = b.emit4(match t.op {
+            T_LT => O_GE
+            T_LE => O_GT
+            T_GT => O_LE
+            _ => O_LT
+        }, r, w.levels[n].leave, last, 0, cell.A_NUMERIC.to_u16() | P5_JUMP_IF_NULL)
+        b.give(r)
+    }
+}
+
+/// By an index: first the columns with one value each, then perhaps a range of the next.
+priv fn code_index_level(mut b: Build, mut w: Where, n: u64, backwards: bool) needs { guest.App } fails { Bad } {
+    let way = w.levels[n].way.clone()
+    let x = way.index
+    let f = w.levels[n].source
+    let t = k.r64(f + F_TABLE)
+    let cursor = w.levels[n].cursor
+    let at = w.levels[n].index_cursor
+    let neq = way.equal
+    let automatic = (way.flags & WAY_AUTOMATIC) != 0
+    let base = b.regs(neq + 1)
+    let letters: Vec<u8> = []
+    for j in 0..neq {
+        let term = w.plan.terms[way.terms[j].to_u64()]
+        let descending = !automatic && (k.r32(index_column(x, j) + IC_FLAGS) & 1) != 0
+        equal_value(mut b, mut w, n, way.terms[j], base + j.to_i32(), backwards != descending)?
+        if term.op == T_EQ { let _ = b.emit(O_IS_NULL, base + j.to_i32(), w.levels[n].again, 0) }
+        letters.push(value_affinity(w.plan, t, x, j, term))
+    }
+    affinities(mut b, base, letters)
+    let low: i32 = -1
+    let high: i32 = -1
+    if way.lower { low = way.terms[neq] }
+    if way.upper { high = way.terms[way.terms.len() - 1] }
+    let descending = !automatic && (way.lower || way.upper) && (k.r32(index_column(x, neq) + IC_FLAGS) & 1) != 0
+    // With only an upper bound NULLs are below it, and are not meant.
+    let not_null = high >= 0 && low < 0
+    let swapped = backwards != descending
+    let (start, end) = if swapped { (high, low) } else { (low, high) }
+    let start_null = not_null && !swapped
+    let end_null = not_null && swapped
+    let edge = base + neq.to_i32()
+    let used = neq
+    let open = false
+    if start >= 0 {
+        let term = w.plan.terms[start.to_u64()]
+        value_into(mut b, term.right, edge)?
+        let _ = b.emit(O_IS_NULL, edge, w.levels[n].again, 0)
+        affinities(mut b, edge, [value_affinity(w.plan, t, x, neq, term)])
+        open = term.op == T_GT || term.op == T_LT
+        used += 1
+        w.plan.done(start)
+    } else if start_null {
+        b.null_to(edge)
+        open = true
+        used += 1
+    }
+    if used == 0 { let _ = b.emit(if backwards { O_LAST } else { O_REWIND }, at, w.levels[n].again, 0) } else {
+        let op = if backwards { if open { O_SEEK_LT } else { O_SEEK_LE } } else if open { O_SEEK_GT } else { O_SEEK_GE }
+        let _ = b.emit4(op, at, w.levels[n].again, base, used, 0)
+    }
+    let last = neq
+    let to_edge = false
+    if end >= 0 {
+        let term = w.plan.terms[end.to_u64()]
+        value_into(mut b, term.right, edge)?
+        let _ = b.emit(O_IS_NULL, edge, w.levels[n].again, 0)
+        affinities(mut b, edge, [value_affinity(w.plan, t, x, neq, term)])
+        // With an open end the first that is equal is too far.
+        to_edge = term.op == T_GT || term.op == T_LT
+        last += 1
+        w.plan.done(end)
+    } else if end_null {
+        b.null_to(edge)
+        to_edge = true
+        last += 1
+    }
+    let one = (way.flags & WAY_ONE) != 0
+    w.levels[n].p2 = b.here()
+    w.levels[n].p1 = at
+    w.levels[n].op = if one { O_COLUMN_USED } else if backwards { O_PREVIOUS } else { O_NEXT }
+    if last > 0 {
+        let op = if backwards { if to_edge { O_INDEX_LE } else { O_INDEX_LT } } else if to_edge { O_INDEX_GE } else { O_INDEX_GT }
+        let _ = b.emit4(op, at, w.levels[n].again, base, last, 0)
+    }
+    // From the index to its table.
+    if automatic || at == cursor { return }
+    if (way.flags & WAY_COVERING) != 0 && (w.plan.flags & WF_CHANGE) == 0 { return }
+    if has_rowid(t) {
+        let _ = b.emit(O_DEFERRED_SEEK, at, 0, cursor)
+        return
+    }
+    let pk = k.r64(t + TB_PK_INDEX)
+    let m = k.r32(pk + IX_NKEY).to_u64()
+    let r = b.regs(m)
+    for j in 0..m { let _ = b.emit(O_COLUMN, at, place_in_index(x, k.r32(index_column(pk, j)).to_i32()), r + j.to_i32()) }
+    let _ = b.emit4(O_NOT_FOUND, cursor, w.levels[n].next, r, m, 0)
+}
+
+/// The affinity a value gets before it is looked for in an index: none if it is compared as it is.
+priv fn value_affinity(p: Plan, t: u64, x: u64, place: u64, term: Term) -> u8 needs { std.Unsafe } {
+    if term.op == X_ISNULL || term.op == T_IN { return cell.A_BLOB }
+    if compared_as(term) <= cell.A_BLOB { return cell.A_BLOB }
+    if x == 0 { return k.r8(column_of(t, term.column) + TC_AFFINITY) }
+    let c = k.r32(index_column(x, place)).to_i32()
+    if c == ROW { return cell.A_INTEGER }
+    if c >= 0 { return k.r8(column_of(t, c) + TC_AFFINITY) }
+    for y in p.index_terms { if y.index == x && y.place == place { return affinity_in(y.e) } }
+    cell.A_BLOB
+}
+/// Gives registers from `r` on their affinities, if they need any.
+priv fn affinities(mut b: Build, r: i32, letters: [u8]) needs { std.Unsafe, k.Sys } {
+    let from: u64 = 0
+    let to = letters.len()
+    while from < to && letters[from] <= cell.A_BLOB { from += 1 }
+    while to > from && letters[to - 1] <= cell.A_BLOB { to -= 1 }
+    if from < to { let _ = b.emit4(O_AFFINITY, r + from.to_i32(), (to - from).to_i32(), 0, b.letters(letters[from..to]), 0) }
+}
+
+/// Makes an index for this query: the column that is asked for, those that are needed, the rowid.
+priv fn automatic_index(mut b: Build, mut w: Where, n: u64) needs { guest.App } fails { Bad } {
+    let f = w.levels[n].source
+    let t = k.r64(f + F_TABLE)
+    let cursor = w.levels[n].cursor
+    let term = w.plan.terms[w.levels[n].way.terms[0].to_u64()]
+    let flag = b.reg()
+    let once = b.emit(O_ONCE, flag, 0, 0)
+    let columns: Vec<i32> = [term.column]
+    let used = k.r64(f + F_USED)
+    let ncolumns = columns_of(t)
+    for c in 0..ncolumns { if c != term.column && (used & column_bit(c)) != 0 && c != pk_of(t) && (k.r32(column_of(t, c) + TC_FLAGS) & CF_VIRTUAL) == 0 { columns.push(c) } }
+    if k.r32(t + TB_KIND) == TK_TABLE { columns.push(ROW) }
+    // An index as the schema would have it, so that columns are found in it.
+    let x = take(b.trees, IX_BYTES)
+    let list = take(b.trees, columns.len() * IC_BYTES)
+    let order: Vec<(u64, u64)> = []
+    for j in 0..columns.len() {
+        k.w32(list + j * IC_BYTES, columns[j].to_u32())
+        order.push((if j == 0 { b.comparing_in(term.e)? } else { 0u64 }, 0u64))
+    }
+    k.w64(x + IX_TABLE, t)
+    k.w64(x + IX_COLUMNS, list)
+    k.w32(x + IX_NCOLUMNS, columns.len().to_u32())
+    k.w32(x + IX_NKEY, 1)
+    // Rows that are the same must all be there: the last column tells them apart.
+    let tell = k.r32(t + TB_KIND) != TK_TABLE
+    if tell { order.push((0u64, 0u64)) }
+    let at = b.cursor()
+    w.levels[n].index_cursor = at
+    let _ = b.emit4(O_OPEN_EPHEMERAL, at, order.len().to_i32(), 0, b.order(order), 0)
+    let row = b.regs(order.len())
+    let record = b.reg()
+    let co_routine = (k.r32(f + F_FLAGS) & FF_CO_ROUTINE) != 0
+    let _ = co_routine
+    let end = b.emit(O_REWIND, cursor, 0, 0)
+    let top = b.here()
+    for j in 0..columns.len() {
+        let r = row + j.to_i32()
+        let got = column_to(mut b, t, columns[j], cursor, r, 0)?
+        if got != r { let _ = b.emit(O_COPY, got, r, 0) }
+    }
+    if tell { let _ = b.emit(O_ROWID, cursor, row + columns.len().to_i32(), 0) }
+    let _ = b.emit(O_MAKE_RECORD, row, order.len().to_i32(), record)
+    let _ = b.emit(O_INDEX_INSERT, at, record, 0)
+    let _ = b.emit(O_NEXT, cursor, top, 0)
+    b.land(end)
+    b.land(once)
+    b.covers.push(Cover { cursor, index_cursor: at, index: x, partly: false, nullable: false })
+}
+
+/// The rows of `a = 1 OR b = 2`: those of each part, but none twice.
+priv fn code_or_level(mut b: Build, mut w: Where, n: u64) needs { guest.App } fails { Bad } {
+    let l = w.levels[n].way.clone()
+    let f = w.levels[n].source
+    let t = k.r64(f + F_TABLE)
+    let cursor = w.levels[n].cursor
+    let term = w.plan.terms[l.terms[0].to_u64()]
+    let back = b.reg()
+    let body = b.label()
+    let seen = b.cursor()
+    let rowid = has_rowid(t)
+    if rowid { let _ = b.emit(O_OPEN_EPHEMERAL, seen, 1, 0) } else {
+        let columns: Vec<(u64, u64)> = []
+        for c in row_key(mut b, t)? { columns.push((c.1, 0u64)) }
+        let _ = b.emit4(O_OPEN_EPHEMERAL, seen, columns.len().to_i32(), 0, b.order(columns), 0)
+    }
+    let empty = b.reg()
+    b.null_to(empty)
+    let parts = alternatives(term.e)
+    // What else must be so of a row can help each part to find it.
+    let beside: u64 = 0
+    for j in 0..w.plan.terms.len() {
+        let u = w.plan.terms[j]
+        if u.derived || u.coded || j.to_i32() == l.terms[0] || u.heavy || has_flag(u.e, EF_SUBQUERY) || u.op == T_OR { continue }
+        if (u.all & ~(1u64 << l.table | l.needs)) != 0 || (u.all & (1u64 << l.table)) == 0 { continue }
+        if w.levels[n].partner != 0 && !has_flag(u.e, EF_OUTER_ON) { continue }
+        beside = expr_and(b.trees, beside, copy_expr(b.trees, u.e))
+    }
+    let was = b.down("MULTI-INDEX OR")
+    let single = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, single)
+    let _ = k.Sys.memcpy(g, f, FROM_BYTES)
+    for i in 0..parts.len() {
+        let above = b.down("INDEX ${i + 1}")
+        let condition = expr_and(b.trees, copy_expr(b.trees, parts[i]), copy_expr(b.trees, beside))
+        // Tables outside are constants here.
+        let p = plan_for(mut b, single, condition, 0, 0, WF_PART, -1)?
+        b.in_place += 1
+        let inner = where_begin(mut b, mut p)?
+        let (r, m) = row_key_into(mut b, t, cursor)?
+        if rowid {
+            let new = b.label()
+            let _ = b.emit(O_SEEK_ROWID, seen, new, r)
+            b.goto(inner.next)
+            b.place(new)
+            let _ = b.emit(O_INSERT, seen, empty, r)
+        } else {
+            let _ = b.emit4(O_FOUND, seen, inner.next, r, m, 0)
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, r, m.to_i32(), record)
+            let _ = b.emit(O_INDEX_INSERT, seen, record, 0)
+            b.give(record)
+        }
+        // The body reads from the table, not from an index that only this part uses.
+        for c in inner.levels { if c.index_cursor >= 0 && c.index_cursor != c.cursor && (c.way.flags & WAY_COVERING) != 0 { if rowid { let _ = b.emit(O_SEEK_ROWID, cursor, inner.next, r) } else { let _ = b.emit4(O_NOT_FOUND, cursor, inner.next, r, m, 0) } } }
+        let _ = b.emit(O_GOSUB, back, body, 0)
+        where_end(mut b, mut inner)?
+        b.in_place -= 1
+        b.up(above)
+    }
+    b.up(was)
+    w.plan.done(l.terms[0])
+    b.goto(w.levels[n].leave)
+    b.place(body)
+    b.forget_spare()
+    w.levels[n].op = O_RETURN
+    w.levels[n].p1 = back
+}
+
+/// Writes the ends of the loops: on to the next row, rows without a partner.
+pub fn where_end(mut b: Build, mut w: Where) needs { guest.App } fails { Bad } {
+    b.forget_spare()
+    let n = w.levels.len()
+    while n > 0 {
+        n -= 1
+        let l = w.levels[n]
+        if l.matched >= 0 {
+            // The end of the subroutine.
+            b.place(l.next)
+            let _ = b.emit(O_RETURN, l.back, 0, 1)
+        } else { b.place(l.next) }
+        if l.op != O_COLUMN_USED && l.op != 0 { let _ = b.emit(l.op, l.p1, l.p2, l.skip) }
+        if !l.ins.is_empty() {
+            b.place(l.again)
+            let j = l.ins.len()
+            while j > 0 {
+                j -= 1
+                let one = l.ins[j]
+                b.land(one.null)
+                let _ = b.emit(if one.backwards { O_PREVIOUS } else { O_NEXT }, one.cursor, one.top, 0)
+                b.land(one.empty)
+            }
+        }
+        b.place(l.leave)
+        if l.partner != 0 {
+            let had = b.emit(O_IF_POSITIVE, l.partner, 0, 0)
+            let _ = b.emit(O_NULL_ROW, l.cursor, 0, 0)
+            if l.index_cursor >= 0 && l.index_cursor != l.cursor { let _ = b.emit(O_NULL_ROW, l.index_cursor, 0, 0) }
+            if l.op == O_RETURN { let _ = b.emit(O_GOSUB, l.p1, l.first, 0) } else { b.goto(l.first) }
+            b.land(had)
+        }
+    }
+    b.place(w.leave)
+    // Rows without a partner come when all others are through.
+    for i in 0..w.levels.len() { if w.levels[i].matched >= 0 { unmatched(mut b, w, i)? } }
+    while b.covers.len() > w.ncovers { let _ = try b.covers.pop() }
+    while b.known.len() > w.nexprs { let _ = try b.known.pop() }
+}
+
+/// The rows of a RIGHT JOIN's right side that nobody on its left went with.
+priv fn unmatched(mut b: Build, w: Where, n: u64) needs { guest.App } fails { Bad } {
+    let l = w.levels[n].source
+    let t = k.r64(l + F_TABLE)
+    let cursor = w.levels[n].cursor
+    let _ = b.line("RIGHT-JOIN ${source_name(l)}")
+    for j in 0..n {
+        let c = w.levels[j].cursor
+        if b.row_registers(c) is .Some(r) { let _ = b.emit(O_NULL, 0, r, r + columns_of(k.r64(w.levels[j].source + F_TABLE)) - 1) } else { let _ = b.emit(O_NULL_ROW, c, 0, 0) }
+        let x = w.levels[j].index_cursor
+        if x >= 0 && x != c { let _ = b.emit(O_NULL_ROW, x, 0, 0) }
+    }
+    let covers = b.covers.clone()
+    b.covers = []
+    let single = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, single)
+    let _ = k.Sys.memcpy(g, l, FROM_BYTES)
+    k.w32(g + F_JOIN, 0)
+    let p = plan_for(mut b, single, 0, 0, 0, WF_UNMATCHED, -1)?
+    if k.r32(t + TB_KIND) == TK_EPHEMERAL || k.r64(l + F_SELECT) != 0 { p.flags = p.flags | WF_KEEP_OPEN }
+    let inner = where_begin(mut b, mut p)?
+    let (r, m) = row_key_into(mut b, t, cursor)?
+    let _ = b.emit4(O_FOUND, w.levels[n].matched, inner.next, r, m, 0)
+    let _ = b.emit(O_GOSUB, w.levels[n].back, w.levels[n].rest, 0)
+    where_end(mut b, mut inner)?
+    b.covers = covers
+}
+
+// ---- The plan in words ------------------------------------------------------------------------------------------------------
+
+/// What a term of `FROM` is called in the plan.
+pub fn source_name(f: u64) -> str needs { std.Unsafe, k.Sys } {
+    if k.r64(f + F_ALIAS) != 0 { return k.cstr(k.r64(f + F_ALIAS)) }
+    if k.r64(f + F_NAME) != 0 { return k.cstr(k.r64(f + F_NAME)) }
+    let s = k.r64(f + F_SELECT)
+    if s != 0 { return if (k.r32(f + F_FLAGS) & FF_NESTED) != 0 { "(join-${k.r32(s + S_ID)})" } else { "(subquery-${k.r32(s + S_ID)})" } }
+    k.cstr(k.r64(k.r64(f + F_TABLE)))
+}
+
+priv fn column_called(t: u64, x: u64, place: u64) -> str needs { std.Unsafe, k.Sys } {
+    let c = k.r32(index_column(x, place)).to_i32()
+    if c == EXPRESSION { "<expr>" } else if c == ROW { "rowid" } else { k.cstr(k.r64(column_of(t, c))) }
+}
+
+priv fn explain_level(mut b: Build, mut w: Where, n: u64) needs { guest.App } fails { Bad } {
+    if b.explain != 2 { return }
+    let l = w.levels[n].way.clone()
+    let f = w.levels[n].source
+    let t = k.r64(f + F_TABLE)
+    if (l.flags & WAY_OR) != 0 || (w.plan.flags & WF_UNMATCHED) != 0 { if (l.flags & WAY_OR) != 0 { return } }
+    let search = !l.terms.is_empty() && (l.flags & WAY_VIRTUAL) == 0 || (w.plan.flags & WF_FIRST) != 0
+    let text = "${if search { "SEARCH" } else { "SCAN" }} ${source_name(f)}"
+    if (l.flags & WAY_VIRTUAL) != 0 { text = "$text VIRTUAL TABLE INDEX ${l.plan_number}:${if l.plan_text == 0 { "" } else { k.cstr(l.plan_text) }}" } else if l.index != 0 || (l.flags & WAY_AUTOMATIC) != 0 {
+        if (l.flags & WAY_AUTOMATIC) != 0 { text = "$text USING AUTOMATIC COVERING INDEX" } else if l.index == k.r64(t + TB_PK_INDEX) { if search { text = "$text USING PRIMARY KEY" } } else if (l.flags & WAY_COVERING) != 0 { text = "$text USING COVERING INDEX ${k.cstr(k.r64(l.index))}" } else { text = "$text USING INDEX ${k.cstr(k.r64(l.index))}" }
+        let parts: Vec<str> = []
+        for j in 0..l.equal { parts.push(if (l.flags & WAY_AUTOMATIC) != 0 { "${k.cstr(k.r64(column_of(t, w.plan.terms[l.terms[j].to_u64()].column)))}=?" } else { "${column_called(t, l.index, j)}=?" }) }
+        if l.lower { parts.push("${column_called(t, l.index, l.equal)}>?") }
+        if l.upper { parts.push("${column_called(t, l.index, l.equal)}<?") }
+        if !parts.is_empty() { text = "$text (${std.text.join(parts, " AND ")})" }
+    } else if search && !l.terms.is_empty() {
+        let range = if l.equal > 0 { "rowid=?" } else if l.lower && l.upper { "rowid>? AND rowid<?" } else if l.lower { "rowid>?" } else { "rowid<?" }
+        text = "$text USING INTEGER PRIMARY KEY ($range)"
+    }
+    if w.levels[n].partner != 0 { text = "$text LEFT-JOIN" }
+    let _ = b.line(text)
+}

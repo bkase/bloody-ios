@@ -6,13 +6,13 @@ errors, changes() and last_insert_rowid().
     python3 -I fixtures/sqlite/judge.py show FILE.sql          what the real one says, as it is compared
     python3 -I fixtures/sqlite/judge.py lines FILE.sql...      the statements as `bloody sql` and fixtures/swift/DbfSql read them
     python3 -I fixtures/sqlite/judge.py lines --from N --count N    the same of random ones
-    python3 -I fixtures/sqlite/judge.py apple FILE.txt...      against what DbfSql wrote on Apple's simulator, see apple/
+    python3 -I fixtures/sqlite/judge.py apple [FILE.txt...]    against what Apple's 3.43.2 said, see apple/
 
 The real one is the system's libsqlite3, called as an app would call it. Ours is `bloody sql`. When
 random statements differ, those that do not matter are left out, and the rest is printed: the same
 seed makes the same statements again.
 """
-import argparse, ctypes, os, random, signal, struct, subprocess, sys, tempfile, time
+import argparse, ctypes, gzip, os, random, signal, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -41,12 +41,21 @@ class Real:
     def settings(self):
         # As Apple's are: what Debian's differ in.
         self.run("PRAGMA recursive_triggers=0")
+        self.run("PRAGMA legacy_alter_table=1")
+        self.defend(True)
+
+    def defend(self, on):
+        """SQLITE_DBCONFIG_DEFENSIVE: nobody writes to the schema's own table."""
+        self.l.sqlite3_db_config(self.db, 1010, int(on), None)
 
     def close(self):
         self.l.sqlite3_close_v2(self.db)
 
     def run(self, text):
         """What a line of statements says, as lines."""
+        if text.startswith(".defensive"):
+            self.defend(text.endswith("1"))
+            return []
         l, db = self.l, self.db
         out = []
         b = text.encode() + b"\0"
@@ -172,12 +181,34 @@ def readable(line):
 
 def alike(statement, a, b):
     """Do both say the same? The order of rows only counts if the statement gives one."""
+    if statement.upper().startswith("EXPLAIN QUERY PLAN"):
+        a, b = numbered(a), numbered(b)
     if a == b:
         return True
     if "order by" in statement.lower() and "/*any*/" not in statement:
         return False
     rows = lambda x: (sorted(l for l in x if l.startswith("row ")), [l for l in x if not l.startswith("row ")])
     return rows(a) == rows(b)
+
+
+def by_chance(a, b):
+    """Did both give a row a number by chance? They do so after the largest number there is, and from
+    then on nothing can be compared."""
+    number = lambda x: int(x[-1].split(" ")[2]) if x and x[-1].startswith("end ") else 0
+    return number(a) != number(b) and min(number(a), number(b)) > 1 << 40
+
+
+def numbered(lines):
+    """The steps of a plan with numbers from 1: the real ones are places in a program."""
+    ids = {"i0": "i0"}
+    out = []
+    for l in lines:
+        w = l.split(" ")
+        if w[0] == "row" and len(w) == 5:
+            ids[w[1]] = f"i{len(ids)}"
+            w[1:3] = ids[w[1]], ids.get(w[2], w[2])
+        out.append(" ".join(w))
+    return out
 
 
 def difference(a, b):
@@ -197,7 +228,8 @@ class Skip(Exception):
 
 def statements(text):
     """The statements of a file: each ends with a semicolon at the end of a line. Lines that begin with
-    `--` are comments; `.new` begins again with an empty database."""
+    `--` are comments; `.new` begins again with an empty database, `.defensive 0` lets statements write
+    to the schema's own table."""
     out, now = [], []
     for l in text.split("\n"):
         if not now and (not l.strip() or l.startswith("--")):
@@ -253,7 +285,8 @@ def run_apple(a, path, bad):
     """A transcript: `> ` and the statements, then the answer, as far as the next one."""
     ours = Ours(a.bloody)
     count, name = 0, os.path.basename(path)
-    for part in open(path).read().split("\n> ")[1:]:
+    text = (gzip.open if path.endswith(".gz") else open)(path, "rt").read()
+    for part in ("\n" + text).split("\n> ")[1:]:
         s, *want = part.rstrip("\n").split("\n")
         if s.startswith("."):
             ours.close()
@@ -312,6 +345,8 @@ def random_test(a, seed):
                 break
         if failed:
             break
+    if failed and by_chance(*failed):
+        failed = None
     real.close()
     ours.close()
     if failed:

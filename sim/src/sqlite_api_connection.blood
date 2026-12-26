@@ -1,0 +1,1192 @@
+/// What the C interface does with connections and statements beyond [[prepare]] and [[step]]: opening in
+/// all its forms, `sqlite3_exec`, functions and collations of the app's, hooks, settings, backups, blobs
+/// that are read in pieces, databases as blocks of memory.
+namespace sqlite
+
+// ---- What there is once for the whole process -----------------------------------------------------------------
+
+/// Words of the block at the kit's root: `sqlite3_version`'s text, the variables
+/// `sqlite3_temp_directory` and `sqlite3_data_directory`, a NULL for columns that are not there, the
+/// function that hears of errors and its argument, functions for every new connection (a chain),
+/// file systems the app has registered (a chain), and the mutexes everybody shares.
+const GL_VERSION: u64 = 0
+const GL_TEMPORARY: u64 = 16
+const GL_DATA: u64 = 24
+const GL_NULL: u64 = 32
+const GL_LOG: u64 = 64
+const GL_BEGUN: u64 = 80
+const GL_EXTENSIONS: u64 = 88
+const GL_VFS: u64 = 96
+const GL_HEAP_LIMIT: u64 = 104
+const GL_HARD_LIMIT: u64 = 112
+const GL_MUTEXES: u64 = 128
+const GL_NOTHING: u64 = 640
+const GL_BYTES: u64 = 4096
+
+pub fn globals() -> u64 needs { std.Unsafe, k.Sys } {
+    let root = kits.root(kits.SQLITE)
+    if k.r64(root) == 0 {
+        let at = world.statics(GL_BYTES)
+        k.w64(root, at)
+        k.put_cstr(at + GL_VERSION, VERSION)
+        cell.set_null(at + GL_NULL)
+        for i in 0..14u64 { k.w64(at + GL_MUTEXES + i * M_BYTES, i) }
+    }
+    k.r64(root)
+}
+pub fn no_value() -> u64 needs { std.Unsafe, k.Sys } {
+    let v = globals() + GL_NULL
+    cell.set_null(v)
+    v
+}
+
+/// The variables of C that the library has.
+pub fn data_symbols(mut out: Map<str, u64>) needs { std.Unsafe, k.Sys } {
+    let at = globals()
+    out.insert("_sqlite3_version", at + GL_VERSION)
+    out.insert("_sqlite3_temp_directory", at + GL_TEMPORARY)
+    out.insert("_sqlite3_data_directory", at + GL_DATA)
+}
+
+/// `sqlite3_log`: only the app's own function hears it.
+pub fn say_to_log(code: u64, message: str) needs { guest.App } {
+    let at = globals()
+    let f = k.r64(at + GL_LOG)
+    if f == 0 { return }
+    let text = heap.alloc(message.len() + 1)
+    k.put_cstr(text, message)
+    let _ = guest.call(f, k.r64(at + GL_LOG + 8), code, text, 0)
+    heap.free(text)
+}
+
+/// `sqlite3_config`: most of it is about what the library is built of, and changes nothing here.
+pub fn configure(what: u64, rest: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = globals()
+    // Only the log and the callback of memory may be set once it runs.
+    if k.r64(at + GL_BEGUN) != 0 && what != 4 { return sqlite.codes.MISUSE }
+    match what {
+        16 => {
+            k.w64(at + GL_LOG, k.r64(rest))
+            k.w64(at + GL_LOG + 8, k.r64(rest + 8))
+            0
+        }
+        // 12, 19 and 21 are no settings, or need a build for them.
+        n => if n >= 1 && n <= 29 && n != 12 && n != 19 && n != 21 { 0 } else { sqlite.codes.ERROR }
+    }
+}
+pub fn has_begun() needs { std.Unsafe, k.Sys } { k.w64(globals() + GL_BEGUN, 1) }
+pub fn has_ended() needs { std.Unsafe, k.Sys } { k.w64(globals() + GL_BEGUN, 0) }
+/// `sqlite3_soft_heap_limit64` and its hard sister: nothing is limited, but it is remembered.
+pub fn heap_limit(hard: bool, n: i64) -> i64 needs { std.Unsafe, k.Sys } {
+    let at = globals() + (if hard { GL_HARD_LIMIT } else { GL_HEAP_LIMIT })
+    let was = k.r64(at).to_i64()
+    if n >= 0 { k.w64(at, n.to_u64()) }
+    was
+}
+
+// ---- Mutexes -----------------------------------------------------------------------------------------------------
+
+/// A mutex: its kind, the thread that has it (its number plus one), and how often.
+const M_KIND: u64 = 0
+const M_OWNER: u64 = 8
+const M_DEPTH: u64 = 16
+const M_BYTES: u64 = 24
+
+pub fn new_mutex(kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if kind >= 14 { return 0 }
+    if kind >= 2 { return globals() + GL_MUTEXES + kind * M_BYTES }
+    let m = heap.zalloc(M_BYTES)
+    k.w64(m + M_KIND, kind)
+    m
+}
+pub fn free_mutex(m: u64) needs { std.Unsafe, k.Sys } { if m != 0 && k.r64(m + M_KIND) < 2 { heap.free(m) } }
+/// Gets a mutex if nobody else has it.
+pub fn try_mutex(m: u64) -> bool needs { std.Unsafe } {
+    let me = sched.number(sched.current()) + 1
+    if k.r64(m + M_OWNER) != 0 && k.r64(m + M_OWNER) != me { return false }
+    k.w64(m + M_OWNER, me)
+    k.w64(m + M_DEPTH, k.r64(m + M_DEPTH) + 1)
+    true
+}
+pub fn enter_mutex(m: u64) needs { std.Unsafe, k.Call } { if m != 0 { while !try_mutex(m) { let _ = sched.block(m, world.FOREVER) } } }
+pub fn leave_mutex(m: u64) needs { std.Unsafe } {
+    if m == 0 || k.r64(m + M_DEPTH) == 0 { return }
+    k.w64(m + M_DEPTH, k.r64(m + M_DEPTH) - 1)
+    if k.r64(m + M_DEPTH) == 0 {
+        k.w64(m + M_OWNER, 0)
+        let _ = sched.wake(m, 1)
+    }
+}
+pub fn holds_mutex(m: u64) -> bool needs { std.Unsafe } { m == 0 || k.r64(m + M_OWNER) == sched.number(sched.current()) + 1 }
+
+// ---- Opening and closing --------------------------------------------------------------------------------------------
+
+/// `sqlite3_open_v2`: writes the connection to `to` and answers how it went.
+pub fn open_for_app(path: u64, to: u64, flags: u64, vfs: u64) -> u64 needs { guest.App } {
+    has_begun()
+    if to == 0 { return sqlite.codes.MISUSE }
+    let (code, db) = open_connection(path, flags, vfs)
+    k.w64(to, db)
+    if (flags & sqlite.codes.OPEN_FULLMUTEX) != 0 { k.w64(db + DB_MUTEX, new_mutex(1)) }
+    let ways = flags & 7
+    if code == 0 && ways != 1 && ways != 2 && ways != 6 { code = sqlite.codes.MISUSE }
+    if code != 0 {
+        if k.r64(db + DB_ERROR) != code { set_error(db, code) }
+        return code & 0xff
+    }
+    let one = k.r64(globals() + GL_EXTENSIONS)
+    while one != 0 {
+        let message = heap.zalloc(8)
+        let code = guest.call(k.r64(one + 8), db, message, globals() + GL_NOTHING, 0).to_u32().to_u64()
+        let words = k.r64(message)
+        if code != 0 { set_error_text(db, code, "automatic extension loading failed: ${if words == 0 { "" } else { k.cstr(words) }}") }
+        if words != 0 { heap.free(words) }
+        heap.free(message)
+        if code != 0 { return code }
+        one = k.r64(one)
+    }
+    0
+}
+/// `sqlite3_open16`: a new database is one in UTF-16.
+pub fn open_wide(path: u64, to: u64) -> u64 needs { guest.App } {
+    let (name, _) = if path == 0 { (0u64, 0u64) } else { sqlite.record.recode(path, wide_length(path), sqlite.codes.UTF16LE, sqlite.codes.UTF8) }
+    let code = open_for_app(name, to, 6, 0)
+    if name != 0 { heap.free(name) }
+    if code == 0 {
+        let db = k.r64(to)
+        k.w64(db + DB_ENCODING, sqlite.codes.UTF16LE)
+    }
+    code
+}
+pub fn close_for_app(db: u64, later: bool) -> u64 needs { guest.App } {
+    if db == 0 { return 0 }
+    if k.r64(db + DB_MAGIC) != MAGIC { return sqlite.codes.MISUSE }
+    tell(db, TRACE_CLOSE, db, 0)
+    let m = k.r64(db + DB_MUTEX)
+    let code = close_connection(db, later)
+    if code == 0 && !later { free_mutex(m) }
+    code
+}
+/// Adds a function that every new connection is shown to, or takes it out.
+pub fn extend_all(f: u64, add: bool) -> bool needs { std.Unsafe, k.Sys } {
+    let at = globals() + GL_EXTENSIONS
+    while k.r64(at) != 0 {
+        let one = k.r64(at)
+        if k.r64(one + 8) == f {
+            if !add {
+                k.w64(at, k.r64(one))
+                heap.free(one)
+            }
+            return true
+        }
+        at = one
+    }
+    if add {
+        let one = heap.zalloc(16)
+        k.w64(one + 8, f)
+        k.w64(at, one)
+    }
+    false
+}
+pub fn extend_none() needs { std.Unsafe, k.Sys } { while k.r64(globals() + GL_EXTENSIONS) != 0 { let _ = extend_all(k.r64(k.r64(globals() + GL_EXTENSIONS) + 8), false) } }
+
+// ---- Statements ------------------------------------------------------------------------------------------------------
+
+/// Flags of a statement: it was made by a function that keeps its text, so that errors are told at once
+/// and with their code, and it is made again when the schema changes.
+pub const KEEPS_TEXT: u32 = 0x80
+
+/// `sqlite3_prepare_v3` and its older forms.
+pub fn prepare_for_app(db: u64, sql: u64, bytes: i64, flags: u32, to: u64, tail: u64) -> u64 needs { guest.App } {
+    if to != 0 { k.w64(to, 0) }
+    if db == 0 || sql == 0 || to == 0 || k.r64(db + DB_MAGIC) != MAGIC { return sqlite.codes.MISUSE }
+    enter_mutex(k.r64(db + DB_MUTEX))
+    let p = prepare(db, sql, bytes, flags)
+    leave_mutex(k.r64(db + DB_MUTEX))
+    k.w64(to, p.statement)
+    if tail != 0 { k.w64(tail, p.tail) }
+    if p.code != 0 && k.r64(globals() + GL_LOG) != 0 { say_to_log(p.code, "${error_text(db)} in \"${k.cstr(sql)}\"") }
+    masked(db, p.code)
+}
+pub fn prepare_wide(db: u64, sql: u64, bytes: i64, flags: u32, to: u64, tail: u64) -> u64 needs { guest.App } {
+    if sql == 0 { return sqlite.codes.MISUSE }
+    let n: u64 = 0
+    while (bytes < 0 || n + 1 < bytes.to_u64()) && k.r16(sql + n) != 0 { n += 2 }
+    let (text, _) = sqlite.record.recode(sql, n, sqlite.codes.UTF16LE, sqlite.codes.UTF8)
+    let end = heap.zalloc(8)
+    let code = prepare_for_app(db, text, -1, flags, to, end)
+    if tail != 0 && k.r64(end) != 0 {
+        // As many units of UTF-16 further as the characters that were read have.
+        let units: u64 = 0
+        let p = text
+        while p < k.r64(end) {
+            let c = k.r8(p)
+            if (c & 0xc0) != 0x80 { units += if c >= 0xf0 { 2 } else { 1 } }
+            p += 1
+        }
+        k.w64(tail, sql + units * 2)
+    }
+    heap.free(end)
+    heap.free(text)
+    code
+}
+
+/// `sqlite3_step`.
+pub fn step_for_app(st: u64) -> u64 needs { guest.App } {
+    if st == 0 { return sqlite.codes.MISUSE }
+    let db = k.r64(st + ST_DB)
+    enter_mutex(k.r64(db + DB_MUTEX))
+    let watched = k.r64(db + DB_TRACE) != 0 || k.r64(db + DB_PROFILE) != 0
+    if watched && k.r64(st + ST_STATE) != RUNNING {
+        k.w64(st + ST_STARTED, sched.now() + 1)
+        tell(db, TRACE_STATEMENT, st, k.r64(st + ST_SQL))
+    }
+    let code = step(st)
+    if watched { if code == sqlite.codes.ROW { tell(db, TRACE_ROW, st, 0) } else { tell_time(st) } }
+    leave_mutex(k.r64(db + DB_MUTEX))
+    if code == sqlite.codes.ROW || code == sqlite.codes.DONE { return code }
+    if k.r64(globals() + GL_LOG) != 0 { say_to_log(code, "statement aborts at ${k.r64(st + ST_PC)}: [${k.cstr(k.r64(st + ST_SQL))}] ${error_text(db)}") }
+    if (k.r64(st + ST_PREPARED_WITH) & KEEPS_TEXT.to_u64()) == 0 { return sqlite.codes.ERROR }
+    masked(db, code)
+}
+/// Says how a statement's last run ended, and leaves that as the connection's error.
+priv fn ended(db: u64, code: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if code == 0 { set_error(db, 0) }
+    masked(db, code)
+}
+pub fn reset_for_app(st: u64) -> u64 needs { guest.App } {
+    if st == 0 { return 0 }
+    let db = k.r64(st + ST_DB)
+    if k.r64(st + ST_STATE) == READY { return 0 }
+    enter_mutex(k.r64(db + DB_MUTEX))
+    tell_time(st)
+    let code = ended(db, reset(st))
+    leave_mutex(k.r64(db + DB_MUTEX))
+    code
+}
+pub fn finalize_for_app(st: u64) -> u64 needs { guest.App } {
+    if st == 0 { return 0 }
+    let db = k.r64(st + ST_DB)
+    let last = k.r64(db + DB_CLOSED) != 0 && k.r64(st + ST_NEXT) == 0 && k.r64(st + ST_PREVIOUS) == 0
+    enter_mutex(k.r64(db + DB_MUTEX))
+    tell_time(st)
+    let ran = k.r64(st + ST_STATE) != READY
+    if last { return finalize(st) & 0xff }
+    let code = finalize(st)
+    let code = if ran { ended(db, code) } else { masked(db, code) }
+    leave_mutex(k.r64(db + DB_MUTEX))
+    code
+}
+
+/// `sqlite3_exec`: `each` is called with every row as texts.
+pub fn exec_for_app(db: u64, sql: u64, each: u64, argument: u64, message: u64) -> u64 needs { guest.App } {
+    if message != 0 { k.w64(message, 0) }
+    if db == 0 || k.r64(db + DB_MAGIC) != MAGIC { return sqlite.codes.MISUSE }
+    set_error(db, 0)
+    let code: u64 = 0
+    let slot = heap.zalloc(16)
+    let at = if sql == 0 { slot + 8 } else { sql }
+    while code == 0 && k.r8(at) != 0 {
+        code = prepare_for_app(db, at, -1, KEEPS_TEXT, slot, slot + 8)
+        if code != 0 { break }
+        at = k.r64(slot + 8)
+        let st = k.r64(slot)
+        k.w64(slot + 8, 0)
+        if st == 0 { continue }
+        code = rows_as_texts(db, st, each, argument)
+    }
+    heap.free(slot)
+    if code != 0 && message != 0 {
+        let words = error_text(db)
+        let to = heap.alloc(words.len() + 1)
+        k.put_cstr(to, words)
+        k.w64(message, to)
+    }
+    code
+}
+priv fn rows_as_texts(db: u64, st: u64, each: u64, argument: u64) -> u64 needs { guest.App } {
+    let n = k.r64(k.r64(st + ST_PROGRAM) + PR_NCOLUMNS)
+    // Names first, then the texts.
+    let words = heap.zalloc((n * 2 + 1) * 8)
+    let names = words + (n + 1) * 8
+    let code = step_for_app(st)
+    while each != 0 && code == sqlite.codes.ROW {
+        for i in 0..n {
+            k.w64(names + i * 8, column_word(st, i.to_i64(), 0))
+            k.w64(words + i * 8, value_text(column_value(st, i.to_i64())))
+        }
+        k.w64(words + n * 8, 0)
+        if guest.call(each, argument, n, words, names).to_u32() != 0 {
+            heap.free(words)
+            let _ = finalize_for_app(st)
+            return note_code(db, sqlite.codes.ABORT)
+        }
+        code = step_for_app(st)
+    }
+    while code == sqlite.codes.ROW { code = step_for_app(st) }
+    heap.free(words)
+    if code == sqlite.codes.DONE { return finalize_for_app(st) }
+    // The error's words must outlive the statement.
+    let error = k.r64(db + DB_ERROR)
+    let said = error_text(db)
+    let _ = finalize_for_app(st)
+    set_error_text(db, error, said)
+    code
+}
+
+/// `sqlite3_get_table`: all rows as one array of texts, names first. The word before it has how many.
+pub fn whole_table(db: u64, sql: u64, to: u64, rows_to: u64, columns_to: u64, message: u64) -> u64 needs { guest.App } {
+    if message != 0 { k.w64(message, 0) }
+    if to == 0 { return sqlite.codes.MISUSE }
+    k.w64(to, 0)
+    let found: Vec<u64> = []
+    let (rows, columns): (u64, u64) = (0, 0)
+    let slot = heap.zalloc(16)
+    let at = sql
+    let code: u64 = 0
+    while code == 0 && at != 0 && k.r8(at) != 0 {
+        code = prepare_for_app(db, at, -1, KEEPS_TEXT, slot, slot + 8)
+        if code != 0 { break }
+        at = k.r64(slot + 8)
+        let st = k.r64(slot)
+        if st == 0 { continue }
+        let step = step_for_app(st)
+        while step == sqlite.codes.ROW {
+            if columns == 0 {
+                columns = k.r64(k.r64(st + ST_PROGRAM) + PR_NCOLUMNS)
+                for i in 0..columns { found.push(copied_text(column_word(st, i.to_i64(), 0))) }
+            }
+            for i in 0..columns { found.push(copied_text(value_text(column_value(st, i.to_i64())))) }
+            rows += 1
+            step = step_for_app(st)
+        }
+        let ended = finalize_for_app(st)
+        code = if step == sqlite.codes.DONE { ended } else { step }
+    }
+    heap.free(slot)
+    if code != 0 {
+        for one in found { if one != 0 { heap.free(one) } }
+        if message != 0 { k.w64(message, copied_text(error_words(db))) }
+        return code
+    }
+    let list = heap.zalloc((found.len() + 2) * 8)
+    k.w64(list, found.len())
+    for i in 0..found.len() { k.w64(list + 8 + i * 8, found[i]) }
+    k.w64(to, list + 8)
+    if rows_to != 0 { k.w32(rows_to, rows.to_u32()) }
+    if columns_to != 0 { k.w32(columns_to, columns.to_u32()) }
+    0
+}
+pub fn free_table(at: u64) needs { std.Unsafe, k.Sys } {
+    if at == 0 { return }
+    for i in 0..k.r64(at - 8) { if k.r64(at + i * 8) != 0 { heap.free(k.r64(at + i * 8)) } }
+    heap.free(at - 8)
+}
+pub fn copied_text(at: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if at == 0 { return 0 }
+    let n = k.cstr_len(at)
+    let to = heap.alloc(n + 1)
+    let _ = k.Sys.memcpy(to, at, n + 1)
+    to
+}
+/// `sqlite3_errmsg`: stays until the next call.
+pub fn error_words(db: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if db == 0 { return objc.sel(words_of(sqlite.codes.NOMEM)) }
+    if k.r64(db + DB_MAGIC) != MAGIC { return objc.sel(words_of(sqlite.codes.MISUSE)) }
+    if k.r64(db + DB_MESSAGE) != 0 { k.r64(db + DB_MESSAGE) } else { objc.sel(words_of(k.r64(db + DB_ERROR))) }
+}
+pub fn error_words_wide(db: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let words = error_words(db)
+    let (wide, n) = sqlite.record.recode(words, k.cstr_len(words), sqlite.codes.UTF8, sqlite.codes.UTF16LE)
+    if db == 0 { return wide }
+    if k.r64(db + DB_MESSAGE16) != 0 { heap.free(k.r64(db + DB_MESSAGE16)) }
+    k.w64(db + DB_MESSAGE16, wide)
+    let _ = n
+    wide
+}
+
+/// `sqlite3_expanded_sql`: the statement's text with the values its parameters have.
+pub fn expanded(st: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if st == 0 || k.r64(st + ST_SQL) == 0 { return 0 }
+    let out = Text.new()
+    let at = k.r64(st + ST_SQL)
+    let end = at + k.cstr_len(at)
+    let next: u64 = 1
+    while at < end {
+        let (token, n) = next_token(at, end)
+        if n == 0 { break }
+        if token == T_VARIABLE {
+            let i = next
+            if k.r8(at) != '?' { i = parameter_named_there(st, at, n) } else if n > 1 { i = cell.read_int(at + 1, n - 1).to_u64() }
+            next = std.num.max(next, i + 1)
+            write_literal(mut out, k.r64(st + ST_PARAMETERS) + (i - 1) * cell.BYTES)
+        } else { out.add(at, n) }
+        at += n
+    }
+    out.ended()
+}
+priv fn parameter_named_there(st: u64, at: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let name = heap.alloc(n + 1)
+    let _ = k.Sys.memcpy(name, at, n)
+    k.w8(name + n, 0)
+    let i = parameter_named(st, name)
+    heap.free(name)
+    i
+}
+/// A value as one would write it in a statement.
+priv fn write_literal(mut out: Text, v: u64) needs { std.Unsafe, k.Sys } {
+    match cell.kind(v) {
+        cell.NULL => out.say("NULL")
+        cell.INTEGER | cell.REAL => {
+            let (at, n) = cell.text(v)
+            out.add(at, n)
+        }
+        cell.TEXT => {
+            let (at, n) = cell.text(v)
+            out.push('\'')
+            for i in 0..n {
+                if k.r8(at + i) == '\'' { out.push('\'') }
+                out.push(k.r8(at + i))
+            }
+            out.push('\'')
+        }
+        _ => {
+            if (k.r8(v + cell.V_FLAGS) & cell.F_ZEROS) != 0 && cell.length(v) == 0 { return out.say("zeroblob(${k.r32(v + cell.V_ZEROS)})") }
+            let (at, n) = cell.text(v)
+            out.say("x'")
+            for i in 0..n {
+                out.push("0123456789abcdef".byte((k.r8(at + i) >> 4).to_u64()))
+                out.push("0123456789abcdef".byte((k.r8(at + i) & 15).to_u64()))
+            }
+            out.push('\'')
+        }
+    }
+}
+
+/// `sqlite3_normalized_sql`: the same text for all statements that only differ in their literals.
+pub fn normalized(st: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if st == 0 || k.r64(st + ST_SQL) == 0 { return 0 }
+    if k.r64(st + ST_NORMALIZED) != 0 { return k.r64(st + ST_NORMALIZED) }
+    let out = Text.new()
+    let at = k.r64(st + ST_SQL)
+    let end = at + k.cstr_len(at)
+    let before: u32 = 0
+    // Where the list of an IN begins, and how deep it is.
+    let (list, list_depth, depth): (u64, u64, u64) = (0, 0, 0)
+    while at < end {
+        let (token, n) = next_token(at, end)
+        if n == 0 { break }
+        match token {
+            T_SPACE => {
+                at += n
+                continue
+            }
+            T_NULL if before == T_IS || before == T_NOT => {
+                word_apart(mut out)
+                out.say("NULL")
+            }
+            T_NULL | T_STRING | T_INTEGER | T_FLOAT | T_VARIABLE | T_BLOB => {
+                word_apart(mut out)
+                out.push('?')
+            }
+            T_LP => {
+                depth += 1
+                if before == T_IN {
+                    list = out.n + 1
+                    list_depth = depth
+                }
+                if before == T_IN { word_apart(mut out) }
+                out.push('(')
+                if before == T_IN { list = out.n }
+            }
+            T_RP => {
+                if list != 0 && list_depth == depth {
+                    out.n = list
+                    out.say("?,?,?")
+                    list = 0
+                }
+                if depth > 0 { depth -= 1 }
+                out.push(')')
+            }
+            T_ID => {
+                list = 0
+                word_apart(mut out)
+                for i in 0..n { out.push(lower(k.r8(at + i))) }
+            }
+            _ => {
+                if token == T_SELECT { list = 0 }
+                if is_name_byte(k.r8(at)) { word_apart(mut out) }
+                for i in 0..n { out.push(upper(k.r8(at + i))) }
+            }
+        }
+        before = token
+        at += n
+    }
+    if before != T_SEMI { out.push(';') }
+    k.w64(st + ST_NORMALIZED, out.ended())
+    k.r64(st + ST_NORMALIZED)
+}
+/// A space if a word would run into the one before.
+priv fn word_apart(mut out: Text) needs { std.Unsafe, k.Sys } { if out.n > 0 && is_name_byte(k.r8(out.at + out.n - 1)) { out.push(' ') } }
+
+/// `sqlite3_complete`: does the text end with a statement's semicolon? Those inside a trigger are not
+/// its end.
+pub fn is_complete(sql: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let at = sql
+    let end = at + k.cstr_len(at)
+    // 0 nothing yet, 1 after a semicolon, 2 inside a statement, 3 EXPLAIN, 4 CREATE, 5 inside a trigger, 6 a semicolon in it, 7 END after that.
+    let state: u64 = 0
+    while at < end {
+        let (token, n) = next_token(at, end)
+        // A comment or text without an end.
+        if n == 0 || token == T_ILLEGAL && (k.r8(at) == '\'' || k.r8(at) == '"' || k.r8(at) == '`' || k.r8(at) == '[') { return false }
+        if token == T_SPACE && n >= 2 && k.r8(at) == '/' && (n < 4 || k.r8(at + n - 1) != '/' || k.r8(at + n - 2) != '*') { return false }
+        at += n
+        if token == T_SPACE { continue }
+        state = match state {
+            0 | 1 => if token == T_SEMI { 1 } else if token == T_EXPLAIN { 3 } else if token == T_CREATE { 4 } else { 2 }
+            2 => if token == T_SEMI { 1 } else { 2 }
+            3 => if token == T_SEMI { 1 } else if token == T_CREATE { 4 } else if token == T_QUERY || token == T_PLAN || token == T_EXPLAIN { 3 } else { 2 }
+            4 => if token == T_SEMI { 1 } else if token == T_TEMP { 4 } else if token == T_TRIGGER { 5 } else { 2 }
+            5 => if token == T_SEMI { 6 } else { 5 }
+            6 => if token == T_SEMI { 6 } else if token == T_END { 7 } else { 5 }
+            _ => if token == T_SEMI { 1 } else { 5 }
+        }
+    }
+    state == 1
+}
+
+// ---- Being told what happens ---------------------------------------------------------------------------------------------
+
+const TRACE_STATEMENT: u64 = 1
+const TRACE_TIME: u64 = 2
+const TRACE_ROW: u64 = 4
+const TRACE_CLOSE: u64 = 8
+
+/// `sqlite3_trace_v2`'s function hears of an event it asked for. The one of `sqlite3_trace` gets only
+/// the text, with its values in it.
+priv fn tell(db: u64, what: u64, p: u64, x: u64) needs { guest.App } {
+    let f = k.r64(db + DB_TRACE)
+    if f == 0 { return }
+    let mask = k.r64(db + DB_TRACE + 16)
+    if mask == 0 {
+        if what != TRACE_STATEMENT { return }
+        let text = expanded(p)
+        let _ = guest.call(f, k.r64(db + DB_TRACE + 8), text, 0, 0)
+        heap.free(text)
+        return
+    }
+    if (mask & what) != 0 { let _ = guest.call(f, what, k.r64(db + DB_TRACE + 8), p, x) }
+}
+/// How long a run took, once at its end.
+priv fn tell_time(st: u64) needs { guest.App } {
+    let began = k.r64(st + ST_STARTED)
+    if began == 0 { return }
+    k.w64(st + ST_STARTED, 0)
+    let db = k.r64(st + ST_DB)
+    let took = sched.now() + 1 - began
+    if k.r64(db + DB_PROFILE) != 0 { let _ = guest.call(k.r64(db + DB_PROFILE), k.r64(db + DB_PROFILE + 8), k.r64(st + ST_SQL), took, 0) }
+    if (k.r64(db + DB_TRACE + 16) & TRACE_TIME) != 0 {
+        let at = heap.alloc(8)
+        k.w64(at, took)
+        tell(db, TRACE_TIME, st, at)
+        heap.free(at)
+    }
+}
+
+/// Sets a hook, a function and its argument, and answers what the argument was.
+pub fn set_hook(db: u64, which: u64, f: u64, argument: u64) -> u64 needs { std.Unsafe } {
+    let was = k.r64(db + which + 8)
+    k.w64(db + which, f)
+    k.w64(db + which + 8, argument)
+    was
+}
+pub fn set_progress(db: u64, steps: i64, f: u64, argument: u64) needs { std.Unsafe } {
+    let on = steps > 0 && f != 0
+    k.w64(db + DB_PROGRESS, if on { f } else { 0 })
+    k.w64(db + DB_PROGRESS + 8, if on { argument } else { 0 })
+    k.w64(db + DB_PROGRESS + 16, if on { steps.to_u64() } else { 0 })
+    k.w64(db + DB_PROGRESS + 24, 0)
+    k.w64(db + DB_ATTENTION, if on || k.r64(db + DB_INTERRUPTED) != 0 { 1 } else { 0 })
+}
+pub fn interrupt(db: u64) needs { std.Unsafe } {
+    k.w64(db + DB_INTERRUPTED, 1)
+    k.w64(db + DB_ATTENTION, 1)
+}
+pub fn set_busy_function(db: u64, f: u64, argument: u64) needs { guest.App } {
+    k.w64(db + DB_BUSY, f)
+    k.w64(db + DB_BUSY + 8, argument)
+    k.w64(db + DB_BUSY_TIMEOUT, 0)
+    for i in 0..k.r64(db + DB_COUNT) { if store_of(db, i) != 0 { sqlite.store.set_busy_handler(store_of(db, i), f, argument) } }
+}
+
+/// A value of the row that `sqlite3_preupdate_hook`'s function is told of: before (`old`) or after.
+pub fn preupdate_value(db: u64, i: i64, to: u64, old: bool) -> u64 needs { guest.App } {
+    let p = k.r64(db + DB_PREUPDATE)
+    let kind = if p == 0 { 0u64 } else { k.r64(p + PU_KIND) }
+    if p == 0 || old && kind == 18 || !old && kind == 9 { return note_code(db, sqlite.codes.MISUSE) }
+    let t = k.r64(p + PU_TABLE)
+    let n = columns_of(t).to_u64()
+    if i < 0 || i >= n.to_i64() { return note_code(db, sqlite.codes.RANGE) }
+    if k.r64(p + PU_VALUES) == 0 {
+        let values = heap.zalloc(8 + n * 2 * cell.BYTES)
+        k.w64(values, n * 2)
+        for j in 0..n * 2 { cell.set_null(values + 8 + j * cell.BYTES) }
+        k.w64(p + PU_VALUES, values)
+    }
+    let v = k.r64(p + PU_VALUES) + 8 + (i.to_u64() + (if old { 0 } else { n })) * cell.BYTES
+    k.w64(to, v)
+    if pk_of(t).to_i64() == i {
+        cell.set_int(v, k.r64(p + (if old { PU_OLD_ROW } else { PU_NEW_ROW })).to_i64())
+        return 0
+    }
+    let (at, bytes) = if old { (k.r64(p + PU_OLD), k.r64(p + PU_OLD_BYTES)) } else {
+        let new = k.r64(p + PU_NEW)
+        if new == 0 { (0u64, 0u64) } else { cell.text(new) }
+    }
+    if at == 0 { return 0 }
+    // Where the column is in the record, and how it is read: see [[Build.target]].
+    let c = k.r64(t + TB_COLUMNS) + i.to_u64() * 8
+    let place = k.r32(c).to_i32()
+    if place < 0 { return 0 }
+    value_in_record(at, bytes, place.to_u64(), k.r64(db + DB_ENCODING), v)
+    if k.r8(c + 4) == cell.A_REAL && cell.kind(v) == cell.INTEGER { cell.set_real(v, cell.int(v).to_f64()) }
+    0
+}
+/// The value at a place of a record, NULL behind its last.
+priv fn value_in_record(at: u64, bytes: u64, place: u64, encoding: u64, to: u64) needs { std.Unsafe, k.Sys } {
+    let all = sqlite.record.fields(at, bytes)
+    for _ in 0..place { let _ = all.next() }
+    let one = all.next()
+    if one.t == sqlite.record.NO_COLUMN { return cell.set_null(to) }
+    let there = heap.zalloc(cell.BYTES)
+    let recoded = sqlite.record.decode(one, there, encoding)
+    cell.copy(to, there)
+    if recoded { heap.free(k.r64(there + cell.V_WORD)) }
+    heap.free(there)
+}
+
+// ---- Functions, collations ------------------------------------------------------------------------------------------------
+
+/// An app's function as it is being made.
+pub struct NewFunction {
+    pub name: u64
+    pub arguments: i64
+    pub flags: u64
+    pub data: u64
+    pub call: u64 = 0
+    pub step: u64 = 0
+    pub final: u64 = 0
+    pub value: u64 = 0
+    pub inverse: u64 = 0
+    pub destroy: u64 = 0
+}
+pub fn create_function(db: u64, new: NewFunction) -> u64 needs { guest.App } {
+    let code = add_function(db, new)
+    if code != 0 && new.destroy != 0 { let _ = guest.call(new.destroy, new.data, 0, 0, 0) }
+    masked(db, code)
+}
+priv fn add_function(db: u64, new: NewFunction) -> u64 needs { guest.App } {
+    if new.name == 0 || new.arguments < -1 || new.arguments > 127 || k.cstr_len(new.name) > 255 || new.call != 0 && (new.final != 0 || new.step != 0) || (new.step == 0) != (new.final == 0) || (new.value == 0) != (new.inverse == 0) {
+        set_error(db, sqlite.codes.MISUSE)
+        return sqlite.codes.MISUSE
+    }
+    set_error(db, 0)
+    let at = db + DB_FUNCTIONS
+    while k.r64(at) != 0 && !(same_name(k.r64(k.r64(at) + FN_NAME), new.name) && k.r64(k.r64(at) + FN_NARGS).to_i64() == new.arguments) { at = k.r64(at) + FN_NEXT }
+    let old = k.r64(at)
+    if old != 0 && k.r64(db + DB_RUNNING) > 0 {
+        set_error_text(db, sqlite.codes.BUSY, "unable to delete/modify user-function due to active statements")
+        return sqlite.codes.BUSY
+    }
+    if old != 0 {
+        // Statements that call it must be made again.
+        expire_all(db)
+        k.w64(at, k.r64(old + FN_NEXT))
+        free_function(old)
+    } else if new.call == 0 && new.step == 0 { return 0 }
+    let n = k.cstr_len(new.name)
+    let f = heap.zalloc(FN_BYTES + n + 1)
+    let _ = k.Sys.memcpy(f + FN_BYTES, new.name, n)
+    k.w64(f + FN_NAME, f + FN_BYTES)
+    k.w64(f + FN_NARGS, new.arguments.to_u64())
+    k.w64(f + FN_FLAGS, new.flags & ~7u64)
+    k.w64(f + FN_ENCODING, new.flags & 7)
+    k.w64(f + FN_DATA, new.data)
+    k.w64(f + FN_CALL, new.call)
+    k.w64(f + FN_STEP, new.step)
+    k.w64(f + FN_FINAL, new.final)
+    k.w64(f + FN_VALUE, new.value)
+    k.w64(f + FN_INVERSE, new.inverse)
+    k.w64(f + FN_DESTROY, new.destroy)
+    let shared = heap.alloc(8)
+    k.w64(shared, 1)
+    k.w64(f + FN_SHARED, shared)
+    k.w64(f + FN_NEXT, k.r64(db + DB_FUNCTIONS))
+    k.w64(db + DB_FUNCTIONS, f)
+    0
+}
+
+pub fn create_collation(db: u64, name: u64, encoding: u64, data: u64, compare: u64, destroy: u64) -> u64 needs { guest.App } {
+    if name == 0 { return note_code(db, sqlite.codes.MISUSE) }
+    let encoding = match encoding {
+        sqlite.codes.UTF16 | sqlite.codes.UTF16_ALIGNED => sqlite.codes.UTF16LE
+        one => one
+    }
+    if encoding < 1 || encoding > 3 { return note_code(db, sqlite.codes.MISUSE) }
+    set_error(db, 0)
+    let at = db + DB_COLLATIONS
+    while k.r64(at) != 0 && !same_name(k.r64(k.r64(at) + CO_NAME), name) { at = k.r64(at) + CO_NEXT }
+    let old = k.r64(at)
+    if old != 0 && k.r64(db + DB_RUNNING) > 0 {
+        set_error_text(db, sqlite.codes.BUSY, "unable to delete/modify collation sequence due to active statements")
+        return sqlite.codes.BUSY
+    }
+    expire_all(db)
+    if old != 0 {
+        k.w64(at, k.r64(old + CO_NEXT))
+        free_collation(old)
+    }
+    if compare == 0 { return 0 }
+    let c = heap.zalloc(CO_BYTES)
+    k.w64(c + CO_FUNCTION, compare)
+    k.w64(c + CO_DATA, data)
+    k.w64(c + CO_ENCODING, encoding)
+    k.w64(c + CO_NAME, copied_text(name))
+    k.w64(c + CO_DESTROY, destroy)
+    k.w64(c + CO_NEXT, k.r64(db + DB_COLLATIONS))
+    k.w64(db + DB_COLLATIONS, c)
+    0
+}
+
+// ---- Settings -------------------------------------------------------------------------------------------------------------------
+
+/// `sqlite3_db_config`'s numbers from 1002 on, and the settings they are.
+const SWITCHES: [u64; 18] = [
+    CONN_FOREIGN_KEYS, CONN_TRIGGERS, CONN_FTS3_TOKENIZER, CONN_LOAD_EXTENSION, CONN_NO_CHECKPOINT, CONN_QPSG, CONN_TRIGGER_EQP, CONN_RESET, CONN_DEFENSIVE, CONN_WRITABLE_SCHEMA
+    CONN_LEGACY_ALTER, CONN_DQS_DML, CONN_DQS_DDL, CONN_VIEWS, CONN_LEGACY_FORMAT, CONN_TRUSTED, CONN_STATEMENT_STATUS, CONN_REVERSE_SCANS
+]
+pub fn configure_connection(db: u64, what: u64, rest: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if what == 1000 {
+        name_database_again(db, k.r64(rest))
+        return 0
+    }
+    if what == 1001 { return 0 }
+    if what < 1002 || what >= 1002 + SWITCHES.len() { return sqlite.codes.ERROR }
+    let flag = SWITCHES[what - 1002]
+    let on = k.r32(rest).to_i32()
+    let to = k.r64(rest + 8)
+    let was = k.r64(db + DB_FLAGS)
+    if on >= 0 { set_setting(db, flag, on > 0) }
+    if k.r64(db + DB_FLAGS) != was { expire_all(db) }
+    if to != 0 { k.w32(to, if setting(db, flag) { 1 } else { 0 }) }
+    0
+}
+priv fn name_database_again(db: u64, name: u64) needs { std.Unsafe, k.Sys } {
+    let at = attached(db, 0) + AT_NAME
+    heap.free(k.r64(at))
+    k.w64(at, copied_text(name))
+}
+pub fn set_limit(db: u64, which: i64, value: i64) -> i64 needs { std.Unsafe } {
+    if which < 0 || which >= HARD_LIMITS.len().to_i64() { return -1 }
+    let at = db + DB_LIMITS + which.to_u64() * 4
+    let was = k.r32(at).to_i64()
+    if value >= 0 { k.w32(at, std.num.max(std.num.min(value, HARD_LIMITS[which.to_u64()].to_i64()), if which == 0 { 1 } else { 0 }).to_u32()) }
+    was
+}
+
+/// The number of a database by its name, `main` for none, or an error for one we do not have.
+pub fn database_for(db: u64, name: u64) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    if name == 0 { return .Some(0) }
+    let i = database_named(db, name)
+    if i >= 0 { return .Some(i.to_u64()) }
+    set_error_text(db, sqlite.codes.ERROR, "unknown database: ${k.cstr(name)}")
+    .None
+}
+/// `sqlite3_wal_checkpoint_v2`.
+pub fn checkpoint_for_app(db: u64, name: u64, how: i64, frames_to: u64, done_to: u64) -> u64 needs { guest.App } {
+    if frames_to != 0 { k.w32(frames_to, 0xffff_ffff) }
+    if done_to != 0 { k.w32(done_to, 0xffff_ffff) }
+    if how < 0 || how > 3 { return sqlite.codes.MISUSE }
+    let all = name == 0 || k.r8(name) == 0
+    let only: u64 = 0
+    if !all {
+        if database_for(db, name) is .Some(i) { only = i } else { return sqlite.codes.ERROR }
+    }
+    k.w64(db + DB_ERROR, 0)
+    let busy = false
+    for i in 0..k.r64(db + DB_COUNT) {
+        let store = store_of(db, i)
+        if store == 0 || !all && i != only { continue }
+        try {
+            let c = sqlite.store.checkpoint(store, how.to_u64())?
+            if i == 0 || !all {
+                if frames_to != 0 { k.w32(frames_to, c.frames.to_i32().to_u32()) }
+                if done_to != 0 { k.w32(done_to, c.done.to_i32().to_u32()) }
+            }
+            if c.busy != 0 { busy = true }
+        } catch { sqlite.store.Fault { code } => if (code & 0xff) == sqlite.codes.BUSY { busy = true } else { return note_code(db, code) } }
+    }
+    note_code(db, if busy { sqlite.codes.BUSY } else { 0 })
+}
+/// `sqlite3_txn_state`: 0 none, 1 reads, 2 writes; -1 for a database that is not there.
+pub fn transaction_state(db: u64, name: u64) -> i64 needs { guest.App } {
+    let most: u64 = 0
+    let only: i64 = -1
+    if name != 0 {
+        only = database_named(db, name)
+        if only < 0 { return -1 }
+    }
+    for i in 0..k.r64(db + DB_COUNT) { if store_of(db, i) != 0 && (only < 0 || only == i.to_i64()) { most = std.num.max(most, std.num.min(sqlite.store.state(store_of(db, i)), 2)) } }
+    most.to_i64()
+}
+
+/// `sqlite3_db_filename`: a block that `sqlite3_uri_parameter` can read more from, in the form
+/// `sqlite3_create_filename` makes.
+pub fn filename_of(db: u64, name: u64) -> u64 needs { guest.App } {
+    let i = if name == 0 { 0i64 } else { database_named(db, name) }
+    if i < 0 { return 0 }
+    let at = attached(db, i.to_u64())
+    if k.r64(at + AT_FILENAME) == 0 {
+        k.w64(at + AT_FILENAME, new_filename("", "", "", []))
+    }
+    k.r64(at + AT_FILENAME)
+}
+/// Four zeros, the path, parameters as key and value, an empty text, the journal's path, the log's.
+/// The address is that of the path.
+pub fn new_filename(path: str, journal: str, log: str, parameters: [(str, str)]) -> u64 needs { std.Unsafe, k.Sys } {
+    let texts: Vec<str> = [path.clone()]
+    for p in parameters {
+        texts.push(p.0.clone())
+        texts.push(p.1.clone())
+    }
+    texts.push("")
+    texts.push(journal.clone())
+    texts.push(log.clone())
+    let n: u64 = 16
+    for t in texts { n += t.len() + 1 }
+    let block = heap.zalloc(n)
+    let at = block + 8
+    for t in texts {
+        k.put_cstr(at, t)
+        at += t.len() + 1
+    }
+    block + 8
+}
+pub fn free_filename(at: u64) needs { std.Unsafe, k.Sys } { if at != 0 { heap.free(at - 8) } }
+/// Parameter `i` of a filename as key and value, or 0.
+priv fn filename_pair(at: u64, i: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let p = at + k.cstr_len(at) + 1
+    let left = i
+    while k.r8(p) != 0 {
+        let value = p + k.cstr_len(p) + 1
+        if left == 0 { return (p, value) }
+        left -= 1
+        p = value + k.cstr_len(value) + 1
+    }
+    (0, p + 1)
+}
+pub fn filename_key(at: u64, i: i64) -> u64 needs { std.Unsafe, k.Sys } { if at == 0 || i < 0 { 0 } else { filename_pair(at, i.to_u64()).0 } }
+pub fn filename_parameter(at: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if at == 0 || key == 0 { return 0 }
+    let i: u64 = 0
+    while true {
+        let (name, value) = filename_pair(at, i)
+        if name == 0 { return 0 }
+        if k.cstr_eq(name, key) { return value }
+        i += 1
+    }
+    0
+}
+/// The names of the journal (0) and the log (1) that belong to a filename.
+pub fn filename_beside(at: u64, which: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if at == 0 { return 0 }
+    let (_, end) = filename_pair(at, std.u64.MAX)
+    if which == 0 { end } else { end + k.cstr_len(end) + 1 }
+}
+
+/// `sqlite3_table_column_metadata`.
+pub fn describe_column(db: u64, schema: u64, table: u64, column: u64, f: frame.Frame) -> u64 needs { guest.App } {
+    if table == 0 { return sqlite.codes.MISUSE }
+    set_error(db, 0)
+    let b = new_build(db)
+    defer {
+        arena_free(b.trees)
+        arena_free(b.arena)
+    }
+    let t: u64 = 0
+    try { t = b.locate(schema, table)? } catch { Bad { code } => {
+        // One that cannot be read says why, one that is not there is no table.
+        if !b.missing {
+            set_error_text(db, code.to_u64(), b.message)
+            return masked(db, code.to_u64())
+        }
+    } }
+    let c: i32 = -1
+    let is_row = false
+    if t != 0 && column != 0 && !is_view(t) {
+        c = find_column_named(t, column)
+        if c < 0 && has_rowid(t) && is_row_name(column) {
+            c = pk_of(t)
+            is_row = c < 0
+        }
+    }
+    if t == 0 || is_view(t) || column != 0 && c < 0 && !is_row {
+        set_error_text(db, sqlite.codes.ERROR, "no such table column: ${k.cstr(table)}.${if column == 0 { "(null)" } else { k.cstr(column) }}")
+        return sqlite.codes.ERROR
+    }
+    let type = if is_row { objc.sel("INTEGER") } else if c < 0 { 0 } else { k.r64(column_of(t, c) + TC_TYPE) }
+    let collation = if c < 0 { 0u64 } else { k.r64(column_of(t, c) + TC_COLLATION) }
+    if f.x(4) != 0 { k.w64(f.x(4), if type == INTEGER_NAME { objc.sel("INTEGER") } else { type }) }
+    if f.x(5) != 0 { k.w64(f.x(5), if collation == 0 { objc.sel("BINARY") } else { collation }) }
+    if f.x(6) != 0 { k.w32(f.x(6), if c >= 0 && k.r32(column_of(t, c) + TC_NOT_NULL) != 0 { 1 } else { 0 }) }
+    if f.x(7) != 0 { k.w32(f.x(7), if is_row || c >= 0 && k.r32(column_of(t, c) + TC_PRIMARY) != 0 { 1 } else { 0 }) }
+    let last = k.r64(f.stack())
+    if last != 0 { k.w32(last, if c >= 0 && c == pk_of(t) && table_is(t, TF_AUTOINCREMENT) { 1 } else { 0 }) }
+    0
+}
+
+// ---- Backups ----------------------------------------------------------------------------------------------------------------------
+
+/// `sqlite3_backup *`: the store's handle, the two connections, the number of the database that is
+/// written, and the last code.
+const BK_HANDLE: u64 = 0
+const BK_TO: u64 = 8
+const BK_FROM: u64 = 16
+const BK_WHERE: u64 = 24
+const BK_CODE: u64 = 32
+
+pub fn begin_backup(to: u64, to_name: u64, from: u64, from_name: u64) -> u64 needs { guest.App } {
+    if to == 0 || from == 0 { return 0 }
+    if to == from {
+        set_error_text(to, sqlite.codes.ERROR, "source and destination must be distinct")
+        return 0
+    }
+    let i = database_named(to, to_name)
+    let j = database_named(from, from_name)
+    if i < 0 || j < 0 {
+        set_error_text(to, sqlite.codes.ERROR, "unknown database ${k.cstr(if i < 0 { to_name } else { from_name })}")
+        return 0
+    }
+    if sqlite.store.state(store_of(to, i.to_u64())) != sqlite.store.NONE {
+        set_error_text(to, sqlite.codes.ERROR, "destination database is in use")
+        return 0
+    }
+    set_error(to, 0)
+    let b = heap.zalloc(40)
+    k.w64(b + BK_HANDLE, sqlite.store.open_backup(store_of(to, i.to_u64()), store_of(from, j.to_u64())))
+    k.w64(b + BK_TO, to)
+    k.w64(b + BK_FROM, from)
+    k.w64(b + BK_WHERE, i.to_u64())
+    b
+}
+pub fn step_backup_for_app(b: u64, pages: i64) -> u64 needs { guest.App } {
+    if b == 0 { return sqlite.codes.MISUSE }
+    let before = k.r64(b + BK_CODE)
+    if before != 0 && (before & 0xff) != sqlite.codes.BUSY && (before & 0xff) != sqlite.codes.LOCKED { return before }
+    let code: u64 = 0
+    try { if sqlite.store.step_backup(k.r64(b + BK_HANDLE), if pages < 0 { std.u64.MAX } else { pages.to_u64() })? {
+        code = sqlite.codes.DONE
+        forget_schema(k.r64(b + BK_TO), k.r64(b + BK_WHERE))
+        expire_all(k.r64(b + BK_TO))
+    } } catch { sqlite.store.Fault { code: c } => { code = c } }
+    k.w64(b + BK_CODE, code)
+    code
+}
+pub fn finish_backup(b: u64) -> u64 needs { guest.App } {
+    if b == 0 { return 0 }
+    sqlite.store.close_backup(k.r64(b + BK_HANDLE))
+    let code = k.r64(b + BK_CODE)
+    if code == sqlite.codes.DONE { code = 0 }
+    let code = note_code(k.r64(b + BK_TO), code)
+    heap.free(b)
+    code
+}
+pub fn backup_count(b: u64, left: bool) -> u64 needs { guest.App } { if b == 0 { 0 } else if left { sqlite.store.backup_left(k.r64(b + BK_HANDLE)) } else { sqlite.store.backup_pages(k.r64(b + BK_HANDLE)) } }
+
+// ---- A blob in pieces ---------------------------------------------------------------------------------------------------------------
+
+/// `sqlite3_blob *`: a statement that stands on the row, whether it may write, the column's place in
+/// the record, where its bytes are there and how many, and the number of its database.
+const BL_STATEMENT: u64 = 0
+const BL_WRITES: u64 = 8
+const BL_PLACE: u64 = 16
+const BL_AT: u64 = 24
+const BL_LENGTH: u64 = 32
+const BL_DB: u64 = 40
+const BL_BYTES: u64 = 48
+
+pub fn open_blob(db: u64, schema: u64, table: u64, column: u64, row: i64, writes: bool, to: u64) -> u64 needs { guest.App } {
+    if to == 0 { return sqlite.codes.MISUSE }
+    k.w64(to, 0)
+    if table == 0 || column == 0 { return sqlite.codes.MISUSE }
+    set_error(db, 0)
+    let b = new_build(db)
+    let coded: (u64, u64) = (0, 0)
+    try { coded = code_blob(mut b, schema, table, column, writes)? } catch { Bad { code } => {
+        set_error_text(db, code.to_u64(), b.message)
+        arena_free(b.trees)
+        arena_free(b.arena)
+        return masked(db, code.to_u64())
+    } }
+    arena_free(b.trees)
+    let blob = heap.zalloc(BL_BYTES)
+    k.w64(blob + BL_STATEMENT, new_statement(db, coded.0))
+    k.w64(blob + BL_WRITES, if writes { 1 } else { 0 })
+    k.w64(blob + BL_PLACE, coded.1)
+    k.w64(blob + BL_DB, db)
+    let code = to_row(blob, row)
+    if code != 0 {
+        let error = k.r64(db + DB_ERROR)
+        let said = error_text(db)
+        let _ = close_blob(blob)
+        set_error_text(db, error, said)
+        return code
+    }
+    k.w64(to, blob)
+    0
+}
+/// A program that goes to the row that parameter 1 says and stays there.
+priv fn code_blob(mut b: Build, schema: u64, table: u64, column: u64, writes: bool) -> (u64, u64) needs { guest.App } fails { Bad } {
+    let t = b.locate(schema, table)?
+    let name = k.cstr(table)
+    if is_virtual(t) { b.bad("cannot open virtual table: $name")? }
+    if !has_rowid(t) { b.bad("cannot open table without rowid: $name")? }
+    if is_view(t) { b.bad("cannot open view: $name")? }
+    let c = find_column_named(t, column)
+    if c < 0 { b.bad("no such column: \"${k.cstr(column)}\"")? }
+    let i = k.r32(t + TB_DB).to_u64()
+    if writes {
+        let used = foreign_child(b.db, t, c)
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 {
+            if place_in_index(x, c) >= 0 || k.r64(index_column(x, 0) + IC_EXPR) != 0 { used = "indexed" }
+            x = k.r64(x + IX_NEXT)
+        }
+        if !used.is_empty() { b.bad("cannot open $used column for writing")? }
+        b.write_db(i)
+    } else { b.use_db(i) }
+    let cursor = b.cursor()
+    let row = b.reg()
+    let value = b.reg()
+    b.parameters = 1
+    let _ = b.emit(O_INIT, 0, 0, 0)
+    let _ = b.emit4(if writes { O_OPEN_WRITE } else { O_OPEN_READ }, cursor, k.r32(t + TB_ROOT).to_i32(), i.to_i32(), 0, 0)
+    let _ = b.emit(O_VARIABLE, 1, row, 0)
+    let miss = b.label()
+    let _ = b.emit(O_SEEK_ROWID, cursor, miss, row)
+    let _ = b.emit(O_COLUMN, cursor, k.r32(column_of(t, c) + TC_PLACE).to_i32(), value)
+    let _ = b.emit(O_RESULT_ROW, value, 1, 0)
+    b.place(miss)
+    let _ = b.emit(O_HALT, 0, 0, 0)
+    b.ncolumns = 1
+    b.metas = take(b.arena, META_BYTES)
+    (b.finish(true)?, k.r32(column_of(t, c) + TC_PLACE).to_u64())
+}
+/// `foreign key` if the column is part of one that is looked after.
+priv fn foreign_child(db: u64, t: u64, c: i32) -> str needs { std.Unsafe } {
+    if !setting(db, CONN_FOREIGN_KEYS) { return "" }
+    let key = k.r64(t + TB_KEYS)
+    while key != 0 {
+        for i in 0..k.r32(key + FK_COUNT).to_u64() { if k.r32(k.r64(key + FK_COLUMNS) + i * 16).to_i32() == c { return "foreign key" } }
+        key = k.r64(key + FK_NEXT)
+    }
+    ""
+}
+/// Goes to a row and looks whether there are bytes in the column.
+priv fn to_row(blob: u64, row: i64) -> u64 needs { guest.App } {
+    let st = k.r64(blob + BL_STATEMENT)
+    let db = k.r64(blob + BL_DB)
+    let _ = reset(st)
+    cell.set_int(k.r64(st + ST_PARAMETERS), row)
+    let code = step(st)
+    if code == sqlite.codes.ROW {
+        let kind = cell.kind(k.r64(st + ST_RESULT))
+        if kind == cell.TEXT || kind == cell.BLOB {
+            let (at, n) = stored_place(st, 0, k.r64(blob + BL_PLACE))
+            k.w64(blob + BL_AT, at)
+            k.w64(blob + BL_LENGTH, n)
+            set_error(db, 0)
+            return 0
+        }
+        let _ = reset(st)
+        set_error_text(db, sqlite.codes.ERROR, "cannot open value of type ${if kind == cell.NULL { "null" } else if kind == cell.REAL { "real" } else { "integer" }}")
+        return sqlite.codes.ERROR
+    }
+    if code != sqlite.codes.DONE { return masked(db, code) }
+    let _ = reset(st)
+    set_error_text(db, sqlite.codes.ERROR, "no such rowid: $row")
+    sqlite.codes.ERROR
+}
+pub fn reopen_blob(blob: u64, row: i64) -> u64 needs { guest.App } {
+    if blob == 0 { return sqlite.codes.MISUSE }
+    let code = to_row(blob, row)
+    if code != 0 { k.w64(blob + BL_PLACE, std.u64.MAX) }
+    code
+}
+pub fn close_blob(blob: u64) -> u64 needs { guest.App } {
+    if blob == 0 { return 0 }
+    let db = k.r64(blob + BL_DB)
+    let code = finalize(k.r64(blob + BL_STATEMENT))
+    heap.free(blob)
+    masked(db, code)
+}
+pub fn blob_length(blob: u64) -> u64 needs { std.Unsafe } { if blob == 0 || k.r64(blob + BL_PLACE) == std.u64.MAX { 0 } else { k.r64(blob + BL_LENGTH) } }
+/// Reads or writes some of its bytes; their number never changes.
+pub fn move_blob(blob: u64, memory: u64, n: i64, from: i64, writes: bool) -> u64 needs { guest.App } {
+    if blob == 0 { return sqlite.codes.MISUSE }
+    let db = k.r64(blob + BL_DB)
+    if n < 0 || from < 0 || from + n > k.r64(blob + BL_LENGTH).to_i64() { return note_code(db, sqlite.codes.ERROR) }
+    // The row is gone, or has other bytes at this place now.
+    if k.r64(blob + BL_PLACE) == std.u64.MAX { return note_code(db, sqlite.codes.ABORT) }
+    if writes && k.r64(blob + BL_WRITES) == 0 { return note_code(db, sqlite.codes.READONLY) }
+    let code = move_stored(k.r64(blob + BL_STATEMENT), 0, k.r64(blob + BL_PLACE), (k.r64(blob + BL_AT), k.r64(blob + BL_LENGTH)), from.to_u64(), n.to_u64(), memory, writes)
+    if code == sqlite.codes.ABORT { k.w64(blob + BL_PLACE, std.u64.MAX) }
+    note_code(db, code)
+}
+
+// ---- Databases as blocks of memory ------------------------------------------------------------------------------------------------------
+
+/// `sqlite3_serialize`: a copy of the database as its file would be.
+pub fn serialize(db: u64, name: u64, size_to: u64, flags: u64) -> u64 needs { guest.App } {
+    if size_to != 0 { k.w64(size_to, std.u64.MAX) }
+    let i = if name == 0 { 0i64 } else { database_named(db, name) }
+    if i < 0 || store_of(db, i.to_u64()) == 0 { return 0 }
+    try {
+        let image = sqlite.store.image(store_of(db, i.to_u64()))?
+        if size_to != 0 { k.w64(size_to, image.n) }
+        // Without a copy there is nothing to give: pages are not side by side here.
+        if (flags & 1) != 0 || image.n == 0 {
+            heap.free(image.at)
+            return 0
+        }
+        image.at
+    } catch { sqlite.store.Fault { code } => {
+        set_error(db, code)
+        0
+    } }
+}
+/// `sqlite3_deserialize`: the database is what is in this memory from now on.
+pub fn deserialize(db: u64, name: u64, at: u64, n: i64, room: i64, flags: u64) -> u64 needs { guest.App } {
+    let keeps = (flags & 1) != 0
+    let i = if name == 0 { 0i64 } else { database_named(db, name) }
+    let code: u64 = 0
+    if i < 0 || i == 1 { code = sqlite.codes.ERROR } else if sqlite.store.state(store_of(db, i.to_u64())) != sqlite.store.NONE { code = sqlite.codes.BUSY } else {
+        try {
+            let store = sqlite.store.open_image(at, n.to_u64(), room.to_u64(), (flags & 2) != 0, keeps, (flags & 4) != 0)?
+            let place = attached(db, i.to_u64())
+            forget_schema(db, i.to_u64())
+            expire_all(db)
+            sqlite.store.close(k.r64(place + AT_STORE))
+            k.w64(place + AT_STORE, store)
+            forget_filename(place)
+            return note_code(db, 0)
+        } catch { sqlite.store.Fault { code: c } => { code = c } }
+    }
+    if keeps && at != 0 { heap.free(at) }
+    note_code(db, code)
+}
+pub fn forget_filename(place: u64) needs { std.Unsafe, k.Sys } {
+    free_filename(k.r64(place + AT_FILENAME))
+    k.w64(place + AT_FILENAME, 0)
+}

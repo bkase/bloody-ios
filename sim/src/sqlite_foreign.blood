@@ -1,0 +1,322 @@
+/// Foreign keys, if `PRAGMA foreign_keys` asks for them.
+///
+/// Rows whose parent is missing are counted: up when one appears, down when it goes or gets a parent.
+/// The count must be 0 at the end of the statement, or of the transaction for deferred keys. What
+/// `ON DELETE` and `ON UPDATE` do is done by triggers made for it.
+namespace sqlite
+
+/// The keys that point to a table.
+priv fn references_to(db: u64, t: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let out: Vec<u64> = []
+    let i = k.r32(t + TB_DB).to_u64()
+    if k.r32(t + TB_KIND) != TK_TABLE { return out }
+    let schema = schema_of(db, i)
+    if k.r64(schema + SC_FOREIGN) == 0 { return out }
+    let c = k.r64(schema + SC_TABLES)
+    while c != 0 {
+        let f = k.r64(c + TB_KEYS)
+        while f != 0 {
+            if same_name(k.r64(f + FK_PARENT), k.r64(t)) { out.push(f) }
+            f = k.r64(f + FK_NEXT)
+        }
+        c = k.r64(c + TB_NEXT)
+    }
+    out
+}
+
+priv fn child_changed(f: u64, t: u64, changed: [bool], key_changed: bool) -> bool needs { std.Unsafe } {
+    if changed.is_empty() { return true }
+    for j in 0..k.r64(f + FK_COUNT) {
+        let c = k.r64(k.r64(f + FK_COLUMNS) + j * 16).to_i32()
+        if c == pk_of(t) && key_changed || changed[c.to_u64()] { return true }
+    }
+    false
+}
+priv fn parent_changed(f: u64, t: u64, changed: [bool], key_changed: bool) -> bool needs { std.Unsafe } {
+    if changed.is_empty() { return true }
+    for j in 0..k.r64(f + FK_COUNT) {
+        let name = k.r64(k.r64(f + FK_COLUMNS) + j * 16 + 8)
+        for c in 0..columns_of(t) {
+            if !(if name == 0 { k.r32(column_of(t, c) + TC_PRIMARY) != 0 } else { same_name(name, k.r64(column_of(t, c))) }) { continue }
+            if changed[c.to_u64()] || c == pk_of(t) && key_changed { return true }
+        }
+    }
+    false
+}
+
+/// Does a change of a table's rows matter to any key?
+pub fn foreign_needed(mut b: Build, t: u64, changed: [bool], key_changed: bool) -> bool needs { guest.App } fails { Bad } {
+    if !setting(b.db, CONN_FOREIGN_KEYS) || k.r32(t + TB_KIND) != TK_TABLE { return false }
+    let f = k.r64(t + TB_KEYS)
+    while f != 0 {
+        if child_changed(f, t, changed, key_changed) { return true }
+        f = k.r64(f + FK_NEXT)
+    }
+    for r in references_to(b.db, t) { if parent_changed(r, t, changed, key_changed) { return true } }
+    false
+}
+
+// Of the pairs of a key.
+priv fn child_column(pairs: u64, j: u64) -> i32 needs { std.Unsafe } { k.r64(pairs + j * 16).to_i32() }
+priv fn parent_name(pairs: u64, j: u64) -> u64 needs { std.Unsafe } { k.r64(pairs + j * 16 + 8) }
+
+/// The index that finds a key's parents (0 the rowid), and for each of its columns the child's column.
+priv fn parent_key(mut b: Build, f: u64, parent: u64) -> (u64, Vec<i32>) needs { guest.App } fails { Bad } {
+    let n = k.r64(f + FK_COUNT)
+    let pairs = k.r64(f + FK_COLUMNS)
+    if n == 1 && pk_of(parent) >= 0 && (parent_name(pairs, 0) == 0 || same_name(parent_name(pairs, 0), k.r64(column_of(parent, pk_of(parent))))) { return (0u64, [child_column(pairs, 0)]) }
+    let x = k.r64(parent + TB_INDEXES)
+    while x != 0 {
+        if index_is(x, XF_UNIQUE) && k.r32(x + IX_NKEY).to_u64() == n && k.r64(x + IX_WHERE) == 0 {
+            if parent_name(pairs, 0) == 0 {
+                if index_is(x, XF_PRIMARY) {
+                    // The columns of the primary key, in its order.
+                    let out: Vec<i32> = []
+                    for j in 0..n { out.push(child_column(pairs, j)) }
+                    return (x, out)
+                }
+            } else {
+                let out: Vec<i32> = []
+                for j in 0..n {
+                    let c = index_column(x, j)
+                    let i = k.r32(c).to_i32()
+                    if i < 0 || !same_collation(k.r64(c + IC_COLLATION), k.r64(column_of(parent, i) + TC_COLLATION)) { break }
+                    for m in 0..n { if same_name(parent_name(pairs, m), k.r64(column_of(parent, i))) {
+                        out.push(child_column(pairs, m))
+                        break
+                    } }
+                }
+                if out.len() == n { return (x, out) }
+            }
+        }
+        x = k.r64(x + IX_NEXT)
+    }
+    b.bad("foreign key mismatch - \"${k.cstr(k.r64(k.r64(f + FK_TABLE)))}\" referencing \"${k.cstr(k.r64(f + FK_PARENT))}\"")?
+    (0u64, [])
+}
+
+/// Counts what a change of table `t` does to its keys and to those that point to it. `old` and `new` are
+/// blocks of registers, or 0.
+pub fn foreign_check(mut b: Build, t: u64, old: i32, new: i32, changed: [bool], key_changed: bool) needs { guest.App } fails { Bad } {
+    if !setting(b.db, CONN_FOREIGN_KEYS) || k.r32(t + TB_KIND) != TK_TABLE { return }
+    let i = k.r32(t + TB_DB).to_u64()
+    let f = k.r64(t + TB_KEYS)
+    while f != 0 {
+        if child_changed(f, t, changed, key_changed) {
+            let parent = table_in(b.db, i, k.r64(f + FK_PARENT))
+            if parent == 0 {
+                if b.dropping { f = k.r64(f + FK_NEXT); continue }
+                b.missing = true
+                b.bad("no such table: ${k.cstr(k.r64(attached(b.db, i) + AT_NAME))}.${k.cstr(k.r64(f + FK_PARENT))}")?
+            }
+            let (x, columns) = parent_key(mut b, f, parent)?
+            if old != 0 { look_for_parent(mut b, t, f, parent, x, columns, old, -1)? }
+            if new != 0 { look_for_parent(mut b, t, f, parent, x, columns, new, 1)? }
+        }
+        f = k.r64(f + FK_NEXT)
+    }
+    for r in references_to(b.db, t) {
+        if !parent_changed(r, t, changed, key_changed) { continue }
+        let deferred = k.r32(r + FK_DEFERRED) != 0
+        // A new row alone cannot break an immediate key, nor mend one.
+        if !deferred && !setting(b.db, CONN_DEFER_FOREIGN_KEYS) && b.trigger == 0 && !b.multi_write && old == 0 { continue }
+        let (x, columns) = parent_key(mut b, r, t)?
+        let child = k.r64(r + FK_TABLE)
+        if new != 0 { look_for_children(mut b, t, child, r, x, columns, new, -1)? }
+        if old != 0 {
+            let action = k.r32(r + (if changed.is_empty() { FK_ON_DELETE } else { FK_ON_UPDATE }))
+            if !deferred && action != ACT_CASCADE && action != ACT_SET_NULL { b.may_abort = true }
+            look_for_children(mut b, t, child, r, x, columns, old, 1)?
+        }
+    }
+}
+
+priv fn look_for_parent(mut b: Build, t: u64, f: u64, parent: u64, x: u64, columns: [i32], block: i32, by: i32) needs { guest.App } fails { Bad } {
+    let good = b.label()
+    let deferred = k.r32(f + FK_DEFERRED).to_i32()
+    if by < 0 { let _ = b.emit(O_FK_IF_ZERO, deferred, good, 0) }
+    for c in columns { let _ = b.emit(O_IS_NULL, in_block(t, block, c), good, 0) }
+    let cursor = b.cursor()
+    let i = k.r32(parent + TB_DB).to_u64()
+    b.use_db(i)
+    if x == 0 {
+        let none = b.label()
+        let r = b.reg()
+        let _ = b.emit(O_COPY, in_block(t, block, columns[0]), r, 0)
+        let _ = b.emit(O_MUST_BE_INT, r, none, 0)
+        // A row may be its own parent.
+        if parent == t && by > 0 { let _ = b.emit4(O_EQ, block, good, r, 0, 0) }
+        open_table(mut b, cursor, parent, false)?
+        let _ = b.emit(O_SEEK_ROWID, cursor, none, r)
+        b.goto(good)
+        b.place(none)
+    } else {
+        let n = columns.len()
+        let r = b.regs(n)
+        let letters: Vec<u8> = []
+        for j in 0..n {
+            let _ = b.emit(O_COPY, in_block(t, block, columns[j]), r + j.to_i32(), 0)
+            letters.push(k.r8(column_of(parent, k.r32(index_column(x, j)).to_i32()) + TC_AFFINITY))
+        }
+        if parent == t && by > 0 {
+            let other = b.label()
+            for j in 0..n { let _ = b.emit4(O_NE, in_block(t, block, columns[j]), other, in_block(t, block, k.r32(index_column(x, j)).to_i32()), 0, P5_JUMP_IF_NULL) }
+            b.goto(good)
+            b.place(other)
+        }
+        let _ = b.emit4(O_AFFINITY, r, n.to_i32(), 0, b.letters(letters), 0)
+        let _ = b.emit4(O_OPEN_READ, cursor, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), index_order(mut b, x)?, 0)
+        let _ = b.emit4(O_FOUND, cursor, good, r, n, 0)
+    }
+    if deferred == 0 && !setting(b.db, CONN_DEFER_FOREIGN_KEYS) && b.trigger == 0 && !b.multi_write {
+        // One row is all there is: no need to count.
+        let _ = b.emit4(O_HALT, sqlite.codes.CONSTRAINT_FOREIGNKEY.to_i32(), T_ABORT.to_i32(), 0, 0, P5_FOREIGN_KEY)
+    } else {
+        if by > 0 && deferred == 0 { b.may_abort = true }
+        let _ = b.emit(O_FK_COUNTER, deferred, 0, by)
+    }
+    b.place(good)
+}
+
+/// Counts the children of the row in a block.
+priv fn look_for_children(mut b: Build, parent: u64, child: u64, f: u64, x: u64, columns: [i32], block: i32, by: i32) needs { guest.App } fails { Bad } {
+    let good = b.label()
+    let deferred = k.r32(f + FK_DEFERRED).to_i32()
+    if by < 0 { let _ = b.emit(O_FK_IF_ZERO, deferred, good, 0) }
+    let from = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, from)
+    k.w64(g + F_NAME, k.r64(child))
+    k.w64(g + F_TABLE, child)
+    k.w32(g + F_CURSOR, b.cursor().to_u32())
+    k.w64(g + F_USED, std.u64.MAX)
+    let where: u64 = 0
+    for j in 0..columns.len() {
+        let c = if x == 0 { ROW } else { k.r32(index_column(x, j)).to_i32() }
+        where = expr_and(b.trees, where, expr_new(b.trees, T_EQ, parent_value(mut b, parent, block, c), child_value(mut b, g, child, columns[j])))
+    }
+    // A row that goes is not among its own children.
+    if child == parent && by > 0 {
+        if has_rowid(parent) { where = expr_and(b.trees, where, expr_new(b.trees, T_NE, parent_value(mut b, parent, block, ROW), child_value(mut b, g, child, ROW))) } else {
+            let all: u64 = 0
+            let pk = k.r64(parent + TB_PK_INDEX)
+            for j in 0..k.r32(pk + IX_NKEY).to_u64() {
+                let c = k.r32(index_column(pk, j)).to_i32()
+                all = expr_and(b.trees, all, expr_new(b.trees, X_IS, parent_value(mut b, parent, block, c), child_value(mut b, g, child, c)))
+            }
+            where = expr_and(b.trees, where, expr_new(b.trees, T_NOT, all, 0))
+        }
+    }
+    let p = plan_for(mut b, from, where, 0, 0, 0, -1)?
+    b.in_place += 1
+    let quiet = b.explain
+    if b.explain == 2 { b.explain = 1 }
+    let w = where_begin(mut b, mut p)?
+    b.explain = quiet
+    let _ = b.emit(O_FK_COUNTER, deferred, 0, by)
+    where_end(mut b, mut w)?
+    b.in_place -= 1
+    b.place(good)
+}
+/// A column of the child's row that is being looked for in the table at `g`.
+priv fn child_value(mut b: Build, g: u64, child: u64, c: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = expr_new(b.trees, X_COLUMN, 0, 0)
+    set_flag(e, EF_RESOLVED)
+    k.w64(e + E_TABLE, child)
+    k.w32(e + E_CURSOR, k.r32(g + F_CURSOR))
+    k.w32(e + E_COLUMN, if c == pk_of(child) { 0xffff_ffff } else { c.to_u32() })
+    e
+}
+/// A column of the parent's row, with its affinity and collation.
+priv fn parent_value(mut b: Build, parent: u64, block: i32, c: i32) -> u64 needs { std.Unsafe, k.Sys } {
+    let e = expr_new(b.trees, X_REGISTER, 0, 0)
+    k.w32(e + E_REG, in_block(parent, block, c).to_u32())
+    if c < 0 || c == pk_of(parent) {
+        k.w8(e + E_AFFINITY, cell.A_INTEGER)
+        return e
+    }
+    let column = column_of(parent, c)
+    k.w8(e + E_AFFINITY, k.r8(column + TC_AFFINITY))
+    let with = expr_new(b.trees, T_COLLATE, e, 0)
+    k.w64(with + E_TEXT, if k.r64(column + TC_COLLATION) == 0 { keep_text(b.trees, "BINARY") } else { k.r64(column + TC_COLLATION) })
+    set_flag(with, EF_COLLATE)
+    with
+}
+
+/// `ON DELETE …`, `ON UPDATE …` for the rows that point to the one that changed.
+pub fn foreign_actions(mut b: Build, t: u64, old: i32, new: i32, changed: [bool], key_changed: bool) needs { guest.App } fails { Bad } {
+    let _ = new
+    if !setting(b.db, CONN_FOREIGN_KEYS) { return }
+    let update = !changed.is_empty()
+    for f in references_to(b.db, t) {
+        if !parent_changed(f, t, changed, key_changed) { continue }
+        let action = k.r32(f + (if update { FK_ON_UPDATE } else { FK_ON_DELETE }))
+        if action == 0 || action == ACT_RESTRICT && setting(b.db, CONN_DEFER_FOREIGN_KEYS) { continue }
+        let tr = action_trigger(mut b, t, f, action, update)?
+        if tr == 0 { continue }
+        let program = trigger_program(mut b, tr, t, T_ABORT)?
+        let _ = b.emit4(O_PROGRAM, old, 0, 0, program, 0)
+    }
+}
+
+/// `old.name` or `new.name`.
+priv fn row(mut b: Build, which: str, name: u64) -> u64 needs { std.Unsafe, k.Sys } { expr_new(b.trees, X_DOT, expr_name(b.trees, keep_text(b.trees, which)), expr_name(b.trees, name)) }
+
+/// The trigger that does what a key says about its children.
+priv fn action_trigger(mut b: Build, t: u64, f: u64, action: u32, update: bool) -> u64 needs { guest.App } fails { Bad } {
+    let event = if update { T_UPDATE } else { T_DELETE }
+    for one in b.actions { if one.0 == f && one.1 == event { return one.2 } }
+    let (x, columns) = parent_key(mut b, f, t)?
+    let child = k.r64(f + FK_TABLE)
+    let where: u64 = 0
+    let same: u64 = 0
+    let list = list_new(b.trees, ITEM_BYTES)
+    for j in 0..columns.len() {
+        let c = if x == 0 { pk_of(t) } else { k.r32(index_column(x, j)).to_i32() }
+        let name = k.r64(column_of(t, c))
+        let own = k.r64(column_of(child, columns[j]))
+        where = expr_and(b.trees, where, expr_new(b.trees, T_EQ, row(mut b, "old", name), expr_name(b.trees, own)))
+        if update { same = expr_and(b.trees, same, expr_new(b.trees, X_IS, row(mut b, "old", name), row(mut b, "new", name))) }
+        if action != ACT_RESTRICT && (action != ACT_CASCADE || update) {
+            let value: u64 = 0
+            if action == ACT_CASCADE { value = row(mut b, "new", name) } else if action == ACT_SET_DEFAULT { value = copy_expr(b.trees, k.r64(column_of(child, columns[j]) + TC_DEFAULT)) }
+            if value == 0 { value = expr_new(b.trees, T_NULL, 0, 0) }
+            let at = list_add(b.trees, list)
+            k.w64(at, value)
+            k.w64(at + I_NAME, own)
+        }
+    }
+    let from = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, from)
+    k.w64(g + F_NAME, k.r64(child))
+    k.w32(g + F_CURSOR, 0xffff_ffff)
+    let step = take(b.trees, STATEMENT_BYTES)
+    if action == ACT_RESTRICT {
+        let s = take(b.trees, SELECT_BYTES)
+        k.w32(s, T_SELECT)
+        let raise = expr_new(b.trees, T_RAISE, 0, 0)
+        k.w64(raise + E_TEXT, keep_text(b.trees, "FOREIGN KEY constraint failed"))
+        k.w32(raise + E_COLUMN, T_ABORT)
+        k.w64(s + S_COLUMNS, append(b.trees, 0, raise))
+        k.w64(s + S_FROM, from)
+        k.w64(s + S_WHERE, where)
+        k.w32(step, K_SELECT)
+        k.w64(step + 8, s)
+    } else {
+        k.w32(step, if update || action != ACT_CASCADE { K_UPDATE } else { K_DELETE })
+        k.w64(step + 16, from)
+        k.w64(step + 24, list)
+        k.w64(step + 32, where)
+    }
+    let steps = list_new(b.trees, 8)
+    k.w64(list_add(b.trees, steps), step)
+    let tr = take(b.trees, TR_BYTES)
+    k.w64(tr + TR_TABLE, k.r64(t))
+    k.w32(tr + TR_DB, k.r32(t + TB_DB))
+    k.w32(tr + TR_TABLE_DB, k.r32(t + TB_DB))
+    k.w32(tr + TR_WHEN, T_AFTER)
+    k.w32(tr + TR_EVENT, event)
+    k.w64(tr + TR_STEPS, steps)
+    if same != 0 { k.w64(tr + TR_CONDITION, expr_new(b.trees, T_NOT, same, 0)) }
+    b.actions.push((f, event, tr))
+    tr
+}

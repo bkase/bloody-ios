@@ -1,0 +1,672 @@
+/// `CREATE`, `DROP`, and the table `sqlite_schema` that remembers what they made.
+///
+/// Programs do the parts that belong to rows with ordinary instructions. What happens to the schema's
+/// own rows is done by [[schema_call]] when the program runs.
+namespace sqlite
+
+/// Adds a row: `record` has the addresses of type, name, table and text; the root is in a register.
+pub const SD_ADD: u32 = 1
+/// Takes the rows of a table out, except those of its triggers: `record` is the name.
+pub const SD_DROP_TABLE: u32 = 2
+/// Takes one out: `record` has type and name.
+pub const SD_DROP: u32 = 3
+/// Gives a file that is still empty its format and encoding.
+pub const SD_INIT: u32 = 4
+/// Tells everybody that the schema is another one now.
+pub const SD_BUMP: u32 = 5
+/// Forgets what is known of the schema.
+pub const SD_FORGET: u32 = 6
+/// Takes the rows of `sqlite_sequence` and of the statistics out that are about a table or an index.
+pub const SD_CLEAN: u32 = 7
+/// `ALTER TABLE`: see [[alter_now]].
+pub const SD_ALTER: u32 = 8
+
+pub fn schema_call(st: u64, i: u64, kind: u32, reg: u64, record: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    match kind {
+        SD_ADD => {
+            let root = if reg == 0 { 0 } else { cell.to_int(register(k.r64(st + ST_REGS), reg)) }
+            add_schema_row(st, i, [k.r64(record), k.r64(record + 8), k.r64(record + 16)], root, k.r64(record + 24))?
+        }
+        SD_DROP_TABLE => remove_rows(db, i, 1, { v => cell_is(v + 2 * cell.BYTES, record) && !cell_says(v, "trigger") })?
+        SD_DROP => remove_rows(db, i, 1, { v => cell_is(v + cell.BYTES, k.r64(record + 8)) && cell_is(v, k.r64(record)) })?
+        SD_INIT => {
+            let s = store_of(db, i)
+            if sqlite.store.meta(s, sqlite.store.FORMAT_META)? == 0 { sqlite.store.set_meta(s, sqlite.store.FORMAT_META, if setting(db, CONN_LEGACY_FORMAT) { 1 } else { 4 })? }
+            if sqlite.store.meta(s, sqlite.store.ENCODING_META)? == 0 { sqlite.store.set_meta(s, sqlite.store.ENCODING_META, k.r64(db + DB_ENCODING))? }
+        }
+        SD_BUMP => {
+            let s = store_of(db, i)
+            let cookie = (sqlite.store.meta(s, sqlite.store.SCHEMA_META)? + 1) & 0xffff_ffff
+            sqlite.store.set_meta(s, sqlite.store.SCHEMA_META, cookie)?
+            schema_written(db, i, cookie)
+        }
+        SD_FORGET => forget_schema(db, i)
+        SD_CLEAN => {
+            for name in ["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"] {
+                let spare = [0u64, 0, 0]
+                let _ = spare
+                let at = heap.alloc(24)
+                k.put_cstr(at, name)
+                let t = table_in(db, i, at)
+                heap.free(at)
+                if t != 0 { remove_rows(db, i, k.r32(t + TB_ROOT).to_u64(), { v => cell_is(v, record) })? }
+            }
+        }
+        SD_ALTER => alter_now(st, i, record)?
+        _ => {}
+    }
+}
+
+priv fn cell_is(v: u64, name: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) != cell.TEXT { return false }
+    same_name(cell.text(v).0, name)
+}
+priv fn cell_says(v: u64, word: str) -> bool needs { std.Unsafe, k.Sys } { cell.kind(v) == cell.TEXT && is_named(cell.text(v).0, word) }
+
+/// Reads the first five values of the row under a cursor into cells.
+pub fn read_cells(db: u64, c: u64, row: u64, n: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let r = sqlite.store.record(c)?
+    let f = sqlite.record.fields(r.at, r.n)
+    let one = row + n * cell.BYTES
+    for i in 0..n {
+        let field = f.next()
+        let v = row + i * cell.BYTES
+        cell.set_null(v)
+        if field.t == sqlite.record.NO_COLUMN { continue }
+        cell.set_null(one)
+        let made = sqlite.record.decode(field, one, k.r64(db + DB_ENCODING))
+        cell.copy(v, one)
+        if made { heap.free(k.r64(one + cell.V_WORD)) }
+    }
+    cell.set_null(one)
+}
+
+/// Takes every row of a tree out that `which` says yes to.
+priv fn remove_rows(db: u64, i: u64, root: u64, which: (u64) -> bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let store = store_of(db, i)
+    let c = sqlite.store.open_cursor(store, root, 0, true)?
+    let row = cell.make(6)
+    let rows: Vec<i64> = []
+    let more = sqlite.store.first(c)?
+    while more {
+        read_cells(db, c, row, 5)?
+        if which(row) { rows.push(sqlite.store.rowid(c)?) }
+        more = sqlite.store.next(c)?
+    }
+    for r in rows { if sqlite.store.find_row(c, r, sqlite.store.EQUAL)? { sqlite.store.delete(c)? } }
+    cell.release_all(row, 6)
+    heap.free(row)
+    sqlite.store.close_cursor(c)
+    touched(db, i)
+}
+/// Cursors of other statements must look again.
+pub fn touched(db: u64, i: u64) needs { std.Unsafe } { k.w64(attached(db, i) + AT_STAMP, k.r64(attached(db, i) + AT_STAMP) + 1) }
+
+priv fn add_schema_row(st: u64, i: u64, names: [u64], root: i64, sql: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let store = store_of(db, i)
+    let c = sqlite.store.open_cursor(store, 1, 0, true)?
+    let row = cell.make(6)
+    for j in 0..3u64 { cell.set_there(row + j * cell.BYTES, cell.TEXT, names[j], k.cstr_len(names[j]), cell.F_STATIC) }
+    cell.set_int(row + 3 * cell.BYTES, root)
+    if sql != 0 { cell.set_there(row + 4 * cell.BYTES, cell.TEXT, sql, k.cstr_len(sql), cell.F_STATIC) }
+    let v = row + 5 * cell.BYTES
+    make_record(st, row, 5, 0, v)?
+    let next: i64 = if sqlite.store.last(c)? { sqlite.store.rowid(c)? + 1 } else { 1 }
+    sqlite.store.insert_row(c, next, k.r64(v + cell.V_WORD), cell.length(v), 0)?
+    cell.release_all(row, 6)
+    heap.free(row)
+    sqlite.store.close_cursor(c)
+    touched(db, i)
+}
+
+/// A tree has another root now, for the file closed a gap: whoever knew the old one must know.
+pub fn tree_moved(st: u64, i: u64, was: u64, now: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let c = sqlite.store.open_cursor(store_of(db, i), 1, 0, true)?
+    let row = cell.make(6)
+    let more = sqlite.store.first(c)?
+    while more {
+        read_cells(db, c, row, 5)?
+        if cell.to_int(row + 3 * cell.BYTES) == was.to_i64() {
+            let id = sqlite.store.rowid(c)?
+            cell.set_int(row + 3 * cell.BYTES, now.to_i64())
+            let v = row + 5 * cell.BYTES
+            make_record(st, row, 5, 0, v)?
+            sqlite.store.insert_row(c, id, k.r64(v + cell.V_WORD), cell.length(v), 0)?
+            break
+        }
+        more = sqlite.store.next(c)?
+    }
+    cell.release_all(row, 6)
+    heap.free(row)
+    sqlite.store.close_cursor(c)
+    touched(db, i)
+    let t = k.r64(schema_of(db, i) + SC_TABLES)
+    while t != 0 {
+        if k.r32(t + TB_ROOT).to_u64() == was { k.w32(t + TB_ROOT, now.to_u32()) }
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 {
+            if k.r32(x + IX_ROOT).to_u64() == was { k.w32(x + IX_ROOT, now.to_u32()) }
+            x = k.r64(x + IX_NEXT)
+        }
+        t = k.r64(t + TB_NEXT)
+    }
+}
+
+// ---- CREATE -----------------------------------------------------------------------------------------------------------
+
+/// The database a `CREATE` goes to, after its name was found to be free. `.None` if it is there already
+/// and that is all right.
+pub fn new_place(mut b: Build, s: u64, what: str) -> Option<u64> needs { guest.App } fails { Bad } {
+    let flags = k.r32(s + 48)
+    let schema = k.r64(s + 8)
+    let name = k.r64(s + 16)
+    if (flags & DF_TEMP) != 0 && schema != 0 && !is_named(schema, "temp") { b.bad("temporary ${if what == "view" { "table" } else { what }} name must be unqualified")? }
+    let i = if (flags & DF_TEMP) != 0 { 1u64 } else { b.database(schema)? }
+    ensure_schemas(mut b)?
+    if starts_with(name, "sqlite_") && !setting(b.db, CONN_WRITABLE_SCHEMA) && b.nested == 0 { b.bad("object name reserved for internal use: ${k.cstr(name)}")? }
+    let position = k.r32(s + 56)
+    if what == "table" || what == "view" {
+        let t = table_in(b.db, i, name)
+        if t != 0 {
+            if (flags & DF_IF_NOT_EXISTS) != 0 {
+                b.use_db(i)
+                return .None
+            }
+            b.error_at = position.to_i64()
+            b.bad("${if is_view(t) { "view" } else { "table" }} ${k.cstr(name)} already exists")?
+        }
+        if index_in(b.db, i, name) != 0 { b.bad("there is already an index named ${k.cstr(name)}")? }
+    }
+    .Some(i)
+}
+pub fn starts_with(name: u64, word: str) -> bool needs { std.Unsafe } {
+    for i in 0..word.len() { if lower(k.r8(name + i)) != word.byte(i) { return false } }
+    true
+}
+
+/// Asks the authorizer about a new row of the schema, then about the thing itself.
+pub fn ask_create(mut b: Build, i: u64, plain: u64, temporary: u64, one: u64, two: u64) -> bool needs { guest.App } fails { Bad } {
+    let schema = k.r64(attached(b.db, i) + AT_NAME)
+    if b.ask(18, schema_table_name(mut b, i), 0, schema)? { return true }
+    b.ask(if i == 1 { temporary } else { plain }, one, two, schema)?
+}
+priv fn schema_table_name(mut b: Build, i: u64) -> u64 needs { std.Unsafe, k.Sys } { keep_text(b.trees, if i == 1 { "sqlite_temp_master" } else { "sqlite_master" }) }
+
+pub fn schema_record(mut b: Build, kind: str, name: u64, table: u64, sql: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = take(b.arena, 32)
+    k.w64(at, keep_text(b.arena, kind))
+    k.w64(at + 8, keep_name(b.arena, name))
+    k.w64(at + 16, keep_name(b.arena, table))
+    k.w64(at + 24, keep_name(b.arena, sql))
+    at
+}
+pub fn begin_schema(mut b: Build, i: u64) {
+    b.begin_write(true, i)
+    b.may_abort = true
+    b.schema_changes = true
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_INIT.to_i32(), 0, 0, 0)
+}
+/// Tells everybody, and reads what is new.
+pub fn end_schema(mut b: Build, i: u64, name: u64) needs { std.Unsafe, k.Sys } {
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_BUMP.to_i32(), 0, 0, 0)
+    let _ = b.emit4(O_PARSE_SCHEMA, i.to_i32(), 0, 0, keep_name(b.arena, name), 0)
+}
+
+/// The text a definition is kept as: `CREATE TABLE` and what was written from the name on.
+pub fn definition(mut b: Build, s: u64, head: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let from = k.r32(s + 56).to_u64()
+    let n = k.r32(s + 60).to_u64() - from
+    let at = take(b.arena, head.len() + n + 2)
+    k.put_bytes(at, head)
+    let _ = k.Sys.memcpy(at + head.len(), b.sql + from, n)
+    at
+}
+
+pub fn code_create_table(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let i = match new_place(mut b, s, "table")? {
+        .Some(i) => i
+        .None => return
+    }
+    let name = k.r64(s + 16)
+    if ask_create(mut b, i, 2, 4, name, 0)? { return }
+    let query = k.r64(s + 40)
+    if query != 0 { return create_as(mut b, s, i)? }
+    let t = make_table(mut b, b.trees, s, i, 0)?
+    begin_schema(mut b, i)
+    let root = b.reg()
+    let _ = b.emit(O_CREATE_TREE, i.to_i32(), root, if has_rowid(t) { 1 } else { 0 })
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), root, schema_record(mut b, "table", name, name, definition(mut b, s, "CREATE TABLE ")), 0)
+    let indexes: Vec<u64> = []
+    let x = k.r64(t + TB_INDEXES)
+    while x != 0 {
+        if x != k.r64(t + TB_PK_INDEX) { indexes.push(x) }
+        x = k.r64(x + IX_NEXT)
+    }
+    // Their names say in which order they were made.
+    indexes.sort_by({ a, c => index_number(a).cmp(index_number(c)) })
+    for one in indexes {
+        let r = b.reg()
+        let _ = b.emit(O_CREATE_TREE, i.to_i32(), r, 0)
+        let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), r, schema_record(mut b, "index", k.r64(one), name, 0), 0)
+    }
+    if table_is(t, TF_AUTOINCREMENT) && table_in(b.db, i, keep_text(b.trees, "sqlite_sequence")) == 0 {
+        let r = b.reg()
+        let sequence = keep_text(b.trees, "sqlite_sequence")
+        let _ = b.emit(O_CREATE_TREE, i.to_i32(), r, 1)
+        let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), r, schema_record(mut b, "table", sequence, sequence, keep_text(b.trees, "CREATE TABLE sqlite_sequence(name,seq)")), 0)
+        let _ = b.emit4(O_PARSE_SCHEMA, i.to_i32(), 0, 0, keep_name(b.arena, sequence), 0)
+    }
+    end_schema(mut b, i, name)
+}
+priv fn index_number(x: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let name = k.r64(x)
+    let n = k.cstr_len(name)
+    let v: u64 = 0
+    let at = n
+    let by: u64 = 1
+    while at > 0 && is_digit(k.r8(name + at - 1)) {
+        at -= 1
+        v += (k.r8(name + at) - '0').to_u64() * by
+        by *= 10
+    }
+    v
+}
+
+/// A name as it must be written in SQL.
+pub fn written(name: u64) -> str needs { std.Unsafe, k.Sys } {
+    let plain = !is_digit(k.r8(name)) && k.r8(name) != 0
+    let i: u64 = 0
+    while k.r8(name + i) != 0 {
+        let c = k.r8(name + i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { plain = false }
+        i += 1
+    }
+    if plain && keyword(name, i) != T_ID { plain = false }
+    if plain { k.cstr(name) } else { "\"${k.cstr(name).replace("\"", "\"\"")}\"" }
+}
+
+/// `CREATE TABLE t AS SELECT …`
+priv fn create_as(mut b: Build, s: u64, i: u64) needs { guest.App } fails { Bad } {
+    let name = k.r64(s + 16)
+    let query = k.r64(s + 40)
+    prepare_select(mut b, -1, query)?
+    let made = table_of_select(mut b, query, 0, name)?
+    type_columns(mut b, made, query, cell.A_BLOB)?
+    let n = columns_of(made)
+    let width = written_length(name)
+    for c in 0..n { width += written_length(k.r64(column_of(made, c))) + 5 }
+    let short = width < 50
+    let text = "CREATE TABLE ${written(name)}("
+    let letters: Vec<u8> = []
+    for c in 0..n {
+        let column = column_of(made, c)
+        let a = k.r8(column + TC_AFFINITY)
+        letters.push(a)
+        let type = if a == cell.A_TEXT { " TEXT" } else if a == cell.A_NUMERIC || a == cell.A_FLEXIBLE { " NUM" } else if a == cell.A_INTEGER { " INT" } else if a == cell.A_REAL { " REAL" } else { "" }
+        text = "$text${if c > 0 { "," } else { "" }}${if short { "" } else { "\n  " }}${written(k.r64(column))}$type"
+    }
+    text = "$text${if short { ")" } else { "\n)" }}"
+    begin_schema(mut b, i)
+    let root = b.reg()
+    let _ = b.emit(O_CREATE_TREE, i.to_i32(), root, 1)
+    let cursor = b.cursor()
+    let _ = b.emit4(O_OPEN_WRITE, cursor, root, i.to_i32(), 0, 1)
+    let dest = Dest { kind: TO_TABLE, at: cursor, n, letters: b.letters(letters) }
+    code_select(mut b, query, mut dest)?
+    let _ = b.emit(O_CLOSE, cursor, 0, 0)
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), root, schema_record(mut b, "table", name, name, keep_text(b.trees, text)), 0)
+    end_schema(mut b, i, name)
+}
+priv fn written_length(name: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 2
+    let i: u64 = 0
+    while k.r8(name + i) != 0 {
+        n += if k.r8(name + i) == '"' { 2 } else { 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn code_create_index(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let name = k.r64(s + 16)
+    let schema = k.r64(s + 8)
+    let flags = k.r32(s + 48)
+    for j in 0..count(k.r64(s + 32)) { no_nulls_order(mut b, item(k.r64(s + 32), j))? }
+    ensure_schemas(mut b)?
+    // The index goes where its table is.
+    let i: u64 = 0
+    let t: u64 = 0
+    if schema != 0 {
+        i = b.database(schema)?
+        t = table_in(b.db, i, k.r64(s + 24))
+        if t == 0 {
+            b.missing = true
+            b.bad("no such table: ${k.cstr(schema)}.${k.cstr(k.r64(s + 24))}")?
+        }
+    } else {
+        t = find_table(b.db, 0, k.r64(s + 24))
+        // Without a name for the database, the table is looked for in `main` only, and in `temp`.
+        if t == 0 {
+            b.missing = true
+            b.bad("no such table: main.${k.cstr(k.r64(s + 24))}")?
+        }
+        i = k.r32(t + TB_DB).to_u64()
+    }
+    if starts_with(k.r64(t), "sqlite_") && b.nested == 0 { b.bad("table ${k.cstr(k.r64(t))} may not be indexed")? }
+    if is_view(t) { b.bad("views may not be indexed")? }
+    if is_virtual(t) { b.bad("virtual tables may not be indexed")? }
+    if starts_with(name, "sqlite_") && !setting(b.db, CONN_WRITABLE_SCHEMA) { b.bad("object name reserved for internal use: ${k.cstr(name)}")? }
+    if table_in(b.db, i, name) != 0 { b.bad("there is already a table named ${k.cstr(name)}")? }
+    if index_in(b.db, i, name) != 0 {
+        if (flags & DF_IF_NOT_EXISTS) != 0 {
+            b.use_db(i)
+            return
+        }
+        b.bad("index ${k.cstr(name)} already exists")?
+    }
+    if ask_create(mut b, i, 1, 3, name, k.r64(t))? { return }
+    let x = make_index(mut b, b.trees, t, s, 0)?
+    check_index_words(mut b, t, x)?
+    begin_schema(mut b, i)
+    let root = b.reg()
+    let _ = b.emit(O_CREATE_TREE, i.to_i32(), root, 0)
+    fill_index(mut b, t, x, root)?
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), root, schema_record(mut b, "index", name, k.r64(t), definition(mut b, s, if (flags & DF_UNIQUE) != 0 { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " })), 0)
+    end_schema(mut b, i, name)
+}
+
+/// The expressions of an index must make sense.
+pub fn check_index_words(mut b: Build, t: u64, x: u64) needs { guest.App } fails { Bad } {
+    for j in 0..k.r32(x + IX_NKEY).to_u64() {
+        let c = index_column(x, j)
+        if k.r32(c).to_i32() == EXPRESSION { let _ = own_expression(mut b, t, k.r64(c + IC_EXPR), IN_INDEX)? }
+    }
+    if k.r64(x + IX_WHERE) != 0 { let _ = own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)? }
+}
+
+/// Puts all rows of a table into an index, sorted. The index is in the register `root`, or if that is 0
+/// where it has always been.
+pub fn fill_index(mut b: Build, t: u64, x: u64, root: i32) needs { guest.App } fails { Bad } {
+    let i = k.r32(t + TB_DB).to_u64()
+    let from = b.cursor()
+    let to = b.cursor()
+    let sorter = b.cursor()
+    let n = k.r32(x + IX_NCOLUMNS).to_u64()
+    let nkey = k.r32(x + IX_NKEY).to_u64()
+    let order = index_order(mut b, x)?
+    let _ = b.emit4(O_OPEN_SORTER, sorter, n.to_i32(), 0, order, 0)
+    open_table(mut b, from, t, false)?
+    let none = b.emit(O_REWIND, from, 0, 0)
+    let top = b.here()
+    b.self_cursor = from
+    b.self_table = t
+    let skip = b.label()
+    if k.r64(x + IX_WHERE) != 0 {
+        b.in_place += 1
+        jump_unless(mut b, own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)?, skip, true)?
+        b.in_place -= 1
+    }
+    let (r, _) = index_key(mut b, t, x)?
+    let record = b.reg()
+    let _ = b.emit(O_MAKE_RECORD, r, n.to_i32(), record)
+    let _ = b.emit(O_SORTER_INSERT, sorter, record, 0)
+    b.self_cursor = -1
+    b.place(skip)
+    let _ = b.emit(O_NEXT, from, top, 0)
+    b.land(none)
+    if root == 0 {
+        let _ = b.emit(O_CLEAR, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), 0)
+        let _ = b.emit4(O_OPEN_WRITE, to, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), order, 0)
+    } else { let _ = b.emit4(O_OPEN_WRITE, to, root, i.to_i32(), order, 1) }
+    let empty = b.emit(O_SORT, sorter, 0, 0)
+    let again = b.here()
+    let _ = b.emit(O_SORTER_DATA, sorter, record, 0)
+    if index_is(x, XF_UNIQUE) {
+        let good = b.label()
+        let key = b.regs(nkey)
+        for j in 0..nkey { let _ = b.emit(O_COLUMN, sorter, j.to_i32(), key + j.to_i32()) }
+        let _ = b.emit4(O_NO_CONFLICT, to, good, key, nkey, 0)
+        b.may_abort = true
+        let _ = b.emit4(O_HALT, sqlite.codes.CONSTRAINT_UNIQUE.to_i32(), T_ABORT.to_i32(), 0, keep_text(b.arena, unique_words(t, x)), P5_UNIQUE)
+        b.place(good)
+    }
+    let _ = b.emit(O_INDEX_INSERT, to, record, 0)
+    let _ = b.emit(O_NEXT, sorter, again, 0)
+    b.land(empty)
+    for c in [from, to, sorter] { let _ = b.emit(O_CLOSE, c, 0, 0) }
+}
+
+pub fn code_create_view(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    if b.parameters > 0 { b.bad("parameters are not allowed in views")? }
+    let i = match new_place(mut b, s, "view")? {
+        .Some(i) => i
+        .None => return
+    }
+    let name = k.r64(s + 16)
+    if ask_create(mut b, i, 8, 6, name, 0)? { return }
+    begin_schema(mut b, i)
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), 0, schema_record(mut b, "view", name, name, definition(mut b, s, "CREATE VIEW ")), 0)
+    end_schema(mut b, i, name)
+}
+
+pub fn code_create_trigger(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let name = k.r64(s + 16)
+    let flags = k.r32(s + 48)
+    let schema = k.r64(s + 8)
+    if b.parameters > 0 { b.bad("trigger cannot use variables")? }
+    if (flags & DF_TEMP) != 0 && schema != 0 { b.bad("temporary trigger may not have qualified name")? }
+    ensure_schemas(mut b)?
+    let i = if (flags & DF_TEMP) != 0 { 1u64 } else { b.database(schema)? }
+    let f = item(k.r64(s + 24), 0)
+    let t = if k.r64(f + F_SCHEMA) != 0 { find_table(b.db, k.r64(f + F_SCHEMA), k.r64(f + F_NAME)) } else if schema != 0 { table_in(b.db, i, k.r64(f + F_NAME)) } else { find_table(b.db, 0, k.r64(f + F_NAME)) }
+    if t == 0 {
+        b.missing = true
+        b.bad("no such table: ${k.cstr(k.r64(attached(b.db, if k.r64(f + F_SCHEMA) != 0 { b.database(k.r64(f + F_SCHEMA))? } else { i }) + AT_NAME))}.${k.cstr(k.r64(f + F_NAME))}")?
+    }
+    // A trigger on a table of `temp` is in `temp` too.
+    if schema == 0 && k.r32(t + TB_DB) == 1 { i = 1 }
+    if is_virtual(t) { b.bad("cannot create triggers on virtual tables")? }
+    if trigger_in(b.db, i, name) != 0 {
+        if (flags & DF_IF_NOT_EXISTS) != 0 {
+            b.use_db(i)
+            return
+        }
+        b.bad("trigger ${k.cstr(name)} already exists")?
+    }
+    if starts_with(name, "sqlite_") { b.bad("object name reserved for internal use: ${k.cstr(name)}")? }
+    if starts_with(k.r64(t), "sqlite_") { b.bad("cannot create trigger on system table")? }
+    let when = k.r32(s + 72)
+    if is_view(t) && when != T_INSTEAD { b.bad("cannot create ${if when == T_BEFORE { "BEFORE" } else { "AFTER" }} trigger on view: ${k.cstr(k.r64(t))}")? }
+    if !is_view(t) && when == T_INSTEAD { b.bad("cannot create INSTEAD OF trigger on table: ${k.cstr(k.r64(t))}")? }
+    if ask_create(mut b, i, 7, 5, name, k.r64(t))? { return }
+    begin_schema(mut b, i)
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ADD.to_i32(), 0, schema_record(mut b, "trigger", name, k.r64(t), definition(mut b, s, "CREATE TRIGGER ")), 0)
+    end_schema(mut b, i, name)
+}
+
+// ---- DROP --------------------------------------------------------------------------------------------------------------------
+
+pub fn code_drop(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let schema = k.r64(s + 8)
+    let name = k.r64(s + 16)
+    let quiet = k.r32(s + 28) != 0
+    ensure_schemas(mut b)?
+    if schema != 0 && !quiet { let _ = b.database(schema)? }
+    let shown = if schema != 0 { "${k.cstr(schema)}.${k.cstr(name)}" } else { k.cstr(name) }
+    match k.r32(s + 24) {
+        T_INDEX => {
+            let x = find_index(b.db, schema, name)
+            if x == 0 {
+                if quiet { return }
+                b.missing = true
+                b.bad("no such index: $shown")?
+            }
+            if index_is(x, XF_CONSTRAINT) { b.bad("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")? }
+            let t = k.r64(x + IX_TABLE)
+            let i = k.r32(t + TB_DB).to_u64()
+            if ask_drop(mut b, i, 10, 12, name, k.r64(t))? { return }
+            begin_schema(mut b, i)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_DROP.to_i32(), 0, schema_record(mut b, "index", name, 0, 0), 0)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_CLEAN.to_i32(), 0, keep_name(b.arena, name), 0)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_BUMP.to_i32(), 0, 0, 0)
+            let _ = b.emit(O_DESTROY_TREE, k.r32(x + IX_ROOT).to_i32(), b.reg(), i.to_i32())
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_FORGET.to_i32(), 0, 0, 0)
+        }
+        T_TRIGGER => {
+            let t: u64 = 0
+            for turn in 0..k.r64(b.db + DB_COUNT) {
+                let i = search_order(turn)
+                if schema != 0 && database_named(b.db, schema) != i.to_i64() { continue }
+                t = trigger_in(b.db, i, name)
+                if t != 0 { break }
+            }
+            if t == 0 {
+                if quiet { return }
+                b.missing = true
+                b.bad("no such trigger: $shown")?
+            }
+            let i = k.r32(t + TR_DB).to_u64()
+            if ask_drop(mut b, i, 16, 14, name, k.r64(t + TR_TABLE))? { return }
+            begin_schema(mut b, i)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_DROP.to_i32(), 0, schema_record(mut b, "trigger", name, 0, 0), 0)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_BUMP.to_i32(), 0, 0, 0)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_FORGET.to_i32(), 0, 0, 0)
+        }
+        what => {
+            let view = what == T_VIEW
+            let t = find_table(b.db, schema, name)
+            if t == 0 {
+                if quiet { return }
+                b.missing = true
+                b.bad("no such ${if view { "view" } else { "table" }}: $shown")?
+            }
+            if view && !is_view(t) { b.bad("use DROP TABLE to delete table ${k.cstr(k.r64(t))}")? }
+            if !view && is_view(t) { b.bad("use DROP VIEW to delete view ${k.cstr(k.r64(t))}")? }
+            let own = k.r64(t)
+            let i = k.r32(t + TB_DB).to_u64()
+            if is_virtual(t) { connect_virtual(mut b, t)? }
+            if view { if ask_drop(mut b, i, 17, 15, own, 0)? { return } } else if is_virtual(t) { if ask_drop(mut b, i, 30, 30, own, k.r64(t + TB_MODULE))? { return } } else if ask_drop(mut b, i, 11, 13, own, 0)? { return }
+            if b.ask(9, own, 0, k.r64(attached(b.db, i) + AT_NAME))? { return }
+            if starts_with(own, "sqlite_") && !starts_with(own, "sqlite_stat") && !starts_with(own, "sqlite_parameters") || table_is(t, TF_SHADOW) && setting(b.db, CONN_DEFENSIVE) { b.bad("table ${k.cstr(own)} may not be dropped")? }
+            begin_schema(mut b, i)
+            if !view && !is_virtual(t) { drop_references(mut b, t)? }
+            if is_virtual(t) { let _ = b.emit4(O_VTAB_BEGIN, 0, 0, 0, virtual_reference(mut b, t), 0) }
+            for tr in triggers_of_all(b.db, t) { let _ = b.emit4(O_SCHEMA_CALL, k.r32(tr + TR_DB).to_i32(), SD_DROP.to_i32(), 0, schema_record(mut b, "trigger", k.r64(tr), 0, 0), 0) }
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_CLEAN.to_i32(), 0, keep_name(b.arena, own), 0)
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_DROP_TABLE.to_i32(), 0, keep_name(b.arena, own), 0)
+            if is_virtual(t) { let _ = b.emit4(O_VTAB_DESTROY, i.to_i32(), 0, 0, keep_name(b.arena, own), 0) } else if !view {
+                // The last pages first, so that none of the others moves.
+                let roots: Vec<u32> = []
+                if has_rowid(t) { roots.push(k.r32(t + TB_ROOT)) }
+                let x = k.r64(t + TB_INDEXES)
+                while x != 0 {
+                    roots.push(k.r32(x + IX_ROOT))
+                    x = k.r64(x + IX_NEXT)
+                }
+                roots.sort_by({ a, c => c.cmp(a) })
+                for r in roots { let _ = b.emit(O_DESTROY_TREE, r.to_i32(), b.reg(), i.to_i32()) }
+            }
+            let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_BUMP.to_i32(), 0, 0, 0)
+            for j in 0..k.r64(b.db + DB_COUNT) { if j == i || j == 1 { let _ = b.emit4(O_SCHEMA_CALL, j.to_i32(), SD_FORGET.to_i32(), 0, 0, 0) } }
+        }
+    }
+}
+priv fn ask_drop(mut b: Build, i: u64, plain: u64, temporary: u64, one: u64, two: u64) -> bool needs { guest.App } fails { Bad } {
+    let schema = k.r64(attached(b.db, i) + AT_NAME)
+    if b.ask(9, schema_table_name(mut b, i), 0, schema)? { return true }
+    b.ask(if i == 1 { temporary } else { plain }, one, two, schema)?
+}
+/// All triggers of a table, whether they may run or not.
+priv fn triggers_of_all(db: u64, t: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let was = setting(db, CONN_TRIGGERS)
+    set_setting(db, CONN_TRIGGERS, true)
+    let all = triggers_of(db, t)
+    set_setting(db, CONN_TRIGGERS, was)
+    all
+}
+/// Dropping a parent is as if all its rows were deleted first.
+priv fn drop_references(mut b: Build, t: u64) needs { guest.App } fails { Bad } {
+    if !setting(b.db, CONN_FOREIGN_KEYS) { return }
+    let children = references_to(b.db, t)
+    let own = k.r64(t + TB_KEYS) != 0
+    if children.is_empty() {
+        let any = false
+        let f = k.r64(t + TB_KEYS)
+        while f != 0 {
+            if k.r32(f + FK_DEFERRED) != 0 || setting(b.db, CONN_DEFER_FOREIGN_KEYS) { any = true }
+            f = k.r64(f + FK_NEXT)
+        }
+        if !own || !any { return }
+    }
+    let s = take(b.trees, STATEMENT_BYTES)
+    k.w32(s, K_DELETE)
+    let from = list_new(b.trees, FROM_BYTES)
+    let f = list_add(b.trees, from)
+    k.w64(f + F_NAME, k.r64(t))
+    k.w64(f + F_SCHEMA, k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))
+    k.w32(f + F_CURSOR, 0xffff_ffff)
+    k.w64(s + 16, from)
+    b.dropping = true
+    b.nested += 1
+    let triggers = setting(b.db, CONN_TRIGGERS)
+    set_setting(b.db, CONN_TRIGGERS, false)
+    let failed: Option<u32> = .None
+    try { code_delete(mut b, s)? } catch { Bad { code } => { failed = .Some(code) } }
+    set_setting(b.db, CONN_TRIGGERS, triggers)
+    if failed is .Some(code) { fail Bad { code } }
+    b.nested -= 1
+    b.dropping = false
+    // Children that are left without a parent now are too many, unless that may wait.
+    if !setting(b.db, CONN_DEFER_FOREIGN_KEYS) {
+        let good = b.label()
+        let _ = b.emit(O_FK_IF_ZERO, 0, good, 0)
+        let _ = b.emit4(O_HALT, sqlite.codes.CONSTRAINT_FOREIGNKEY.to_i32(), T_ABORT.to_i32(), 0, 0, P5_FOREIGN_KEY)
+        b.place(good)
+    }
+}
+
+/// `REINDEX`: all, those that use a collation, those of a table, or one.
+pub fn code_reindex(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let schema = k.r64(s + 8)
+    let name = k.r64(s + 16)
+    ensure_schemas(mut b)?
+    let redo: Vec<(u64, u64)> = []
+    let by_collation = name != 0 && schema == 0 && collation_named(b.db, name).is_some()
+    if name == 0 || by_collation {
+        for i in 0..k.r64(b.db + DB_COUNT) {
+            let t = k.r64(schema_of(b.db, i) + SC_TABLES)
+            while t != 0 {
+                let x = k.r64(t + TB_INDEXES)
+                while x != 0 {
+                    let use_it = !by_collation
+                    for j in 0..k.r32(x + IX_NKEY).to_u64() { if by_collation && same_collation(k.r64(index_column(x, j) + IC_COLLATION), name) { use_it = true } }
+                    if use_it && x != k.r64(t + TB_PK_INDEX) { redo.push((t, x)) }
+                    x = k.r64(x + IX_NEXT)
+                }
+                t = k.r64(t + TB_NEXT)
+            }
+        }
+    } else {
+        let t = find_table(b.db, schema, name)
+        if t != 0 {
+            let x = k.r64(t + TB_INDEXES)
+            while x != 0 {
+                if x != k.r64(t + TB_PK_INDEX) { redo.push((t, x)) }
+                x = k.r64(x + IX_NEXT)
+            }
+        } else {
+            let x = find_index(b.db, schema, name)
+            if x == 0 { b.bad("unable to identify the object to be reindexed")? }
+            redo.push((k.r64(x + IX_TABLE), x))
+        }
+    }
+    for one in redo {
+        let i = k.r32(one.0 + TB_DB).to_u64()
+        if b.ask(27, k.r64(one.1), 0, k.r64(attached(b.db, i) + AT_NAME))? { continue }
+        b.begin_write(true, i)
+        fill_index(mut b, one.0, one.1, 0)?
+    }
+}

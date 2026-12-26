@@ -110,7 +110,9 @@ class Maker:
             return f"({e()} {self.pick('', 'NOT ')}IN ({', '.join(e() for _ in range(r.randrange(4)))}))"
         if k == 14:
             like = r.choice(["'a%'", "'%b%'", "'_b_'", "'%'", "'ABC'", "'%c'", "'10%'"])
-            return f"({e()} {self.pick('', 'NOT ')}LIKE {like})" if r.random() < 0.7 else f"({e()} GLOB {r.choice([chr(39) + x + chr(39) for x in ['a*', '*b*', '?b?', '[a-c]*', '[^a]*', '*']])})"
+            # As a text: whether blobs are like anything depends on how the real one was built.
+            what = f"CAST({e()} AS TEXT)"
+            return f"({what} {self.pick('', 'NOT ')}LIKE {like})" if r.random() < 0.7 else f"({what} GLOB {r.choice([chr(39) + x + chr(39) for x in ['a*', '*b*', '?b?', '[a-c]*', '[^a]*', '*']])})"
         if k == 15:
             n = r.randrange(1, 3)
             base = self.pick("", e() + " ")

@@ -1,0 +1,1413 @@
+/// Changing rows: `INSERT`, `UPDATE`, `DELETE` and all that hangs on them.
+///
+/// A row that is about to be written stands in a *block* of registers: its number, then a value for
+/// each column of the table. [[check_row]] looks at it and makes the records of its indexes,
+/// [[store_row]] writes it. A row that goes is taken out by [[drop_row]]. Triggers get two blocks side
+/// by side, the old row and the new.
+namespace sqlite
+
+/// A table that is changed, with its indexes, all open.
+pub struct Target {
+    pub table: u64
+    pub db: u64
+    pub cursor: i32
+    pub indexes: Vec<(u64, i32)> = []
+    /// What the machine knows of the table.
+    pub head: u64 = 0
+    pub triggers: Vec<u64> = []
+    /// How the key of the table itself is ordered, if it has no rowid.
+    pub nkey: u64 = 1
+}
+
+/// How a row is checked before it is written.
+pub struct Checks {
+    /// `OR …` of the statement, or 0.
+    pub on: u32 = 0
+    /// Where to go on if the row is left out.
+    pub skip: i32 = 0
+    pub upsert: u64 = 0
+    /// For an update: the key of the row as it was, and which columns are other now.
+    pub old_key: i32 = 0
+    pub changed: Vec<bool> = []
+    pub key_changed: bool = false
+    /// Its number was made for it, so nobody has it.
+    pub new_number: bool = false
+    /// The records for the indexes, or 0 for those that stay as they are.
+    pub records: Vec<i32> = []
+    /// Rows may have been deleted to make room.
+    pub replaced: bool = false
+    /// What an upsert needs to know.
+    pub update: u64 = 0
+}
+
+/// What `RETURNING` shows.
+pub struct Returning {
+    pub list: u64 = 0
+    pub table: u64 = 0
+    pub cursor: i32 = -1
+}
+
+pub fn may_write(mut b: Build, t: u64, event: u32) needs { guest.App } fails { Bad } {
+    let name = k.cstr(k.r64(t))
+    let system = table_is(t, TF_SYSTEM) && !setting(b.db, CONN_WRITABLE_SCHEMA) && b.nested == 0
+    let shadow = table_is(t, TF_SHADOW) && setting(b.db, CONN_DEFENSIVE) && b.nested == 0
+    if system || shadow || k.r32(t + TB_KIND) == TK_EPHEMERAL || table_is(t, TF_EPONYMOUS) && !virtual_writes(t) { b.bad("table $name may not be modified")? }
+    if is_virtual(t) && !virtual_writes(t) { b.bad("table $name may not be modified")? }
+    if is_view(t) {
+        let some = false
+        for tr in triggers_of(b.db, t) { if k.r32(tr + TR_EVENT) == event { some = true } }
+        if !some { b.bad("cannot modify $name because it is a view")? }
+    }
+}
+
+/// Opens a table and its indexes for writing.
+pub fn open_target(mut b: Build, t: u64, cursor: i32) -> Target needs { guest.App } fails { Bad } {
+    let i = k.r32(t + TB_DB).to_u64()
+    let to = Target { table: t, db: i, cursor, head: b.target(t), triggers: triggers_of(b.db, t) }
+    if is_view(t) || is_virtual(t) { return to }
+    open_table(mut b, cursor, t, true)?
+    let pk = k.r64(t + TB_PK_INDEX)
+    if pk != 0 { to.nkey = k.r32(pk + IX_NKEY).to_u64() }
+    let x = k.r64(t + TB_INDEXES)
+    while x != 0 {
+        if x != pk {
+            let c = b.cursor()
+            let _ = b.emit4(O_OPEN_WRITE, c, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), index_order(mut b, x)?, 0)
+            to.indexes.push((x, c))
+        }
+        x = k.r64(x + IX_NEXT)
+    }
+    to
+}
+
+/// Expressions of the table's definition mean the row in this block now.
+priv fn look_at(mut b: Build, t: u64, block: i32) {
+    b.self_table = t
+    b.self_register = block + 1
+    b.self_rowid = block
+    b.self_cursor = -1
+}
+
+/// Works out the generated columns of a row.
+priv fn generate(mut b: Build, t: u64, block: i32) needs { guest.App } fails { Bad } {
+    if !table_is(t, TF_VIRTUAL | TF_STORED) { return }
+    look_at(mut b, t, block)
+    b.pending = []
+    for c in 0..columns_of(t) { if (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { b.pending.push(c) } }
+    while !b.pending.is_empty() { generate_register(mut b, t, b.pending[0])? }
+}
+
+/// Gives the values of a row the affinities of their columns.
+priv fn row_affinity(mut b: Build, t: u64, block: i32) needs { std.Unsafe, k.Sys } {
+    let letters: Vec<u8> = []
+    let any = false
+    for c in 0..columns_of(t) {
+        let a = k.r8(column_of(t, c) + TC_AFFINITY)
+        if a > cell.A_BLOB { any = true }
+        letters.push(a)
+    }
+    if any { let _ = b.emit4(O_AFFINITY, block + 1, letters.len().to_i32(), 0, b.letters(letters), 0) }
+}
+
+/// Gives the values of a row the types of their columns, or refuses the row if the table is STRICT.
+/// `early`: before the generated columns are made.
+priv fn take_types(mut b: Build, t: u64, block: i32, early: bool) needs { std.Unsafe, k.Sys } {
+    if table_is(t, TF_STRICT) { let _ = b.emit4(O_TYPE_CHECK, block + 1, columns_of(t), if early { 1 } else { 0 }, strict_types(mut b, t), 0) } else { row_affinity(mut b, t, block) }
+}
+
+/// The register of a column in a block.
+@inline
+pub fn in_block(t: u64, block: i32, c: i32) -> i32 needs { std.Unsafe } { if c < 0 || c == pk_of(t) { block } else { block + 1 + c } }
+
+// ---- Checks ----------------------------------------------------------------------------------------------------------
+
+priv fn changed_column(c: Checks, t: u64, i: i32) -> bool needs { std.Unsafe } { c.old_key == 0 || among(c.changed, t, i, c.key_changed) }
+
+/// Does an expression of the definition look at something that is other now?
+priv fn touches(mut b: Build, t: u64, e: u64, c: Checks) -> bool needs { std.Unsafe } {
+    let _ = b.depth
+    if c.old_key == 0 { return true }
+    any_in(e, { x => op_of(x) == X_COLUMN && has_flag(x, EF_RESOLVED) && changed_column(c, t, k.r32(x + E_COLUMN).to_i32()) })
+}
+
+priv fn index_touched(mut b: Build, t: u64, x: u64, c: Checks) -> bool needs { guest.App } fails { Bad } {
+    if c.old_key == 0 || c.key_changed { return true }
+    for j in 0..k.r32(x + IX_NCOLUMNS).to_u64() {
+        let at = index_column(x, j)
+        let i = k.r32(at).to_i32()
+        if i >= 0 && c.changed[i.to_u64()] { return true }
+        if i == EXPRESSION && touches(mut b, t, own_expression(mut b, t, k.r64(at + IC_EXPR), IN_INDEX)?, c) { return true }
+    }
+    if k.r64(x + IX_WHERE) != 0 && touches(mut b, t, own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)?, c) { return true }
+    false
+}
+
+/// `t.a, t.b`: what is not unique.
+priv fn unique_words(t: u64, x: u64) -> str needs { std.Unsafe, k.Sys } {
+    if index_is(x, XF_EXPRESSIONS) { return "index '${k.cstr(k.r64(x))}'" }
+    let words: Vec<str> = []
+    for j in 0..k.r32(x + IX_NKEY).to_u64() {
+        let c = k.r32(index_column(x, j)).to_i32()
+        words.push("${k.cstr(k.r64(t))}.${if c < 0 { "rowid" } else { k.cstr(k.r64(column_of(t, c))) }}")
+    }
+    std.text.join(words, ", ")
+}
+
+/// Checks a new row against all that its table asks for, and makes the records of its indexes.
+pub fn check_row(mut b: Build, to: Target, block: i32, mut c: Checks) needs { guest.App } fails { Bad } {
+    let t = to.table
+    look_at(mut b, t, block)
+    let has_generated = table_is(t, TF_VIRTUAL | TF_STORED)
+    if has_generated {
+        take_types(mut b, t, block, true)
+        generate(mut b, t, block)?
+    }
+    look_at(mut b, t, block)
+    // Columns that get their default instead of NULL, and generated ones, come after the others.
+    let replaced = not_null(mut b, to, block, c, false)?
+    if replaced && has_generated {
+        generate(mut b, t, block)?
+        look_at(mut b, t, block)
+    }
+    if replaced || has_generated { let _ = not_null(mut b, to, block, c, true)? }
+    // Types are looked at only when somebody needs them.
+    let typed = false
+    // CHECK.
+    let checks = k.r64(t + TB_CHECKS)
+    if checks != 0 && !setting(b.db, CONN_IGNORE_CHECKS) { for i in 0..count(checks) {
+        let e = own_expression(mut b, t, k.r64(item(checks, i)), IN_CHECK)?
+        if !touches(mut b, t, e, c) { continue }
+        if !typed { take_types(mut b, t, block, false) }
+        typed = true
+        let good = b.label()
+        b.in_place += 1
+        jump_if(mut b, e, good, true)?
+        b.in_place -= 1
+        let on = if c.on == 0 || c.on == T_REPLACE { T_ABORT } else { c.on }
+        if on == T_IGNORE { b.goto(c.skip) } else {
+            if on == T_ABORT { b.may_abort = true }
+            let _ = b.emit4(O_HALT, sqlite.codes.CONSTRAINT_CHECK.to_i32(), on.to_i32(), 0, keep_name(b.arena, k.r64(item(checks, i) + 8)), P5_CHECK)
+        }
+        b.place(good)
+    } }
+    let row_on = conflict_of(mut b, c, 0, k.r32(t + TB_PK_CONFLICT))
+    c.records = Vec.filled(to.indexes.len(), 0)
+    for x in checks_order(to, c, row_on) {
+        if x == 0 {
+            check_number_free(mut b, to, block, mut c, row_on)?
+            continue
+        }
+        let own = x == k.r64(t + TB_PK_INDEX)
+        if if own { c.old_key != 0 && !c.key_changed } else { !index_touched(mut b, t, x, c)? } { continue }
+        if !typed { take_types(mut b, t, block, false) }
+        typed = true
+        let place: u64 = 0
+        if !own { while to.indexes[place].0 != x { place += 1 } }
+        let record = check_index(mut b, to, block, mut c, x, if own { to.cursor } else { to.indexes[place].1 })?
+        if !own { c.records[place] = record }
+    }
+    // The real one does not mind what is in generated columns if it comes to it only now.
+    if !typed { take_types(mut b, t, block, true) }
+}
+
+/// In which order to look whether somebody has the keys of a new row already: 0 for its number, or an
+/// index. Those that an `ON CONFLICT` is about come first, the newest index before the others.
+priv fn checks_order(to: Target, c: Checks, row_on: u32) -> Vec<u64> needs { std.Unsafe } {
+    let t = to.table
+    let out: Vec<u64> = []
+    let number = has_rowid(t) && !c.new_number && (c.old_key == 0 || c.key_changed)
+    // A row that gives way is looked at last, so that nothing is deleted for a row that fails anyway.
+    let late = row_on == T_REPLACE && c.on != T_REPLACE && !to.indexes.is_empty()
+    let u = c.upsert
+    // The number comes first unless the statement names something else first, and then second.
+    let first = u != 0 && k.r64(u + U_TARGET) != 0 && k.r64(u + U_INDEX) != 1
+    if number && !late && !first { out.push(0) }
+    while u != 0 && k.r64(u + U_TARGET) != 0 {
+        let x = k.r64(u + U_INDEX)
+        if x != 1 && !out.contains(x) { out.push(x) }
+        if number && first && !out.contains(0) { out.push(0) }
+        u = k.r64(u + U_NEXT)
+    }
+    let x = k.r64(t + TB_INDEXES)
+    while x != 0 {
+        if !out.contains(x) { out.push(x) }
+        x = k.r64(x + IX_NEXT)
+    }
+    if number && late && !out.contains(0) { out.push(0) }
+    out
+}
+
+/// Looks for NULL where there may be none, first in columns that have nothing else to offer, then
+/// (`second`) in those that got their default, and in generated ones. Whether there are of the former.
+priv fn not_null(mut b: Build, to: Target, block: i32, c: Checks, second: bool) -> bool needs { guest.App } fails { Bad } {
+    let t = to.table
+    let replaced = false
+    for i in 0..columns_of(t) {
+        let column = column_of(t, i)
+        let says = k.r32(column + TC_NOT_NULL)
+        if says == 0 || i == pk_of(t) { continue }
+        let generated = (k.r32(column + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0
+        if generated && !second || c.old_key != 0 && !c.changed[i.to_u64()] && !generated { continue }
+        let on = if c.on != 0 { c.on } else { says }
+        let r = block + 1 + i
+        if on == T_REPLACE {
+            if !second && k.r64(column + TC_DEFAULT) != 0 {
+                let there = b.emit(O_NOT_NULL, r, 0, 0)
+                b.in_place += 1
+                value_into(mut b, own_expression(mut b, t, k.r64(column + TC_DEFAULT), IN_DEFAULT)?, r)?
+                b.in_place -= 1
+                b.land(there)
+                replaced = true
+                continue
+            }
+            on = T_ABORT
+        } else if second && !generated { continue }
+        if on == T_IGNORE { let _ = b.emit(O_IS_NULL, r, c.skip, 0) } else {
+            if on == T_ABORT { b.may_abort = true }
+            let _ = b.emit4(O_HALT_IF_NULL, sqlite.codes.CONSTRAINT_NOTNULL.to_i32(), on.to_i32(), r, keep_text(b.arena, "${k.cstr(k.r64(t))}.${k.cstr(k.r64(column))}"), P5_NOT_NULL)
+        }
+    }
+    replaced
+}
+
+/// What to do if a row is there already: what the statement says, then an upsert, then the table.
+priv fn conflict_of(mut b: Build, c: Checks, x: u64, own: u32) -> u32 needs { std.Unsafe } {
+    let _ = b.depth
+    let on = if c.on != 0 { c.on } else if own != 0 { own } else { T_ABORT }
+    let u = upsert_for(c, x)
+    if u != 0 { on = if k.r32(u + U_UPDATE) == 1 { T_UPDATE } else { T_IGNORE } }
+    on
+}
+/// The `ON CONFLICT` that is about an index, or about the rowid (0).
+priv fn upsert_for(c: Checks, x: u64) -> u64 needs { std.Unsafe } {
+    let u = c.upsert
+    while u != 0 {
+        if k.r64(u + U_TARGET) == 0 || k.r64(u + U_INDEX) == (if x == 0 { 1 } else { x }) { return u }
+        u = k.r64(u + U_NEXT)
+    }
+    0
+}
+
+/// A row that gives way to a new one may take others with it: the statement can fail after it changed
+/// something.
+priv fn replacing(mut b: Build, to: Target) needs { guest.App } fails { Bad } {
+    let triggers = setting(b.db, CONN_RECURSIVE_TRIGGERS) && has_triggers(to, T_DELETE)
+    if triggers || foreign_needed(mut b, to.table, [], false)? { b.multi_write = true }
+}
+
+/// Is the number of the row still free?
+priv fn check_number_free(mut b: Build, to: Target, block: i32, mut c: Checks, on: u32) needs { guest.App } fails { Bad } {
+    let t = to.table
+    let good = b.label()
+    if c.old_key != 0 { let _ = b.emit(O_EQ, block, good, c.old_key) }
+    let _ = b.emit(O_SEEK_ROWID, to.cursor, good, block)
+    match on {
+        T_REPLACE => {
+            replacing(mut b, to)?
+            drop_row(mut b, to, block, 1, DropHow { silent: true })?
+            c.replaced = true
+        }
+        T_IGNORE => b.goto(c.skip)
+        T_UPDATE => {
+            upsert_row(mut b, to, c, upsert_for(c, 0), block, to.cursor)?
+            b.goto(c.skip)
+        }
+        _ => {
+            if on == T_ABORT { b.may_abort = true }
+            let pk = pk_of(t)
+            let words = "${k.cstr(k.r64(t))}.${if pk >= 0 { k.cstr(k.r64(column_of(t, pk))) } else { "rowid" }}"
+            let _ = b.emit4(O_HALT, (if pk >= 0 { sqlite.codes.CONSTRAINT_PRIMARYKEY } else { sqlite.codes.CONSTRAINT_ROWID }).to_i32(), on.to_i32(), 0, keep_text(b.arena, words), P5_UNIQUE)
+        }
+    }
+    b.place(good)
+}
+
+/// Puts the columns of an index for the row at hand into registers. Columns come from the block, or from
+/// `self_cursor` if that is set.
+pub fn index_key(mut b: Build, t: u64, x: u64) -> (i32, u64) needs { guest.App } fails { Bad } {
+    let n = k.r32(x + IX_NCOLUMNS).to_u64()
+    let first = b.regs(n)
+    b.in_place += 1
+    for j in 0..n {
+        let at = index_column(x, j)
+        let i = k.r32(at).to_i32()
+        let r = first + j.to_i32()
+        if i == EXPRESSION {
+            let e = own_expression(mut b, t, k.r64(at + IC_EXPR), IN_INDEX)?
+            value_into(mut b, e, r)?
+            if affinity_in(e) == cell.A_REAL { let _ = b.emit(O_REAL_AFFINITY, r, 0, 0) }
+            continue
+        }
+        let got = column_to(mut b, t, if i == pk_of(t) { ROW } else { i }, -1, r, 0)?
+        if got != r { let _ = b.emit(O_LEND, got, r, 0) }
+    }
+    b.in_place -= 1
+    (first, n)
+}
+
+/// Makes the record of one index, and looks whether another row has it: the record's register.
+priv fn check_index(mut b: Build, to: Target, block: i32, mut c: Checks, x: u64, cursor: i32) -> i32 needs { guest.App } fails { Bad } {
+    let t = to.table
+    let own = x == k.r64(t + TB_PK_INDEX)
+    look_at(mut b, t, block)
+    let good = b.label()
+    let record = 0
+    if !own {
+        record = b.reg()
+        if k.r64(x + IX_WHERE) != 0 {
+            // Not every row is in it.
+            b.null_to(record)
+            b.in_place += 1
+            jump_unless(mut b, own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)?, good, true)?
+            b.in_place -= 1
+        }
+    }
+    let nkey = k.r32(x + IX_NKEY).to_u64()
+    let first: i32 = 0
+    if own {
+        first = b.regs(nkey)
+        for j in 0..nkey { let _ = b.emit(O_LEND, in_block(t, block, k.r32(index_column(x, j)).to_i32()), first + j.to_i32(), 0) }
+    } else {
+        let (r, n) = index_key(mut b, t, x)?
+        first = r
+        let _ = b.emit(O_MAKE_RECORD, r, n.to_i32(), record)
+    }
+    if !index_is(x, XF_UNIQUE) {
+        b.place(good)
+        return record
+    }
+    let on = conflict_of(mut b, c, x, k.r32(x + IX_CONFLICT))
+    let _ = b.emit4(O_NO_CONFLICT, cursor, good, first, nkey, 0)
+    // The key of the row that is there.
+    let (there, m) = if own {
+        (first, nkey)
+    } else if has_rowid(t) {
+        let r = b.reg()
+        let _ = b.emit(O_INDEX_ROWID, cursor, r, 0)
+        (r, 1u64)
+    } else {
+        let pk = k.r64(t + TB_PK_INDEX)
+        let r = b.regs(to.nkey)
+        for j in 0..to.nkey { let _ = b.emit(O_COLUMN, cursor, place_in_index(x, k.r32(index_column(pk, j)).to_i32()), r + j.to_i32()) }
+        (r, to.nkey)
+    }
+    if c.old_key != 0 {
+        // It may be the row itself.
+        if has_rowid(t) { let _ = b.emit(O_EQ, there, good, c.old_key) } else {
+            let other = b.label()
+            let pk = k.r64(t + TB_PK_INDEX)
+            for j in 0..m { let _ = b.emit4(O_NE, there + j.to_i32(), other, c.old_key + j.to_i32(), b.collation(k.r64(index_column(pk, j) + IC_COLLATION))?, P5_NULLS_EQUAL) }
+            b.goto(good)
+            b.place(other)
+        }
+    }
+    match on {
+        T_REPLACE => {
+            replacing(mut b, to)?
+            drop_row(mut b, to, there, m, DropHow { silent: true })?
+            c.replaced = true
+        }
+        T_IGNORE => b.goto(c.skip)
+        T_UPDATE => {
+            upsert_row(mut b, to, c, upsert_for(c, x), there, cursor)?
+            b.goto(c.skip)
+        }
+        _ => {
+            if on == T_ABORT { b.may_abort = true }
+            let _ = b.emit4(O_HALT, (if index_is(x, XF_PRIMARY) { sqlite.codes.CONSTRAINT_PRIMARYKEY } else { sqlite.codes.CONSTRAINT_UNIQUE }).to_i32(), on.to_i32(), 0, keep_text(b.arena, unique_words(t, x)), P5_UNIQUE)
+        }
+    }
+    b.place(good)
+    record
+}
+
+/// Added to the type of a generated column.
+pub const STRICT_GENERATED: u64 = 16
+/// The names and types a STRICT table's columns must have, for [[O_TYPE_CHECK]]: a head with, for each
+/// column, its type (0 any) and its name.
+priv fn strict_types(mut b: Build, t: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = columns_of(t)
+    let at = take(b.arena, 8 + n.to_u64() * 16)
+    k.w64(at, keep_name(b.arena, k.r64(t)))
+    for i in 0..n {
+        let c = column_of(t, i)
+        let type = k.r64(c + TC_TYPE)
+        let flags = k.r32(c + TC_FLAGS)
+        // Nobody ever looks at what is not stored.
+        let code = if (flags & CF_VIRTUAL) != 0 { 0u64 } else { strict_type(type) + if (flags & CF_STORED) != 0 { STRICT_GENERATED } else { 0 } }
+        k.w64(at + 8 + i.to_u64() * 16, code)
+        k.w64(at + 16 + i.to_u64() * 16, keep_name(b.arena, k.r64(c)))
+    }
+    at
+}
+
+// ---- Writing a row ---------------------------------------------------------------------------------------------------------
+
+/// Makes the record of the table itself.
+priv fn table_record(mut b: Build, t: u64, block: i32) -> i32 needs { std.Unsafe, k.Sys } {
+    let n = columns_of(t)
+    let straight = true
+    for c in 0..n { if k.r32(column_of(t, c) + TC_PLACE).to_i32() != c { straight = false } }
+    let stored = k.r32(t + TB_STORED).to_u64()
+    let first = block + 1
+    let letters: Vec<u8> = Vec.filled(stored, cell.A_BLOB)
+    if !straight { first = b.regs(stored) }
+    for c in 0..n {
+        let place = k.r32(column_of(t, c) + TC_PLACE).to_i32()
+        if place < 0 { continue }
+        letters[place.to_u64()] = k.r8(column_of(t, c) + TC_AFFINITY)
+        if !straight { let _ = b.emit(O_LEND, block + 1 + c, first + place, 0) }
+    }
+    let r = b.reg()
+    let _ = b.emit4(O_MAKE_RECORD, first, stored.to_i32(), r, b.letters(letters), 0)
+    r
+}
+
+/// Writes a row that has been checked, and its index entries.
+pub fn store_row(mut b: Build, to: Target, block: i32, c: Checks, flags: u16) needs { guest.App } fails { Bad } {
+    for i in 0..to.indexes.len() {
+        let r = c.records[i]
+        if r == 0 { continue }
+        let over: i32 = -1
+        if k.r64(to.indexes[i].0 + IX_WHERE) != 0 { over = b.emit(O_IS_NULL, r, 0, 0) }
+        let _ = b.emit(O_INDEX_INSERT, to.indexes[i].1, r, 0)
+        if over >= 0 { b.land(over) }
+    }
+    let record = table_record(mut b, to.table, block)
+    if has_rowid(to.table) {
+        // The number is not in the record.
+        let _ = b.emit4(O_INSERT, to.cursor, record, block, if table_is(to.table, TF_SYSTEM) || b.nested > 0 { 0u64 } else { to.head }, flags)
+    } else { let _ = b.emit4(O_INDEX_INSERT, to.cursor, record, 0, 0, flags & P5_COUNT) }
+}
+
+/// How a row is taken out.
+pub struct DropHow {
+    /// The cursor is on it already.
+    pub there: bool = false
+    pub count: bool = false
+    /// To make room for another: only triggers of `PRAGMA recursive_triggers` hear of it.
+    pub silent: bool = false
+    pub on: u32 = 0
+    pub skip: i32 = 0
+    pub returning: Option<Returning> = .None
+}
+
+/// Takes the row with this key out, with its index entries, triggers and children.
+pub fn drop_row(mut b: Build, to: Target, key: i32, nkey: u64, how: DropHow) needs { guest.App } fails { Bad } {
+    let t = to.table
+    let over = b.label()
+    let fire_them = !how.silent || setting(b.db, CONN_RECURSIVE_TRIGGERS)
+    let triggers = fire_them && has_triggers(to, T_DELETE)
+    let foreign = foreign_needed(mut b, t, [], false)?
+    if !how.there { if has_rowid(t) { let _ = b.emit(O_SEEK_ROWID, to.cursor, over, key) } else { let _ = b.emit4(O_NOT_FOUND, to.cursor, over, key, nkey, 0) } }
+    let block: i32 = 0
+    if triggers || foreign || how.returning.is_some() {
+        block = b.regs((columns_of(t).to_u64() + 1) * 2)
+        load_row(mut b, t, to.cursor, block)?
+        if triggers {
+            let before = b.here()
+            fire(mut b, to, T_DELETE, T_BEFORE, block, how.on, over, [])?
+            // The trigger may have deleted it already.
+            if b.here() != before { if has_rowid(t) { let _ = b.emit(O_SEEK_ROWID, to.cursor, over, key) } else { let _ = b.emit4(O_NOT_FOUND, to.cursor, over, key, nkey, 0) } }
+        }
+        foreign_check(mut b, t, block, 0, [], false)?
+    }
+    drop_entries(mut b, to, [])?
+    let _ = b.emit4(O_DELETE, to.cursor, (if how.count { P5_COUNT } else { 0 }).to_i32(), 0, if table_is(t, TF_SYSTEM) || b.nested > 0 { 0u64 } else { to.head }, 0)
+    if foreign { foreign_actions(mut b, t, block, 0, [], false)? }
+    if how.returning is .Some(r) { return_row(mut b, r, t, block)? }
+    if triggers { fire(mut b, to, T_DELETE, T_AFTER, block, how.on, over, [])? }
+    b.place(over)
+}
+
+/// Copies the row under a cursor into a block.
+pub fn load_row(mut b: Build, t: u64, cursor: i32, block: i32) needs { guest.App } fails { Bad } {
+    if has_rowid(t) { let _ = b.emit(O_ROWID, cursor, block, 0) } else { b.null_to(block) }
+    for c in 0..columns_of(t) {
+        if c == pk_of(t) { b.null_to(block + 1 + c) } else {
+            let at = column_to(mut b, t, c, cursor, block + 1 + c, 0)?
+            if at != block + 1 + c { let _ = b.emit(O_COPY, at, block + 1 + c, 0) }
+        }
+    }
+}
+
+/// Takes the index entries of the row under the cursor out; only of indexes marked in `which`, if it is
+/// not empty.
+priv fn drop_entries(mut b: Build, to: Target, which: [bool]) needs { guest.App } fails { Bad } {
+    for i in 0..to.indexes.len() {
+        if !which.is_empty() && !which[i] { continue }
+        let (x, cursor) = to.indexes[i]
+        b.self_cursor = to.cursor
+        b.self_table = to.table
+        let over = b.label()
+        if k.r64(x + IX_WHERE) != 0 {
+            b.in_place += 1
+            jump_unless(mut b, own_expression(mut b, to.table, k.r64(x + IX_WHERE), IN_PARTIAL)?, over, true)?
+            b.in_place -= 1
+        }
+        let (r, n) = index_key(mut b, to.table, x)?
+        let _ = b.emit(O_INDEX_DELETE, cursor, r, n.to_i32())
+        b.place(over)
+        b.self_cursor = -1
+    }
+}
+
+// ---- RETURNING ------------------------------------------------------------------------------------------------------------------
+
+/// Gets `RETURNING` ready: its rows wait in a table until all changes are made.
+priv fn returning_begin(mut b: Build, f: u64, list: u64) -> Option<Returning> needs { guest.App } fails { Bad } {
+    if list == 0 { return .None }
+    let t = k.r64(f + F_TABLE)
+    // Its names are those of the row that was written.
+    let from = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, from)
+    k.w64(g + F_NAME, k.r64(t))
+    k.w64(g + F_ALIAS, k.r64(f + F_ALIAS))
+    k.w64(g + F_TABLE, t)
+    k.w32(g + F_CURSOR, 0xffff_ffff)
+    k.w32(g + F_DB, k.r32(t + TB_DB))
+    let s = take(b.trees, SELECT_BYTES)
+    k.w32(s, T_SELECT)
+    k.w64(s + S_COLUMNS, list)
+    k.w64(s + S_FROM, from)
+    for i in 0..count(list) { if op_of(k.r64(item(list, i))) == X_DOT && op_of(k.r64(k.r64(item(list, i)) + E_RIGHT)) == X_STAR { b.bad("RETURNING may not use \"TABLE.*\" wildcards")? } }
+    expand_stars(mut b, s)?
+    let results = k.r64(s + S_COLUMNS)
+    let at = b.scope(Scope { from })
+    resolve_list(mut b, at, results)?
+    b.leave()
+    note_results(mut b, s)?
+    let r = Returning { list: results, table: t, cursor: b.cursor() }
+    let _ = b.emit(O_OPEN_EPHEMERAL, r.cursor, count(results).to_i32(), 0)
+    .Some(r)
+}
+priv fn return_row(mut b: Build, r: Returning, t: u64, block: i32) needs { guest.App } fails { Bad } {
+    look_at(mut b, t, block)
+    let n = count(r.list)
+    let first = b.regs(n)
+    b.in_place += 1
+    values_into(mut b, copy_list(b.trees, r.list), first)?
+    b.in_place -= 1
+    deliver(mut b, Dest { kind: TO_TABLE, at: r.cursor }, first, n.to_i32())?
+}
+/// The end of a statement that changes rows: what it remembers for others, then what it answers.
+priv fn statement_end(mut b: Build, r: Option<Returning>) needs { guest.App } fails { Bad } {
+    sequences_end(mut b)
+    if r is .Some(x) {
+        let n = count(x.list)
+        let first = b.regs(n)
+        let _ = b.emit(O_FOREIGN_CHECK, 0, 0, 0)
+        let none = b.emit(O_REWIND, x.cursor, 0, 0)
+        let top = b.here()
+        for i in 0..n { let _ = b.emit(O_COLUMN, x.cursor, i.to_i32(), first + i.to_i32()) }
+        let _ = b.emit(O_RESULT_ROW, first, n.to_i32(), 0)
+        let _ = b.emit(O_NEXT, x.cursor, top, 0)
+        b.land(none)
+    }
+}
+
+// ---- INSERT -----------------------------------------------------------------------------------------------------------------------
+
+/// The columns an `INSERT` gives values to, in the order of the values.
+priv fn insert_columns(mut b: Build, t: u64, names: u64) -> Vec<i32> needs { guest.App } fails { Bad } {
+    let out: Vec<i32> = []
+    if names == 0 {
+        for c in 0..columns_of(t) { if (k.r32(column_of(t, c) + TC_FLAGS) & (CF_HIDDEN | CF_VIRTUAL | CF_STORED)) == 0 { out.push(c) } }
+        return out
+    }
+    for i in 0..count(names) {
+        let name = k.r64(item(names, i))
+        let c = find_column_named(t, name)
+        if c < 0 {
+            if is_row_name(name) && (has_rowid(t) && !is_view(t)) { c = ROW } else {
+                b.missing = true
+                b.bad("table ${k.cstr(k.r64(t))} has no column named ${k.cstr(name)}")?
+            }
+        } else if (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { b.bad("cannot INSERT into generated column \"${k.cstr(k.r64(column_of(t, c)))}\"")? }
+        b.note(name, t, c)
+        out.push(c)
+    }
+    out
+}
+
+pub fn code_insert(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let f = item(k.r64(s + 16), 0)
+    let with = k.r64(s + 8)
+    if with != 0 {
+        k.w64(with + H_OUTER, b.with)
+        b.with = with
+    }
+    let t = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    let i = k.r32(t + TB_DB).to_u64()
+    if b.ask(18, k.r64(t), 0, k.r64(attached(b.db, i) + AT_NAME))? { return }
+    may_write(mut b, t, T_INSERT)?
+    if is_view(t) { name_view(mut b, t)? }
+    k.w64(f + F_TABLE, t)
+    b.begin_write(false, i)
+    b.counts = true
+    let on = if b.conflict != 0 { b.conflict } else { k.r32(s + 56) }
+    let columns = insert_columns(mut b, t, k.r64(s + 24))?
+    let query = k.r64(s + 32)
+    // Without a query all values are defaults.
+    let values: u64 = 0
+    let n: u64 = 0
+    if query != 0 {
+        prepare_select(mut b, -1, query)?
+        n = count(k.r64(first_of(query) + S_COLUMNS))
+        if (k.r32(query + S_FLAGS) & SF_VALUES) != 0 && k.r64(query + S_PRIOR) == 0 && k.r64(query + S_LIMIT) == 0 && k.r64(query + S_ORDER) == 0 { values = k.r64(query + S_COLUMNS) }
+        if n != columns.len() { if k.r64(s + 24) == 0 { b.bad("table ${k.cstr(k.r64(t))} has ${columns.len()} columns but $n values were supplied")? } else { b.bad("$n values for ${columns.len()} columns")? } }
+    } else { columns = [] }
+    let to = Target { table: t, db: i, cursor: -1, triggers: triggers_of(b.db, t) }
+    let any_triggers = has_triggers(to, T_INSERT)
+    if any_triggers || k.r64(s + 48) != 0 || values == 0 && query != 0 { b.multi_write = true }
+    let returning = returning_begin(mut b, f, k.r64(s + 48))?
+    let cursor = b.cursor()
+    let done = b.label()
+    let next = b.label()
+    let source: i32 = 0
+    let back: i32 = 0
+    let kept: i32 = -1
+    if query != 0 && values == 0 {
+        // Rows of a query: one by one, or all first if it reads what is written.
+        back = b.reg()
+        source = b.regs(n)
+        let start = b.label()
+        let init = b.emit(O_INIT_COROUTINE, back, 0, start)
+        b.place(start)
+        b.forget_spare()
+        let dest = Dest { kind: TO_COROUTINE, at: back, n: n.to_i32(), first: source }
+        let from_here = b.here()
+        code_select(mut b, query, mut dest)?
+        let _ = b.emit(O_END_COROUTINE, back, 0, 0)
+        b.land(init)
+        b.forget_spare()
+        if any_triggers || reads_table(b, from_here.to_u64(), t) {
+            kept = b.cursor()
+            let _ = b.emit(O_OPEN_EPHEMERAL, kept, n.to_i32(), 0)
+            let end = b.label()
+            let top = b.emit(O_YIELD, back, end, 0)
+            deliver(mut b, Dest { kind: TO_TABLE, at: kept }, source, n.to_i32())?
+            b.goto(top)
+            b.place(end)
+        }
+    }
+    to = open_target(mut b, t, cursor)?
+    let upsert = k.r64(s + 40)
+    if upsert != 0 && is_virtual(t) { b.bad("UPSERT not implemented for virtual table \"${k.cstr(k.r64(t))}\"")? }
+    if is_virtual(t) { let _ = b.emit4(O_VTAB_BEGIN, 0, 0, 0, virtual_reference(mut b, t), 0) }
+    if upsert != 0 { prepare_upsert(mut b, t, f, upsert)? }
+    // The largest number given so far, for AUTOINCREMENT.
+    let sequence = sequence_of(mut b, t)?
+    let top: i32 = 0
+    if kept >= 0 {
+        let _ = b.emit(O_REWIND, kept, done, 0)
+        top = b.here()
+        for j in 0..n { let _ = b.emit(O_COLUMN, kept, j.to_i32(), source + j.to_i32()) }
+    } else if source != 0 {
+        top = b.here()
+        let _ = b.emit(O_YIELD, back, done, 0)
+    }
+    let width = columns_of(t).to_u64() + 1
+    let old = b.regs(width * 2)
+    let block = old + width.to_i32()
+    // The row: values that were given, defaults for the others.
+    let given: Vec<i32> = Vec.filled(columns_of(t).to_u64(), -1)
+    let number_given: i64 = -1
+    for j in 0..columns.len() {
+        let c = columns[j]
+        if c == ROW || c == pk_of(t) { number_given = j.to_i64() } else if given[c.to_u64()] < 0 { given[c.to_u64()] = j.to_i32() }
+    }
+    let before = has_triggers_when(to, T_INSERT, T_BEFORE) || is_view(t)
+    if before {
+        // They see the row as it will be, but without a number that nobody has said.
+        if number_given >= 0 {
+            put_value(mut b, values, source, number_given.to_u64(), block)?
+            let there = b.emit(O_NOT_NULL, block, 0, 0)
+            b.int_to(-1, block)
+            b.land(there)
+            if !is_view(t) { let _ = b.emit(O_MUST_BE_INT, block, 0, 0) }
+        } else { b.int_to(-1, block) }
+        fill_columns(mut b, t, block, given, values, source)?
+        if !is_view(t) { take_types(mut b, t, block, true) }
+        generate(mut b, t, block)?
+        fire(mut b, to, T_INSERT, T_BEFORE, old, on, next, [])?
+    }
+    if is_view(t) {
+        if returning is .Some(r) { return_row(mut b, r, t, block)? }
+        fire(mut b, to, T_INSERT, T_AFTER, old, on, next, [])?
+    } else if is_virtual(t) {
+        // What there was before, its number, its columns: the module looks at them itself.
+        b.null_to(block - 1)
+        if number_given >= 0 {
+            put_value(mut b, values, source, number_given.to_u64(), block)?
+            let none = b.emit(O_IS_NULL, block, 0, 0)
+            let _ = b.emit(O_MUST_BE_INT, block, 0, 0)
+            b.land(none)
+        } else { b.null_to(block) }
+        fill_columns(mut b, t, block, given, values, source)?
+        insert_virtual_row(mut b, t, block - 1, on)
+        if returning is .Some(r) { return_row(mut b, r, t, block)? }
+    } else {
+        let checks = Checks { on, skip: next, upsert }
+        // Its number.
+        if number_given >= 0 {
+            put_value(mut b, values, source, number_given.to_u64(), block)?
+            let e = if values != 0 { k.r64(item(values, number_given.to_u64())) } else { 0u64 }
+            if e != 0 && op_of(e) == T_NULL {
+                new_number(mut b, to.cursor, block, sequence)
+                checks.new_number = true
+            } else {
+                let there = b.emit(O_NOT_NULL, block, 0, 0)
+                new_number(mut b, to.cursor, block, sequence)
+                b.land(there)
+                let _ = b.emit(O_MUST_BE_INT, block, 0, 0)
+            }
+        } else if has_rowid(t) {
+            new_number(mut b, to.cursor, block, sequence)
+            checks.new_number = true
+        } else { b.null_to(block) }
+        if sequence != 0 { let _ = b.emit(O_MEMORY_MAX, sequence, block, 0) }
+        fill_columns(mut b, t, block, given, values, source)?
+        check_row(mut b, to, block, mut checks)?
+        foreign_check(mut b, t, 0, block, [], false)?
+        store_row(mut b, to, block, checks, P5_COUNT | P5_LAST_ROWID | (if checks.new_number { P5_APPEND } else { 0 }))?
+        if returning is .Some(r) { return_row(mut b, r, t, block)? }
+        fire(mut b, to, T_INSERT, T_AFTER, old, on, next, [])?
+    }
+    b.place(next)
+    if kept >= 0 { let _ = b.emit(O_NEXT, kept, top, 0) } else if source != 0 { b.goto(top) }
+    b.place(done)
+    statement_end(mut b, returning)?
+    if with != 0 { b.with = k.r64(with + H_OUTER) }
+}
+/// A value of the row that is inserted: an expression, or a register of the query's.
+priv fn put_value(mut b: Build, values: u64, source: i32, j: u64, r: i32) needs { guest.App } fails { Bad } { if values != 0 { value_into(mut b, k.r64(item(values, j)), r)? } else { let _ = b.emit(O_COPY, source + j.to_i32(), r, 0) } }
+priv fn fill_columns(mut b: Build, t: u64, block: i32, given: [i32], values: u64, source: i32) needs { guest.App } fails { Bad } {
+    for c in 0..columns_of(t) {
+        let r = block + 1 + c
+        let column = column_of(t, c)
+        if c == pk_of(t) || (k.r32(column + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { b.null_to(r) } else if given[c.to_u64()] >= 0 { put_value(mut b, values, source, given[c.to_u64()].to_u64(), r)? } else if k.r64(column + TC_DEFAULT) != 0 { value_into(mut b, own_expression(mut b, t, k.r64(column + TC_DEFAULT), IN_DEFAULT)?, r)? } else { b.null_to(r) }
+    }
+}
+priv fn new_number(mut b: Build, cursor: i32, r: i32, sequence: i32) { let _ = b.emit(O_NEW_ROWID, cursor, r, sequence) }
+
+/// Does the program from `from` on read a table (or an index of it) that is to be written?
+priv fn reads_table(b: Build, from: u64, t: u64) -> bool needs { std.Unsafe } {
+    let i = k.r32(t + TB_DB).to_i32()
+    for j in from..b.ops.len() {
+        let op = b.ops[j]
+        if op.code == O_VTAB_OPEN { return true }
+        if op.code != O_OPEN_READ || op.p3 != i { continue }
+        if op.p2 == k.r32(t + TB_ROOT).to_i32() { return true }
+        let x = k.r64(t + TB_INDEXES)
+        while x != 0 {
+            if op.p2 == k.r32(x + IX_ROOT).to_i32() { return true }
+            x = k.r64(x + IX_NEXT)
+        }
+    }
+    false
+}
+
+// ---- ON CONFLICT ----------------------------------------------------------------------------------------------------------------------
+
+/// Finds the index each `ON CONFLICT` is about, and what its names mean.
+priv fn prepare_upsert(mut b: Build, t: u64, f: u64, upsert: u64) needs { guest.App } fails { Bad } {
+    if is_view(t) { b.bad("cannot UPSERT a view")? }
+    let from = list_new(b.trees, FROM_BYTES)
+    let g = list_add(b.trees, from)
+    let _ = k.Sys.memcpy(g, f, FROM_BYTES)
+    k.w32(g + F_CURSOR, 0xffff_ffff)
+    let u = upsert
+    while u != 0 {
+        let target = k.r64(u + U_TARGET)
+        if target != 0 {
+            let at = b.scope(Scope { from })
+            resolve_list(mut b, at, target)?
+            resolve(mut b, at, k.r64(u + U_WHERE))?
+            b.leave()
+            let hit: u64 = 0
+            let one = k.r64(item(target, 0))
+            if count(target) == 1 && op_of(one) == X_COLUMN && k.r32(one + E_COLUMN).to_i32() < 0 { hit = 1 }
+            let x = k.r64(t + TB_INDEXES)
+            while hit == 0 && x != 0 {
+                if index_is(x, XF_UNIQUE) && k.r32(x + IX_NKEY).to_u64() == count(target) && upsert_matches(mut b, t, x, target, k.r64(u + U_WHERE))? { hit = x }
+                x = k.r64(x + IX_NEXT)
+            }
+            if hit == 0 { b.bad("${if upsert != u || k.r64(u + U_NEXT) != 0 { "${upsert_number(upsert, u)} " } else { "" }}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")? }
+            k.w64(u + U_INDEX, hit)
+        }
+        if b.noting && k.r32(u + U_UPDATE) == 1 {
+            // Its code is only made where a row can be in the way.
+            let at = b.scope(Scope { from, excluded: t })
+            let _ = resolve_assignments(mut b, at, t, copy_assignments(b.trees, k.r64(u + U_SET)))?
+            resolve(mut b, at, copy_expr(b.trees, k.r64(u + U_SET_WHERE)))?
+            b.leave()
+        }
+        u = k.r64(u + U_NEXT)
+    }
+}
+priv fn upsert_number(first: u64, u: u64) -> str needs { std.Unsafe } {
+    let n: u64 = 1
+    let x = first
+    while x != u && x != 0 {
+        n += 1
+        x = k.r64(x + U_NEXT)
+    }
+    match n % 10 {
+        1 if n % 100 != 11 => "${n}st"
+        2 if n % 100 != 12 => "${n}nd"
+        3 if n % 100 != 13 => "${n}rd"
+        _ => "${n}th"
+    }
+}
+priv fn upsert_matches(mut b: Build, t: u64, x: u64, target: u64, condition: u64) -> bool needs { guest.App } fails { Bad } {
+    if k.r64(x + IX_WHERE) != 0 {
+        if condition == 0 { return false }
+        if compare_exprs(condition, own_expression(mut b, t, k.r64(x + IX_WHERE), IN_PARTIAL)?, -1) != 0 { return false }
+    }
+    for j in 0..k.r32(x + IX_NKEY).to_u64() {
+        let c = index_column(x, j)
+        let i = k.r32(c).to_i32()
+        let there = false
+        for m in 0..count(target) {
+            let e = k.r64(item(target, m))
+            let own = bare(e)
+            let same = if i == EXPRESSION { compare_exprs(own, own_expression(mut b, t, k.r64(c + IC_EXPR), IN_INDEX)?, -1) == 0 } else { op_of(own) == X_COLUMN && (k.r32(own + E_COLUMN).to_i32() == i || i == pk_of(t) && k.r32(own + E_COLUMN).to_i32() < 0) }
+            if same && says_collation(e) { same = same_collation(collation_in(e) ?? 0, k.r64(c + IC_COLLATION)) }
+            if same { there = true }
+        }
+        if !there { return false }
+    }
+    true
+}
+
+/// `DO UPDATE` for the row that is in the way. `key` finds it; the row that was to be inserted is
+/// `excluded`.
+priv fn upsert_row(mut b: Build, to: Target, c: Checks, u: u64, key: i32, cursor: i32) needs { guest.App } fails { Bad } {
+    let t = to.table
+    let _ = cursor
+    let block = b.self_rowid
+    let pending = b.pending.clone()
+    // The table's row, and the one that is not inserted.
+    let from = list_new(b.trees, FROM_BYTES)
+    let f = list_add(b.trees, from)
+    k.w64(f + F_NAME, k.r64(t))
+    k.w64(f + F_ALIAS, c.update)
+    k.w64(f + F_TABLE, t)
+    k.w32(f + F_CURSOR, to.cursor.to_u32())
+    let over = b.label()
+    if has_rowid(t) { let _ = b.emit(O_SEEK_ROWID, to.cursor, 0, key) } else { let _ = b.emit4(O_NOT_FOUND, to.cursor, over, key, to.nkey, 0) }
+    let at = b.scope(Scope { from, excluded: t, excluded_register: block })
+    let list = copy_assignments(b.trees, k.r64(u + U_SET))
+    let condition = copy_expr(b.trees, k.r64(u + U_SET_WHERE))
+    let set = resolve_assignments(mut b, at, t, list)?
+    resolve(mut b, at, condition)?
+    b.leave()
+    b.in_place += 1
+    jump_unless(mut b, condition, over, true)?
+    update_one(mut b, to, set, list, key, over, T_ABORT, b.returning_of())?
+    b.in_place -= 1
+    b.place(over)
+    look_at(mut b, t, block)
+    b.pending = pending
+}
+
+// ---- UPDATE ----------------------------------------------------------------------------------------------------------------------------
+
+/// What an `UPDATE` sets: for each column the number of its assignment or -1, and the one of the rowid.
+pub struct Setting {
+    pub columns: Vec<i32>
+    pub number: i32 = -1
+    pub names: Vec<u64> = []
+}
+
+pub fn copy_assignments(arena: u64, list: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let c = copy_list(arena, list)
+    // Those of one row value share its query.
+    for i in 1..count(c) {
+        let e = k.r64(item(list, i))
+        let before = k.r64(item(list, i - 1))
+        if op_of(e) == X_SELECT_COLUMN && op_of(before) == X_SELECT_COLUMN && k.r64(e + E_LEFT) == k.r64(before + E_LEFT) { k.w64(k.r64(item(c, i)) + E_LEFT, k.r64(k.r64(item(c, i - 1)) + E_LEFT)) }
+    }
+    c
+}
+
+pub fn resolve_assignments(mut b: Build, at: i64, t: u64, list: u64) -> Setting needs { guest.App } fails { Bad } {
+    let set = Setting { columns: Vec.filled(columns_of(t).to_u64(), -1) }
+    let last: u64 = 0
+    for i in 0..count(list) {
+        let one = item(list, i)
+        let e = k.r64(one)
+        if op_of(e) == X_SELECT_COLUMN {
+            let of = k.r64(e + E_LEFT)
+            if of != last {
+                resolve(mut b, at, of)?
+                last = of
+            }
+            set_flag(e, EF_RESOLVED)
+            let n = k.r32(e + E_CURSOR).to_u64()
+            if values_of(of) != n { b.bad("$n columns assigned ${values_of(of)} values")? }
+        } else {
+            resolve(mut b, at, e)?
+            if values_of(e) != 1 { b.bad("row value misused")? }
+        }
+        let name = k.r64(one + I_NAME)
+        let c = find_column_named(t, name)
+        if c < 0 {
+            if is_row_name(name) && has_rowid(t) && !is_view(t) { set.number = i.to_i32() } else {
+                b.missing = true
+                b.bad("no such column: ${k.cstr(name)}")?
+            }
+        } else {
+            if (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { b.bad("cannot UPDATE generated column \"${k.cstr(k.r64(column_of(t, c)))}\"")? }
+            if c == pk_of(t) { set.number = i.to_i32() } else { set.columns[c.to_u64()] = i.to_i32() }
+        }
+        b.note(name, t, c)
+        let shown = if c >= 0 { k.r64(column_of(t, c)) } else { keep_text(b.trees, "ROWID") }
+        set.names.push(shown)
+        if b.ask(23, k.r64(t), shown, k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))? { if c >= 0 && c != pk_of(t) { set.columns[c.to_u64()] = -1 } }
+    }
+    set
+}
+
+/// `UPDATE … LIMIT`: the rows are those a query finds.
+priv fn limited_rows(mut b: Build, s: u64, what: str) needs { guest.App } fails { Bad } {
+    let order = k.r64(s + 40)
+    if order == 0 && k.r64(s + 48) == 0 { return }
+    if k.r64(s + 48) == 0 { b.bad("ORDER BY without LIMIT on $what")? }
+    let f = item(k.r64(s + 16), 0)
+    let t = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    let q = take(b.trees, SELECT_BYTES)
+    k.w32(q, T_SELECT)
+    let from = copy_from(b.trees, k.r64(s + 16))
+    k.w32(item(from, 0) + F_CURSOR, 0xffff_ffff)
+    k.w64(q + S_FROM, from)
+    k.w64(q + S_WHERE, k.r64(s + 32))
+    k.w64(q + S_ORDER, order)
+    k.w64(q + S_LIMIT, k.r64(s + 48))
+    k.w64(q + S_OFFSET, k.r64(s + 56))
+    let left: u64 = 0
+    if has_rowid(t) {
+        k.w64(q + S_COLUMNS, append(b.trees, 0, expr_name(b.trees, keep_text(b.trees, "rowid"))))
+        left = expr_name(b.trees, keep_text(b.trees, "rowid"))
+    } else {
+        let list: u64 = 0
+        let own: u64 = 0
+        let pk = k.r64(t + TB_PK_INDEX)
+        for j in 0..k.r32(pk + IX_NKEY).to_u64() {
+            let name = k.r64(column_of(t, k.r32(index_column(pk, j)).to_i32()))
+            list = append(b.trees, list, expr_name(b.trees, name))
+            own = append(b.trees, own, expr_name(b.trees, name))
+        }
+        k.w64(q + S_COLUMNS, list)
+        if count(own) == 1 { left = k.r64(item(own, 0)) } else {
+            left = expr_new(b.trees, X_VECTOR, 0, 0)
+            k.w64(left + E_LIST, own)
+        }
+    }
+    let in = expr_new(b.trees, T_IN, left, 0)
+    k.w64(in + E_LIST, q)
+    set_flag(in, EF_SELECT)
+    k.w64(s + 32, in)
+    for at in [40u64, 48, 56] { k.w64(s + at, 0) }
+}
+
+pub fn code_update(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + 16)
+    let f = item(from, 0)
+    let with = k.r64(s + 8)
+    if with != 0 {
+        k.w64(with + H_OUTER, b.with)
+        b.with = with
+    }
+    let real = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    limited_rows(mut b, s, "UPDATE")?
+    may_write(mut b, real, T_UPDATE)?
+    if is_view(real) { name_view(mut b, real)? }
+    // What it changes is never one of WITH.
+    let names = b.with
+    b.with = 0
+    find_source(mut b, f)?
+    b.with = names
+    let t = k.r64(f + F_TABLE)
+    if is_virtual(t) { return virtual_update(mut b, s, t, from)? }
+    let i = k.r32(real + TB_DB).to_u64()
+    b.begin_write(true, i)
+    b.counts = true
+    let several = count(from) > 1
+    if several {
+        let q = take(b.trees, SELECT_BYTES)
+        k.w32(q, T_SELECT)
+        k.w64(q + S_FROM, from)
+        k.w64(q + S_WHERE, k.r64(s + 32))
+        k.w64(q + S_COLUMNS, append(b.trees, 0, expr_int(b.trees, 1)))
+        expand(mut b, q)?
+        k.w64(s + 32, k.r64(q + S_WHERE))
+        for j in 1..count(from) {
+            let g = item(from, j)
+            if k.r64(g + F_SELECT) != 0 {
+                resolve_select(mut b, -1, k.r64(g + F_SELECT))?
+                type_columns(mut b, k.r64(g + F_TABLE), k.r64(g + F_SELECT), cell.A_NONE)?
+            }
+        }
+    }
+    if k.r64(f + F_SELECT) != 0 {
+        resolve_select(mut b, -1, k.r64(f + F_SELECT))?
+        type_columns(mut b, t, k.r64(f + F_SELECT), cell.A_NONE)?
+    }
+    let list = k.r64(s + 24)
+    let at = b.scope(Scope { from })
+    let set = resolve_assignments(mut b, at, t, list)?
+    resolve(mut b, at, k.r64(s + 32))?
+    b.leave()
+    let on = if b.conflict != 0 { b.conflict } else { k.r32(s + 72) }
+    let returning = returning_begin(mut b, f, k.r64(s + 64))?
+    b.returned = returning.clone()
+    let done = b.label()
+    if is_view(real) || several {
+        update_gathered(mut b, s, real, set, on, returning)?
+        statement_end(mut b, returning)?
+        if with != 0 { b.with = k.r64(with + H_OUTER) }
+        return
+    }
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    let to = open_target(mut b, t, cursor)?
+    let p = plan_for(mut b, from, k.r64(s + 32), 0, 0, WF_CHANGE | WF_KEEP_OPEN, -1)?
+    let single = (p.path[0].flags & WAY_ONE) != 0
+    let key = b.regs(to.nkey)
+    if single {
+        let w = where_begin(mut b, mut p)?
+        key_into(mut b, t, cursor, key)?
+        update_one(mut b, to, set, list, key, w.next, on, returning.clone())?
+        where_end(mut b, mut w)?
+        if b.multi_write && !has_triggers(to, T_UPDATE) && !foreign_needed(mut b, t, changed_by(mut b, t, set)?, set.number >= 0)? { b.multi_write = b.trigger != 0 || on == T_REPLACE }
+    } else {
+        // First all rows, then the changes, for a change may move a row to where it would be found again.
+        let list_at = b.cursor()
+        let _ = b.emit(O_OPEN_EPHEMERAL, list_at, to.nkey.to_i32(), 0)
+        let w = where_begin(mut b, mut p)?
+        key_into(mut b, t, cursor, key)?
+        deliver(mut b, Dest { kind: TO_TABLE, at: list_at }, key, to.nkey.to_i32())?
+        where_end(mut b, mut w)?
+        let _ = b.emit(O_REWIND, list_at, done, 0)
+        let top = b.here()
+        let next = b.label()
+        for j in 0..to.nkey { let _ = b.emit(O_COLUMN, list_at, j.to_i32(), key + j.to_i32()) }
+        seek_row_code(mut b, to, key, next)
+        update_one(mut b, to, set, list, key, next, on, returning.clone())?
+        b.place(next)
+        let _ = b.emit(O_NEXT, list_at, top, 0)
+    }
+    b.place(done)
+    statement_end(mut b, returning)?
+    if with != 0 { b.with = k.r64(with + H_OUTER) }
+}
+/// The key of the row under a cursor, into registers from `r` on.
+priv fn key_into(mut b: Build, t: u64, cursor: i32, r: i32) needs { guest.App } fails { Bad } {
+    let j: i32 = 0
+    for c in row_key(mut b, t)? {
+        let at = column_to(mut b, t, c.0, cursor, r + j, 0)?
+        if at != r + j { let _ = b.emit(O_COPY, at, r + j, 0) }
+        j += 1
+    }
+}
+priv fn seek_row_code(mut b: Build, to: Target, key: i32, none: i32) needs { std.Unsafe } { if has_rowid(to.table) { let _ = b.emit(O_SEEK_ROWID, to.cursor, none, key) } else { let _ = b.emit4(O_NOT_FOUND, to.cursor, none, key, to.nkey, 0) } }
+
+/// Which columns are set, with generated ones that depend on them.
+priv fn changed_by(mut b: Build, t: u64, set: Setting) -> Vec<bool> needs { guest.App } fails { Bad } {
+    let out: Vec<bool> = []
+    for c in set.columns { out.push(c >= 0) }
+    if !table_is(t, TF_VIRTUAL | TF_STORED) { return out }
+    // Generated columns that look at one of these, or at another such.
+    let more = true
+    while more {
+        more = false
+        for c in 0..columns_of(t) {
+            if out[c.to_u64()] || (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) == 0 { continue }
+            let e = own_expression(mut b, t, k.r64(column_of(t, c) + TC_GENERATED), IN_GENERATED)?
+            if any_in(e, { x => op_of(x) == X_COLUMN && has_flag(x, EF_RESOLVED) && among(out, t, k.r32(x + E_COLUMN).to_i32(), set.number >= 0) }) {
+                out[c.to_u64()] = true
+                more = true
+            }
+        }
+    }
+    out
+}
+/// Is column `i` one of those that change, or the number of the row if that does?
+priv fn among(changed: [bool], t: u64, i: i32, number: bool) -> bool needs { std.Unsafe } { if i < 0 || i == pk_of(t) { number } else { changed[i.to_u64()] } }
+
+/// Changes the row under the table's cursor, whose key is in registers.
+priv fn update_one(mut b: Build, to: Target, set: Setting, list: u64, key: i32, next: i32, on: u32, returning: Option<Returning>) needs { guest.App } fails { Bad } {
+    let t = to.table
+    let width = columns_of(t).to_u64() + 1
+    let changed = changed_by(mut b, t, set)?
+    let key_changed = set.number >= 0
+    if !has_rowid(t) {
+        let pk = k.r64(t + TB_PK_INDEX)
+        for j in 0..to.nkey { if changed[k.r32(index_column(pk, j)).to_u64()] { key_changed = true } }
+    }
+    let triggers = has_triggers(to, T_UPDATE)
+    let foreign = foreign_needed(mut b, t, changed, key_changed)?
+    let old = b.regs(width * 2)
+    let block = old + width.to_i32()
+    if triggers || foreign { load_row(mut b, t, to.cursor, old)? }
+    new_values(mut b, t, to.cursor, set, list, old, block, triggers || foreign, false)?
+    if has_triggers_when(to, T_UPDATE, T_BEFORE) {
+        take_types(mut b, t, block, true)
+        generate(mut b, t, block)?
+        fire(mut b, to, T_UPDATE, T_BEFORE, old, on, next, set.names)?
+        // The row may be gone, or other now.
+        seek_row_code(mut b, to, key, next)
+        reload_unset(mut b, t, to.cursor, set, block)?
+    }
+    let checks = Checks { on, skip: next, old_key: key, changed, key_changed }
+    check_row(mut b, to, block, mut checks)?
+    if checks.replaced || key_changed { seek_row_code(mut b, to, key, next) }
+    if foreign { foreign_check(mut b, t, old, 0, checks.changed, key_changed)? }
+    let which: Vec<bool> = []
+    for r in checks.records { which.push(r != 0) }
+    if !which.is_empty() { drop_entries(mut b, to, which)? }
+    look_at(mut b, t, block)
+    let hidden = table_is(t, TF_SYSTEM) || b.nested > 0
+    if key_changed || !has_rowid(t) { let _ = b.emit4(O_DELETE, to.cursor, P5_UPDATE.to_i32(), if has_rowid(t) { block } else { 0 }, if hidden { 0u64 } else { to.head }, 0) }
+    if foreign { foreign_check(mut b, t, 0, block, checks.changed, key_changed)? }
+    store_row(mut b, to, block, checks, P5_COUNT | P5_UPDATE)?
+    if foreign { foreign_actions(mut b, t, old, block, checks.changed, key_changed)? }
+    if returning is .Some(r) { return_row(mut b, r, t, block)? }
+    if triggers { fire(mut b, to, T_UPDATE, T_AFTER, old, on, next, set.names)? }
+}
+/// The row as it will be.
+priv fn new_values(mut b: Build, t: u64, cursor: i32, set: Setting, list: u64, old: i32, block: i32, loaded: bool, view: bool) needs { guest.App } fails { Bad } {
+    b.in_place += 1
+    if set.number >= 0 {
+        value_into(mut b, k.r64(item(list, set.number.to_u64())), block)?
+        let _ = b.emit(O_MUST_BE_INT, block, 0, 0)
+    } else if view { b.null_to(block) } else if loaded { let _ = b.emit(O_COPY, old, block, 0) } else if has_rowid(t) { let _ = b.emit(O_ROWID, cursor, block, 0) } else { b.null_to(block) }
+    for c in 0..columns_of(t) {
+        let r = block + 1 + c
+        let n = set.columns[c.to_u64()]
+        if n >= 0 { value_into(mut b, k.r64(item(list, n.to_u64())), r)? } else if c == pk_of(t) || (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 && !view { b.null_to(r) } else if loaded { let _ = b.emit(O_COPY, old + 1 + c, r, 0) } else {
+            let at = column_to(mut b, t, c, cursor, r, 0)?
+            if at != r { let _ = b.emit(O_COPY, at, r, 0) }
+        }
+    }
+    // Row values that were found for this row are not those of the next.
+    for i in 0..count(list) {
+        let e = k.r64(item(list, i))
+        if op_of(e) == X_SELECT_COLUMN { k.w32(k.r64(e + E_LEFT) + E_REG, 0) }
+    }
+    b.in_place -= 1
+}
+priv fn reload_unset(mut b: Build, t: u64, cursor: i32, set: Setting, block: i32) needs { guest.App } fails { Bad } {
+    for c in 0..columns_of(t) {
+        if set.columns[c.to_u64()] >= 0 || c == pk_of(t) || (k.r32(column_of(t, c) + TC_FLAGS) & (CF_VIRTUAL | CF_STORED)) != 0 { continue }
+        let at = column_to(mut b, t, c, cursor, block + 1 + c, 0)?
+        if at != block + 1 + c { let _ = b.emit(O_COPY, at, block + 1 + c, 0) }
+    }
+}
+
+/// `UPDATE … FROM`, or of a view: a query finds the rows and their new values first.
+priv fn update_gathered(mut b: Build, s: u64, t: u64, set: Setting, on: u32, returning: Option<Returning>) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + 16)
+    let f = item(from, 0)
+    let own = k.r64(f + F_TABLE)
+    let view = is_view(t)
+    let list = k.r64(s + 24)
+    // The key (or all of a view's row), then a value for each assignment.
+    let results: u64 = 0
+    let found: Vec<i32> = []
+    if view { for c in 0..columns_of(t) { found.push(c) } } else { for c in row_key(mut b, t)? { found.push(c.0) } }
+    for c in found {
+        let e = expr_new(b.trees, X_COLUMN, 0, 0)
+        set_flag(e, EF_RESOLVED)
+        k.w64(e + E_TABLE, own)
+        k.w32(e + E_CURSOR, k.r32(f + F_CURSOR))
+        k.w32(e + E_COLUMN, c.to_u32())
+        use_column(f, c)
+        results = append(b.trees, results, e)
+    }
+    let nkey = count(results)
+    for i in 0..count(list) { results = append(b.trees, results, k.r64(item(list, i))) }
+    let q = take(b.trees, SELECT_BYTES)
+    k.w32(q, T_SELECT)
+    k.w32(q + S_FLAGS, SF_EXPANDED | SF_RESOLVED)
+    k.w64(q + S_COLUMNS, results)
+    k.w64(q + S_FROM, from)
+    k.w64(q + S_WHERE, k.r64(s + 32))
+    b.selects += 1
+    k.w32(q + S_ID, b.selects.to_u32())
+    let n = count(results)
+    let rows = b.cursor()
+    let rowid = !view && has_rowid(t)
+    if rowid || view { let _ = b.emit(O_OPEN_EPHEMERAL, rows, n.to_i32(), 0) } else {
+        let columns: Vec<(u64, u64)> = []
+        for c in row_key(mut b, t)? { columns.push((c.1, 0u64)) }
+        for _ in nkey..n { columns.push((0u64, 0u64)) }
+        let _ = b.emit4(O_OPEN_EPHEMERAL, rows, n.to_i32(), 0, b.order_of(columns, nkey), 0)
+    }
+    // Of several partners the last one counts.
+    let dest = Dest { kind: if rowid { TO_ROWS } else if view { TO_TABLE } else { TO_UNION }, at: rows, n: n.to_i32() }
+    code_select(mut b, q, mut dest)?
+    let done = b.label()
+    let next = b.label()
+    let to = open_target(mut b, t, b.cursor())?
+    let _ = b.emit(O_REWIND, rows, done, 0)
+    let top = b.here()
+    let key = b.regs(n)
+    for j in 0..n { let _ = b.emit(O_COLUMN, rows, j.to_i32(), key + j.to_i32()) }
+    // The values stand in registers now.
+    let ready: u64 = 0
+    for i in 0..count(list) {
+        ready = append(b.trees, ready, in_register(mut b, k.r64(item(list, i)), key + (nkey + i).to_i32()))
+        k.w64(item(ready, i) + I_NAME, k.r64(item(list, i) + I_NAME))
+    }
+    if view {
+        let width = columns_of(t).to_u64() + 1
+        let old = b.regs(width * 2)
+        let block = old + width.to_i32()
+        b.null_to(old)
+        let _ = b.emit(O_COPY, key, old + 1, columns_of(t) - 1)
+        new_values(mut b, t, -1, set, ready, old, block, true, true)?
+        fire(mut b, to, T_UPDATE, T_BEFORE, old, on, next, set.names)?
+        if returning is .Some(r) { return_row(mut b, r, t, block)? }
+        fire(mut b, to, T_UPDATE, T_AFTER, old, on, next, set.names)?
+    } else {
+        seek_row_code(mut b, to, key, next)
+        update_one(mut b, to, set, ready, key, next, on, returning)?
+    }
+    b.place(next)
+    let _ = b.emit(O_NEXT, rows, top, 0)
+    b.place(done)
+}
+
+// ---- DELETE -----------------------------------------------------------------------------------------------------------------------------
+
+pub fn code_delete(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + 16)
+    let f = item(from, 0)
+    let with = k.r64(s + 8)
+    if with != 0 {
+        k.w64(with + H_OUTER, b.with)
+        b.with = with
+    }
+    let real = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    limited_rows(mut b, s, "DELETE")?
+    may_write(mut b, real, T_DELETE)?
+    if is_view(real) { name_view(mut b, real)? }
+    let i = k.r32(real + TB_DB).to_u64()
+    let refused = b.ask(9, k.r64(real), 0, k.r64(attached(b.db, i) + AT_NAME))?
+    let names = b.with
+    b.with = 0
+    find_source(mut b, f)?
+    b.with = names
+    let t = k.r64(f + F_TABLE)
+    if is_virtual(t) { return virtual_delete(mut b, s, t, from)? }
+    if k.r64(f + F_SELECT) != 0 {
+        resolve_select(mut b, -1, k.r64(f + F_SELECT))?
+        type_columns(mut b, t, k.r64(f + F_SELECT), cell.A_NONE)?
+    }
+    let at = b.scope(Scope { from })
+    resolve(mut b, at, k.r64(s + 32))?
+    b.leave()
+    b.begin_write(true, i)
+    b.counts = true
+    let returning = returning_begin(mut b, f, k.r64(s + 64))?
+    let condition = k.r64(s + 32)
+    let to = Target { table: real, db: i, cursor: -1, triggers: triggers_of(b.db, real) }
+    let plain = !has_triggers(to, T_DELETE) && !foreign_needed(mut b, real, [], false)? && returning.is_none()
+    if condition == 0 && plain && !is_view(real) && !refused && k.r64(b.db + DB_PREUPDATE_HOOK) == 0 {
+        // All rows at once.
+        if has_rowid(real) { let _ = b.emit4(O_CLEAR, k.r32(real + TB_ROOT).to_i32(), i.to_i32(), 1, 0, 0) }
+        let x = k.r64(real + TB_INDEXES)
+        while x != 0 {
+            let _ = b.emit(O_CLEAR, k.r32(x + IX_ROOT).to_i32(), i.to_i32(), if x == k.r64(real + TB_PK_INDEX) { 1 } else { 0 })
+            x = k.r64(x + IX_NEXT)
+        }
+        if with != 0 { b.with = k.r64(with + H_OUTER) }
+        return
+    }
+    let on = if b.conflict != 0 { b.conflict } else { T_ABORT }
+    if is_view(real) {
+        let rows = b.cursor()
+        let n = columns_of(real).to_u64()
+        let _ = b.emit(O_OPEN_EPHEMERAL, rows, n.to_i32(), 0)
+        let results: u64 = 0
+        for c in 0..columns_of(real) {
+            let e = expr_new(b.trees, X_COLUMN, 0, 0)
+            set_flag(e, EF_RESOLVED)
+            k.w64(e + E_TABLE, t)
+            k.w32(e + E_CURSOR, k.r32(f + F_CURSOR))
+            k.w32(e + E_COLUMN, c.to_u32())
+            use_column(f, c)
+            results = append(b.trees, results, e)
+        }
+        let q = take(b.trees, SELECT_BYTES)
+        k.w32(q, T_SELECT)
+        k.w32(q + S_FLAGS, SF_EXPANDED | SF_RESOLVED)
+        k.w64(q + S_COLUMNS, results)
+        k.w64(q + S_FROM, from)
+        k.w64(q + S_WHERE, condition)
+        let dest = Dest { kind: TO_TABLE, at: rows, n: n.to_i32() }
+        code_select(mut b, q, mut dest)?
+        let done = b.label()
+        let next = b.label()
+        let old = b.regs((n + 1) * 2)
+        let _ = b.emit(O_REWIND, rows, done, 0)
+        let top = b.here()
+        b.null_to(old)
+        for c in 0..n { let _ = b.emit(O_COLUMN, rows, c.to_i32(), old + 1 + c.to_i32()) }
+        fire(mut b, to, T_DELETE, T_BEFORE, old, on, next, [])?
+        if returning is .Some(r) { return_row(mut b, r, real, old)? }
+        fire(mut b, to, T_DELETE, T_AFTER, old, on, next, [])?
+        b.place(next)
+        let _ = b.emit(O_NEXT, rows, top, 0)
+        b.place(done)
+        statement_end(mut b, returning)?
+        if with != 0 { b.with = k.r64(with + H_OUTER) }
+        return
+    }
+    let cursor = k.r32(f + F_CURSOR).to_i32()
+    to = open_target(mut b, real, cursor)?
+    let p = plan_for(mut b, from, condition, 0, 0, WF_CHANGE | WF_KEEP_OPEN, -1)?
+    let single = (p.path[0].flags & WAY_ONE) != 0
+    let key = b.regs(to.nkey)
+    if single {
+        let w = where_begin(mut b, mut p)?
+        key_into(mut b, real, cursor, key)?
+        if !plain || way_by_index(w) { seek_row_code(mut b, to, key, w.next) }
+        drop_row(mut b, to, key, to.nkey, DropHow { there: true, count: true, on, returning: returning.clone() })?
+        where_end(mut b, mut w)?
+        if plain { b.multi_write = false }
+    } else {
+        let done = b.label()
+        if has_rowid(real) {
+            let set = b.reg()
+            b.null_to(set)
+            let w = where_begin(mut b, mut p)?
+            key_into(mut b, real, cursor, key)?
+            let _ = b.emit(O_ROW_SET_ADD, set, key, 0)
+            where_end(mut b, mut w)?
+            let top = b.emit(O_ROW_SET_READ, set, done, key)
+            drop_row(mut b, to, key, 1, DropHow { count: true, on, returning: returning.clone() })?
+            b.goto(top)
+        } else {
+            let rows = b.cursor()
+            let columns: Vec<(u64, u64)> = []
+            for c in row_key(mut b, real)? { columns.push((c.1, 0u64)) }
+            let _ = b.emit4(O_OPEN_EPHEMERAL, rows, to.nkey.to_i32(), 0, b.order(columns), 0)
+            let w = where_begin(mut b, mut p)?
+            key_into(mut b, real, cursor, key)?
+            deliver(mut b, Dest { kind: TO_UNION, at: rows }, key, to.nkey.to_i32())?
+            where_end(mut b, mut w)?
+            let _ = b.emit(O_REWIND, rows, done, 0)
+            let top = b.here()
+            for j in 0..to.nkey { let _ = b.emit(O_COLUMN, rows, j.to_i32(), key + j.to_i32()) }
+            drop_row(mut b, to, key, to.nkey, DropHow { count: true, on, returning: returning.clone() })?
+            let _ = b.emit(O_NEXT, rows, top, 0)
+        }
+        b.place(done)
+    }
+    statement_end(mut b, returning)?
+    if with != 0 { b.with = k.r64(with + H_OUTER) }
+}
+priv fn way_by_index(w: Where) -> bool { !w.levels.is_empty() && w.levels[0].way.index != 0 }

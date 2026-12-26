@@ -1,0 +1,2249 @@
+/// The machine: runs the program of a statement from one row to the next.
+///
+/// Everything it knows is in the statement (`ST_…`), its registers and its cursors, so it can stop
+/// after any row. A cursor stands on an entry of a tree of [[sqlite.store]], on a row of a sorter, on
+/// a record in a register, or on a row of a virtual table; [[read_column]] takes a column from any of them.
+namespace sqlite
+
+// ---- Cursors -----------------------------------------------------------------------------------------
+
+const VC_KIND: u64 = 0
+/// All columns are NULL: the row an outer join makes up.
+const VC_NULL: u64 = 4
+/// The cursor of the store, the sorter, the register, or the virtual table's cursor.
+pub const VC_HANDLE: u64 = 8
+const VC_ORDER: u64 = 16
+/// Where the counter of changes of its database is, and what it was when the record was read.
+const VC_STAMP_AT: u64 = 24
+const VC_STAMP: u64 = 32
+/// The record: where it is, how much of it lies there, how long it is; how many columns have been
+/// found, where the next one's type and bytes are, and where the header ends.
+const VC_RECORD: u64 = 40
+const VC_THERE: u64 = 48
+const VC_LENGTH: u64 = 56
+const VC_HEAD: u64 = 64
+const VC_BODY: u64 = 72
+const VC_HEAD_END: u64 = 80
+const VC_FOUND: u64 = 88
+/// 1 if it has yet to go to row [[VC_TARGET]].
+const VC_DEFERRED: u64 = 92
+const VC_TARGET: u64 = 96
+const VC_SEQUENCE: u64 = 104
+/// The tree a query made for itself, to be taken away, or 0; which store it is in.
+const VC_TREE: u64 = 112
+const VC_STORE: u64 = 120
+const VC_ENCODING: u64 = 128
+/// How many columns there is room for below.
+const VC_ROOM: u64 = 132
+/// The virtual table, or the window.
+pub const VC_VTAB: u64 = 136
+const VC_WINDOW: u64 = 136
+/// Type and place of each column found: 4 bytes each.
+const VC_COLUMNS: u64 = 144
+
+const CK_TABLE: u32 = 1
+const CK_INDEX: u32 = 2
+const CK_SORTER: u32 = 3
+const CK_PSEUDO: u32 = 4
+pub const CK_VIRTUAL: u32 = 5
+/// The rows of a partition: a sorter that leaves them as they are, and [[VC_WINDOW]].
+const CK_WINDOW: u32 = 6
+
+/// The record must be read again; no counter gets that far.
+const STALE: u64 = 0xffff_ffff_ffff_ffff
+
+@inline
+pub fn register(regs: u64, i: u64) -> u64 { regs + i * cell.BYTES }
+@inline
+priv fn cursor_at(st: u64, i: i32) -> u64 needs { std.Unsafe } { k.r64(k.r64(st + ST_CURSORS) + i.to_u64() * 8) }
+
+/// A new cursor in place `i`, for records of about `columns` columns.
+pub fn new_cursor(st: u64, i: i32, kind: u32, columns: u64) -> u64 needs { guest.App } {
+    close_cursor(st, i)
+    let room = std.num.max(columns, 4)
+    let c = heap.zalloc(VC_COLUMNS + room * 8)
+    k.w32(c + VC_KIND, kind)
+    k.w32(c + VC_ROOM, room.to_u32())
+    k.w32(c + VC_ENCODING, 1)
+    k.w64(c + VC_STAMP, STALE)
+    k.w64(k.r64(st + ST_CURSORS) + i.to_u64() * 8, c)
+    c
+}
+
+pub fn close_cursor(st: u64, i: i32) needs { guest.App } {
+    let at = k.r64(st + ST_CURSORS) + i.to_u64() * 8
+    let c = k.r64(at)
+    if c == 0 { return }
+    k.w64(at, 0)
+    match k.r32(c + VC_KIND) {
+        CK_TABLE | CK_INDEX => {
+            sqlite.store.close_cursor(k.r64(c + VC_HANDLE))
+            if k.r64(c + VC_TREE) != 0 { let _ = try sqlite.store.drop_tree(k.r64(c + VC_STORE), k.r64(c + VC_TREE)) }
+        }
+        CK_SORTER => sqlite.sorter.free(k.r64(c + VC_HANDLE))
+        CK_VIRTUAL => close_virtual(c)
+        CK_WINDOW => {
+            free_window(st, k.r64(c + VC_WINDOW))
+            sqlite.sorter.free(k.r64(c + VC_HANDLE))
+        }
+        _ => {}
+    }
+    heap.free(c)
+}
+
+priv fn open_tree(st: u64, op: u64, writes: bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let at = attached(db, k.r32(op + OP_P3).to_u64())
+    let root = k.r32(op + OP_P2).to_u64()
+    if (k.r16(op + OP_P5) & 1) != 0 { root = cell.int(register(k.r64(st + ST_REGS), root)).to_u64() }
+    let order = k.r64(op + OP_P4)
+    let i = k.r32(op + OP_P1).to_i32()
+    let store = k.r64(at + AT_STORE)
+    let handle = sqlite.store.open_cursor(store, root, order, writes)?
+    let c = new_cursor(st, i, if order == 0 { CK_TABLE } else { CK_INDEX }, 12)
+    k.w64(c + VC_HANDLE, handle)
+    k.w64(c + VC_ORDER, order)
+    k.w64(c + VC_STORE, store)
+    k.w64(c + VC_STAMP_AT, at + AT_STAMP)
+    k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+}
+
+priv fn open_ephemeral(st: u64, op: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let i = k.r32(op + OP_P1).to_i32()
+    let order = k.r64(op + OP_P4)
+    let old = cursor_at(st, i)
+    if old != 0 && k.r64(old + VC_TREE) != 0 {
+        // Opened again in a loop: the same one, empty.
+        let _ = sqlite.store.clear_tree(k.r64(old + VC_STORE), k.r64(old + VC_TREE))?
+        changed(old)
+        k.w64(old + VC_STAMP, STALE)
+        k.w64(old + VC_SEQUENCE, 0)
+        k.w32(old + VC_NULL, 0)
+        return
+    }
+    let store = scratch(db)?
+    let root = if order == 0 { sqlite.store.create_table_tree(store)? } else { sqlite.store.create_index_tree(store)? }
+    let handle = sqlite.store.open_cursor(store, root, order, true)?
+    let c = new_cursor(st, i, if order == 0 { CK_TABLE } else { CK_INDEX }, k.r32(op + OP_P2).to_u64())
+    k.w64(c + VC_HANDLE, handle)
+    k.w64(c + VC_ORDER, order)
+    k.w64(c + VC_STORE, store)
+    k.w64(c + VC_TREE, root)
+    k.w64(c + VC_STAMP_AT, db + DB_SCRATCH_STAMP)
+    k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+}
+
+priv fn open_twin(st: u64, op: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let from = cursor_at(st, k.r32(op + OP_P2).to_i32())
+    let handle = sqlite.store.open_cursor(k.r64(from + VC_STORE), k.r64(from + VC_TREE), k.r64(from + VC_ORDER), true)?
+    let c = new_cursor(st, k.r32(op + OP_P1).to_i32(), k.r32(from + VC_KIND), k.r32(from + VC_ROOM).to_u64())
+    k.w64(c + VC_HANDLE, handle)
+    k.w64(c + VC_ORDER, k.r64(from + VC_ORDER))
+    k.w64(c + VC_STORE, k.r64(from + VC_STORE))
+    k.w64(c + VC_STAMP_AT, k.r64(from + VC_STAMP_AT))
+    k.w32(c + VC_ENCODING, k.r32(from + VC_ENCODING))
+}
+
+/// `CAST`: a blob of a text has the bytes that the text has in this database.
+priv fn cast_in(v: u64, affinity: u8, encoding: u64) needs { std.Unsafe, k.Sys } {
+    let was = cell.kind(v)
+    if encoding != 1 && was == cell.BLOB && affinity != cell.A_BLOB {
+        cell.spell_zeros(v)
+        let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), encoding, 1)
+        cell.set_bytes(v, cell.TEXT, bytes, n)
+        heap.free(bytes)
+        was = cell.TEXT
+    }
+    cell.cast(v, affinity)
+    if encoding == 1 || was == cell.NULL { return }
+    if cell.kind(v) == cell.BLOB && was != cell.BLOB {
+        let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), 1, encoding)
+        cell.set_bytes(v, cell.BLOB, bytes, n)
+        heap.free(bytes)
+    }
+}
+
+/// Spare cells of a statement: three for whoever needs one for a moment, two for [[seen]].
+const SPARES: u64 = 5
+/// A register as an operator sees it: a blob is read as a text in the encoding of the database. The
+/// text goes to one of two places, for the two sides of the operator.
+@inline
+priv fn seen(st: u64, v: u64, side: u64) -> u64 needs { std.Unsafe, k.Sys } { if cell.kind(v) == cell.BLOB { blob_as_text(st, v, side) } else { v } }
+priv fn blob_as_text(st: u64, v: u64, side: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let encoding = k.r64(k.r64(st + ST_DB) + DB_ENCODING)
+    // Bytes of UTF-8 are the same to all who read numbers.
+    if encoding == 1 { return v }
+    let to = k.r64(st + ST_SPARE) + (3 + side) * cell.BYTES
+    cell.spell_zeros(v)
+    let (bytes, n) = sqlite.record.recode(k.r64(v + cell.V_WORD), cell.length(v), encoding, 1)
+    cell.set_bytes(to, cell.TEXT, bytes, n)
+    heap.free(bytes)
+    to
+}
+
+/// Tells all cursors of this one's database that records may lie elsewhere now.
+@inline
+priv fn changed(c: u64) needs { std.Unsafe } {
+    let at = k.r64(c + VC_STAMP_AT)
+    k.w64(at, k.r64(at) + 1)
+}
+/// It has gone somewhere else.
+@inline
+priv fn moved(c: u64) needs { std.Unsafe } {
+    k.w64(c + VC_STAMP, STALE)
+    k.w32(c + VC_NULL, 0)
+    k.w32(c + VC_DEFERRED, 0)
+}
+
+/// Goes to the row that was only noted until now.
+priv fn finish_seek(c: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    if k.r32(c + VC_DEFERRED) == 0 { return }
+    moved(c)
+    if sqlite.store.seek_row(k.r64(c + VC_HANDLE), k.r64(c + VC_TARGET).to_i64())? != 0 || sqlite.store.eof(k.r64(c + VC_HANDLE)) { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT_INDEX } }
+}
+
+/// Finds the record under the cursor. False if there is no row.
+priv fn look(st: u64, c: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let kind = k.r32(c + VC_KIND)
+    if kind == CK_PSEUDO {
+        let v = register(k.r64(st + ST_REGS), k.r64(c + VC_HANDLE))
+        if cell.kind(v) != cell.BLOB { return false }
+        note_record(c, k.r64(v + cell.V_WORD), cell.length(v), cell.length(v))
+        // Registers change without a word about it.
+        k.w64(c + VC_STAMP, STALE)
+        return true
+    }
+    if k.r32(c + VC_NULL) != 0 { return false }
+    if kind == CK_SORTER || kind == CK_WINDOW {
+        let r = sqlite.sorter.record(k.r64(c + VC_HANDLE))
+        note_record(c, r.at, r.n, r.n)
+        k.w64(c + VC_STAMP, STALE)
+        return true
+    }
+    if k.r32(c + VC_DEFERRED) != 0 { finish_seek(c)? }
+    let handle = k.r64(c + VC_HANDLE)
+    if k.r64(c + VC_STAMP) != STALE && sqlite.store.has_moved(handle)? || sqlite.store.eof(handle) {
+        k.w32(c + VC_NULL, 1)
+        return false
+    }
+    let start = sqlite.store.record_start(handle)?
+    note_record(c, start.at, start.n, sqlite.store.record_bytes(handle)?)
+    k.w64(c + VC_STAMP, k.r64(k.r64(c + VC_STAMP_AT)))
+    true
+}
+
+priv fn note_record(c: u64, at: u64, there: u64, n: u64) needs { std.Unsafe } {
+    k.w64(c + VC_RECORD, at)
+    k.w64(c + VC_THERE, there)
+    k.w64(c + VC_LENGTH, n)
+    k.w32(c + VC_FOUND, 0)
+    let (head, bytes) = sqlite.record.varint(at)
+    k.w64(c + VC_HEAD, bytes)
+    k.w64(c + VC_HEAD_END, head)
+    k.w64(c + VC_BODY, head)
+}
+
+/// Reads types up to that of column `i`. False if the record has fewer.
+priv fn find_column(c: u64, i: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    if i >= k.r32(c + VC_ROOM).to_u64() { fail sqlite.store.Fault { code: sqlite.codes.INTERNAL } }
+    let n = k.r32(c + VC_FOUND).to_u64()
+    let head = k.r64(c + VC_HEAD)
+    let head_end = k.r64(c + VC_HEAD_END)
+    let body = k.r64(c + VC_BODY)
+    if head_end > k.r64(c + VC_THERE) { whole_record(c)? }
+    if head_end > k.r64(c + VC_LENGTH) { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT } }
+    let at = k.r64(c + VC_RECORD)
+    let to = c + VC_COLUMNS + n * 8
+    while n <= i && head < head_end {
+        let (type, bytes) = sqlite.record.varint(at + head)
+        head += bytes
+        k.w32(to, type.to_u32())
+        k.w32(to + 4, body.to_u32())
+        body += sqlite.record.serial_bytes(type)
+        to += 8
+        n += 1
+    }
+    if head > head_end || body > k.r64(c + VC_LENGTH) { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT } }
+    k.w32(c + VC_FOUND, n.to_u32())
+    k.w64(c + VC_HEAD, head)
+    k.w64(c + VC_BODY, body)
+    n > i
+}
+
+/// Gets all of a record that goes on on other pages.
+priv fn whole_record(c: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let r = sqlite.store.record(k.r64(c + VC_HANDLE))?
+    k.w64(c + VC_RECORD, r.at)
+    k.w64(c + VC_THERE, r.n)
+}
+
+/// More columns than there was room for: a larger cursor in the same place.
+priv fn widen(st: u64, i: i32, columns: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = k.r64(st + ST_CURSORS) + i.to_u64() * 8
+    let room = columns + columns / 2 + 4
+    let c = heap.realloc(k.r64(at), VC_COLUMNS + room * 8)
+    k.w32(c + VC_ROOM, room.to_u32())
+    k.w64(at, c)
+    c
+}
+
+/// Register `to` = column `i` of cursor `c`.
+priv fn read_column(st: u64, cursor: i32, i: u64, to: u64, missing: u64, want: u16) needs { guest.App } fails { sqlite.store.Fault } {
+    let c = cursor_at(st, cursor)
+    if i >= k.r32(c + VC_ROOM).to_u64() { c = widen(st, cursor, i) }
+    if k.r64(c + VC_STAMP) == STALE || k.r64(c + VC_STAMP) != k.r64(k.r64(c + VC_STAMP_AT)) || k.r32(c + VC_NULL) != 0 {
+        if !look(st, c)? {
+            cell.set_null(to)
+            return
+        }
+    }
+    if i >= k.r32(c + VC_FOUND).to_u64() && !find_column(c, i)? {
+        if missing == 0 { cell.set_null(to) } else { cell.copy(to, missing) }
+        return
+    }
+    let type = k.r32(c + VC_COLUMNS + i * 8).to_u64()
+    let from = k.r32(c + VC_COLUMNS + i * 8 + 4).to_u64()
+    if type < 12 {
+        if from + 8 > k.r64(c + VC_THERE) && from + sqlite.record.serial_bytes(type) > k.r64(c + VC_THERE) { whole_record(c)? }
+        let at = k.r64(c + VC_RECORD) + from
+        if type == 0 { cell.set_null(to) } else if type == 7 { cell.set_real(to, sqlite.record.real_at(at)) } else if type == sqlite.record.UNCHANGED_TYPE { cell.set_unchanged(to) } else { cell.set_int(to, sqlite.record.int_at(type, at)) }
+        return
+    }
+    let n = (type - 12) / 2
+    let kind = if (type & 1) == 1 { cell.TEXT } else { cell.BLOB }
+    if want != 0 && (k.r32(c + VC_ENCODING) == 1 || (want & P5_KIND) != 0) && (want & P5_KIND | (if kind == cell.BLOB { P5_LENGTH } else { 0 })) != 0 {
+        // Nobody will look at the bytes.
+        cell.set_there(to, kind, k.r64(c + VC_RECORD), n, cell.F_BORROWED)
+        return
+    }
+    if from + n > k.r64(c + VC_THERE) { whole_record(c)? }
+    let at = k.r64(c + VC_RECORD) + from
+    if kind == cell.TEXT && k.r32(c + VC_ENCODING) != 1 {
+        let (text, bytes) = sqlite.record.recode(at, n, k.r32(c + VC_ENCODING).to_u64(), 1)
+        cell.set_bytes(to, kind, text, bytes)
+        heap.free(text)
+        return
+    }
+    cell.set_bytes(to, kind, at, n)
+}
+
+/// Goes to the first or next value of a set that an `IN` made, and reads it; is there one?
+pub fn next_in_set(st: u64, cursor: i32, by_row: bool, first: bool, to: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let c = cursor_at(st, cursor)
+    if c == 0 { return false }
+    moved(c)
+    let handle = k.r64(c + VC_HANDLE)
+    if !(if first { sqlite.store.first(handle)? } else { sqlite.store.next(handle)? }) { return false }
+    if by_row { cell.set_int(to, sqlite.store.rowid(handle)?) } else { read_column(st, cursor, 0, to, 0, 0)? }
+    true
+}
+
+/// Where in its record the bytes of a column are, and how many.
+pub fn stored_place(st: u64, cursor: i32, i: u64) -> (u64, u64) needs { std.Unsafe } {
+    let at = cursor_at(st, cursor) + VC_COLUMNS + i * 8
+    (k.r32(at + 4).to_u64(), sqlite.record.serial_bytes(k.r32(at).to_u64()))
+}
+/// Reads or writes some bytes of a column that was at `was` when somebody looked last. ABORT if the row
+/// is gone or the bytes are elsewhere now.
+pub fn move_stored(st: u64, cursor: i32, i: u64, was: (u64, u64), from: u64, n: u64, memory: u64, writes: bool) -> u64 needs { guest.App } {
+    let c = cursor_at(st, cursor)
+    if c == 0 || k.r64(st + ST_STATE) != RUNNING { return sqlite.codes.ABORT }
+    let handle = k.r64(c + VC_HANDLE)
+    try {
+        if k.r64(c + VC_STAMP) != k.r64(k.r64(c + VC_STAMP_AT)) && (!look(st, c)? || !find_column(c, i)? || stored_place(st, cursor, i) != was) { return sqlite.codes.ABORT }
+        if writes {
+            sqlite.store.write(handle, was.0 + from, n, memory)?
+            changed(c)
+            // Its own row has not moved.
+            k.w64(c + VC_STAMP, k.r64(k.r64(c + VC_STAMP_AT)))
+        } else { sqlite.store.read(handle, was.0 + from, n, memory)? }
+        0
+    } catch { sqlite.store.Fault { code } => code }
+}
+
+/// How the key under an index cursor compares with `n` registers: the first columns decide.
+priv fn compare_key(st: u64, c: u64, values: u64, n: u64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    let handle = k.r64(c + VC_HANDLE)
+    let r = if k.r32(c + VC_KIND) == CK_SORTER { sqlite.sorter.record(handle) } else { sqlite.store.record(handle)? }
+    compare_record(st, k.r64(c + VC_ORDER), r, values, n)
+}
+
+pub fn compare_record(st: u64, order: u64, r: sqlite.store.Bytes, values: u64, n: u64) -> i64 needs { guest.App } {
+    let f = sqlite.record.fields(r.at, r.n)
+    let encoding = k.r32(order + 4).to_u64()
+    for i in 0..n {
+        let field = f.next()
+        if field.t == sqlite.record.NO_COLUMN { return 0 }
+        let v = register(values, i)
+        let c: i64 = 0
+        if sqlite.record.is_int(field.t) && cell.kind(v) == cell.INTEGER {
+            let x = sqlite.record.int_at(field.t, field.at)
+            let y = cell.int(v)
+            c = if x < y { -1 } else if x > y { 1 } else { 0 }
+        } else {
+            let spare = k.r64(st + ST_SPARE) + 2 * cell.BYTES
+            let recoded = sqlite.record.decode(field, spare, encoding)
+            c = sqlite.record.compare_cells(spare, v, k.r64(order + 8 + i * 16))
+            if recoded { heap.free(k.r64(spare + cell.V_WORD)) }
+        }
+        if c != 0 {
+            let flags = k.r64(order + 16 + i * 16)
+            let turned = (flags & sqlite.record.DESCENDING) != 0
+            if (flags & sqlite.record.NULLS_LAST) != 0 && (field.t == 0 || cell.is_null(v)) { turned = !turned }
+            return if turned { -c } else { c }
+        }
+    }
+    0
+}
+
+// ---- Records -------------------------------------------------------------------------------------------
+
+/// Makes a record of `n` registers in register `to`. `affinities` is a text with a letter for each,
+/// or 0. What a column of affinity REAL holds is stored as an integer if that is the same.
+priv fn make_record(st: u64, from: u64, n: u64, affinities: u64, to: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let encoding = k.r64(db + DB_ENCODING)
+    let types: u64 = 0
+    let body: u64 = 0
+    for i in 0..n {
+        let v = register(from, i)
+        if affinities != 0 {
+            let a = k.r8(affinities + i)
+            if a != cell.A_BLOB && a != cell.A_NONE { cell.apply(v, a) }
+        }
+        let flags = k.r8(v + cell.V_FLAGS)
+        if (flags & cell.F_ZEROS) != 0 && i + 1 < n { cell.spell_zeros(v) }
+        let t = serial_type(v, if affinities == 0 { 0 } else { k.r8(affinities + i) }, encoding)
+        types += sqlite.record.varint_bytes(t)
+        body += sqlite.record.serial_bytes(t)
+    }
+    let head = types + 1
+    if head > 0x7f { head += if head + 1 > 0x3fff { 2 } else { 1 } }
+    let last = register(from, n - 1)
+    let zeros: u64 = if n > 0 && (k.r8(last + cell.V_FLAGS) & cell.F_ZEROS) != 0 && cell.kind(last) == cell.BLOB { k.r32(last + cell.V_ZEROS).to_u64() } else { 0 }
+    let total = head + body
+    if total > limit_of(db, LIMIT_LENGTH).to_u64() { fail sqlite.store.Fault { code: sqlite.codes.TOOBIG } }
+    let at = cell.room(to, total)
+    let p = at + sqlite.record.put_varint(at, head)
+    let q = at + head
+    for i in 0..n {
+        let v = register(from, i)
+        let t = serial_type(v, if affinities == 0 { 0 } else { k.r8(affinities + i) }, encoding)
+        p += sqlite.record.put_varint(p, t)
+        if t < 12 {
+            if t == 7 { sqlite.record.put_real(q, cell.real(v)) } else if t != 0 { let _ = sqlite.record.put_int(q, t, if cell.kind(v) == cell.REAL { cell.real(v).to_i64() } else { cell.int(v) }) }
+            q += sqlite.record.serial_bytes(t)
+            continue
+        }
+        let bytes = cell.length(v)
+        if cell.kind(v) == cell.TEXT && encoding != 1 {
+            let (wide, m) = sqlite.record.recode(k.r64(v + cell.V_WORD), bytes, 1, encoding)
+            let _ = k.Sys.memcpy(q, wide, m)
+            heap.free(wide)
+            q += m
+        } else {
+            if bytes > 0 { let _ = k.Sys.memcpy(q, k.r64(v + cell.V_WORD), bytes) }
+            // Zeros at the very end are left to whoever stores the record.
+            q += bytes
+        }
+    }
+    cell.done(to, cell.BLOB, q - at)
+    if zeros > 0 {
+        k.w8(to + cell.V_FLAGS, cell.F_ZEROS)
+        k.w32(to + cell.V_ZEROS, zeros.to_u32())
+    }
+}
+
+@inline
+priv fn serial_type(v: u64, affinity: u8, encoding: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    match cell.kind(v) {
+        cell.INTEGER => sqlite.record.serial_of_int(cell.int(v), true)
+        cell.REAL => {
+            if affinity == cell.A_REAL { if cell.as_int(cell.real(v)) is .Some(i) { return sqlite.record.serial_of_int(i, true) } }
+            7
+        }
+        cell.TEXT => {
+            let n = cell.length(v)
+            if encoding != 1 {
+                let (wide, m) = sqlite.record.recode(k.r64(v + cell.V_WORD), n, 1, encoding)
+                heap.free(wide)
+                n = m
+            }
+            n * 2 + 13
+        }
+        cell.BLOB => {
+            let zeros: u64 = if (k.r8(v + cell.V_FLAGS) & cell.F_ZEROS) != 0 { k.r32(v + cell.V_ZEROS).to_u64() } else { 0 }
+            (cell.length(v) + zeros) * 2 + 12
+        }
+        _ => if cell.is_unchanged(v) { sqlite.record.UNCHANGED_TYPE } else { 0 }
+    }
+}
+
+// ---- Comparing and arithmetic -------------------------------------------------------------------------
+
+/// Compares two registers the way an operator does, with the affinity in the low bits of `p5`.
+priv fn compare_registers(st: u64, a: u64, b: u64, p5: u16, collation: u64) -> i64 needs { guest.App } {
+    let x = cell.kind(a)
+    let y = cell.kind(b)
+    if x == cell.INTEGER && y == cell.INTEGER {
+        let i = cell.int(a)
+        let j = cell.int(b)
+        return if i < j { -1 } else if i > j { 1 } else { 0 }
+    }
+    let affinity = (p5 & 0x7f).to_u8()
+    let a = a
+    let b = b
+    if x != y || affinity == cell.A_NUMERIC || affinity >= cell.A_INTEGER {
+        let spare = k.r64(st + ST_SPARE)
+        let numbers_x = x == cell.INTEGER || x == cell.REAL
+        let numbers_y = y == cell.INTEGER || y == cell.REAL
+        if affinity >= cell.A_NUMERIC {
+            if x == cell.TEXT && (numbers_y || y == cell.TEXT) {
+                cell.copy(spare, a)
+                a = spare
+                let _ = cell.numeric(a)
+            }
+            if y == cell.TEXT && (numbers_x || x == cell.TEXT) {
+                cell.copy(spare + cell.BYTES, b)
+                b = spare + cell.BYTES
+                let _ = cell.numeric(b)
+            }
+        } else if affinity == cell.A_TEXT {
+            if numbers_x && y == cell.TEXT {
+                cell.copy(spare, a)
+                a = spare
+                cell.apply(a, cell.A_TEXT)
+            } else if numbers_y && x == cell.TEXT {
+                cell.copy(spare + cell.BYTES, b)
+                b = spare + cell.BYTES
+                cell.apply(b, cell.A_TEXT)
+            }
+        }
+    }
+    if (k.r8(a + cell.V_FLAGS) & cell.F_ZEROS) != 0 { cell.spell_zeros(a) }
+    if (k.r8(b + cell.V_FLAGS) & cell.F_ZEROS) != 0 { cell.spell_zeros(b) }
+    sqlite.record.compare_cells(a, b, collation)
+}
+
+/// What a value is in arithmetic: an integer or a double.
+priv fn number_in(v: u64) -> cell.Number needs { std.Unsafe, k.Sys } {
+    match cell.kind(v) {
+        cell.INTEGER => cell.Number { kind: 1, whole: true, i: cell.int(v), r: 0.0 }
+        cell.REAL => cell.Number { kind: 2, whole: true, i: 0, r: cell.real(v) }
+        _ => {
+            let n = cell.read_number(k.r64(v + cell.V_WORD), cell.length(v))
+            if n.kind == 0 { cell.Number { kind: 1, whole: false, i: 0, r: 0.0 } } else { n }
+        }
+    }
+}
+
+pub fn arithmetic(code: u16, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } {
+    if cell.is_null(a) || cell.is_null(b) {
+        cell.set_null(to)
+        return
+    }
+    let x = number_in(a)
+    let y = number_in(b)
+    if x.kind == 1 && y.kind == 1 {
+        let i = x.i
+        let j = y.i
+        match code {
+            O_ADD => if (try i.checked_add(j)).ok() is .Some(r) { return cell.set_int(to, r) }
+            O_SUBTRACT => if (try i.checked_sub(j)).ok() is .Some(r) { return cell.set_int(to, r) }
+            O_MULTIPLY => if (try i.checked_mul(j)).ok() is .Some(r) { return cell.set_int(to, r) }
+            O_DIVIDE => {
+                if j == 0 { return cell.set_null(to) }
+                if !(j == -1 && i == std.i64.MIN) { return cell.set_int(to, i / j) }
+            }
+            _ => {
+                if j == 0 { return cell.set_null(to) }
+                return cell.set_int(to, if j == -1 { 0 } else { i % j })
+            }
+        }
+    }
+    let r = if x.kind == 1 { x.i.to_f64() } else { x.r }
+    let s = if y.kind == 1 { y.i.to_f64() } else { y.r }
+    match code {
+        O_ADD => cell.set_real(to, r + s)
+        O_SUBTRACT => cell.set_real(to, r - s)
+        O_MULTIPLY => cell.set_real(to, r * s)
+        O_DIVIDE => if s == 0.0 { cell.set_null(to) } else { cell.set_real(to, r / s) }
+        _ => {
+            // A text counts as far as it is a whole number here, though that makes the result no integer.
+            let i = cell.to_int(a)
+            let j = cell.to_int(b)
+            if j == 0 { cell.set_null(to) } else { cell.set_real(to, if j == -1 { 0.0 } else { (i % j).to_f64() }) }
+        }
+    }
+}
+
+priv fn bits(code: u16, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } {
+    if cell.is_null(a) || cell.is_null(b) {
+        cell.set_null(to)
+        return
+    }
+    let x = cell.to_int(a)
+    let y = cell.to_int(b)
+    if code == O_BIT_AND { return cell.set_int(to, x & y) }
+    if code == O_BIT_OR { return cell.set_int(to, x | y) }
+    let left = code == O_SHIFT_LEFT
+    if y < 0 {
+        left = !left
+        y = if y > -64 { -y } else { 64 }
+    }
+    if y >= 64 { return cell.set_int(to, if x >= 0 || left { 0 } else { -1 }) }
+    cell.set_int(to, if left { (x.to_u64() << y.to_u64()).to_i64() } else { x >> y })
+}
+
+/// `||` with a blob where texts are not UTF-8: the bytes one after the other, whatever that says.
+priv fn concat_bytes(a: u64, b: u64, to: u64, encoding: u64) needs { std.Unsafe, k.Sys } {
+    let (x, n) = bytes_in(a, encoding)
+    let (y, m) = bytes_in(b, encoding)
+    let both = heap.alloc(n + m + 1)
+    let _ = k.Sys.memcpy(both, x, n)
+    let _ = k.Sys.memcpy(both + n, y, m)
+    let (text, bytes) = sqlite.record.recode(both, n + m, encoding, 1)
+    cell.set_bytes(to, cell.TEXT, text, bytes)
+    for block in [x, y, both, text] { heap.free(block) }
+}
+/// What a value has in a database of this encoding, in a block of its own.
+priv fn bytes_in(v: u64, encoding: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) != cell.BLOB {
+        let (at, n) = cell.text(v)
+        return sqlite.record.recode(at, n, 1, encoding)
+    }
+    cell.spell_zeros(v)
+    let copy = heap.alloc(cell.length(v) + 1)
+    let _ = k.Sys.memcpy(copy, k.r64(v + cell.V_WORD), cell.length(v))
+    (copy, cell.length(v))
+}
+priv fn concat(st: u64, a: u64, b: u64, to: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    if cell.is_null(a) || cell.is_null(b) {
+        cell.set_null(to)
+        return
+    }
+    if cell.kind(a) == cell.BLOB || cell.kind(b) == cell.BLOB {
+        let encoding = k.r64(k.r64(st + ST_DB) + DB_ENCODING)
+        if encoding != 1 { return concat_bytes(a, b, to, encoding) }
+    }
+    let (y, m) = cell.text(b)
+    let (x, n) = cell.text(a)
+    if n + m > limit_of(k.r64(st + ST_DB), LIMIT_LENGTH).to_u64() { fail sqlite.store.Fault { code: sqlite.codes.TOOBIG } }
+    if to == a && x == k.r64(a + cell.V_ROOM) {
+        // Growing in place, as a chain of || does.
+        if k.r32(a + cell.V_ROOM_BYTES).to_u64() <= n + m {
+            let size = (n + m) * 2 + 1
+            let new = heap.alloc(size)
+            let _ = k.Sys.memcpy(new, x, n)
+            let _ = k.Sys.memcpy(new + n, y, m)
+            heap.free(x)
+            k.w64(a + cell.V_ROOM, new)
+            k.w32(a + cell.V_ROOM_BYTES, size.to_u32())
+        } else { let _ = k.Sys.memmove(x + n, y, m) }
+        k.w8(k.r64(a + cell.V_ROOM) + n + m, 0)
+        cell.done(to, cell.TEXT, n + m)
+        return
+    }
+    if to == b && y == k.r64(b + cell.V_ROOM) {
+        let new = heap.alloc(n + m + 1)
+        let _ = k.Sys.memcpy(new, x, n)
+        let _ = k.Sys.memcpy(new + n, y, m)
+        k.w8(new + n + m, 0)
+        heap.free(y)
+        k.w64(b + cell.V_ROOM, new)
+        k.w32(b + cell.V_ROOM_BYTES, (n + m + 1).to_u32())
+        cell.done(to, cell.TEXT, n + m)
+        return
+    }
+    let at = cell.room(to, n + m)
+    let _ = k.Sys.memcpy(at, x, n)
+    let _ = k.Sys.memcpy(at + n, y, m)
+    k.w8(at + n + m, 0)
+    cell.done(to, cell.TEXT, n + m)
+}
+
+// ---- Functions --------------------------------------------------------------------------------------------
+
+/// A call of one of our functions: what [[run_function]] and its like get.
+@derive(Copy)
+pub struct Call {
+    pub db: u64
+    pub st: u64
+    /// The call site: `CL_…`.
+    pub site: u64
+    pub args: u64
+    pub n: u64
+    /// Where the answer goes; for an aggregate, what it has gathered.
+    pub out: u64
+}
+
+@inline
+pub fn Call.arg(x: Call, i: u64) -> u64 { x.args + i * cell.BYTES }
+
+/// What `sqlite3_context *` points to.
+pub const CX_OUT: u64 = 0
+pub const CX_SITE: u64 = 8
+pub const CX_FUNCTION: u64 = 16
+pub const CX_STATEMENT: u64 = 24
+pub const CX_DB: u64 = 32
+/// The code of an error, or 0; an aggregate's register, or 0.
+pub const CX_ERROR: u64 = 40
+pub const CX_GATHERED: u64 = 48
+pub const CX_MESSAGE: u64 = 56
+pub const CX_BYTES: u64 = 64
+
+/// Runs one of the app's functions.
+priv fn call_app(st: u64, site: u64, code: u64, args: u64, n: u64, out: u64, gathered: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let context = context_for(st, site, out, gathered)
+    let list = pointers_to(st, args, n)
+    if gathered == 0 || out != gathered { cell.set_null(out) }
+    let _ = guest.call(code, context, n, list, 0)
+    function_failed(st, context)?
+}
+/// A `sqlite3_context *` for one call whose answer goes to `out`. The site is 0 for a column of a
+/// virtual table.
+pub fn context_for(st: u64, site: u64, out: u64, gathered: u64) -> u64 needs { std.Unsafe } {
+    let context = k.r64(st + ST_SPARE) + SPARES * cell.BYTES
+    k.w64(context + CX_OUT, out)
+    k.w64(context + CX_SITE, site)
+    k.w64(context + CX_FUNCTION, if site == 0 { 0 } else { k.r64(site + CL_FUNCTION) })
+    k.w64(context + CX_STATEMENT, st)
+    k.w64(context + CX_DB, k.r64(st + ST_DB))
+    k.w64(context + CX_ERROR, 0)
+    k.w64(context + CX_GATHERED, gathered)
+    context
+}
+/// A `sqlite3_value **` of `n` registers, good until the next one.
+pub fn pointers_to(st: u64, args: u64, n: u64) -> u64 needs { guest.App } {
+    if n > k.r64(st + ST_POINTERS_ROOM) {
+        if k.r64(st + ST_POINTERS) != 0 { heap.free(k.r64(st + ST_POINTERS)) }
+        k.w64(st + ST_POINTERS, heap.alloc(n * 8 + 32))
+        k.w64(st + ST_POINTERS_ROOM, n + 4)
+    }
+    let list = k.r64(st + ST_POINTERS)
+    for i in 0..n {
+        let v = register(args, i)
+        // Whoever gets text wants a 0 behind it.
+        if cell.kind(v) != cell.INTEGER && (k.r8(v + cell.V_FLAGS) & (cell.F_BORROWED | cell.F_STATIC | cell.F_ZEROS)) != 0 { cell.own(v) }
+        k.w64(list + i * 8, v)
+    }
+    list
+}
+/// Passes on what `sqlite3_result_error` said during a call.
+pub fn function_failed(st: u64, context: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let wrong = k.r64(context + CX_ERROR)
+    if wrong != 0 {
+        let db = k.r64(st + ST_DB)
+        let out = k.r64(context + CX_OUT)
+        if cell.kind(out) == cell.TEXT { set_error_text(db, wrong, cell.as_str(out)) } else { set_error(db, wrong) }
+        fail sqlite.store.Fault { code: wrong }
+    }
+}
+
+/// An aggregate of the app's that has begun: its register holds what `sqlite3_aggregate_context` made
+/// and the call site.
+pub const F_GATHERING: u8 = 128
+
+/// Gives a row's arguments to an aggregate that gathers in `v`, or takes them out again.
+pub fn gather_row(st: u64, site: u64, v: u64, args: u64, n: u64, inverse: bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let f = k.r64(site + CL_FUNCTION)
+    if f == 0 {
+        let x = Call { db: k.r64(st + ST_DB), st, site, args, n, out: v }
+        if inverse { inverse_function(x)? } else { step_function(x)? }
+        return
+    }
+    if (k.r8(v + cell.V_FLAGS) & F_GATHERING) == 0 {
+        cell.release(v)
+        k.w8(v + cell.V_FLAGS, F_GATHERING)
+        k.w64(v + cell.V_WORD, site)
+    }
+    let out = k.r64(st + ST_SPARE) + 2 * cell.BYTES
+    call_app(st, site, k.r64(f + (if inverse { FN_INVERSE } else { FN_STEP })), args, n, out, v)?
+    cell.release(out)
+}
+
+/// The answer of an aggregate, into `out`; with `keep` it goes on afterwards.
+pub fn aggregate_answer(st: u64, site: u64, v: u64, out: u64, keep: bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let f = k.r64(site + CL_FUNCTION)
+    if f == 0 {
+        answer_function(Call { db: k.r64(st + ST_DB), st, site, args: v, n: 1, out }, keep)?
+        return
+    }
+    let answer = k.r64(st + ST_SPARE) + 2 * cell.BYTES
+    let began = (k.r8(v + cell.V_FLAGS) & F_GATHERING) != 0
+    if !began { cell.release(v) }
+    call_app(st, site, k.r64(f + (if keep { FN_VALUE } else { FN_FINAL })), 0, 0, answer, v)?
+    if !keep {
+        k.w8(v + cell.V_FLAGS, 0)
+        k.w64(v + cell.V_WORD, 0)
+        cell.release(v)
+    }
+    cell.move_to(out, answer)
+    cell.release(answer)
+}
+
+/// Gives back what a register holds, telling an aggregate that never came to its end.
+pub fn let_go(st: u64, v: u64) needs { guest.App } {
+    if (k.r8(v + cell.V_FLAGS) & F_GATHERING) != 0 && k.r8(v) == cell.NULL {
+        let site = k.r64(v + cell.V_WORD)
+        let spare = k.r64(st + ST_SPARE) + 2 * cell.BYTES
+        let _ = try call_app(st, site, k.r64(k.r64(site + CL_FUNCTION) + FN_FINAL), 0, 0, spare, v)
+        k.w8(v + cell.V_FLAGS, 0)
+    }
+    cell.release(v)
+}
+
+/// Forgets what functions have kept for their arguments, which are others now.
+priv fn forget_kept(site: u64, constant: u32) needs { guest.App } {
+    let at = site + CL_KEPT
+    while k.r64(at) != 0 {
+        let one = k.r64(at)
+        let arg = k.r64(one + 8).to_i64()
+        if arg >= 0 && arg < 31 && (constant >> arg.to_u32() & 1) == 1 { at = one } else {
+            k.w64(at, k.r64(one))
+            if k.r64(one + 24) != 0 { let _ = guest.call(k.r64(one + 24), k.r64(one + 16), 0, 0, 0) }
+            heap.free(one)
+        }
+    }
+}
+
+// ---- Sets of rows ---------------------------------------------------------------------------------------------
+
+/// A set of numbers in a register: its block holds `count, sorted, taken, room, numbers…`.
+priv fn row_set_add(v: u64, n: i64) needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) != cell.BLOB {
+        let at = cell.room(v, 32 + 8 * 60)
+        for i in 0..4u64 { k.w64(at + i * 8, 0) }
+        k.w64(at + 24, (k.r32(v + cell.V_ROOM_BYTES).to_u64() - 40) / 8)
+        cell.done(v, cell.BLOB, 0)
+    }
+    let at = k.r64(v + cell.V_ROOM)
+    let count = k.r64(at)
+    if count == k.r64(at + 24) {
+        let size = 40 + count * 16
+        let new = heap.alloc(size)
+        let _ = k.Sys.memcpy(new, at, 32 + count * 8)
+        heap.free(at)
+        k.w64(new + 24, count * 2)
+        k.w64(v + cell.V_ROOM, new)
+        k.w64(v + cell.V_WORD, new)
+        k.w32(v + cell.V_ROOM_BYTES, size.to_u32())
+        at = new
+    }
+    if count == 0 || k.r64(at + 32 + (count - 1) * 8).to_i64() < n { if count == 0 { k.w64(at + 8, 1) } } else { k.w64(at + 8, 0) }
+    k.w64(at + 32 + count * 8, n.to_u64())
+    k.w64(at, count + 1)
+}
+/// Takes the smallest one out.
+priv fn row_set_read(v: u64) -> Option<i64> needs { std.Unsafe, k.Sys } {
+    if cell.kind(v) != cell.BLOB { return .None }
+    let at = k.r64(v + cell.V_ROOM)
+    let count = k.r64(at)
+    let list = at + 32
+    if k.r64(at + 8) == 0 {
+        sort_numbers(list, count)
+        // Each number once.
+        let kept: u64 = 0
+        for i in 0..count {
+            let n = k.r64(list + i * 8)
+            if kept == 0 || k.r64(list + (kept - 1) * 8) != n {
+                k.w64(list + kept * 8, n)
+                kept += 1
+            }
+        }
+        k.w64(at, kept)
+        k.w64(at + 8, 1)
+        count = kept
+    }
+    let i = k.r64(at + 16)
+    if i >= count {
+        cell.set_null(v)
+        return .None
+    }
+    k.w64(at + 16, i + 1)
+    .Some(k.r64(list + i * 8).to_i64())
+}
+priv fn sort_numbers(list: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let numbers: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { numbers.push(k.r64(list + i * 8).to_i64()) }
+    numbers.sort()
+    for i in 0..n { k.w64(list + i * 8, numbers[i].to_u64()) }
+}
+
+// ---- Triggers --------------------------------------------------------------------------------------------------
+
+/// A block that remembers where the machine was: next, and the words of the statement from [[ST_PC]] on.
+const FR_NEXT: u64 = 0
+const FR_PC: u64 = 8
+const FR_OPS: u64 = 16
+const FR_REGS: u64 = 24
+const FR_CURSORS: u64 = 32
+const FR_NREGS: u64 = 40
+const FR_NCURSORS: u64 = 48
+const FR_TOKEN: u64 = 56
+const FR_LAST_ROWID: u64 = 64
+const FR_CHANGES: u64 = 72
+const FR_FIRST: u64 = 80
+const FR_DB_CHANGES: u64 = 88
+const FR_BYTES: u64 = 96
+
+/// Starts a trigger. False if it is inside itself and may not be.
+priv fn enter(st: u64, program: u64, first: u64, pc: u64, once: bool) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let token = k.r64(program + PR_TOKEN)
+    if once {
+        let f = k.r64(st + ST_FRAME)
+        while f != 0 {
+            if k.r64(f + FR_TOKEN) == token { return false }
+            f = k.r64(f + FR_NEXT)
+        }
+    }
+    if k.r64(st + ST_DEPTH) >= limit_of(db, LIMIT_TRIGGER_DEPTH).to_u64() { raise(db, "too many levels of trigger recursion")? }
+    let f = heap.alloc(FR_BYTES)
+    k.w64(f + FR_NEXT, k.r64(st + ST_FRAME))
+    k.w64(f + FR_PC, pc)
+    k.w64(f + FR_OPS, k.r64(st + ST_OPS))
+    k.w64(f + FR_REGS, k.r64(st + ST_REGS))
+    k.w64(f + FR_CURSORS, k.r64(st + ST_CURSORS))
+    k.w64(f + FR_NREGS, k.r64(st + ST_NREGS))
+    k.w64(f + FR_NCURSORS, k.r64(st + ST_NCURSORS))
+    k.w64(f + FR_TOKEN, token)
+    k.w64(f + FR_LAST_ROWID, k.r64(db + DB_LAST_ROWID))
+    k.w64(f + FR_CHANGES, k.r64(st + ST_CHANGES))
+    k.w64(f + FR_DB_CHANGES, k.r64(db + DB_CHANGES))
+    k.w64(f + FR_FIRST, first)
+    k.w64(st + ST_FRAME, f)
+    k.w64(st + ST_DEPTH, k.r64(st + ST_DEPTH) + 1)
+    let nregs = k.r64(program + PR_NREGS) + 1
+    k.w64(st + ST_REGS, cell.make(nregs))
+    k.w64(st + ST_NREGS, nregs)
+    let ncursors = k.r64(program + PR_NCURSORS)
+    k.w64(st + ST_CURSORS, heap.zalloc(ncursors * 8 + 8))
+    k.w64(st + ST_NCURSORS, ncursors)
+    k.w64(st + ST_OPS, k.r64(program + PR_OPS))
+    k.w64(st + ST_CHANGES, 0)
+    true
+}
+
+/// Goes back to where the trigger was started, whose place is the answer.
+priv fn leave(st: u64) -> u64 needs { guest.App } {
+    let f = k.r64(st + ST_FRAME)
+    let db = k.r64(st + ST_DB)
+    for i in 0..k.r64(st + ST_NCURSORS) { close_cursor(st, i.to_i32()) }
+    heap.free(k.r64(st + ST_CURSORS))
+    let regs = k.r64(st + ST_REGS)
+    for i in 0..k.r64(st + ST_NREGS) { let_go(st, register(regs, i)) }
+    heap.free(regs)
+    k.w64(st + ST_OPS, k.r64(f + FR_OPS))
+    k.w64(st + ST_REGS, k.r64(f + FR_REGS))
+    k.w64(st + ST_CURSORS, k.r64(f + FR_CURSORS))
+    k.w64(st + ST_NREGS, k.r64(f + FR_NREGS))
+    k.w64(st + ST_NCURSORS, k.r64(f + FR_NCURSORS))
+    k.w64(st + ST_CHANGES, k.r64(f + FR_CHANGES))
+    k.w64(st + ST_FRAME, k.r64(f + FR_NEXT))
+    k.w64(st + ST_DEPTH, k.r64(st + ST_DEPTH) - 1)
+    k.w64(db + DB_LAST_ROWID, k.r64(f + FR_LAST_ROWID))
+    k.w64(db + DB_CHANGES, k.r64(f + FR_DB_CHANGES))
+    let pc = k.r64(f + FR_PC)
+    heap.free(f)
+    pc
+}
+
+// ---- Seeking -------------------------------------------------------------------------------------------------------
+
+/// Moves a table's cursor to the nearest row for a number that may not be whole, or no number at all.
+priv fn seek_table(c: u64, v: u64, how: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    let handle = k.r64(c + VC_HANDLE)
+    let kind = cell.kind(v)
+    if kind == cell.TEXT { kind = cell.numeric(v) }
+    let ahead = how == sqlite.store.AT_LEAST || how == sqlite.store.BEHIND
+    match kind {
+        cell.INTEGER => sqlite.store.find_row(handle, cell.int(v), how)?
+        cell.REAL => {
+            let r = cell.real(v)
+            // Every row number is before or behind numbers this large.
+            if r >= 9223372036854775808.0 { return if ahead { false } else { sqlite.store.last(handle)? } }
+            if r < -9223372036854775808.0 { return if ahead { sqlite.store.first(handle)? } else { false } }
+            let i = r.to_i64()
+            let whole = sqlite.record.compare_int_real(i, r)
+            if whole == 0 { return sqlite.store.find_row(handle, i, how)? }
+            // Between two numbers, > and >= are the same, and so are < and <=.
+            if ahead { sqlite.store.find_row(handle, i, if whole < 0 { sqlite.store.BEHIND } else { sqlite.store.AT_LEAST })? } else { sqlite.store.find_row(handle, i, if whole > 0 { sqlite.store.BEFORE } else { sqlite.store.AT_MOST })? }
+        }
+        cell.NULL => false
+        // Texts and blobs are behind all numbers.
+        _ => if ahead { false } else { sqlite.store.last(handle)? }
+    }
+}
+
+priv fn seek(c: u64, regs: u64, op: u64, how: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    moved(c)
+    let n = k.r64(op + OP_P4)
+    let from = register(regs, k.r32(op + OP_P3).to_u64())
+    for i in 0..n { cell.spell_zeros(register(from, i)) }
+    if n == 0 { seek_table(c, from, how)? } else { sqlite.store.find_values(k.r64(c + VC_HANDLE), from, n, how)? }
+}
+
+priv fn find(c: u64, regs: u64, op: u64) -> bool needs { guest.App } fails { sqlite.store.Fault } {
+    moved(c)
+    let n = k.r64(op + OP_P4)
+    let from = register(regs, k.r32(op + OP_P3).to_u64())
+    for i in 0..n { cell.spell_zeros(register(from, i)) }
+    if n == 0 { sqlite.store.find_key(k.r64(c + VC_HANDLE), k.r64(from + cell.V_WORD), cell.length(from), sqlite.store.EQUAL)? } else { sqlite.store.find_values(k.r64(c + VC_HANDLE), from, n, sqlite.store.EQUAL)? }
+}
+
+/// The row an index entry is about: the last column of its record.
+priv fn index_rowid(c: u64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    let r = sqlite.store.record(k.r64(c + VC_HANDLE))?
+    let f = sqlite.record.fields(r.at, r.n)
+    let last = f.next()
+    while true {
+        let next = f.next()
+        if next.t == sqlite.record.NO_COLUMN { break }
+        last = next
+    }
+    if !sqlite.record.is_int(last.t) { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT_INDEX } }
+    sqlite.record.int_at(last.t, last.at)
+}
+
+/// A number for a new row: one more than the last, or if that is not possible any that is free.
+/// A number that no row has. `floor` is where the largest one there ever was is, or 0.
+priv fn new_rowid(c: u64, floor: u64) -> i64 needs { guest.App } fails { sqlite.store.Fault } {
+    let handle = k.r64(c + VC_HANDLE)
+    let n: i64 = 1
+    if sqlite.store.last(handle)? {
+        n = sqlite.store.rowid(handle)?
+        if n == std.i64.MAX {
+            if floor != 0 { fail sqlite.store.Fault { code: sqlite.codes.FULL } }
+            for _ in 0..100u64 {
+                n = (world.random() >> 2).to_i64() + 1
+                if sqlite.store.seek_row(handle, n)? != 0 { return n }
+            }
+            fail sqlite.store.Fault { code: sqlite.codes.FULL }
+        }
+        n += 1
+    }
+    if floor != 0 {
+        let most = k.r64(floor).to_i64()
+        if most == std.i64.MAX { fail sqlite.store.Fault { code: sqlite.codes.FULL } }
+        if n <= most { n = most + 1 }
+        k.w64(floor, n.to_u64())
+    }
+    n
+}
+
+// ---- The loop --------------------------------------------------------------------------------------------------------------
+
+/// Looks whether the app wants the statement to stop.
+priv fn attention(st: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    if k.r64(db + DB_INTERRUPTED) != 0 { fail sqlite.store.Fault { code: sqlite.codes.INTERRUPT } }
+    let function = k.r64(db + DB_PROGRESS)
+    if function == 0 { return }
+    let steps = k.r64(db + DB_PROGRESS + 24) + 1
+    // A turn of a loop is about ten instructions.
+    if steps * 10 < k.r64(db + DB_PROGRESS + 16) { return k.w64(db + DB_PROGRESS + 24, steps) }
+    k.w64(db + DB_PROGRESS + 24, 0)
+    if guest.call(function, k.r64(db + DB_PROGRESS + 8), 0, 0, 0).to_u32() != 0 { fail sqlite.store.Fault { code: sqlite.codes.INTERRUPT } }
+}
+
+/// Runs until there is a row ([[sqlite.codes.ROW]]) or the program ends (`DONE`, or an error's code).
+priv fn execute(st: u64) -> u64 needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let ops = k.r64(st + ST_OPS)
+    let regs = k.r64(st + ST_REGS)
+    let pc = k.r64(st + ST_PC)
+    while true {
+        let op = ops + pc * OP_BYTES
+        pc += 1
+        let p1 = k.r32(op + OP_P1).to_u64()
+        match k.r16(op) {
+            O_INIT | O_GOTO => {
+                let to = k.r32(op + OP_P2).to_u64()
+                if to < pc && k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                pc = to
+            }
+            O_GOSUB => {
+                cell.set_int(register(regs, p1), pc.to_i64())
+                pc = k.r32(op + OP_P2).to_u64()
+            }
+            O_RETURN => {
+                let v = register(regs, p1)
+                if cell.kind(v) == cell.INTEGER { pc = cell.int(v).to_u64() }
+            }
+            O_BEGIN_SUBROUTINE => cell.set_null(register(regs, k.r32(op + OP_P2).to_u64()))
+            O_INIT_COROUTINE => {
+                cell.set_int(register(regs, p1), k.r32(op + OP_P3).to_i64())
+                if k.r32(op + OP_P2) != 0 { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_END_COROUTINE => {
+                // Whoever waits is at the Yield before the place it wrote down.
+                let v = register(regs, p1)
+                let caller = ops + (cell.int(v).to_u64() - 1) * OP_BYTES
+                cell.set_int(v, pc.to_i64() - 1)
+                pc = k.r32(caller + OP_P2).to_u64()
+            }
+            O_YIELD => {
+                let v = register(regs, p1)
+                let to = cell.int(v).to_u64()
+                cell.set_int(v, pc.to_i64())
+                pc = to
+            }
+            O_HALT | O_HALT_IF_NULL => {
+                if k.r16(op) == O_HALT_IF_NULL && !cell.is_null(register(regs, k.r32(op + OP_P3).to_u64())) { continue }
+                if k.r32(op + OP_P1) == 0 && k.r64(st + ST_FRAME) != 0 || k.r32(op + OP_P2) == T_IGNORE && k.r64(st + ST_FRAME) != 0 {
+                    let ignored = k.r32(op + OP_P2) == T_IGNORE
+                    pc = leave(st)
+                    ops = k.r64(st + ST_OPS)
+                    regs = k.r64(st + ST_REGS)
+                    // The row that the trigger was about is left alone.
+                    if ignored { pc = k.r32(ops + (pc - 1) * OP_BYTES + OP_P2).to_u64() }
+                    continue
+                }
+                k.w64(st + ST_PC, pc)
+                if k.r32(op + OP_P1) == 0 { return sqlite.codes.DONE }
+                stop_with(st, op)?
+            }
+            O_BEGIN => begin_on(st, op)?
+            O_INT => cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), k.r32(op + OP_P1).to_i32().to_i64())
+            O_INT64 => cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), k.r64(op + OP_P4).to_i64())
+            O_REAL => cell.set_real(register(regs, k.r32(op + OP_P2).to_u64()), k.rf64(op + OP_P4))
+            O_TEXT => cell.set_there(register(regs, k.r32(op + OP_P2).to_u64()), cell.TEXT, k.r64(op + OP_P4), p1, cell.F_STATIC)
+            O_BLOB => cell.set_there(register(regs, k.r32(op + OP_P2).to_u64()), cell.BLOB, k.r64(op + OP_P4), p1, cell.F_STATIC)
+            O_NULL => {
+                let v = register(regs, k.r32(op + OP_P2).to_u64())
+                let last = register(regs, k.r32(op + OP_P3).to_u64())
+                while true {
+                    if (k.r8(v + cell.V_FLAGS) & F_GATHERING) != 0 { let_go(st, v) }
+                    cell.set_null(v)
+                    if p1 != 0 { k.w8(v + cell.V_FLAGS, cell.F_APART) }
+                    v += cell.BYTES
+                    if v > last { break }
+                }
+            }
+            O_VARIABLE => cell.lend(register(regs, k.r32(op + OP_P2).to_u64()), register(k.r64(st + ST_PARAMETERS), p1 - 1))
+            O_COPY => for i in 0..k.r32(op + OP_P3).to_u64() + 1 { cell.copy(register(regs, k.r32(op + OP_P2).to_u64() + i), register(regs, p1 + i)) }
+            O_MOVE => for i in 0..k.r32(op + OP_P3).to_u64() { cell.move_to(register(regs, k.r32(op + OP_P2).to_u64() + i), register(regs, p1 + i)) }
+            O_LEND => cell.lend(register(regs, k.r32(op + OP_P2).to_u64()), register(regs, p1))
+            O_RESULT_ROW => {
+                k.w64(st + ST_RESULT, register(regs, p1))
+                k.w64(st + ST_PC, pc)
+                return sqlite.codes.ROW
+            }
+            O_ADD | O_SUBTRACT | O_MULTIPLY | O_DIVIDE | O_REMAINDER => arithmetic(k.r16(op), seen(st, register(regs, p1), 0), seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1), register(regs, k.r32(op + OP_P3).to_u64()))
+            O_CONCAT => concat(st, register(regs, p1), register(regs, k.r32(op + OP_P2).to_u64()), register(regs, k.r32(op + OP_P3).to_u64()))?
+            O_BIT_AND | O_BIT_OR | O_SHIFT_LEFT | O_SHIFT_RIGHT => bits(k.r16(op), seen(st, register(regs, p1), 0), seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1), register(regs, k.r32(op + OP_P3).to_u64()))
+            O_AND | O_OR => {
+                let and = k.r16(op) == O_AND
+                let a = seen(st, register(regs, p1), 0)
+                let b = seen(st, register(regs, k.r32(op + OP_P2).to_u64()), 1)
+                let to = register(regs, k.r32(op + OP_P3).to_u64())
+                // One side may settle it, whatever the other is.
+                let x = cell.truth(a, and)
+                let y = cell.truth(b, and)
+                if and && (!x || !y) { cell.set_int(to, 0) } else if !and && (x || y) { cell.set_int(to, 1) } else if cell.is_null(a) || cell.is_null(b) { cell.set_null(to) } else { cell.set_bool(to, and) }
+            }
+            O_NOT => {
+                let v = seen(st, register(regs, p1), 0)
+                let to = register(regs, k.r32(op + OP_P2).to_u64())
+                if cell.is_null(v) { cell.set_null(to) } else { cell.set_bool(to, !cell.truth(v, false)) }
+            }
+            O_BIT_NOT => {
+                let v = seen(st, register(regs, p1), 0)
+                let to = register(regs, k.r32(op + OP_P2).to_u64())
+                if cell.is_null(v) { cell.set_null(to) } else { cell.set_int(to, ~cell.to_int(v)) }
+            }
+            O_IS_TRUE => {
+                let v = seen(st, register(regs, p1), 0)
+                let how = k.r64(op + OP_P4)
+                let yes = if (how & 1) == 0 { !cell.truth(v, true) } else { cell.truth(v, false) }
+                cell.set_bool(register(regs, k.r32(op + OP_P2).to_u64()), yes != (how >= 2))
+            }
+            O_CAST => cast_in(register(regs, p1), k.r32(op + OP_P2).to_u8(), k.r64(db + DB_ENCODING))
+            O_AFFINITY => {
+                let letters = k.r64(op + OP_P4)
+                for i in 0..k.r32(op + OP_P2).to_u64() { cell.apply(register(regs, p1 + i), k.r8(letters + i)) }
+            }
+            O_REAL_AFFINITY => {
+                let v = register(regs, p1)
+                if cell.kind(v) == cell.INTEGER { cell.set_real(v, cell.int(v).to_f64()) }
+            }
+            O_MUST_BE_INT => {
+                let v = register(regs, p1)
+                if cell.kind(v) != cell.INTEGER {
+                    cell.apply(v, cell.A_NUMERIC)
+                    if cell.kind(v) != cell.INTEGER {
+                        if k.r32(op + OP_P2) == 0 { fail sqlite.store.Fault { code: sqlite.codes.MISMATCH } }
+                        pc = k.r32(op + OP_P2).to_u64()
+                    }
+                }
+            }
+            O_ADD_IMMEDIATE => {
+                let v = register(regs, p1)
+                cell.set_int(v, cell.to_int(v) + k.r32(op + OP_P3).to_i32().to_i64())
+            }
+            O_EQ | O_NE | O_LT | O_LE | O_GT | O_GE => {
+                let a = register(regs, p1)
+                let b = register(regs, k.r32(op + OP_P3).to_u64())
+                let p5 = k.r16(op + OP_P5)
+                let c: i64 = 0
+                if cell.is_null(a) || cell.is_null(b) {
+                    if (p5 & P5_NULLS_EQUAL) != 0 {
+                        let both = cell.is_null(a) && cell.is_null(b) && ((k.r8(a + cell.V_FLAGS) | k.r8(b + cell.V_FLAGS)) & cell.F_APART) == 0
+                        c = if both { 0 } else if cell.is_null(a) { -1 } else { 1 }
+                    } else {
+                        if (p5 & P5_STORE) != 0 { cell.set_null(register(regs, k.r32(op + OP_P2).to_u64())) } else if (p5 & P5_JUMP_IF_NULL) != 0 { pc = k.r32(op + OP_P2).to_u64() }
+                        continue
+                    }
+                } else { c = compare_registers(st, a, b, p5, k.r64(op + OP_P4)) }
+                let yes = match k.r16(op) {
+                    O_EQ => c == 0
+                    O_NE => c != 0
+                    O_LT => c < 0
+                    O_LE => c <= 0
+                    O_GT => c > 0
+                    _ => c >= 0
+                }
+                if (p5 & P5_STORE) != 0 { cell.set_bool(register(regs, k.r32(op + OP_P2).to_u64()), yes) } else if yes { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_COMPARE => {
+                let order = k.r64(op + OP_P4)
+                let c: i64 = 0
+                for i in 0..k.r32(op + OP_P3).to_u64() {
+                    let a = register(regs, p1 + i)
+                    let b = register(regs, k.r32(op + OP_P2).to_u64() + i)
+                    c = if ((k.r8(a + cell.V_FLAGS) | k.r8(b + cell.V_FLAGS)) & cell.F_APART) != 0 && cell.is_null(a) && cell.is_null(b) { -1 } else { sqlite.record.compare_cells(a, b, k.r64(order + 8 + i * 16)) }
+                    if c != 0 {
+                        let flags = k.r64(order + 16 + i * 16)
+                        if (flags & sqlite.record.NULLS_LAST) != 0 && (cell.is_null(a) || cell.is_null(b)) { c = -c }
+                        if (flags & sqlite.record.DESCENDING) != 0 { c = -c }
+                        break
+                    }
+                }
+                k.w64(st + ST_COMPARED, c.to_u64())
+            }
+            O_JUMP => {
+                let c = k.r64(st + ST_COMPARED).to_i64()
+                pc = if c < 0 { p1 } else if c == 0 { k.r32(op + OP_P2).to_u64() } else { k.r32(op + OP_P3).to_u64() }
+            }
+            O_IF => if cell.truth(seen(st, register(regs, p1), 0), k.r32(op + OP_P3) != 0) { pc = k.r32(op + OP_P2).to_u64() }
+            O_IF_NOT => if !cell.truth(seen(st, register(regs, p1), 0), k.r32(op + OP_P3) == 0) { pc = k.r32(op + OP_P2).to_u64() }
+            O_IS_NULL => if cell.is_null(register(regs, p1)) { pc = k.r32(op + OP_P2).to_u64() }
+            O_NOT_NULL => if !cell.is_null(register(regs, p1)) { pc = k.r32(op + OP_P2).to_u64() }
+            O_ONCE => {
+                let v = register(regs, p1)
+                if cell.is_null(v) { cell.set_int(v, 1) } else { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_IF_POSITIVE => {
+                let v = register(regs, p1)
+                if cell.int(v) > 0 {
+                    cell.set_int(v, cell.int(v) - k.r32(op + OP_P3).to_i64())
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_IF_NOT_ZERO => {
+                let v = register(regs, p1)
+                if cell.int(v) != 0 {
+                    if cell.int(v) > 0 { cell.set_int(v, cell.int(v) - 1) }
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_DECREMENT_JUMP_ZERO => {
+                let v = register(regs, p1)
+                if cell.int(v) > std.i64.MIN { cell.set_int(v, cell.int(v) - 1) }
+                if cell.int(v) == 0 { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_OFFSET_LIMIT => {
+                let limit = cell.int(register(regs, p1))
+                let offset = std.num.max(cell.int(register(regs, k.r32(op + OP_P3).to_u64())), 0)
+                cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), if limit <= 0 { -1 } else { limit.checked_add(offset) ?? -1 })
+            }
+            O_MEMORY_MAX => {
+                let most = sequence_at(st, p1)
+                let n = cell.to_int(register(regs, k.r32(op + OP_P2).to_u64()))
+                if k.r64(most).to_i64() < n { k.w64(most, n.to_u64()) }
+            }
+            O_OPEN_READ => open_tree(st, op, false)?
+            O_OPEN_WRITE => open_tree(st, op, true)?
+            O_OPEN_EPHEMERAL => open_ephemeral(st, op)?
+            O_OPEN_DUP => open_twin(st, op)?
+            O_OPEN_SORTER => {
+                let c = new_cursor(st, p1.to_i32(), CK_SORTER, k.r32(op + OP_P2).to_u64())
+                k.w64(c + VC_HANDLE, sqlite.sorter.new(k.r64(op + OP_P4)))
+                k.w64(c + VC_ORDER, k.r64(op + OP_P4))
+                k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+            }
+            O_OPEN_WINDOW => {
+                let c = new_cursor(st, p1.to_i32(), CK_WINDOW, k.r32(op + OP_P2).to_u64())
+                k.w64(c + VC_HANDLE, sqlite.sorter.new(0))
+                k.w64(c + VC_WINDOW, new_window(k.r64(op + OP_P4)))
+                k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+            }
+            O_WINDOW_BEGIN => {
+                let c = cursor_at(st, p1.to_i32())
+                window_begin(st, k.r64(c + VC_HANDLE), k.r64(c + VC_WINDOW), k.r32(c + VC_ENCODING).to_u64())?
+            }
+            O_WINDOW_NEXT => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                if !window_next(st, k.r64(c + VC_HANDLE), k.r64(c + VC_WINDOW), k.r32(c + VC_ENCODING).to_u64())? { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_OPEN_PSEUDO => {
+                let c = new_cursor(st, p1.to_i32(), CK_PSEUDO, k.r32(op + OP_P3).to_u64())
+                k.w64(c + VC_HANDLE, k.r32(op + OP_P2).to_u64())
+                k.w32(c + VC_ENCODING, k.r64(db + DB_ENCODING).to_u32())
+            }
+            O_CLOSE => close_cursor(st, p1.to_i32())
+            O_COLUMN => read_column(st, p1.to_i32(), k.r32(op + OP_P2).to_u64(), register(regs, k.r32(op + OP_P3).to_u64()), k.r64(op + OP_P4), k.r16(op + OP_P5))?
+            O_ROWID => {
+                let c = cursor_at(st, p1.to_i32())
+                let to = register(regs, k.r32(op + OP_P2).to_u64())
+                if k.r32(c + VC_KIND) == CK_VIRTUAL {
+                    if k.r32(c + VC_NULL) != 0 { cell.set_null(to) } else { cell.set_int(to, virtual_rowid(st, c)?) }
+                } else if k.r32(c + VC_NULL) != 0 { cell.set_null(to) } else if k.r32(c + VC_DEFERRED) != 0 { cell.set_int(to, k.r64(c + VC_TARGET).to_i64()) } else if sqlite.store.has_moved(k.r64(c + VC_HANDLE))? { cell.set_null(to) } else { cell.set_int(to, sqlite.store.rowid(k.r64(c + VC_HANDLE))?) }
+            }
+            O_NULL_ROW => {
+                let c = cursor_at(st, p1.to_i32())
+                // One that was never opened gets a stand-in.
+                if c == 0 {
+                    c = new_cursor(st, p1.to_i32(), CK_PSEUDO, 4)
+                    k.w64(c + VC_HANDLE, 0)
+                }
+                k.w32(c + VC_NULL, 1)
+                k.w32(c + VC_DEFERRED, 0)
+                k.w64(c + VC_STAMP, STALE)
+            }
+            O_IF_NULL_ROW => {
+                let c = cursor_at(st, p1.to_i32())
+                if c == 0 || k.r32(c + VC_NULL) != 0 {
+                    cell.set_null(register(regs, k.r32(op + OP_P3).to_u64()))
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_IF_NOT_OPEN => if cursor_at(st, p1.to_i32()) == 0 { pc = k.r32(op + OP_P2).to_u64() }
+            O_REWIND => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if !sqlite.store.first(k.r64(c + VC_HANDLE))? {
+                    k.w32(c + VC_NULL, 1)
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_LAST => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if !sqlite.store.last(k.r64(c + VC_HANDLE))? {
+                    k.w32(c + VC_NULL, 1)
+                    if k.r32(op + OP_P2) != 0 { pc = k.r32(op + OP_P2).to_u64() }
+                }
+            }
+            O_SORT => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                count_status(st, 1)
+                if !sqlite.sorter.first(k.r64(c + VC_HANDLE))? { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_NEXT => {
+                let c = cursor_at(st, p1.to_i32())
+                // On a row of nulls it stands nowhere: after an outer join's row without a partner the loop is over.
+                if k.r32(c + VC_NULL) != 0 { continue }
+                let sorted = k.r32(c + VC_KIND) == CK_SORTER
+                moved(c)
+                if if sorted { sqlite.sorter.next(k.r64(c + VC_HANDLE)) } else { sqlite.store.next(k.r64(c + VC_HANDLE))? } {
+                    pc = k.r32(op + OP_P2).to_u64()
+                    if k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                } else { k.w32(c + VC_NULL, 1) }
+            }
+            O_PREVIOUS => {
+                let c = cursor_at(st, p1.to_i32())
+                if k.r32(c + VC_NULL) != 0 { continue }
+                moved(c)
+                if sqlite.store.previous(k.r64(c + VC_HANDLE))? {
+                    pc = k.r32(op + OP_P2).to_u64()
+                    if k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                } else { k.w32(c + VC_NULL, 1) }
+            }
+            O_SEEK_GE | O_SEEK_GT | O_SEEK_LE | O_SEEK_LT => {
+                let c = cursor_at(st, p1.to_i32())
+                let how = match k.r16(op) {
+                    O_SEEK_GE => sqlite.store.AT_LEAST
+                    O_SEEK_GT => sqlite.store.BEHIND
+                    O_SEEK_LE => sqlite.store.AT_MOST
+                    _ => sqlite.store.BEFORE
+                }
+                if !seek(c, regs, op, how)? {
+                    k.w32(c + VC_NULL, 1)
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_INDEX_GE | O_INDEX_GT | O_INDEX_LE | O_INDEX_LT => {
+                let c = compare_key(st, cursor_at(st, p1.to_i32()), register(regs, k.r32(op + OP_P3).to_u64()), k.r64(op + OP_P4))?
+                let yes = match k.r16(op) {
+                    O_INDEX_GE => c >= 0
+                    O_INDEX_GT => c > 0
+                    O_INDEX_LE => c <= 0
+                    _ => c < 0
+                }
+                if yes { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_SEEK_ROWID => {
+                let c = cursor_at(st, p1.to_i32())
+                let v = register(regs, k.r32(op + OP_P3).to_u64())
+                moved(c)
+                let found = false
+                if cell.kind(v) == cell.INTEGER { found = sqlite.store.find_row(k.r64(c + VC_HANDLE), cell.int(v), sqlite.store.EQUAL)? } else {
+                    let spare = k.r64(st + ST_SPARE)
+                    cell.copy(spare, v)
+                    cell.apply(spare, cell.A_NUMERIC)
+                    found = cell.kind(spare) == cell.INTEGER && sqlite.store.find_row(k.r64(c + VC_HANDLE), cell.int(spare), sqlite.store.EQUAL)?
+                }
+                if !found {
+                    k.w32(c + VC_NULL, 1)
+                    if k.r32(op + OP_P2) == 0 { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT } }
+                    pc = k.r32(op + OP_P2).to_u64()
+                }
+            }
+            O_FOUND => if find(cursor_at(st, p1.to_i32()), regs, op)? { pc = k.r32(op + OP_P2).to_u64() }
+            O_NOT_FOUND => if !find(cursor_at(st, p1.to_i32()), regs, op)? { pc = k.r32(op + OP_P2).to_u64() }
+            O_NO_CONFLICT => {
+                let null = false
+                for i in 0..k.r64(op + OP_P4) { if cell.is_null(register(regs, k.r32(op + OP_P3).to_u64() + i)) { null = true } }
+                if null || !find(cursor_at(st, p1.to_i32()), regs, op)? { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_INDEX_ROWID => {
+                let c = cursor_at(st, p1.to_i32())
+                let to = register(regs, k.r32(op + OP_P2).to_u64())
+                if k.r32(c + VC_NULL) != 0 { cell.set_null(to) } else { cell.set_int(to, index_rowid(c)?) }
+            }
+            O_DEFERRED_SEEK => {
+                let c = cursor_at(st, p1.to_i32())
+                let t = cursor_at(st, k.r32(op + OP_P3).to_i32())
+                let row = index_rowid(c)?
+                k.w64(t + VC_STAMP, STALE)
+                k.w32(t + VC_NULL, 0)
+                k.w32(t + VC_DEFERRED, 1)
+                k.w64(t + VC_TARGET, row.to_u64())
+            }
+            O_FINISH_SEEK => finish_seek(cursor_at(st, p1.to_i32()))?
+            O_MAKE_RECORD => make_record(st, register(regs, p1), k.r32(op + OP_P2).to_u64(), k.r64(op + OP_P4), register(regs, k.r32(op + OP_P3).to_u64()))?
+            O_NEW_ROWID => {
+                let floor = k.r32(op + OP_P3).to_u64()
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                let n = new_rowid(c, if floor == 0 { 0 } else { sequence_at(st, floor) })?
+                cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), n)
+            }
+            O_INSERT => insert_row(st, op, regs)?
+            O_DELETE => delete_row(st, op, regs)?
+            O_INDEX_INSERT => {
+                let c = cursor_at(st, p1.to_i32())
+                let v = register(regs, k.r32(op + OP_P2).to_u64())
+                if (k.r8(v + cell.V_FLAGS) & cell.F_ZEROS) != 0 { cell.spell_zeros(v) }
+                if (k.r16(op + OP_P5) & P5_COUNT) != 0 { k.w64(st + ST_CHANGES, k.r64(st + ST_CHANGES) + 1) }
+                sqlite.store.insert_key(k.r64(c + VC_HANDLE), k.r64(v + cell.V_WORD), cell.length(v))?
+                changed(c)
+                moved(c)
+            }
+            O_INDEX_DELETE => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if sqlite.store.find_values(k.r64(c + VC_HANDLE), register(regs, k.r32(op + OP_P2).to_u64()), k.r32(op + OP_P3).to_u64(), sqlite.store.EQUAL)? {
+                    sqlite.store.delete(k.r64(c + VC_HANDLE))?
+                    changed(c)
+                } else if (k.r16(op + OP_P5) & 1) != 0 { fail sqlite.store.Fault { code: sqlite.codes.CORRUPT_INDEX } }
+            }
+            O_SORTER_INSERT => {
+                let v = register(regs, k.r32(op + OP_P2).to_u64())
+                if (k.r8(v + cell.V_FLAGS) & cell.F_ZEROS) != 0 { cell.spell_zeros(v) }
+                sqlite.sorter.add(k.r64(cursor_at(st, p1.to_i32()) + VC_HANDLE), k.r64(v + cell.V_WORD), cell.length(v))
+            }
+            O_SORTER_DATA => {
+                let r = sqlite.sorter.record(k.r64(cursor_at(st, p1.to_i32()) + VC_HANDLE))
+                cell.set_bytes(register(regs, k.r32(op + OP_P2).to_u64()), cell.BLOB, r.at, r.n)
+            }
+            O_ROW_DATA => {
+                let c = cursor_at(st, p1.to_i32())
+                if k.r32(c + VC_DEFERRED) != 0 { finish_seek(c)? }
+                let r = sqlite.store.record(k.r64(c + VC_HANDLE))?
+                cell.set_bytes(register(regs, k.r32(op + OP_P2).to_u64()), cell.BLOB, r.at, r.n)
+            }
+            O_CHECK_VALUE => if value_fits(register(regs, p1), k.r64(op + OP_P4), register(regs, k.r32(op + OP_P3).to_u64())) { pc = k.r32(op + OP_P2).to_u64() }
+            O_COUNT => cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), sqlite.store.count(k.r64(cursor_at(st, p1.to_i32()) + VC_HANDLE))?.to_i64())
+            O_CLEAR => {
+                let at = attached(db, k.r32(op + OP_P2).to_u64())
+                let n = sqlite.store.clear_tree(k.r64(at + AT_STORE), p1)?
+                k.w64(at + AT_STAMP, k.r64(at + AT_STAMP) + 1)
+                if k.r32(op + OP_P3) != 0 { k.w64(st + ST_CHANGES, k.r64(st + ST_CHANGES) + n) }
+            }
+            O_RESET_SORTER => {
+                let c = cursor_at(st, p1.to_i32())
+                moved(c)
+                if k.r32(c + VC_KIND) == CK_SORTER { sqlite.sorter.empty(k.r64(c + VC_HANDLE)) } else {
+                    let _ = sqlite.store.clear_tree(k.r64(c + VC_STORE), k.r64(c + VC_TREE))?
+                    changed(c)
+                }
+            }
+            O_CREATE_TREE => {
+                let store = store_of(db, p1)
+                let root = if k.r32(op + OP_P3) != 0 { sqlite.store.create_table_tree(store)? } else { sqlite.store.create_index_tree(store)? }
+                cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), root.to_i64())
+            }
+            O_DESTROY_TREE => {
+                let was = sqlite.store.drop_tree(store_of(db, k.r32(op + OP_P3).to_u64()), p1)?
+                cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), was.to_i64())
+                if was != 0 { tree_moved(st, k.r32(op + OP_P3).to_u64(), was, p1)? }
+            }
+            O_SET_META => {
+                sqlite.store.set_meta(store_of(db, p1), k.r32(op + OP_P2).to_u64(), k.r32(op + OP_P3).to_u64())?
+                if k.r32(op + OP_P2).to_u64() == sqlite.store.SCHEMA_META { schema_written(db, p1, k.r32(op + OP_P3).to_u64()) }
+            }
+            O_GET_META => cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), sqlite.store.meta(store_of(db, p1), k.r32(op + OP_P3).to_u64())?.to_u32().to_i32().to_i64())
+            O_PARSE_SCHEMA => read_schema(db, p1, k.r64(op + OP_P4))?
+            O_SCHEMA_CALL => schema_call(st, p1, k.r32(op + OP_P2), k.r32(op + OP_P3).to_u64(), k.r64(op + OP_P4))?
+            O_AGGREGATE_STEP => gather_row(st, k.r64(op + OP_P4), register(regs, k.r32(op + OP_P3).to_u64()), register(regs, k.r32(op + OP_P2).to_u64()), k.r16(op + OP_P5).to_u64(), false)?
+            O_AGGREGATE_FINAL => {
+                let v = register(regs, p1)
+                aggregate_answer(st, k.r64(op + OP_P4), v, v, false)?
+            }
+            O_AGGREGATE_VALUE => aggregate_answer(st, k.r64(op + OP_P4), register(regs, p1), register(regs, k.r32(op + OP_P3).to_u64()), true)?
+            O_FUNCTION => {
+                let site = k.r64(op + OP_P4)
+                let args = register(regs, k.r32(op + OP_P2).to_u64())
+                let out = register(regs, k.r32(op + OP_P3).to_u64())
+                let n = k.r16(op + OP_P5).to_u64()
+                let f = k.r64(site + CL_FUNCTION)
+                k.w64(st + ST_PC, pc)
+                if f == 0 { run_function(Call { db, st, site, args, n, out })? } else {
+                    call_app(st, site, k.r64(f + FN_CALL), args, n, out, 0)?
+                    if k.r64(site + CL_KEPT) != 0 { forget_kept(site, k.r32(op + OP_P1)) }
+                }
+            }
+            O_ROW_SET_ADD => row_set_add(register(regs, p1), cell.int(register(regs, k.r32(op + OP_P2).to_u64())))
+            O_ROW_SET_READ => match row_set_read(register(regs, p1)) {
+                .Some(n) => cell.set_int(register(regs, k.r32(op + OP_P3).to_u64()), n)
+                .None => { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_PROGRAM => {
+                if enter(st, k.r64(op + OP_P4), register(regs, p1), pc, k.r16(op + OP_P5) != 0)? {
+                    ops = k.r64(st + ST_OPS)
+                    regs = k.r64(st + ST_REGS)
+                    pc = 0
+                }
+            }
+            O_PARAMETER => cell.copy(register(regs, k.r32(op + OP_P2).to_u64()), register(k.r64(k.r64(st + ST_FRAME) + FR_FIRST), p1))
+            O_RESET_COUNT => settle_changes(st, db),
+            O_FK_COUNTER => {
+                let by = k.r32(op + OP_P3).to_i32().to_i64()
+                let at = if setting(db, CONN_DEFER_FOREIGN_KEYS) { db + DB_DEFERRED_IMMEDIATE } else if p1 != 0 { db + DB_DEFERRED } else { st + ST_BROKEN }
+                k.w64(at, (k.r64(at).to_i64() + by).to_u64())
+            }
+            O_FK_IF_ZERO => {
+                let none = if p1 != 0 { k.r64(db + DB_DEFERRED) == 0 && k.r64(db + DB_DEFERRED_IMMEDIATE) == 0 } else { k.r64(st + ST_BROKEN) == 0 && k.r64(db + DB_DEFERRED_IMMEDIATE) == 0 }
+                if none { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_AUTOCOMMIT => {
+                k.w64(st + ST_PC, pc)
+                change_autocommit(st, p1 != 0, k.r32(op + OP_P2) != 0)?
+                return sqlite.codes.DONE
+            }
+            O_SAVEPOINT => {
+                k.w64(st + ST_PC, pc)
+                savepoint(st, p1, k.r64(op + OP_P4))?
+            }
+            O_SEQUENCE => {
+                let c = cursor_at(st, p1.to_i32())
+                let n = k.r64(c + VC_SEQUENCE)
+                k.w64(c + VC_SEQUENCE, n + 1)
+                cell.set_int(register(regs, k.r32(op + OP_P2).to_u64()), n.to_i64())
+            }
+            O_SEQUENCE_TEST => {
+                let c = cursor_at(st, p1.to_i32())
+                let n = k.r64(c + VC_SEQUENCE)
+                k.w64(c + VC_SEQUENCE, n + 1)
+                if n == 0 { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_VTAB_OPEN => open_virtual(st, p1.to_i32(), k.r64(op + OP_P4))?
+            O_VTAB_FILTER => {
+                let c = cursor_at(st, p1.to_i32())
+                k.w32(c + VC_NULL, 0)
+                k.w64(st + ST_PC, pc)
+                if !filter_virtual(st, c, register(regs, k.r32(op + OP_P3).to_u64()), k.r64(op + OP_P4))? { pc = k.r32(op + OP_P2).to_u64() }
+            }
+            O_VTAB_COLUMN => {
+                let c = cursor_at(st, p1.to_i32())
+                let to = register(regs, k.r32(op + OP_P3).to_u64())
+                k.w64(st + ST_PC, pc)
+                if k.r32(c + VC_NULL) != 0 { cell.set_null(to) } else { virtual_column(st, c, k.r32(op + OP_P2).to_i32(), to, k.r16(op + OP_P5))? }
+            }
+            O_VTAB_NEXT => {
+                let c = cursor_at(st, p1.to_i32())
+                k.w64(st + ST_PC, pc)
+                if k.r32(c + VC_NULL) == 0 && next_virtual(st, c)? {
+                    pc = k.r32(op + OP_P2).to_u64()
+                    if k.r64(db + DB_ATTENTION) != 0 { attention(st)? }
+                }
+            }
+            O_COLUMN_USED | O_READS_ONLY => {}
+            _ => {
+                // What is rare is done elsewhere, to keep this loop small.
+                k.w64(st + ST_PC, pc)
+                if rare(st, op, regs)? { pc = k.r32(op + OP_P2).to_u64() }
+            }
+        }
+    }
+    sqlite.codes.DONE
+}
+
+/// Ends the program with the error of a [[O_HALT]].
+priv fn stop_with(st: u64, op: u64) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let code = k.r32(op + OP_P1).to_u64()
+    let said = k.r64(op + OP_P4)
+    k.w64(st + ST_ACTION, k.r32(op + OP_P2).to_u64())
+    let kind = k.r16(op + OP_P5)
+    if kind != 0 {
+        let word = match kind {
+            P5_NOT_NULL => "NOT NULL"
+            P5_UNIQUE => "UNIQUE"
+            P5_CHECK => "CHECK"
+            _ => "FOREIGN KEY"
+        }
+        set_error_text(db, code, if said == 0 { "$word constraint failed" } else { "$word constraint failed: ${k.cstr(said)}" })
+    } else if said != 0 { set_error_text(db, code, k.cstr(said)) } else { set_error(db, code) }
+    fail sqlite.store.Fault { code }
+}
+
+pub fn count_status(st: u64, which: u64) needs { std.Unsafe } { k.w32(st + ST_COUNTS + which * 4, k.r32(st + ST_COUNTS + which * 4) + 1) }
+
+// ---- Rows ------------------------------------------------------------------------------------------------------------------------
+
+priv fn insert_row(st: u64, op: u64, regs: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let c = cursor_at(st, k.r32(op + OP_P1).to_i32())
+    let v = register(regs, k.r32(op + OP_P2).to_u64())
+    let row = cell.int(register(regs, k.r32(op + OP_P3).to_u64()))
+    let p5 = k.r16(op + OP_P5)
+    let table = k.r64(op + OP_P4)
+    if table != 0 && k.r64(db + DB_PREUPDATE_HOOK) != 0 && (p5 & P5_NO_OP) == 0 { before_change(st, c, table, if (p5 & P5_UPDATE) != 0 { T_UPDATE } else { T_INSERT }, row, v)? }
+    if (p5 & P5_NO_OP) != 0 && table != 0 { return }
+    if (p5 & P5_COUNT) != 0 {
+        k.w64(st + ST_CHANGES, k.r64(st + ST_CHANGES) + 1)
+        if (p5 & P5_LAST_ROWID) != 0 { k.w64(db + DB_LAST_ROWID, row.to_u64()) }
+    }
+    let zeros: u64 = if (k.r8(v + cell.V_FLAGS) & cell.F_ZEROS) != 0 { k.r32(v + cell.V_ZEROS).to_u64() } else { 0 }
+    let (at, n) = if cell.is_null(v) { (0u64, 0u64) } else { (k.r64(v + cell.V_WORD), cell.length(v)) }
+    sqlite.store.insert_row(k.r64(c + VC_HANDLE), row, at, n, zeros)?
+    changed(c)
+    moved(c)
+    if table != 0 && k.r64(db + DB_UPDATE_HOOK) != 0 { after_change(db, table, if (p5 & P5_UPDATE) != 0 { T_UPDATE } else { T_INSERT }, row) }
+}
+
+priv fn delete_row(st: u64, op: u64, regs: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let c = cursor_at(st, k.r32(op + OP_P1).to_i32())
+    let flags = k.r32(op + OP_P2).to_u16()
+    let table = k.r64(op + OP_P4)
+    if k.r32(c + VC_DEFERRED) != 0 { finish_seek(c)? }
+    let handle = k.r64(c + VC_HANDLE)
+    let hooked = table != 0 && (k.r64(db + DB_UPDATE_HOOK) | k.r64(db + DB_PREUPDATE_HOOK)) != 0
+    let row: i64 = 0
+    if hooked && k.r32(c + VC_KIND) == CK_TABLE { row = sqlite.store.rowid(handle)? }
+    let p3 = k.r32(op + OP_P3).to_u64()
+    if hooked && k.r64(db + DB_PREUPDATE_HOOK) != 0 && (flags & P5_AUXILIARY) == 0 {
+        if (flags & P5_UPDATE) != 0 && p3 != 0 { before_change(st, c, table, T_UPDATE, cell.int(register(regs, p3)), 0)? } else if (flags & P5_UPDATE) == 0 { before_change(st, c, table, T_DELETE, row, 0)? }
+    }
+    if (flags & P5_NO_OP) != 0 { return }
+    if sqlite.store.eof(handle) { return }
+    sqlite.store.delete(handle)?
+    changed(c)
+    moved(c)
+    if (flags & P5_COUNT) != 0 {
+        k.w64(st + ST_CHANGES, k.r64(st + ST_CHANGES) + 1)
+        if hooked && k.r64(db + DB_UPDATE_HOOK) != 0 && k.r32(c + VC_KIND) == CK_TABLE { after_change(db, table, T_DELETE, row) }
+    }
+}
+
+/// The operation as `sqlite3_update_hook` numbers it.
+priv fn change_number(token: u32) -> u64 {
+    match token {
+        T_INSERT => 18
+        T_UPDATE => 23
+        _ => 9
+    }
+}
+
+/// `sqlite3_update_hook`: the app hears of each row.
+priv fn after_change(db: u64, table: u64, how: u32, row: i64) needs { guest.App } {
+    let hook = k.r64(db + DB_UPDATE_HOOK)
+    let name = k.r64(attached(db, k.r32(table + TB_DB).to_u64()) + AT_NAME)
+    let _ = guest.call8(hook, [k.r64(db + DB_UPDATE_HOOK + 8), change_number(how), name, k.r64(table + TB_NAME), row.to_u64(), 0, 0, 0])
+}
+
+// What a preupdate hook can ask about: a block at [[DB_PREUPDATE]] while it runs.
+pub const PU_CURSOR: u64 = 0
+pub const PU_TABLE: u64 = 8
+pub const PU_KIND: u64 = 16
+/// The numbers of the row before and after.
+pub const PU_OLD_ROW: u64 = 24
+pub const PU_NEW_ROW: u64 = 32
+/// The record it becomes, a register's, or 0.
+pub const PU_NEW: u64 = 40
+/// The record it was, copied.
+pub const PU_OLD: u64 = 48
+pub const PU_OLD_BYTES: u64 = 56
+pub const PU_STATEMENT: u64 = 64
+/// Values handed out: old and new, for each column.
+pub const PU_VALUES: u64 = 72
+pub const PU_DEPTH: u64 = 80
+pub const PU_BYTES: u64 = 88
+
+/// `sqlite3_preupdate_hook`, before the row changes.
+priv fn before_change(st: u64, c: u64, table: u64, how: u32, new_row: i64, new: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    // An update is a delete that waits for its insert.
+    let p = k.r64(db + DB_PREUPDATE)
+    let hook = k.r64(db + DB_PREUPDATE_HOOK)
+    let has_old = how != T_INSERT
+    if how == T_UPDATE && new == 0 {
+        if p != 0 { drop_preupdate(db) }
+        p = heap.zalloc(PU_BYTES)
+        k.w64(db + DB_PREUPDATE, p)
+        note_old(p, c)?
+        return
+    }
+    let waiting = how == T_UPDATE && p != 0
+    if !waiting {
+        p = heap.zalloc(PU_BYTES)
+        k.w64(db + DB_PREUPDATE, p)
+        if has_old { note_old(p, c)? }
+    }
+    k.w64(p + PU_CURSOR, c)
+    k.w64(p + PU_TABLE, table)
+    k.w64(p + PU_KIND, change_number(how))
+    k.w64(p + PU_STATEMENT, st)
+    k.w64(p + PU_NEW, new)
+    k.w64(p + PU_NEW_ROW, new_row.to_u64())
+    k.w64(p + PU_DEPTH, k.r64(st + ST_DEPTH))
+    if how == T_DELETE { k.w64(p + PU_OLD_ROW, new_row.to_u64()) }
+    let old_row = if how == T_INSERT { new_row.to_u64() } else { k.r64(p + PU_OLD_ROW) }
+    let name = k.r64(attached(db, k.r32(table + TB_DB).to_u64()) + AT_NAME)
+    let _ = guest.call8(hook, [k.r64(db + DB_PREUPDATE_HOOK + 8), db, k.r64(p + PU_KIND), name, k.r64(table + TB_NAME), old_row, new_row.to_u64(), 0])
+    drop_preupdate(db)
+}
+priv fn note_old(p: u64, c: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let handle = k.r64(c + VC_HANDLE)
+    if sqlite.store.eof(handle) { return }
+    let r = sqlite.store.record(handle)?
+    let copy = heap.alloc(r.n + 16)
+    let _ = k.Sys.memcpy(copy, r.at, r.n)
+    k.w64(p + PU_OLD, copy)
+    k.w64(p + PU_OLD_BYTES, r.n)
+    if k.r32(c + VC_KIND) == CK_TABLE { k.w64(p + PU_OLD_ROW, sqlite.store.rowid(handle)?.to_u64()) }
+}
+priv fn drop_preupdate(db: u64) needs { guest.App } {
+    let p = k.r64(db + DB_PREUPDATE)
+    k.w64(db + DB_PREUPDATE, 0)
+    if k.r64(p + PU_OLD) != 0 { heap.free(k.r64(p + PU_OLD)) }
+    let values = k.r64(p + PU_VALUES)
+    if values != 0 {
+        cell.release_all(values + 8, k.r64(values))
+        heap.free(values)
+    }
+    heap.free(p)
+}
+
+// ---- Transactions -----------------------------------------------------------------------------------------------------------------------
+
+/// Begins on one database and looks whether its schema is still the one the program was made for.
+priv fn begin_on(st: u64, op: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let i = k.r32(op + OP_P1).to_u64()
+    let writes = k.r32(op + OP_P2)
+    let at = attached(db, i)
+    let store = k.r64(at + AT_STORE)
+    if store == 0 { return }
+    if writes != 0 && setting(db, CONN_QUERY_ONLY) { fail sqlite.store.Fault { code: sqlite.codes.READONLY } }
+    sqlite.store.begin(store, if writes == 0 { sqlite.store.READ } else if writes == 1 { sqlite.store.WRITE } else { sqlite.store.EXCLUSIVE })?
+    if writes != 0 {
+        let saved = k.r64(db + DB_NSAVEPOINTS)
+        if saved > 0 { sqlite.store.open_savepoints(store, saved)? }
+        if (k.r64(k.r64(st + ST_PROGRAM) + PR_FLAGS) & PF_SAVEPOINT) != 0 && (k.r64(db + DB_AUTOCOMMIT) == 0 || k.r64(db + DB_RUNNING) > 1) {
+            if k.r64(st + ST_SAVEPOINT) == 0 {
+                k.w64(st + ST_SAVEPOINT, 1)
+                k.w64(st + ST_SAVEPOINT_NUMBER, saved)
+            }
+            sqlite.store.open_savepoints(store, k.r64(st + ST_SAVEPOINT_NUMBER) + 1)?
+        }
+        k.w64(st + ST_DEFERRED, k.r64(db + DB_DEFERRED))
+        k.w64(st + ST_DEFERRED_IMMEDIATE, k.r64(db + DB_DEFERRED_IMMEDIATE))
+    }
+    let schema = k.r64(at + AT_SCHEMA)
+    if k.r16(op + OP_P5) != 0 && (schema == 0 || k.r64(schema + SC_LOADED) == 0 || sqlite.store.meta(store, sqlite.store.SCHEMA_META)? != k.r32(op + OP_P3).to_u64() || k.r64(schema + SC_GENERATION) != k.r64(op + OP_P4)) {
+        if schema != 0 && k.r64(schema + SC_LOADED) != 0 && sqlite.store.meta(store, sqlite.store.SCHEMA_META)? != k.r64(schema + SC_COOKIE) { forget_schema(db, i) }
+        k.w64(st + ST_EXPIRED, 1)
+        fail sqlite.store.Fault { code: sqlite.codes.SCHEMA }
+    }
+}
+
+/// `BEGIN`, `COMMIT`, `ROLLBACK`.
+priv fn change_autocommit(st: u64, on: bool, back: bool) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let now = k.r64(db + DB_AUTOCOMMIT) != 0
+    if on == now { raise(db, if !on { "cannot start a transaction within a transaction" } else if back { "cannot rollback - no transaction is active" } else { "cannot commit - no transaction is active" })? }
+    if back { roll_back_all(db, sqlite.codes.ABORT_ROLLBACK) } else if on && k.r64(db + DB_WRITING) > 0 { raise_code(db, sqlite.codes.BUSY, "cannot commit transaction - SQL statements in progress")? } else {
+        k.w64(db + DB_AUTOCOMMIT, if on { 1 } else { 0 })
+        if on && k.r64(db + DB_DEFERRED).to_i64() + k.r64(db + DB_DEFERRED_IMMEDIATE).to_i64() > 0 {
+            k.w64(db + DB_AUTOCOMMIT, 0)
+            // The transaction stays open, for the app to put it right.
+            raise_code(db, sqlite.codes.CONSTRAINT_FOREIGNKEY, "FOREIGN KEY constraint failed")?
+        }
+        if on {
+            try { commit_all(db, st)? } catch {
+                sqlite.store.Fault { code } => {
+                    if (code & 0xff) == sqlite.codes.BUSY { k.w64(db + DB_AUTOCOMMIT, 0) } else { roll_back_all(db, sqlite.codes.OK) }
+                    fail sqlite.store.Fault { code }
+                }
+            }
+        }
+    }
+    if on { drop_savepoints(db) }
+}
+
+priv fn drop_savepoints(db: u64) needs { std.Unsafe, k.Sys } {
+    while k.r64(db + DB_SAVEPOINTS) != 0 {
+        let s = k.r64(db + DB_SAVEPOINTS)
+        k.w64(db + DB_SAVEPOINTS, k.r64(s))
+        heap.free(s)
+    }
+    k.w64(db + DB_NSAVEPOINTS, 0)
+    k.w64(db + DB_SAVEPOINT_BEGAN, 0)
+}
+
+/// Writes down what all databases have changed.
+priv fn commit_all(db: u64, st: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let wrote = false
+    for i in 0..k.r64(db + DB_COUNT) {
+        let s = store_of(db, i)
+        if s != 0 && sqlite.store.state(s) == sqlite.store.WRITE { wrote = true }
+    }
+    virtual_sync(db)?
+    if wrote && k.r64(db + DB_COMMIT_HOOK) != 0 && guest.call(k.r64(db + DB_COMMIT_HOOK), k.r64(db + DB_COMMIT_HOOK + 8), 0, 0, 0).to_u32() != 0 {
+        set_error(db, sqlite.codes.CONSTRAINT_COMMITHOOK)
+        fail sqlite.store.Fault { code: sqlite.codes.CONSTRAINT_COMMITHOOK }
+    }
+    let others = k.r64(db + DB_RUNNING) > (if st != 0 && k.r64(st + ST_COUNTED) != 0 { 1 } else { 0 })
+    for i in 0..k.r64(db + DB_COUNT) {
+        let s = store_of(db, i)
+        if s != 0 && sqlite.store.state(s) == sqlite.store.WRITE { sqlite.store.prepare(s)? }
+    }
+    for i in 0..k.r64(db + DB_COUNT) {
+        let s = store_of(db, i)
+        if s == 0 || sqlite.store.state(s) == sqlite.store.NONE { continue }
+        let writes = sqlite.store.state(s) == sqlite.store.WRITE
+        sqlite.store.commit(s, others)?
+        if writes { log_grew(db, i) }
+    }
+    virtual_end(db, true)
+    k.w64(db + DB_DEFERRED, 0)
+    k.w64(db + DB_DEFERRED_IMMEDIATE, 0)
+    set_setting(db, CONN_DEFER_FOREIGN_KEYS | CONN_SCHEMA_CHANGED, false)
+}
+
+/// After a commit in WAL mode: tells the hook, or moves the log into the database when it is long.
+priv fn log_grew(db: u64, i: u64) needs { guest.App } {
+    let s = store_of(db, i)
+    let frames = sqlite.store.wal_frames(s)
+    if frames == 0 { return }
+    let hook = k.r64(db + DB_WAL_HOOK)
+    if hook != 0 {
+        let _ = guest.call(hook, k.r64(db + DB_WAL_HOOK + 8), db, k.r64(attached(db, i) + AT_NAME), frames)
+        return
+    }
+    let most = k.r64(db + DB_WAL_PAGES)
+    if most > 0 && frames >= most && sqlite.store.state(s) == sqlite.store.NONE { let _ = try sqlite.store.checkpoint(s, sqlite.store.PASSIVE) }
+}
+
+/// Takes everything back. Statements that are in the middle of their rows get `code` when they go on.
+pub fn roll_back_all(db: u64, code: u64) needs { guest.App } {
+    let was_open = k.r64(db + DB_AUTOCOMMIT) == 0
+    let changed_schema = setting(db, CONN_SCHEMA_CHANGED)
+    for i in 0..k.r64(db + DB_COUNT) {
+        let s = store_of(db, i)
+        if s == 0 { continue }
+        if sqlite.store.state(s) == sqlite.store.WRITE { was_open = true }
+        if code != sqlite.codes.OK { sqlite.store.trip(s, code, !changed_schema) }
+        sqlite.store.rollback(s, k.r64(db + DB_RUNNING) > 0)
+        let at = attached(db, i)
+        k.w64(at + AT_STAMP, k.r64(at + AT_STAMP) + 1)
+    }
+    virtual_end(db, false)
+    if changed_schema {
+        forget_schemas(db)
+        expire_all(db)
+    }
+    k.w64(db + DB_AUTOCOMMIT, 1)
+    k.w64(db + DB_DEFERRED, 0)
+    k.w64(db + DB_DEFERRED_IMMEDIATE, 0)
+    set_setting(db, CONN_DEFER_FOREIGN_KEYS | CONN_SCHEMA_CHANGED, false)
+    drop_savepoints(db)
+    if was_open && k.r64(db + DB_ROLLBACK_HOOK) != 0 { let _ = guest.call(k.r64(db + DB_ROLLBACK_HOOK), k.r64(db + DB_ROLLBACK_HOOK + 8), 0, 0, 0) }
+}
+
+pub fn expire_all(db: u64) needs { std.Unsafe } {
+    let st = k.r64(db + DB_STATEMENTS)
+    while st != 0 {
+        k.w64(st + ST_EXPIRED, 1)
+        st = k.r64(st + ST_NEXT)
+    }
+}
+
+/// `SAVEPOINT` (0), `RELEASE` (1) and `ROLLBACK TO` (2).
+priv fn savepoint(st: u64, how: u64, name: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    if how == 0 {
+        if k.r64(db + DB_WRITING) > 0 { raise_code(db, sqlite.codes.BUSY, "cannot open savepoint - SQL statements in progress")? }
+        let n = k.cstr_len(name)
+        let s = heap.alloc(n + 33)
+        k.w64(s, k.r64(db + DB_SAVEPOINTS))
+        k.w64(s + 8, k.r64(db + DB_DEFERRED))
+        k.w64(s + 16, k.r64(db + DB_DEFERRED_IMMEDIATE))
+        let _ = k.Sys.memcpy(s + 32, name, n + 1)
+        k.w64(db + DB_SAVEPOINTS, s)
+        if k.r64(db + DB_AUTOCOMMIT) != 0 {
+            // The first one is a transaction of its own.
+            k.w64(db + DB_AUTOCOMMIT, 0)
+            k.w64(db + DB_SAVEPOINT_BEGAN, 1)
+        } else {
+            k.w64(db + DB_NSAVEPOINTS, k.r64(db + DB_NSAVEPOINTS) + 1)
+            for i in 0..k.r64(db + DB_COUNT) {
+                let store = store_of(db, i)
+                if store != 0 && sqlite.store.state(store) == sqlite.store.WRITE { sqlite.store.open_savepoints(store, k.r64(db + DB_NSAVEPOINTS))? }
+            }
+            virtual_savepoint(db, 0, k.r64(db + DB_NSAVEPOINTS) - 1)?
+        }
+        return
+    }
+    let above: u64 = 0
+    let s = k.r64(db + DB_SAVEPOINTS)
+    while s != 0 && !same_name(s + 32, name) {
+        above += 1
+        s = k.r64(s)
+    }
+    if s == 0 { raise(db, "no such savepoint: ${k.cstr(name)}")? }
+    if k.r64(db + DB_WRITING) > 0 && how == 1 { raise_code(db, sqlite.codes.BUSY, "cannot release savepoint - SQL statements in progress")? }
+    let outermost = k.r64(s) == 0 && k.r64(db + DB_SAVEPOINT_BEGAN) != 0
+    if outermost && how == 1 {
+        if k.r64(db + DB_DEFERRED).to_i64() + k.r64(db + DB_DEFERRED_IMMEDIATE).to_i64() > 0 { raise_code(db, sqlite.codes.CONSTRAINT_FOREIGNKEY, "FOREIGN KEY constraint failed")? }
+        k.w64(db + DB_AUTOCOMMIT, 1)
+        try { commit_all(db, st)? } catch {
+            sqlite.store.Fault { code } => {
+                k.w64(db + DB_AUTOCOMMIT, 0)
+                fail sqlite.store.Fault { code }
+            }
+        }
+        drop_savepoints(db)
+        return
+    }
+    // Which one it is among those the stores have: the first one that began a transaction is none of them.
+    let number = k.r64(db + DB_NSAVEPOINTS).to_i64() - above.to_i64() - 1
+    let changed_schema = setting(db, CONN_SCHEMA_CHANGED)
+    for i in 0..k.r64(db + DB_COUNT) {
+        let store = store_of(db, i)
+        if store == 0 { continue }
+        if how == 1 {
+            if number >= 0 { sqlite.store.release_savepoint(store, number.to_u64()) }
+            continue
+        }
+        sqlite.store.trip(store, sqlite.codes.ABORT_ROLLBACK, !changed_schema)
+        if number >= 0 { sqlite.store.rollback_savepoint(store, number.to_u64())? } else {
+            // Back to where the transaction began, which stays open.
+            sqlite.store.rollback(store, true)
+        }
+        let at = attached(db, i)
+        k.w64(at + AT_STAMP, k.r64(at + AT_STAMP) + 1)
+    }
+    if number >= 0 { virtual_savepoint(db, how, number.to_u64())? }
+    if how == 2 && changed_schema {
+        forget_schemas(db)
+        expire_all(db)
+    }
+    while k.r64(db + DB_SAVEPOINTS) != s { forget_savepoint(db) }
+    if how == 1 { forget_savepoint(db) } else {
+        k.w64(db + DB_DEFERRED, k.r64(s + 8))
+        k.w64(db + DB_DEFERRED_IMMEDIATE, k.r64(s + 16))
+    }
+}
+priv fn forget_savepoint(db: u64) needs { std.Unsafe, k.Sys } {
+    let s = k.r64(db + DB_SAVEPOINTS)
+    k.w64(db + DB_SAVEPOINTS, k.r64(s))
+    heap.free(s)
+    if k.r64(db + DB_NSAVEPOINTS) > 0 { k.w64(db + DB_NSAVEPOINTS, k.r64(db + DB_NSAVEPOINTS) - 1) }
+}
+
+// ---- Beginning and ending a run --------------------------------------------------------------------------------------------------------------
+
+/// Goes to the next row: [[sqlite.codes.ROW]], `DONE`, or the code of an error, whose message is with
+/// the connection.
+pub fn run_to_row(st: u64) -> u64 needs { guest.App } {
+    let db = k.r64(st + ST_DB)
+    if k.r64(st + ST_STATE) == HALTED { let _ = reset(st) }
+    if k.r64(st + ST_STATE) == READY {
+        if k.r64(st + ST_EXPIRED) != 0 {
+            set_error(db, sqlite.codes.SCHEMA)
+            k.w64(st + ST_CODE, sqlite.codes.SCHEMA)
+            return sqlite.codes.SCHEMA
+        }
+        if k.r64(db + DB_RUNNING) == 0 { k.w64(db + DB_INTERRUPTED, 0) }
+        k.w64(st + ST_STATE, RUNNING)
+        k.w64(st + ST_PC, 0)
+        k.w64(st + ST_COUNTED, 1)
+        k.w64(st + ST_ACTION, T_ABORT.to_u64())
+        k.w64(st + ST_CHANGES, 0)
+        k.w64(db + DB_RUNNING, k.r64(db + DB_RUNNING) + 1)
+        let flags = k.r64(k.r64(st + ST_PROGRAM) + PR_FLAGS)
+        if (flags & PF_READS_ONLY) == 0 { k.w64(db + DB_WRITING, k.r64(db + DB_WRITING) + 1) }
+        count_status(st, 5)
+    }
+    k.w64(st + ST_TIME, 0)
+    k.w64(st + ST_RESULT, 0)
+    if k.r64(st + ST_WIDE) != 0 { drop_wide(st) }
+    let code = try { execute(st)? } catch {
+        sqlite.store.Fault { code } => {
+            // Whoever failed may have said why; if not, the code has words.
+            if k.r64(db + DB_ERROR) != code || k.r64(db + DB_MESSAGE) == 0 { set_error(db, code) }
+            code
+        }
+    }
+    if code == sqlite.codes.ROW {
+        set_error(db, 0)
+        k.w64(db + DB_ERROR, sqlite.codes.ROW)
+        return code
+    }
+    let code = halt(st, if code == sqlite.codes.DONE { sqlite.codes.OK } else { code })
+    k.w64(st + ST_CODE, code)
+    if code == sqlite.codes.OK {
+        set_error(db, 0)
+        k.w64(db + DB_ERROR, sqlite.codes.DONE)
+        return sqlite.codes.DONE
+    }
+    code
+}
+
+/// Ends a run: closes everything, and commits or takes back what it did. The code may become another.
+priv fn halt(st: u64, code: u64) -> u64 needs { guest.App } {
+    let db = k.r64(st + ST_DB)
+    let program = k.r64(st + ST_PROGRAM)
+    while k.r64(st + ST_FRAME) != 0 { let _ = leave(st) }
+    for i in 0..k.r64(st + ST_NCURSORS) { close_cursor(st, i.to_i32()) }
+    k.w64(st + ST_STATE, HALTED)
+    k.w64(st + ST_RESULT, 0)
+    if k.r64(st + ST_COUNTED) == 0 { return code }
+    let writes = (k.r64(program + PR_FLAGS) & PF_READS_ONLY) == 0
+    let action = k.r64(st + ST_ACTION).to_u32()
+    let code = code
+    let plain = code & 0xff
+    // After these nobody can say what is written and what is not.
+    let bad = plain == sqlite.codes.NOMEM || plain == sqlite.codes.IOERR || plain == sqlite.codes.INTERRUPT || plain == sqlite.codes.FULL
+    let gone = false
+    if bad && writes {
+        if !((plain == sqlite.codes.NOMEM || plain == sqlite.codes.FULL) && k.r64(st + ST_SAVEPOINT) != 0) && plain != sqlite.codes.INTERRUPT || k.r64(st + ST_SAVEPOINT) == 0 {
+            keep_error(db, code, { => roll_back_all(db, sqlite.codes.ABORT_ROLLBACK) })
+            gone = true
+        }
+        action = T_ABORT
+    }
+    let kept = code == sqlite.codes.OK || action == T_FAIL && !bad
+    if !gone && kept && writes && k.r64(st + ST_BROKEN).to_i64() > 0 {
+        code = sqlite.codes.CONSTRAINT_FOREIGNKEY
+        set_error_text(db, code, "FOREIGN KEY constraint failed")
+        action = T_ABORT
+        kept = false
+    }
+    if !gone && k.r64(db + DB_AUTOCOMMIT) != 0 && k.r64(db + DB_WRITING) == (if writes { 1 } else { 0 }) {
+        if kept {
+            if writes && k.r64(db + DB_DEFERRED).to_i64() + k.r64(db + DB_DEFERRED_IMMEDIATE).to_i64() > 0 {
+                code = sqlite.codes.CONSTRAINT_FOREIGNKEY
+                keep_error(db, code, { => roll_back_all(db, sqlite.codes.OK) })
+                set_error_text(db, code, "FOREIGN KEY constraint failed")
+                gone = true
+            } else if writes || k.r64(db + DB_RUNNING) <= 1 {
+                try { commit_all(db, st)? } catch {
+                    sqlite.store.Fault { code: why } => {
+                        if k.r64(db + DB_ERROR) != why { set_error(db, why) }
+                        code = why
+                        keep_error(db, code, { => roll_back_all(db, sqlite.codes.OK) })
+                        gone = true
+                    }
+                }
+            }
+        } else {
+            keep_error(db, code, { => roll_back_all(db, sqlite.codes.OK) })
+            gone = true
+        }
+    } else if !gone && writes {
+        if action == T_ROLLBACK && !kept {
+            keep_error(db, code, { => roll_back_all(db, sqlite.codes.ABORT_ROLLBACK) })
+            gone = true
+        } else if k.r64(st + ST_SAVEPOINT) != 0 {
+            let number = k.r64(st + ST_SAVEPOINT_NUMBER)
+            for i in 0..k.r64(db + DB_COUNT) {
+                let s = store_of(db, i)
+                if s == 0 { continue }
+                if !kept {
+                    let _ = try sqlite.store.rollback_savepoint(s, number)
+                    let at = attached(db, i)
+                    k.w64(at + AT_STAMP, k.r64(at + AT_STAMP) + 1)
+                }
+                sqlite.store.release_savepoint(s, number)
+            }
+            if !kept {
+                k.w64(db + DB_DEFERRED, k.r64(st + ST_DEFERRED))
+                k.w64(db + DB_DEFERRED_IMMEDIATE, k.r64(st + ST_DEFERRED_IMMEDIATE))
+            }
+        }
+        // Even if some rows stay, as they do where nobody expected this error: none is counted.
+        if !kept { gone = true }
+    }
+    k.w64(st + ST_SAVEPOINT, 0)
+    k.w64(st + ST_BROKEN, 0)
+    if (k.r64(program + PR_FLAGS) & PF_COUNTS) != 0 {
+        if gone { k.w64(st + ST_CHANGES, 0) }
+        settle_changes(st, db)
+    }
+    k.w64(st + ST_COUNTED, 0)
+    k.w64(db + DB_RUNNING, k.r64(db + DB_RUNNING) - 1)
+    if writes { k.w64(db + DB_WRITING, k.r64(db + DB_WRITING) - 1) }
+    if k.r64(db + DB_AUTOCOMMIT) != 0 && k.r64(db + DB_RUNNING) == 0 { end_reading(db) }
+    code
+}
+
+/// Does something that may change the connection's error, and puts the error back.
+priv fn keep_error(db: u64, code: u64, work: () -> ()) needs { std.Unsafe } {
+    let message = k.r64(db + DB_MESSAGE)
+    let offset = k.r64(db + DB_OFFSET)
+    k.w64(db + DB_MESSAGE, 0)
+    work()
+    k.w64(db + DB_ERROR, code)
+    k.w64(db + DB_MESSAGE, message)
+    k.w64(db + DB_OFFSET, offset)
+}
+
+/// What `changes()` answers now, and `total_changes()` more of.
+priv fn settle_changes(st: u64, db: u64) needs { std.Unsafe } {
+    let n = k.r64(st + ST_CHANGES)
+    k.w64(db + DB_CHANGES, n)
+    k.w64(db + DB_TOTAL_CHANGES, k.r64(db + DB_TOTAL_CHANGES) + n)
+    k.w64(st + ST_CHANGES, 0)
+}
+pub fn end_reading(db: u64) needs { guest.App } {
+    for i in 0..k.r64(db + DB_COUNT) {
+        let s = store_of(db, i)
+        if s != 0 && sqlite.store.state(s) == sqlite.store.READ { let _ = try sqlite.store.commit(s, false) }
+    }
+}
+
+/// Makes a statement ready to run from the start; the code its last run ended with.
+pub fn reset(st: u64) -> u64 needs { guest.App } {
+    let db = k.r64(st + ST_DB)
+    if k.r64(st + ST_STATE) == READY {
+        k.w64(st + ST_CODE, 0)
+        return 0
+    }
+    if k.r64(st + ST_STATE) == RUNNING { k.w64(st + ST_CODE, halt(st, sqlite.codes.OK)) }
+    let regs = k.r64(st + ST_REGS)
+    for i in 0..k.r64(st + ST_NREGS) {
+        let v = register(regs, i)
+        // Large blocks are given back, small ones wait for the next run.
+        if k.r32(v + cell.V_ROOM_BYTES) > 512 || (k.r8(v + cell.V_FLAGS) & F_GATHERING) != 0 { let_go(st, v) } else { cell.set_null(v) }
+    }
+    if k.r64(st + ST_WIDE) != 0 { drop_wide(st) }
+    k.w64(st + ST_STATE, READY)
+    let code = k.r64(st + ST_CODE)
+    k.w64(st + ST_CODE, 0)
+    let _ = db
+    code
+}
+
+pub fn drop_wide(st: u64) needs { std.Unsafe, k.Sys } {
+    let block = k.r64(st + ST_WIDE)
+    while block != 0 {
+        let next = k.r64(block)
+        heap.free(block)
+        block = next
+    }
+    k.w64(st + ST_WIDE, 0)
+}
+
+/// A new statement for a program, which it owns from now on.
+pub fn new_statement(db: u64, program: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let st = heap.zalloc(ST_BYTES)
+    k.w64(st + ST_DB, db)
+    k.w64(st + ST_SPARE, heap.zalloc(SPARES * cell.BYTES + CX_BYTES))
+    for i in 0..SPARES { cell.set_null(k.r64(st + ST_SPARE) + i * cell.BYTES) }
+    k.w64(st + ST_NEXT, k.r64(db + DB_STATEMENTS))
+    if k.r64(db + DB_STATEMENTS) != 0 { k.w64(k.r64(db + DB_STATEMENTS) + ST_PREVIOUS, st) }
+    k.w64(db + DB_STATEMENTS, st)
+    install(st, program)
+    st
+}
+
+/// Gives the statement its program and the registers for it. The parameters stay as they are if
+/// there are as many.
+pub fn install(st: u64, program: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(st + ST_PROGRAM, program)
+    k.w64(st + ST_OPS, k.r64(program + PR_OPS))
+    let nregs = k.r64(program + PR_NREGS) + 1
+    k.w64(st + ST_NREGS, nregs)
+    k.w64(st + ST_REGS, cell.make(nregs))
+    k.w64(st + ST_NCURSORS, k.r64(program + PR_NCURSORS))
+    k.w64(st + ST_CURSORS, heap.zalloc(k.r64(program + PR_NCURSORS) * 8 + 8))
+    k.w64(st + ST_STATE, READY)
+    k.w64(st + ST_EXPIRED, 0)
+    if k.r64(st + ST_PARAMETERS) == 0 {
+        k.w64(st + ST_NPARAMETERS, k.r64(program + PR_NPARAMETERS))
+        k.w64(st + ST_PARAMETERS, cell.make(k.r64(program + PR_NPARAMETERS)))
+    }
+}
+
+/// Takes the program out again, for another one.
+pub fn uninstall(st: u64) needs { guest.App } {
+    let program = k.r64(st + ST_PROGRAM)
+    let regs = k.r64(st + ST_REGS)
+    for i in 0..k.r64(st + ST_NREGS) { let_go(st, register(regs, i)) }
+    heap.free(regs)
+    heap.free(k.r64(st + ST_CURSORS))
+    free_program(program)
+}
+
+pub fn free_program(program: u64) needs { guest.App } {
+    // Data that functions keep at their call sites.
+    let ops = k.r64(program + PR_OPS)
+    for i in 0..k.r64(program + PR_NOPS) {
+        let op = ops + i * OP_BYTES
+        if k.r16(op) == O_FUNCTION && k.r64(k.r64(op + OP_P4) + CL_KEPT) != 0 { forget_kept(k.r64(op + OP_P4), 0) }
+    }
+    let_tables_go(k.r64(program + PR_ARENA))
+    arena_free(k.r64(program + PR_ARENA))
+}
+
+/// Ends a statement for good.
+pub fn free_statement(st: u64) needs { guest.App } {
+    let db = k.r64(st + ST_DB)
+    if k.r64(st + ST_STATE) == RUNNING { let _ = halt(st, sqlite.codes.OK) }
+    uninstall(st)
+    let parameters = k.r64(st + ST_PARAMETERS)
+    if parameters != 0 {
+        cell.release_all(parameters, k.r64(st + ST_NPARAMETERS))
+        heap.free(parameters)
+    }
+    drop_wide(st)
+    cell.release_all(k.r64(st + ST_SPARE), SPARES)
+    for at in [ST_SPARE, ST_SQL, ST_EXPANDED, ST_NORMALIZED, ST_POINTERS, ST_SEQUENCES] { if k.r64(st + at) != 0 { heap.free(k.r64(st + at)) } }
+    let next = k.r64(st + ST_NEXT)
+    let previous = k.r64(st + ST_PREVIOUS)
+    if next != 0 { k.w64(next + ST_PREVIOUS, previous) }
+    if previous != 0 { k.w64(previous + ST_NEXT, next) } else { k.w64(db + DB_STATEMENTS, next) }
+    heap.free(st)
+}

@@ -1,0 +1,447 @@
+/// A program in the making: what all parts of the compiler write into.
+///
+/// The compiler goes through a statement's tree once it knows what the names mean, and writes
+/// instructions ([[O_GOTO]] and the others) as it goes. Places it does not know yet are *labels*,
+/// numbers below 0 that become addresses at the end. Values that are the same for every row are
+/// worked out once, behind the program, where it starts ([[Build.finish]]).
+namespace sqlite
+
+/// An expression that is worked out before everything else, into a register.
+@derive(Copy)
+pub struct Constant {
+    pub e: u64
+    pub reg: i32
+}
+
+/// While a table is read through an index that has all its columns, or an expression, those are taken
+/// from there.
+@derive(Copy)
+pub struct Cover {
+    pub cursor: i32
+    pub index_cursor: i32
+    pub index: u64
+    /// Only expressions of the index are taken, not columns.
+    pub partly: bool
+    /// The table may have no row here, for an outer join.
+    pub nullable: bool
+}
+
+/// A line of `EXPLAIN QUERY PLAN`.
+pub struct PlanLine {
+    pub id: i32
+    pub parent: i32
+    pub text: str
+}
+
+/// A trigger that this statement starts, already compiled.
+@derive(Copy)
+pub struct Fired {
+    pub trigger: u64
+    pub conflict: u32
+    pub program: u64
+    pub old: u64
+    pub new: u64
+}
+
+/// What a name in a text turned out to mean, for `ALTER TABLE`: a column of a table, or
+/// [[NOTE_TABLE]] or [[NOTE_TEXT]]. `name` is where the parser has put it.
+@derive(Copy)
+pub struct Note {
+    pub name: u64
+    pub table: u64
+    pub column: i32
+}
+/// The name of the table itself.
+pub const NOTE_TABLE: i32 = -2
+/// No name at all but a text in double quotes.
+pub const NOTE_TEXT: i32 = -3
+
+pub struct Build {
+    pub db: u64
+    /// Where trees are made; gone when the statement is compiled.
+    pub trees: u64
+    /// What the program points to; it goes with the program.
+    pub arena: u64
+    /// The statement's text, for its positions.
+    pub sql: u64 = 0
+    pub ops: Vec<Op> = []
+    pub labels: Vec<i32> = []
+    pub registers: i32 = 0
+    pub cursors: i32 = 0
+    pub spare: Vec<i32> = []
+    pub constants: Vec<Constant> = []
+    /// Not 0 where nothing may be moved out of the loop.
+    pub in_place: u64 = 0
+    pub scopes: Vec<Scope> = []
+    pub covers: Vec<Cover> = []
+    pub message: str = ""
+    pub code: u32 = 1
+    pub error_at: i64 = -1
+    /// A name was not found: perhaps because the schema is not the newest.
+    pub missing: bool = false
+    /// Databases read and written, a bit for each.
+    pub uses: u64 = 0
+    pub writes: u64 = 0
+    pub not_read_only: bool = false
+    pub multi_write: bool = false
+    pub may_abort: bool = false
+    pub counts: bool = false
+    pub plan: Vec<PlanLine> = []
+    pub plan_parent: i32 = 0
+    pub plan_id: i32 = 0
+    pub selects: i32 = 0
+    /// Expressions cannot be nested deeper than what the stack bears.
+    pub depth: u64 = 0
+    /// The trigger this is the program of, and the row it is about.
+    pub trigger: u64 = 0
+    pub trigger_table: u64 = 0
+    pub event: u32 = 0
+    pub conflict: u32 = 0
+    /// Columns of the old and the new row that were asked for.
+    pub old_mask: u64 = 0
+    pub new_mask: u64 = 0
+    pub fired: Vec<Fired> = []
+    /// The `WITH` whose names hold here.
+    pub with: u64 = 0
+    /// Inside statements of our own, which may do what the app's may not.
+    pub nested: u64 = 0
+    /// Names of parameters are not allowed, as in a view.
+    pub no_parameters: bool = false
+    pub parameters: u32 = 0
+    pub named: Vec<(u64, u32)> = []
+    /// Its results: how many, and their names.
+    pub ncolumns: u64 = 0
+    pub metas: u64 = 0
+    /// The `RETURNING` of the statement, for upserts.
+    pub returned: Option<Returning> = .None
+    /// The only database whose names count, inside its views and triggers, or -1.
+    pub home: i64 = -1
+    /// A table is being dropped: keys whose parent is not there do not matter.
+    pub dropping: bool = false
+    /// Triggers made for foreign keys: the key, the event, the trigger.
+    pub actions: Vec<(u64, u32, u64)> = []
+    /// The table whose own columns a `CHECK` or a generated column means, and the register of its
+    /// first column; and whether they are read from cursor `self_cursor` instead.
+    pub self_table: u64 = 0
+    pub self_register: i32 = 0
+    pub self_cursor: i32 = -1
+    pub self_rowid: i32 = 0
+    /// Compiled for `EXPLAIN`, or not to be run at all.
+    pub explain: u32 = 0
+    pub schema_changes: bool = false
+    /// Tables that number their rows with [[AUTOINCREMENT]], here and in the triggers.
+    pub sequences: Vec<Sequence> = []
+    /// While reading a definition: its statement's text.
+    pub reading: bool = false
+    /// Functions and collations that would make a schema untrustworthy are refused.
+    pub from_schema: bool = false
+    pub authorizing: u64 = 0
+    pub aggs: Vec<Agg> = []
+    /// Expressions that an index of the loop around us has.
+    pub known: Vec<Known> = []
+    /// Tables whose row is in registers: cursor, first register.
+    pub in_registers: Vec<(i32, i32)> = []
+    /// Inside the parts of a compound query, for the plan's words.
+    pub compound: bool = false
+    /// Generated columns that are being worked out, and those of a row that still have to be.
+    pub generating: Vec<(u64, i32)> = []
+    pub pending: Vec<i32> = []
+    /// Nothing will run: it is only asked what the names mean.
+    pub noting: bool = false
+    pub notes: Vec<Note> = []
+}
+
+pub fn new_build(db: u64) -> Build needs { std.Unsafe, k.Sys } { Build { db, trees: arena_new(), arena: arena_new() } }
+
+/// Remembers what a name means, if somebody wants to know.
+pub fn Build.note(mut b: Build, name: u64, table: u64, column: i32) needs { std.Unsafe } {
+    if !b.noting { return }
+    b.notes.push(Note { name, table, column: if column == ROW && pk_of(table) >= 0 { pk_of(table) } else { column } })
+}
+
+// ---- Errors --------------------------------------------------------------------------------------------
+
+pub fn Build.returning_of(b: Build) -> Option<Returning> { b.returned }
+
+/// Gives up with a message.
+pub fn Build.bad(mut b: Build, message: str) fails { Bad } {
+    b.message = message.clone()
+    b.code = 1
+    fail Bad {}
+}
+/// The same, saying where in the statement.
+pub fn Build.bad_at(mut b: Build, e: u64, message: str) needs { std.Unsafe } fails { Bad } {
+    let at = if e == 0 { 0u32 } else { k.r32(e + E_POS) }
+    b.error_at = if at == 0 || b.nested > 0 || b.trigger != 0 { -1 } else { at.to_i64() }
+    b.message = message.clone()
+    b.code = 1
+    fail Bad {}
+}
+pub fn Build.bad_code(mut b: Build, code: u64, message: str) fails { Bad } {
+    b.message = message.clone()
+    b.code = code.to_u32()
+    fail Bad { code: code.to_u32() }
+}
+/// What went wrong below, with the connection's words for it.
+pub fn Build.fault(mut b: Build, code: u64) needs { std.Unsafe, k.Sys } fails { Bad } {
+    let message = if k.r64(b.db + DB_ERROR) == code && k.r64(b.db + DB_MESSAGE) != 0 { error_text(b.db) } else { words_of(code) }
+    b.bad_code(code, message)?
+}
+
+// ---- Instructions ----------------------------------------------------------------------------------------
+
+/// Adds an instruction; where it is.
+pub fn Build.emit(mut b: Build, code: u16, p1: i32, p2: i32, p3: i32) -> i32 {
+    b.ops.push(Op { code, p1, p2, p3 })
+    b.ops.len().to_i32() - 1
+}
+pub fn Build.emit4(mut b: Build, code: u16, p1: i32, p2: i32, p3: i32, p4: u64, p5: u16) -> i32 {
+    b.ops.push(Op { code, p1, p2, p3, p4, p5 })
+    b.ops.len().to_i32() - 1
+}
+/// Where the next instruction will be.
+@inline
+pub fn Build.here(b: Build) -> i32 { b.ops.len().to_i32() }
+
+/// A place that is not known yet.
+pub fn Build.label(mut b: Build) -> i32 {
+    b.labels.push(-1)
+    -(b.labels.len().to_i32())
+}
+/// The label is here.
+pub fn Build.place(mut b: Build, label: i32) { b.labels[(-label - 1).to_u64()] = b.here() }
+/// The jump at `at` goes here.
+pub fn Build.land(mut b: Build, at: i32) {
+    let here = b.here()
+    b.ops[at.to_u64()].p2 = here
+}
+pub fn Build.goto(mut b: Build, to: i32) { let _ = b.emit(O_GOTO, 0, to, 0) }
+
+// ---- Registers and cursors ---------------------------------------------------------------------------------
+
+pub fn Build.reg(mut b: Build) -> i32 {
+    b.registers += 1
+    b.registers
+}
+/// `n` registers in a row; the first.
+pub fn Build.regs(mut b: Build, n: u64) -> i32 {
+    let first = b.registers + 1
+    b.registers += n.to_i32()
+    first
+}
+/// The first register of a table's row, if it is kept in registers.
+pub fn Build.row_registers(b: Build, cursor: i32) -> Option<i32> {
+    for one in b.in_registers { if one.0 == cursor { return .Some(one.1) } }
+    .None
+}
+/// One for a moment: [[give]] it back.
+pub fn Build.temp(mut b: Build) -> i32 {
+    match (try b.spare.pop()).ok() {
+        .Some(r) => r
+        .None => b.reg()
+    }
+}
+pub fn Build.give(mut b: Build, reg: i32) { if reg != 0 && !b.spare.contains(reg) { b.spare.push(reg) } }
+/// Nobody may be given a register that this loop still needs.
+pub fn Build.forget_spare(mut b: Build) { b.spare.clear() }
+
+pub fn Build.cursor(mut b: Build) -> i32 {
+    b.cursors += 1
+    b.cursors - 1
+}
+
+// ---- What a program points to --------------------------------------------------------------------------------
+
+/// An order for an index or a sorter: collation and flags of each column.
+pub fn Build.order(mut b: Build, columns: [(u64, u64)]) -> u64 needs { std.Unsafe, k.Sys } { b.order_of(columns, columns.len()) }
+/// The same where only the first `compared` count.
+pub fn Build.order_of(mut b: Build, columns: [(u64, u64)], compared: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = take(b.arena, sqlite.record.order_bytes(columns.len()))
+    k.w32(at, compared.to_u32())
+    k.w32(at + 4, k.r64(b.db + DB_ENCODING).to_u32())
+    for i in 0..columns.len() {
+        k.w64(at + 8 + i * 16, columns[i].0)
+        k.w64(at + 16 + i * 16, columns[i].1)
+    }
+    at
+}
+
+pub fn Build.letters(mut b: Build, letters: [u8]) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = take(b.arena, letters.len() + 1)
+    for i in 0..letters.len() { k.w8(at + i, letters[i]) }
+    at
+}
+
+/// The collation of this name: one of SQLite's three, or the app's.
+pub fn Build.collation(mut b: Build, name: u64) -> u64 needs { guest.App } fails { Bad } {
+    match collation_named(b.db, name) {
+        .Some(c) => c
+        .None => {
+            b.missing = true
+            b.bad_code(sqlite.codes.ERROR_MISSING_COLLSEQ, "no such collation sequence: ${k.cstr(name)}")?
+            0
+        }
+    }
+}
+
+/// Finds a collation, asking the app for one it has not made yet.
+pub fn collation_named(db: u64, name: u64) -> Option<u64> needs { guest.App } {
+    if name == 0 || is_named(name, "BINARY") && k.r64(db + DB_COLLATIONS) == 0 { return .Some(sqlite.record.BINARY) }
+    for turn in 0..2u64 {
+        let c = k.r64(db + DB_COLLATIONS)
+        while c != 0 {
+            if same_name(k.r64(c + CO_NAME), name) && k.r64(c + CO_FUNCTION) != 0 { return .Some(c) }
+            c = k.r64(c + CO_NEXT)
+        }
+        if is_named(name, "BINARY") { return .Some(sqlite.record.BINARY) }
+        if is_named(name, "NOCASE") { return .Some(sqlite.record.NOCASE) }
+        if is_named(name, "RTRIM") { return .Some(sqlite.record.RTRIM) }
+        if turn == 1 { break }
+        if k.r64(db + DB_COLLATION_NEEDED) != 0 { let _ = guest.call(k.r64(db + DB_COLLATION_NEEDED), k.r64(db + DB_COLLATION_NEEDED + 8), db, 1, name) } else if k.r64(db + DB_COLLATION_NEEDED16) != 0 {
+            let (wide, _) = sqlite.record.recode(name, k.cstr_len(name) + 1, 1, 2)
+            let _ = guest.call(k.r64(db + DB_COLLATION_NEEDED16), k.r64(db + DB_COLLATION_NEEDED16 + 8), db, 2, wide)
+            heap.free(wide)
+        } else { break }
+    }
+    .None
+}
+
+/// The text a value of the compiler's becomes: register `reg` = `text`.
+pub fn Build.text_to(mut b: Build, text: str, reg: i32) needs { std.Unsafe, k.Sys } {
+    let at = keep_text(b.arena, text)
+    let _ = b.emit4(O_TEXT, text.len().to_i32(), reg, 0, at, 0)
+}
+pub fn Build.name_to(mut b: Build, name: u64, reg: i32) needs { std.Unsafe, k.Sys } {
+    if name == 0 {
+        let _ = b.emit(O_NULL, 0, reg, reg)
+        return
+    }
+    let _ = b.emit4(O_TEXT, k.cstr_len(name).to_i32(), reg, 0, keep_name(b.arena, name), 0)
+}
+pub fn Build.int_to(mut b: Build, v: i64, reg: i32) {
+    if v >= -0x8000_0000 && v <= 0x7fff_ffff { let _ = b.emit(O_INT, v.to_i32(), reg, 0) } else { let _ = b.emit4(O_INT64, 0, reg, 0, v.to_u64(), 0) }
+}
+pub fn Build.null_to(mut b: Build, reg: i32) { let _ = b.emit(O_NULL, 0, reg, reg) }
+
+// ---- The app's say --------------------------------------------------------------------------------------------------
+
+/// Asks the app's authorizer; true if it says that this is to be left out ([[sqlite.codes.IGNORE]]).
+pub fn Build.ask(mut b: Build, action: u64, one: u64, two: u64, schema: u64) -> bool needs { guest.App } fails { Bad } {
+    let f = k.r64(b.db + DB_AUTHORIZER)
+    if f == 0 || b.nested > 0 || b.reading { return false }
+    let inside: u64 = if b.trigger != 0 { k.r64(b.trigger + TR_NAME) } else { b.authorizing }
+    let answer = guest.call8(f, [k.r64(b.db + DB_AUTHORIZER + 8), action, one, two, schema, inside, 0, 0]).to_u32().to_u64()
+    match answer {
+        0 => false
+        1 => {
+            b.bad_code(sqlite.codes.AUTH, "not authorized")?
+            true
+        }
+        2 => true
+        _ => {
+            b.bad_code(sqlite.codes.ERROR, "authorizer malfunction")?
+            true
+        }
+    }
+}
+
+// ---- The plan as text --------------------------------------------------------------------------------------------------
+
+/// Adds a line to the plan; its number.
+pub fn Build.line(mut b: Build, text: str) -> i32 {
+    // Real programs number the lines by their instructions; so do we.
+    let id = b.here() + b.plan.len().to_i32()
+    if id <= b.plan_id { id = b.plan_id + 1 }
+    b.plan_id = id
+    b.plan.push(PlanLine { id, parent: b.plan_parent, text: text.clone() })
+    id
+}
+/// Adds one that those that follow stand under; [[Build.up]] with what it answers ends that.
+pub fn Build.down(mut b: Build, text: str) -> i32 {
+    let was = b.plan_parent
+    let id = b.line(text)
+    b.plan_parent = id
+    was
+}
+pub fn Build.up(mut b: Build, was: i32) { b.plan_parent = was }
+
+// ---- The end --------------------------------------------------------------------------------------------------------------
+
+/// Notes that the program reads database `i`, or writes it.
+pub fn Build.use_db(mut b: Build, i: u64) { b.uses = b.uses | (1u64 << i) }
+pub fn Build.write_db(mut b: Build, i: u64) {
+    b.uses = b.uses | (1u64 << i)
+    b.writes = b.writes | (1u64 << i)
+}
+/// The statement changes more than one row, so that an error may leave it half done; it may stop.
+pub fn Build.begin_write(mut b: Build, several: bool, i: u64) {
+    b.write_db(i)
+    if several { b.multi_write = true }
+}
+
+/// Puts the parts together: beginning the transactions, the constants, and addresses for labels.
+/// `top` is false for a trigger's program, which is run inside one that has begun already.
+pub fn Build.finish(mut b: Build, top: bool) -> u64 needs { guest.App } fails { Bad } {
+    let begin = top && (b.uses != 0 || !b.sequences.is_empty())
+    if begin || !b.constants.is_empty() {
+        let tail = b.here()
+        b.ops[0].p2 = tail
+        if begin {
+            for i in 0..k.r64(b.db + DB_COUNT) {
+                if (b.uses >> i & 1) == 0 { continue }
+                let schema = k.r64(attached(b.db, i) + AT_SCHEMA)
+                let (cookie, generation) = if schema == 0 { (0u64, 0u64) } else { (k.r64(schema + SC_COOKIE), k.r64(schema + SC_GENERATION)) }
+                let _ = b.emit4(O_BEGIN, i.to_i32(), if (b.writes >> i & 1) == 1 { 1 } else { 0 }, cookie.to_u32().to_i32(), generation, 1)
+            }
+        }
+        if top { sequences_begin(mut b) }
+        b.in_place += 1
+        let i: u64 = 0
+        while i < b.constants.len() {
+            let c = b.constants[i]
+            value_into(mut b, c.e, c.reg)?
+            i += 1
+        }
+        b.in_place -= 1
+        b.goto(1)
+    } else { b.ops[0].p2 = 1 }
+    let n = b.ops.len()
+    let at = take(b.arena, n * OP_BYTES)
+    for i in 0..n {
+        let op = b.ops[i]
+        let p2 = b.address(op.p2)
+        let p1 = op.p1
+        let p3 = op.p3
+        if op.code == O_JUMP {
+            p1 = b.address(p1)
+            p3 = b.address(p3)
+        }
+        if op.code == O_INIT_COROUTINE { p3 = b.address(p3) }
+        let to = at + i * OP_BYTES
+        k.w16(to, op.code)
+        k.w16(to + OP_P5, op.p5)
+        k.w32(to + OP_P1, p1.to_u32())
+        k.w32(to + OP_P2, p2.to_u32())
+        k.w32(to + OP_P3, p3.to_u32())
+        k.w64(to + OP_P4, op.p4)
+    }
+    let p = take(b.arena, PR_BYTES)
+    k.w64(p + PR_OPS, at)
+    k.w64(p + PR_NOPS, n)
+    k.w64(p + PR_NREGS, b.registers.to_u64())
+    k.w64(p + PR_NCURSORS, b.cursors.to_u64())
+    k.w64(p + PR_NPARAMETERS, b.parameters.to_u64())
+    k.w64(p + PR_NCOLUMNS, b.ncolumns)
+    k.w64(p + PR_COLUMNS, b.metas)
+    k.w64(p + PR_USES, b.uses)
+    k.w64(p + PR_WRITES, b.writes)
+    k.w64(p + PR_ARENA, b.arena)
+    let flags: u64 = 0
+    if b.writes == 0 && !b.not_read_only { flags = flags | PF_READS_ONLY }
+    if b.counts { flags = flags | PF_COUNTS }
+    if b.multi_write && b.may_abort { flags = flags | PF_SAVEPOINT }
+    k.w64(p + PR_FLAGS, flags)
+    p
+}
+
+priv fn Build.address(b: Build, place: i32) -> i32 { if place >= 0 { place } else { b.labels[(-place - 1).to_u64()] } }

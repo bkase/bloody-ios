@@ -1,0 +1,551 @@
+/// From text to a statement that runs: [[prepare]], and [[step]], which makes it again when the schema
+/// has changed under it. Opening and closing connections is here as well.
+namespace sqlite
+
+/// What [[prepare]] made: a result code, the statement (0 if there was none, or an error), and where
+/// the next one begins.
+pub struct Prepared {
+    pub code: u64
+    pub statement: u64 = 0
+    pub tail: u64
+}
+
+/// The outcome of compiling. The error's words are with the connection.
+priv struct Compiled {
+    code: u64 = 0
+    program: u64 = 0
+    /// Where the statement ends.
+    end: u64
+    /// Something was not found, which may be there in a newer schema.
+    missing: bool = false
+}
+
+/// Compiles the first statement of `bytes` bytes at `sql`, or up to a 0 byte.
+pub fn prepare(db: u64, sql: u64, bytes: i64, flags: u32) -> Prepared needs { guest.App } {
+    let n: u64 = 0
+    while (bytes < 0 || n < bytes.to_u64()) && k.r8(sql + n) != 0 { n += 1 }
+    set_error(db, 0)
+    if n > limit_of(db, LIMIT_SQL_LENGTH).to_u64() {
+        set_error_text(db, sqlite.codes.TOOBIG, "statement too long")
+        return Prepared { code: sqlite.codes.TOOBIG, tail: sql + n }
+    }
+    let c = compile_newest(db, sql, sql + n)
+    if c.code != 0 || c.program == 0 { return Prepared { code: c.code, tail: c.end } }
+    let st = new_statement(db, c.program)
+    let text = heap.alloc(c.end - sql + 1)
+    let _ = k.Sys.memcpy(text, sql, c.end - sql)
+    k.w8(text + (c.end - sql), 0)
+    k.w64(st + ST_SQL, text)
+    k.w64(st + ST_PREPARED_WITH, flags.to_u64())
+    Prepared { code: 0, statement: st, tail: c.end }
+}
+
+/// Compiles, and once more if the schema we know is not the newest.
+priv fn compile_newest(db: u64, sql: u64, end: u64) -> Compiled needs { guest.App } {
+    let c = compile(db, sql, end)
+    if c.code == 0 || !c.missing || !schemas_moved(db) { return c }
+    compile(db, sql, end)
+}
+
+/// Has somebody else changed the schema of one of the databases? Then it is forgotten.
+priv fn schemas_moved(db: u64) -> bool needs { guest.App } {
+    let moved = false
+    for i in 0..k.r64(db + DB_COUNT) {
+        let store = store_of(db, i)
+        let s = k.r64(attached(db, i) + AT_SCHEMA)
+        if store == 0 || s == 0 || k.r64(s + SC_LOADED) == 0 { continue }
+        let was = sqlite.store.state(store)
+        try {
+            if was == sqlite.store.NONE { sqlite.store.begin(store, sqlite.store.READ)? }
+            if sqlite.store.meta(store, sqlite.store.SCHEMA_META)? != k.r64(s + SC_COOKIE) {
+                forget_schema(db, i)
+                moved = true
+            }
+            if was == sqlite.store.NONE { sqlite.store.commit(store, false)? }
+        } catch { sqlite.store.Fault { code } => {
+            let _ = code
+        } }
+    }
+    moved
+}
+
+priv fn compile(db: u64, sql: u64, end: u64) -> Compiled needs { guest.App } {
+    let b = new_build(db)
+    b.sql = sql
+    let p = parser(b.trees, sql, end)
+    p.max_depth = limit_of(db, LIMIT_EXPR_DEPTH)
+    p.max_parameter = limit_of(db, LIMIT_VARIABLES)
+    p.max_columns = limit_of(db, LIMIT_COLUMN).to_u64()
+    let out = Compiled { end }
+    let failed = false
+    let s: u64 = 0
+    try {
+        s = parse(mut p)?
+        // Semicolons alone are no statement; a comment at the end is none either.
+        while k.r32(s) == K_NOTHING && p.done > sql && p.done < end && k.r8(p.done - 1) == ';' {
+            p = parser_at(p, p.done)
+            s = parse(mut p)?
+        }
+    } catch { Bad { code } => {
+        failed = true
+        out.code = code.to_u64()
+        set_error_text(db, code.to_u64(), if p.message.is_empty() { "SQL logic error" } else { p.message })
+        k.w64(db + DB_OFFSET, p.error_at.to_u64())
+    } }
+    out.end = p.done
+    if failed || k.r32(s) == K_NOTHING {
+        if !failed { out.end = end }
+        arena_free(b.trees)
+        arena_free(b.arena)
+        return out
+    }
+    b.parameters = p.parameters
+    b.named = p.named
+    b.explain = k.r32(s + 4)
+    try {
+        let _ = b.emit(O_INIT, 0, 0, 0)
+        code_statement(mut b, s)?
+        let _ = b.emit(O_HALT, 0, 0, 0)
+        if b.explain == 0 { out.program = finished(mut b)? } else { out.program = explained(mut b)? }
+    } catch { Bad { code } => {
+        out.code = code.to_u64()
+        set_error_text(db, code.to_u64(), b.message)
+        k.w64(db + DB_OFFSET, b.error_at.to_u64())
+        out.missing = b.missing
+    } }
+    arena_free(b.trees)
+    if out.program == 0 {
+        let_tables_go(b.arena)
+        arena_free(b.arena)
+    }
+    out
+}
+
+/// The program, with the names of the statement's parameters.
+priv fn finished(mut b: Build) -> u64 needs { guest.App } fails { Bad } {
+    if (b.uses & 2) != 0 { open_temporary(mut b)? }
+    let program = b.finish(true)?
+    note_parameters(mut b, program)
+    program
+}
+priv fn note_parameters(mut b: Build, program: u64) needs { std.Unsafe, k.Sys } {
+    let names = take(b.arena, (b.parameters.to_u64() + 1) * 8)
+    for one in b.named { k.w64(names + one.1.to_u64() * 8, keep_name(b.arena, one.0)) }
+    k.w64(program + PR_NAMES, names)
+}
+
+/// The database for tables of this connection alone is made when somebody needs it.
+priv fn open_temporary(mut b: Build) needs { guest.App } fails { Bad } {
+    let at = attached(b.db, 1)
+    if k.r64(at + AT_STORE) != 0 { return }
+    try { k.w64(at + AT_STORE, sqlite.store.open(sqlite.names.Name { path: "", flags: 6, parameters: [] })?) } catch { sqlite.store.Fault { code } => b.fault(code)? }
+    k.w64(schema_of(b.db, 1) + SC_LOADED, 1)
+}
+
+// ---- Statements by their kind -------------------------------------------------------------------------------------
+
+priv fn code_statement(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    match k.r32(s) {
+        K_SELECT => {
+            let q = k.r64(s + 8)
+            prepare_select(mut b, -1, q)?
+            note_results(mut b, q)?
+            let dest = Dest { kind: TO_OUTPUT }
+            code_select(mut b, q, mut dest)?
+        }
+        K_INSERT => {
+            code_insert(mut b, s)?
+            say_count(mut b, "rows inserted")
+        }
+        K_UPDATE => {
+            code_update(mut b, s)?
+            say_count(mut b, "rows updated")
+        }
+        K_DELETE => {
+            code_delete(mut b, s)?
+            say_count(mut b, "rows deleted")
+        }
+        K_CREATE_TABLE => code_create_table(mut b, s)?
+        K_CREATE_INDEX => code_create_index(mut b, s)?
+        K_CREATE_VIEW => code_create_view(mut b, s)?
+        K_CREATE_TRIGGER => code_create_trigger(mut b, s)?
+        K_CREATE_VIRTUAL => code_create_virtual(mut b, s)?
+        K_DROP => code_drop(mut b, s)?
+        K_ALTER => code_alter(mut b, s)?
+        K_BEGIN => {
+            if b.ask(22, keep_text(b.trees, "BEGIN"), 0, 0)? { return }
+            let how = k.r32(s + 8)
+            if how == T_IMMEDIATE || how == T_EXCLUSIVE {
+                for i in 0..k.r64(b.db + DB_COUNT) {
+                    let store = store_of(b.db, i)
+                    let writes: i32 = if store != 0 && sqlite.store.is_read_only(store) { 0 } else if how == T_EXCLUSIVE { 2 } else { 1 }
+                    let _ = b.emit(O_BEGIN, i.to_i32(), writes, 0)
+                    if writes != 0 { b.not_read_only = true }
+                }
+            }
+            let _ = b.emit(O_AUTOCOMMIT, 0, 0, 0)
+        }
+        K_COMMIT | K_ROLLBACK => {
+            let back = k.r32(s) == K_ROLLBACK
+            if b.ask(22, keep_text(b.trees, if back { "ROLLBACK" } else { "COMMIT" }), 0, 0)? { return }
+            let _ = b.emit(O_AUTOCOMMIT, 1, if back { 1 } else { 0 }, 0)
+        }
+        K_SAVEPOINT | K_RELEASE | K_ROLLBACK_TO => {
+            let how = k.r32(s) - K_SAVEPOINT
+            if b.ask(32, keep_text(b.trees, ["BEGIN", "RELEASE", "ROLLBACK"][how.to_u64()]), k.r64(s + 8), 0)? { return }
+            let _ = b.emit4(O_SAVEPOINT, how.to_i32(), 0, 0, keep_name(b.arena, k.r64(s + 8)), 0)
+        }
+        K_PRAGMA => code_pragma(mut b, s)?
+        K_ATTACH | K_DETACH => code_attach(mut b, s)?
+        K_VACUUM => code_vacuum(mut b, s)?
+        K_ANALYZE => code_analyze(mut b, s)?
+        K_REINDEX => code_reindex(mut b, s)?
+        _ => b.bad("not a statement")?
+    }
+}
+
+/// `PRAGMA count_changes`: how many rows it was, as a row.
+priv fn say_count(mut b: Build, name: str) needs { std.Unsafe, k.Sys } {
+    if !setting(b.db, CONN_COUNT_CHANGES) || b.ncolumns != 0 { return }
+    let r = b.reg()
+    let _ = b.emit(O_PRAGMA, RT_CHANGES, r, 0)
+    let _ = b.emit(O_RESULT_ROW, r, 1, 0)
+    result_names(mut b, [name.clone()])
+}
+
+// ---- What the results are called ----------------------------------------------------------------------------------------
+
+/// Names, for rows that are made up here.
+pub fn result_names(mut b: Build, names: [str]) needs { std.Unsafe, k.Sys } {
+    b.ncolumns = names.len()
+    b.metas = take(b.arena, names.len() * META_BYTES + 8)
+    for i in 0..names.len() { k.w64(b.metas + i * META_BYTES, keep_text(b.arena, names[i])) }
+}
+
+/// Writes down name, declared type and origin of a query's results.
+pub fn note_results(mut b: Build, select: u64) needs { guest.App } fails { Bad } {
+    let results = k.r64(first_of(select) + S_COLUMNS)
+    let n = count(results)
+    b.ncolumns = n
+    b.metas = take(b.arena, n * META_BYTES + 8)
+    let full = setting(b.db, CONN_FULL_NAMES)
+    let short = setting(b.db, CONN_SHORT_NAMES)
+    for i in 0..n {
+        let one = item(results, i)
+        let e = k.r64(one)
+        let to = b.metas + i * META_BYTES
+        let name = k.r64(one + I_NAME)
+        let column = op_of(e) == X_COLUMN && has_flag(e, EF_RESOLVED) && k.r64(e + E_TABLE) != 0
+        if name == 0 && column && (full || short) {
+            let t = k.r64(e + E_TABLE)
+            let c = k.r32(e + E_COLUMN).to_i32()
+            if c < 0 { c = pk_of(t) }
+            name = if c < 0 { keep_text(b.trees, "rowid") } else { k.r64(column_of(t, c)) }
+            if full { name = keep_text(b.trees, "${k.cstr(k.r64(t))}.${k.cstr(name)}") }
+        }
+        if name == 0 { name = k.r64(one + I_SPAN) }
+        if name == 0 { name = keep_text(b.trees, "column${i + 1}") }
+        k.w64(to, keep_name(b.arena, name))
+        let type = declared_type(e)
+        k.w64(to + 8, if type == INTEGER_NAME { keep_text(b.arena, "INTEGER") } else { keep_name(b.arena, type) })
+        let (t, c) = origin(e)
+        if t != 0 {
+            k.w64(to + 16, keep_name(b.arena, k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME)))
+            k.w64(to + 24, keep_name(b.arena, k.r64(t)))
+            k.w64(to + 32, if c < 0 { keep_text(b.arena, "rowid") } else { keep_name(b.arena, k.r64(column_of(t, c))) })
+        }
+    }
+}
+
+/// The table and column a value comes from in the end, through queries and views.
+priv fn origin(e: u64) -> (u64, i32) needs { std.Unsafe } {
+    let e = e
+    while true {
+        match op_of(e) {
+            X_COLUMN | X_AGG_COLUMN => {
+                let t = k.r64(e + E_TABLE)
+                if t == 0 { return (0, 0) }
+                let c = k.r32(e + E_COLUMN).to_i32()
+                let inside = if k.r32(t + TB_KIND) == TK_EPHEMERAL || k.r32(t + TB_KIND) == TK_VIEW { k.r64(t + TB_SELECT) } else { 0u64 }
+                if inside == 0 {
+                    if k.r32(t + TB_KIND) == TK_EPHEMERAL { return (0, 0) }
+                    return (t, if c < 0 { pk_of(t) } else { c })
+                }
+                let results = k.r64(first_of(inside) + S_COLUMNS)
+                if c < 0 || c.to_u64() >= count(results) { return (0, 0) }
+                e = k.r64(item(results, c.to_u64()))
+            }
+            X_SELECT => { e = k.r64(item(k.r64(first_of(k.r64(e + E_LIST)) + S_COLUMNS), 0)) }
+            _ => return (0, 0)
+        }
+    }
+    (0, 0)
+}
+
+// ---- Rows that are known already -------------------------------------------------------------------------------------------
+
+/// A value of a row that is made up here.
+pub enum Shown { Empty, Number(i64), Word(str) }
+
+/// Shows rows that are known when the statement is compiled.
+pub fn show_rows(mut b: Build, names: [str], rows: [Vec<Shown>]) needs { std.Unsafe, k.Sys } {
+    result_names(mut b, names)
+    if rows.is_empty() { return }
+    let first = b.regs(names.len())
+    for row in rows {
+        for i in 0..row.len() {
+            let r = first + i.to_i32()
+            match row[i] {
+                .Empty => b.null_to(r)
+                .Number(n) => b.int_to(n, r)
+                .Word(w) => b.text_to(w, r)
+            }
+        }
+        let _ = b.emit(O_RESULT_ROW, first, names.len().to_i32(), 0)
+    }
+}
+
+/// `EXPLAIN` and `EXPLAIN QUERY PLAN`: a program that shows what the statement's would be.
+priv fn explained(mut b: Build) -> u64 needs { guest.App } fails { Bad } {
+    let out = new_build(b.db)
+    out.parameters = b.parameters
+    out.named = b.named.clone()
+    let _ = out.emit(O_INIT, 0, 0, 0)
+    let rows: Vec<Vec<Shown>> = []
+    if b.explain == 2 {
+        for line in b.plan { rows.push([.Number(line.id.to_i64()), .Number(line.parent.to_i64()), .Number(0), .Word(line.text.clone())]) }
+        show_rows(mut out, ["id", "parent", "notused", "detail"], rows)
+    } else {
+        let program = finished(mut b)?
+        for i in 0..k.r64(program + PR_NOPS) {
+            let op = k.r64(program + PR_OPS) + i * OP_BYTES
+            let code = k.r16(op)
+            let said: Shown = if code == O_TEXT && k.r64(op + OP_P4) != 0 { .Word(k.text(k.r64(op + OP_P4), k.r32(op + OP_P1).to_u64())) } else if (code == O_INT64) { .Word("${k.r64(op + OP_P4).to_i64()}") } else { .Empty }
+            rows.push([.Number(i.to_i64()), .Word(OP_NAMES[code.to_u64()].clone()), .Number(k.r32(op + OP_P1).to_i32().to_i64()), .Number(k.r32(op + OP_P2).to_i32().to_i64()), .Number(k.r32(op + OP_P3).to_i32().to_i64()), said, .Number(k.r16(op + OP_P5).to_i64()), .Empty])
+        }
+        show_rows(mut out, ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"], rows)
+    }
+    let _ = out.emit(O_HALT, 0, 0, 0)
+    let made = out.finish(true)?
+    note_parameters(mut out, made)
+    k.w64(made + PR_EXPLAIN, b.explain.to_u64())
+    arena_free(out.trees)
+    arena_free(b.arena)
+    made
+}
+
+// ---- Running ---------------------------------------------------------------------------------------------------------------------
+
+/// Goes to the next row: [[sqlite.codes.ROW]], `DONE`, or the code of an error. If the schema has
+/// changed since the statement was made it is made again first.
+pub fn step(st: u64) -> u64 needs { guest.App } {
+    let db = k.r64(st + ST_DB)
+    let code = run_to_row(st)
+    let turn: u64 = 0
+    while code == sqlite.codes.SCHEMA && turn < 50 {
+        turn += 1
+        let sql = k.r64(st + ST_SQL)
+        if sql == 0 { return code }
+        let c = compile_newest(db, sql, sql + k.cstr_len(sql))
+        if c.code != 0 || c.program == 0 {
+            k.w64(st + ST_CODE, c.code)
+            return if c.code == 0 { sqlite.codes.SCHEMA } else { c.code }
+        }
+        let _ = reset(st)
+        uninstall(st)
+        install(st, c.program)
+        count_status(st, 4)
+        code = run_to_row(st)
+    }
+    code
+}
+
+/// Gives a statement back; the code of its last run.
+pub fn finalize(st: u64) -> u64 needs { guest.App } {
+    if st == 0 { return 0 }
+    let db = k.r64(st + ST_DB)
+    let code = reset(st)
+    free_statement(st)
+    if k.r64(db + DB_CLOSED) != 0 && k.r64(db + DB_STATEMENTS) == 0 { let _ = close_connection(db, true) }
+    code
+}
+
+/// Runs statements of our own to their end.
+pub fn exec(db: u64, sql: str) needs { guest.App } fails { sqlite.store.Fault } {
+    let text = heap.alloc(sql.len() + 1)
+    k.put_cstr(text, sql)
+    defer heap.free(text)
+    let at = text
+    while k.r8(at) != 0 {
+        let p = prepare(db, at, -1, 0)
+        if p.code != 0 { fail sqlite.store.Fault { code: p.code } }
+        at = p.tail
+        if p.statement == 0 { continue }
+        let code = step(p.statement)
+        while code == sqlite.codes.ROW { code = step(p.statement) }
+        if code != sqlite.codes.DONE {
+            // The error's words are the connection's; giving the statement back leaves them.
+            free_statement(p.statement)
+            fail sqlite.store.Fault { code }
+        }
+        let _ = finalize(p.statement)
+    }
+}
+
+/// The same without a trace in what the app is told of changes.
+pub fn exec_quietly(db: u64, sql: str) needs { guest.App } fails { sqlite.store.Fault } {
+    let told = [k.r64(db + DB_CHANGES), k.r64(db + DB_TOTAL_CHANGES), k.r64(db + DB_LAST_ROWID)]
+    exec(db, sql)?
+    k.w64(db + DB_CHANGES, told[0])
+    k.w64(db + DB_TOTAL_CHANGES, told[1])
+    k.w64(db + DB_LAST_ROWID, told[2])
+}
+/// The first column of what a query of our own answers, as texts.
+pub fn answers(db: u64, sql: str) -> Vec<str> needs { guest.App } fails { sqlite.store.Fault } {
+    let all: Vec<str> = []
+    let text = heap.alloc(sql.len() + 1)
+    k.put_cstr(text, sql)
+    let p = prepare(db, text, -1, 0)
+    heap.free(text)
+    if p.code != 0 { fail sqlite.store.Fault { code: p.code } }
+    let code = step(p.statement)
+    while code == sqlite.codes.ROW {
+        let (at, n) = cell.text(k.r64(p.statement + ST_RESULT))
+        all.push(k.text(at, n))
+        code = step(p.statement)
+    }
+    if code != sqlite.codes.DONE {
+        free_statement(p.statement)
+        fail sqlite.store.Fault { code }
+    }
+    let _ = finalize(p.statement)
+    all
+}
+
+// ---- Connections -------------------------------------------------------------------------------------------------------------------
+
+/// Opens a database: a result code, and the connection, which is there even after an error, to be
+/// asked about it and closed.
+pub fn open_connection(path: u64, flags: u64, vfs: u64) -> (u64, u64) needs { guest.App } {
+    let db = heap.zalloc(DB_BYTES)
+    k.w64(db + DB_MAGIC, MAGIC)
+    k.w64(db + DB_LIST, heap.zalloc(MOST_DATABASES * AT_BYTES))
+    k.w64(db + DB_COUNT, 2)
+    k.w64(db + DB_AUTOCOMMIT, 1)
+    k.w64(db + DB_ENCODING, sqlite.codes.UTF8)
+    k.w64(db + DB_OPEN_FLAGS, flags)
+    k.w64(db + DB_WAL_PAGES, 1000)
+    k.w64(db + DB_CACHE_SIZE, 128)
+    k.w64(db + DB_OFFSET, std.u64.MAX)
+    k.w64(db + DB_FLAGS, CONN_SHORT_NAMES | CONN_AUTO_INDEX | CONN_LEGACY_ALTER | CONN_DQS_DML | CONN_DQS_DDL | CONN_TRUSTED | CONN_CHECKPOINT_SYNC | CONN_TRIGGERS | CONN_VIEWS | CONN_DEFENSIVE | CONN_SPILL)
+    for i in 0..12u64 { k.w32(db + DB_LIMITS + i * 4, if i == LIMIT_WORKERS { 0 } else { HARD_LIMITS[i] }) }
+    name_database(db, 0, "main")
+    name_database(db, 1, "temp")
+    k.w64(attached(db, 1) + AT_SAFETY, 1)
+    if vfs != 0 && !is_named(vfs, "unix") && !is_named(vfs, "unix-none") && !is_named(vfs, "unix-dotfile") && !is_named(vfs, "unix-excl") && !is_named(vfs, "unix-posix") && !is_named(vfs, "unix-flock") && !is_named(vfs, "unix-proxy") {
+        set_error_text(db, sqlite.codes.ERROR, "no such vfs: ${k.cstr(vfs)}")
+        return (sqlite.codes.ERROR, db)
+    }
+    let code: u64 = 0
+    let name = if path == 0 { "" } else { k.cstr(path) }
+    try { open_database(attached(db, 0), sqlite.names.read(name, flags)?)? } catch {
+        sqlite.names.BadName { code: c, message } => {
+            code = c
+            set_error_text(db, c, message)
+        }
+        sqlite.store.Fault { code: c } => {
+            code = c
+            set_error(db, c)
+        }
+    }
+    (code, db)
+}
+/// Opens the store of a database, and keeps what the name said for `sqlite3_uri_parameter`.
+pub fn open_database(at: u64, name: sqlite.names.Name) needs { guest.App } fails { sqlite.store.Fault } {
+    let parameters = name.parameters.clone()
+    let store = sqlite.store.open(name)?
+    k.w64(at + AT_STORE, store)
+    let path = sqlite.store.path(store)
+    k.w64(at + AT_FILENAME, new_filename(path, "$path-journal", "$path-wal", parameters))
+}
+pub fn name_database(db: u64, i: u64, name: str) needs { std.Unsafe, k.Sys } {
+    let at = attached(db, i)
+    let text = heap.alloc(name.len() + 1)
+    k.put_cstr(text, name)
+    k.w64(at + AT_NAME, text)
+    k.w64(at + AT_SAFETY, 3)
+    k.w64(at + AT_CACHE, if i == 1 { 0 } else { 128 })
+    k.w64(at + AT_JOURNAL_LIMIT, 32768)
+}
+
+/// Ends a connection. If statements are still there it says so and stays, or, for
+/// `sqlite3_close_v2`, goes with the last of them.
+pub fn close_connection(db: u64, later: bool) -> u64 needs { guest.App } {
+    let waiting = k.r64(db + DB_STATEMENTS) != 0
+    if waiting && !later {
+        set_error_text(db, sqlite.codes.BUSY, "unable to close due to unfinalized statements or unfinished backups")
+        return sqlite.codes.BUSY
+    }
+    k.w64(db + DB_CLOSED, 1)
+    if waiting { return 0 }
+    roll_back_all(db, 0)
+    let i = k.r64(db + DB_COUNT)
+    while i > 0 {
+        i -= 1
+        close_database(db, i)
+    }
+    drop_modules(db)
+    let f = k.r64(db + DB_FUNCTIONS)
+    while f != 0 {
+        let next = k.r64(f + FN_NEXT)
+        free_function(f)
+        f = next
+    }
+    let c = k.r64(db + DB_COLLATIONS)
+    while c != 0 {
+        let next = k.r64(c + CO_NEXT)
+        free_collation(c)
+        c = next
+    }
+    let d = k.r64(db + DB_CLIENT_DATA)
+    while d != 0 {
+        let next = k.r64(d)
+        if k.r64(d + 24) != 0 { let _ = guest.call(k.r64(d + 24), k.r64(d + 16), 0, 0, 0) }
+        heap.free(d)
+        d = next
+    }
+    if k.r64(db + DB_SCRATCH) != 0 { sqlite.store.close(k.r64(db + DB_SCRATCH)) }
+    set_error(db, 0)
+    for w in [DB_MESSAGE16, DB_LIST] { if k.r64(db + w) != 0 { heap.free(k.r64(db + w)) } }
+    k.w64(db + DB_MAGIC, 0)
+    heap.free(db)
+    0
+}
+
+/// Closes one of its databases and forgets its schema.
+pub fn close_database(db: u64, i: u64) needs { guest.App } {
+    let at = attached(db, i)
+    drop_schema(db, i)
+    if k.r64(at + AT_STORE) != 0 { sqlite.store.close(k.r64(at + AT_STORE)) }
+    if k.r64(at + AT_NAME) != 0 { heap.free(k.r64(at + AT_NAME)) }
+    free_filename(k.r64(at + AT_FILENAME))
+    let _ = k.Sys.memset(at, 0, AT_BYTES)
+}
+
+/// Lets go of an app's function: whoever made it may want to know, once for all its forms.
+pub fn free_function(f: u64) needs { guest.App } {
+    let shared = k.r64(f + FN_SHARED)
+    if shared != 0 {
+        k.w64(shared, k.r64(shared) - 1)
+        if k.r64(shared) == 0 {
+            if k.r64(f + FN_DESTROY) != 0 { let _ = guest.call(k.r64(f + FN_DESTROY), k.r64(f + FN_DATA), 0, 0, 0) }
+            heap.free(shared)
+        }
+    }
+    heap.free(f)
+}
+pub fn free_collation(c: u64) needs { guest.App } {
+    if k.r64(c + CO_DESTROY) != 0 { let _ = guest.call(k.r64(c + CO_DESTROY), k.r64(c + CO_DATA), 0, 0, 0) }
+    heap.free(k.r64(c + CO_NAME))
+    heap.free(c)
+}

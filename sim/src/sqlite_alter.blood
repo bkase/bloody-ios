@@ -1,0 +1,583 @@
+/// `ALTER TABLE`. What a definition says stays as it was written: only the names in it that mean the
+/// table or the column are replaced. To find them each definition is read again and its names are
+/// looked up, which leaves a note about what every one of them turned out to mean ([[Build.note]]).
+///
+/// The statement's program calls [[alter_now]], which works on the rows of `sqlite_schema`; only the
+/// rows of a table that loses a column are rewritten by instructions.
+namespace sqlite
+
+// What [[alter_now]] does.
+const AL_TABLE: u64 = 1
+const AL_COLUMN: u64 = 2
+const AL_ADD: u64 = 3
+const AL_DROP: u64 = 4
+
+// What it is told: what to do, the table, the number of the column, the new name or the text of the new
+// column, whether the name was in quotes, whether the new column's rules must be tried on the rows.
+const A_HOW: u64 = 0
+const A_TABLE: u64 = 8
+const A_COLUMN: u64 = 16
+const A_NEW: u64 = 24
+const A_QUOTED: u64 = 32
+const A_CHECKS: u64 = 40
+const A_BYTES: u64 = 48
+
+// ---- The statement ------------------------------------------------------------------------------------------------
+
+pub fn code_alter(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let f = item(k.r64(s + 8), 0)
+    let t = b.locate(k.r64(f + F_SCHEMA), k.r64(f + F_NAME))?
+    let i = k.r32(t + TB_DB).to_u64()
+    let name = k.cstr(k.r64(t))
+    let how = k.r32(s + 16)
+    let new = k.r64(s + 32)
+    let a = take(b.arena, A_BYTES)
+    k.w64(a + A_TABLE, keep_name(b.arena, k.r64(t)))
+    let of: u64 = 0
+    match how {
+        T_RENAME => {
+            if table_in(b.db, i, new) != 0 || index_in(b.db, i, new) != 0 { b.bad("there is already another table or index with this name: ${k.cstr(new)}")? }
+            may_alter(mut b, t)?
+            if starts_with(new, "sqlite_") && !setting(b.db, CONN_WRITABLE_SCHEMA) { b.bad("object name reserved for internal use: ${k.cstr(new)}")? }
+            if is_view(t) { b.bad("view $name may not be altered")? }
+            k.w64(a + A_HOW, AL_TABLE)
+            k.w64(a + A_NEW, keep_name(b.arena, new))
+            k.w64(a + A_QUOTED, 1)
+        }
+        T_ADD => {
+            if is_virtual(t) { b.bad("virtual tables may not be altered")? }
+            if is_view(t) { b.bad("Cannot add a column to a view")? }
+            may_alter(mut b, t)?
+            k.w64(a + A_HOW, AL_ADD)
+            k.w64(a + A_NEW, added_text(b, s))
+        }
+        _ => {
+            may_alter(mut b, t)?
+            if is_view(t) || is_virtual(t) { b.bad("cannot ${if how == T_DROP { "drop column from" } else { "rename columns of" }} ${if is_view(t) { "view" } else { "virtual table" }} \"$name\"")? }
+            let old = k.r64(s + 24)
+            of = old
+            let c = find_column_named(t, old)
+            if c < 0 {
+                b.error_at = k.r32(s + 20).to_i64()
+                b.bad("no such column: \"${k.text(b.sql + k.r32(s + 20).to_u64(), k.r32(s + 64).to_u64())}\"")?
+            }
+            k.w64(a + A_COLUMN, c.to_u64())
+            if how == T_DROP {
+                k.w64(a + A_HOW, AL_DROP)
+                let kind = if k.r32(column_of(t, c) + TC_PRIMARY) != 0 { "PRIMARY KEY" } else if (k.r32(column_of(t, c) + TC_FLAGS) & CF_UNIQUE) != 0 { "UNIQUE" } else { "" }
+                if !kind.is_empty() { b.bad("cannot drop $kind column: \"${k.cstr(old)}\"")? }
+                if columns_of(t) == 1 { b.bad("cannot drop column \"${k.cstr(old)}\": no other columns exist")? }
+            } else {
+                k.w64(a + A_HOW, AL_COLUMN)
+                k.w64(a + A_NEW, keep_name(b.arena, new))
+                let first = k.r8(b.sql + k.r32(s + 56).to_u64())
+                k.w64(a + A_QUOTED, if first == '"' || first == '\'' || first == '`' || first == '[' { 1 } else { 0 })
+            }
+        }
+    }
+    if b.ask(26, k.r64(attached(b.db, i) + AT_NAME), k.r64(t), if how == T_DROP { of } else { 0 })? { return }
+    begin_schema(mut b, i)
+    b.multi_write = true
+    if how == T_ADD { may_add(mut b, t, s, a)? }
+    let _ = b.emit4(O_SCHEMA_CALL, i.to_i32(), SD_ALTER.to_i32(), 0, a, 0)
+    if how == T_DROP { rows_without(mut b, t, k.r64(a + A_COLUMN).to_i32())? }
+}
+priv fn may_alter(mut b: Build, t: u64) needs { std.Unsafe, k.Sys } fails { Bad } { if starts_with(k.r64(t), "sqlite_") || table_is(t, TF_EPONYMOUS) || table_is(t, TF_SHADOW) && setting(b.db, CONN_DEFENSIVE) { b.bad("table ${k.cstr(k.r64(t))} may not be altered")? } }
+
+/// The definition of a new column as it was written, up to the end of the statement.
+priv fn added_text(b: Build, s: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let from = b.sql + k.r32(s + 56).to_u64()
+    let end = b.sql + k.r32(s + 60).to_u64()
+    while end > from && is_space(k.r8(end - 1)) { end -= 1 }
+    keep(b.arena, from, end - from)
+}
+
+/// Rows that are there already get a value nobody has written, so it must be a plain one.
+priv fn may_add(mut b: Build, t: u64, s: u64, a: u64) needs { guest.App } fails { Bad } {
+    let d = item(k.r64(s + 40), 0)
+    let rules = k.r64(s + 48)
+    let name = k.cstr(k.r64(d + D_NAME))
+    if find_column_named(t, k.r64(d + D_NAME)) >= 0 { b.bad("duplicate column name: $name")? }
+    let checks = false
+    let refers = false
+    let unique = false
+    for i in 0..count(rules) { match k.r32(item(rules, i) + L_KIND) {
+        T_PRIMARY => b.bad("Cannot add a PRIMARY KEY column")?
+        T_UNIQUE => { unique = true }
+        T_CHECK => { checks = true }
+        T_FOREIGN => { refers = true }
+        _ => {}
+    } }
+    if unique { b.bad("Cannot add a UNIQUE column")? }
+    let value = k.r64(d + D_DEFAULT)
+    let kept = k.r32(d + D_FLAGS) & (CF_VIRTUAL | CF_STORED)
+    if value != 0 && !is_constant_default(value) { b.bad("default value of column [$name] is not constant")? }
+    if kept == 0 {
+        if value != 0 && op_of(value) == T_NULL { value = 0 }
+        if setting(b.db, CONN_FOREIGN_KEYS) && refers && value != 0 { only_if_empty(mut b, t, "Cannot add a REFERENCES column with non-NULL default value")? }
+        if k.r32(d + D_NOT_NULL) != 0 && value == 0 { only_if_empty(mut b, t, "Cannot add a NOT NULL column with default value NULL")? }
+        let v = take(b.trees, cell.BYTES)
+        cell.set_null(v)
+        if value != 0 && !constant_cell(value, v, b.trees) { only_if_empty(mut b, t, "Cannot add a column with non-constant default")? }
+    } else if (kept & CF_STORED) != 0 { only_if_empty(mut b, t, "cannot add a STORED column")? }
+    k.w64(a + A_CHECKS, if checks || kept != 0 && k.r32(d + D_NOT_NULL) != 0 { 1 } else { 0 })
+}
+priv fn only_if_empty(mut b: Build, t: u64, why: str) needs { guest.App } fails { Bad } {
+    let raise = "raise(ABORT,${text_literal(why)})"
+    if b.ncolumns == 0 { result_names(mut b, [raise.clone()]) }
+    own_query(mut b, "SELECT $raise FROM ${written(k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))}.${written(k.r64(t))}")?
+}
+
+/// Writes all rows of a table again without column `gone`.
+priv fn rows_without(mut b: Build, t: u64, gone: i32) needs { guest.App } fails { Bad } {
+    let hole = k.r32(column_of(t, gone) + TC_PLACE).to_i32()
+    if hole < 0 { return }
+    let stored = k.r32(t + TB_STORED).to_i32()
+    let from = b.cursor()
+    let rows = b.cursor()
+    open_table(mut b, from, t, true)?
+    let _ = b.emit(O_OPEN_EPHEMERAL, rows, 2, 0)
+    let done = b.label()
+    let first = b.regs(stored.to_u64())
+    let record = b.reg()
+    let row = b.reg()
+    let end = b.label()
+    let _ = b.emit(O_REWIND, from, end, 0)
+    let top = b.here()
+    if has_rowid(t) { let _ = b.emit(O_ROWID, from, row, 0) } else { b.null_to(row) }
+    for c in 0..columns_of(t) {
+        let place = k.r32(column_of(t, c) + TC_PLACE).to_i32()
+        if place < 0 || c == gone { continue }
+        let to = first + place - (if place > hole { 1 } else { 0 })
+        // As it is in the file: whole numbers of a REAL column stay whole there.
+        if c == pk_of(t) { b.null_to(to) } else { let _ = b.emit4(O_COLUMN, from, place, to, default_cell(mut b, t, c), 0) }
+    }
+    let _ = b.emit(O_MAKE_RECORD, first, stored - 1, record)
+    // The two registers are side by side.
+    deliver(mut b, Dest { kind: TO_TABLE, at: rows }, record, 2)?
+    let _ = b.emit(O_NEXT, from, top, 0)
+    b.place(end)
+    let _ = b.emit(O_CLEAR, k.r32(t + TB_ROOT).to_i32(), k.r32(t + TB_DB).to_i32(), 0)
+    let to = b.cursor()
+    open_table(mut b, to, t, true)?
+    let _ = b.emit(O_REWIND, rows, done, 0)
+    let again = b.here()
+    let _ = b.emit(O_COLUMN, rows, 0, record)
+    let _ = b.emit(O_COLUMN, rows, 1, row)
+    if has_rowid(t) { let _ = b.emit4(O_INSERT, to, record, row, 0, P5_APPEND) } else { let _ = b.emit(O_INDEX_INSERT, to, record, 0) }
+    let _ = b.emit(O_NEXT, rows, again, 0)
+    b.place(done)
+    for c in [from, rows, to] { let _ = b.emit(O_CLOSE, c, 0, 0) }
+}
+
+// ---- When it runs ---------------------------------------------------------------------------------------------------
+
+/// A row of the schema, its texts in memory of its own.
+@derive(Copy)
+priv struct Entry {
+    db: u64
+    row: i64
+    type: u64
+    name: u64
+    table: u64
+    sql: u64
+}
+
+/// Changes the definitions as [[A_HOW]] says.
+pub fn alter_now(st: u64, i: u64, a: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let arena = arena_new()
+    try { alter_schema(st, db, i, a, arena)? } catch { sqlite.store.Fault { code } => {
+        arena_free(arena)
+        k.w64(db + DB_ALTERING, 0)
+        keep_error(db, code, { =>
+            forget_schema(db, i)
+            forget_schema(db, 1)
+        })
+        fail sqlite.store.Fault { code }
+    } }
+    arena_free(arena)
+}
+
+priv fn alter_schema(st: u64, db: u64, i: u64, a: u64, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let t = table_in(db, i, k.r64(a + A_TABLE))
+    if t == 0 { fail sqlite.store.Fault { code: sqlite.codes.SCHEMA } }
+    let new = k.r64(a + A_NEW)
+    let old = keep_name(arena, k.r64(t))
+    let after = ""
+    match k.r64(a + A_HOW) {
+        AL_TABLE => {
+            rename_table(st, i, t, new, arena)?
+            after = "after rename"
+        }
+        AL_COLUMN => {
+            test_definitions(db, i, "", !setting(db, CONN_LEGACY_ALTER), false, arena)?
+            requote(st, i, arena)?
+            rename_column(st, i, t, a, arena)?
+            after = "after rename"
+        }
+        AL_DROP => {
+            test_definitions(db, i, "", !setting(db, CONN_LEGACY_ALTER), false, arena)?
+            requote(st, i, arena)?
+            for e in entries(db, i, arena)? { if is_named(e.type, "table") && same_name(e.table, old) { drop_column(st, e, k.r64(a + A_COLUMN), arena)? } }
+            after = "after drop column"
+        }
+        _ => {
+            for e in entries(db, i, arena)? {
+                if !is_named(e.type, "table") || !same_name(e.name, old) { continue }
+                let at = k.r32(t + TB_COLUMNS_END).to_u64()
+                let one = e
+                one.sql = keep_text(arena, "${k.text(e.sql, at)}, ${k.cstr(new)}${k.cstr(e.sql + at)}")
+                write_entry(st, one)?
+            }
+            let store = store_of(db, i)
+            if sqlite.store.meta(store, sqlite.store.FORMAT_META)? < 3 { sqlite.store.set_meta(store, sqlite.store.FORMAT_META, 3)? }
+            after = "after add column"
+        }
+    }
+    schema_call(st, i, SD_BUMP, 0, 0)?
+    // Everybody reads them again; one that makes no sense any more ends it all.
+    k.w64(db + DB_ALTERING, keep_text(arena, after))
+    for j in [i, 1u64] {
+        forget_schema(db, j)
+        read_schema(db, j, 0)?
+    }
+    k.w64(db + DB_ALTERING, 0)
+    let how = k.r64(a + A_HOW)
+    test_definitions(db, i, after, how != AL_ADD && !setting(db, CONN_LEGACY_ALTER), how == AL_COLUMN || how == AL_DROP, arena)?
+    if k.r64(a + A_CHECKS) != 0 { try_rules(db, i, old)? }
+}
+
+/// Looks whether the rows of a table agree with a rule it did not have when they were written.
+priv fn try_rules(db: u64, i: u64, table: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    for said in answers(db, "PRAGMA ${written(k.r64(attached(db, i) + AT_NAME))}.quick_check(${written(table)})")? {
+        if said.starts_with("CHECK") { raise(db, "CHECK constraint failed")? }
+        if said.starts_with("NULL") { raise(db, "NOT NULL constraint failed")? }
+        if said.starts_with("non-") && said.contains(" value in") { raise(db, "type mismatch on DEFAULT")? }
+    }
+}
+
+// ---- Rows of the schema ----------------------------------------------------------------------------------------------
+
+priv fn entries(db: u64, i: u64, arena: u64) -> Vec<Entry> needs { guest.App } fails { sqlite.store.Fault } {
+    let all: Vec<Entry> = []
+    let store = store_of(db, i)
+    if store == 0 { return all }
+    let c = sqlite.store.open_cursor(store, 1, 0, false)?
+    let row = cell.make(6)
+    let more = sqlite.store.first(c)?
+    while more {
+        read_cells(db, c, row, 5)?
+        all.push(Entry { db: i, row: sqlite.store.rowid(c)?, type: kept_text(arena, row), name: kept_text(arena, row + cell.BYTES), table: kept_text(arena, row + 2 * cell.BYTES), sql: kept_text(arena, row + 4 * cell.BYTES) })
+        more = sqlite.store.next(c)?
+    }
+    cell.release_all(row, 6)
+    heap.free(row)
+    sqlite.store.close_cursor(c)
+    all
+}
+priv fn kept_text(arena: u64, v: u64) -> u64 needs { std.Unsafe, k.Sys } { if cell.kind(v) != cell.TEXT { 0 } else { keep(arena, cell.text(v).0, cell.length(v)) } }
+
+/// Is it one that was written by somebody, and that is about tables of ours?
+priv fn is_definition(e: Entry) -> bool needs { std.Unsafe } { e.sql != 0 && e.name != 0 && e.type != 0 && !starts_with(e.name, "sqlite_") && !starts_with(e.sql, "create virtual") }
+
+/// Gives a row its names and its text.
+priv fn write_entry(st: u64, e: Entry) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let c = sqlite.store.open_cursor(store_of(db, e.db), 1, 0, true)?
+    let row = cell.make(6)
+    if sqlite.store.find_row(c, e.row, sqlite.store.EQUAL)? {
+        read_cells(db, c, row, 5)?
+        for (n, text) in [(1u64, e.name), (2, e.table), (4, e.sql)] { if text != 0 { cell.set_there(row + n * cell.BYTES, cell.TEXT, text, k.cstr_len(text), cell.F_STATIC) } }
+        let v = row + 5 * cell.BYTES
+        make_record(st, row, 5, 0, v)?
+        sqlite.store.insert_row(c, e.row, k.r64(v + cell.V_WORD), cell.length(v), 0)?
+    }
+    cell.release_all(row, 6)
+    heap.free(row)
+    sqlite.store.close_cursor(c)
+    touched(db, e.db)
+}
+
+// ---- What names mean ---------------------------------------------------------------------------------------------------
+
+/// Which names of a definition are looked for.
+@derive(Copy)
+priv struct Sought {
+    /// 0 none: it is only tried whether the definition makes sense.
+    what: u64 = 0
+    /// Views and triggers are gone through as well, not only read.
+    inside: bool = false
+    table: u64 = 0
+    column: i32 = 0
+    /// Keys of other tables name it too.
+    keys: bool = true
+}
+const SEEK_TEXTS: u64 = 1
+const SEEK_COLUMN: u64 = 2
+const SEEK_TABLE: u64 = 3
+
+priv struct Nonsense { code: u64, message: str }
+
+/// Reads a definition and finds the places of the names that are looked for, in their order.
+priv fn places(db: u64, e: Entry, sought: Sought) -> Vec<Written> needs { guest.App } fails { Nonsense } {
+    let b = new_build(db)
+    b.sql = e.sql
+    b.noting = true
+    b.home = if e.db == 1 { -1 } else { e.db.to_i64() }
+    let p = parser(b.trees, e.sql, e.sql + k.cstr_len(e.sql))
+    p.renaming = true
+    p.max_depth = 0
+    let found: Vec<Written> = []
+    let failed: Option<u32> = .None
+    try {
+        let names = names_in(mut b, mut p, e, sought)?
+        for w in p.written { if names.contains(w.name) { found.push(w) } }
+    } catch { Bad { code } => { failed = .Some(code) } }
+    let message = if p.message.is_empty() { b.message.clone() } else { p.message.clone() }
+    arena_free(b.trees)
+    arena_free(b.arena)
+    if failed is .Some(code) { fail Nonsense { code: code.to_u64(), message } }
+    found
+}
+
+/// Addresses of the names that were found.
+priv fn names_in(mut b: Build, mut p: Parser, e: Entry, sought: Sought) -> Vec<u64> needs { guest.App } fails { Bad } {
+    let s = parse(mut p)?
+    let names: Vec<u64> = []
+    let t = sought.table
+    let old = if sought.what == SEEK_COLUMN { k.r64(column_of(t, sought.column)) } else { 0u64 }
+    // The table as this definition makes it, if it is the one that is altered.
+    let own: u64 = 0
+    match k.r32(s) {
+        K_CREATE_VIEW => if sought.inside { prepare_select(mut b, -1, k.r64(s + 32))? }
+        K_CREATE_TRIGGER => {
+            let f = item(k.r64(s + 24), 0)
+            let trigger = make_trigger(mut b, b.trees, s, e.db, e.sql)?
+            let table = table_in(b.db, k.r32(trigger + TR_TABLE_DB).to_u64(), k.r64(trigger + TR_TABLE))
+            if sought.inside { look_inside(mut b, trigger, table)? }
+            if table == t && t != 0 {
+                if sought.what == SEEK_TABLE { names.push(k.r64(f + F_NAME)) }
+                if old != 0 { for i in 0..count(k.r64(s + 64)) { push_if(mut names, k.r64(item(k.r64(s + 64), i)), old) } }
+            }
+        }
+        K_CREATE_INDEX => {
+            let table = table_in(b.db, e.db, k.r64(s + 24))
+            if table == 0 { b.bad("no such table: ${k.cstr(k.r64(attached(b.db, e.db) + AT_NAME))}.${k.cstr(k.r64(s + 24))}")? }
+            check_index_words(mut b, table, make_index(mut b, b.trees, table, s, 0)?)?
+            if table == t {
+                if sought.what == SEEK_TABLE { names.push(k.r64(s + 24)) }
+                if old != 0 { push_terms(mut names, k.r64(s + 32), old) }
+            }
+        }
+        K_CREATE_TABLE => {
+            let made = make_table(mut b, b.trees, s, e.db, 0)?
+            if t != 0 && e.db == k.r32(t + TB_DB).to_u64() && same_name(k.r64(made), k.r64(t)) {
+                own = made
+                if sought.what == SEEK_TABLE { names.push(k.r64(s + 16)) }
+                if old != 0 { names.push(k.r64(item(k.r64(s + 24), sought.column.to_u64()) + D_NAME)) }
+            }
+            let rules = k.r64(s + 32)
+            for i in 0..count(rules) {
+                let l = item(rules, i)
+                if own != 0 && old != 0 {
+                    push_terms(mut names, k.r64(l + L_LIST), old)
+                    let children = k.r64(l + L_CHILD_COLUMNS)
+                    for j in 0..count(children) { push_if(mut names, k.r64(item(children, j)), old) }
+                }
+                if k.r32(l + L_KIND) != T_FOREIGN || t == 0 || !same_name(k.r64(l + L_PARENT), k.r64(t)) { continue }
+                if sought.what == SEEK_TABLE && sought.keys { names.push(k.r64(l + L_PARENT)) }
+                let parents = k.r64(l + L_PARENT_COLUMNS)
+                if old != 0 { for j in 0..count(parents) { push_if(mut names, k.r64(item(parents, j)), old) } }
+            }
+        }
+        _ => {}
+    }
+    for n in b.notes {
+        let hit = match sought.what {
+            SEEK_TEXTS => n.column == NOTE_TEXT
+            SEEK_COLUMN => n.column == sought.column && (n.table == t || n.table == own)
+            SEEK_TABLE => n.column == NOTE_TABLE && sought.inside && (n.table == t || n.table == own)
+            _ => false
+        }
+        if hit { names.push(n.name) }
+    }
+    names
+}
+priv fn push_if(mut names: Vec<u64>, name: u64, old: u64) needs { std.Unsafe } { if same_name(name, old) { names.push(name) } }
+/// Terms of an index or a constraint that are nothing but the column.
+priv fn push_terms(mut names: Vec<u64>, list: u64, old: u64) needs { std.Unsafe } {
+    for i in 0..count(list) {
+        let (e, _) = bare_term(k.r64(item(list, i)))
+        if op_of(e) == X_COLUMN || op_of(e) == T_STRING { push_if(mut names, k.r64(e + E_TEXT), old) }
+    }
+}
+
+/// Goes through all a trigger does, as if to compile it.
+priv fn look_inside(mut b: Build, trigger: u64, table: u64) needs { guest.App } fails { Bad } {
+    if table == 0 { b.bad("no such table: ${k.cstr(k.r64(attached(b.db, k.r32(trigger + TR_TABLE_DB).to_u64()) + AT_NAME))}.${k.cstr(k.r64(trigger + TR_TABLE))}")? }
+    if is_view(table) { name_view(mut b, table)? }
+    let inner = trigger_build(b, trigger, table, 0)
+    inner.noting = true
+    let failed: Option<u32> = .None
+    try { trigger_body(mut inner, trigger)? } catch { Bad { code } => { failed = .Some(code) } }
+    b.notes.append_copy(inner.notes)
+    b.message = inner.message.clone()
+    if failed is .Some(code) { fail Bad { code } }
+}
+
+// ---- Trying and rewriting ------------------------------------------------------------------------------------------------
+
+/// Tries whether the definitions of a database and of `temp` make sense, and what views and triggers say
+/// too if `inside`. `strict`: texts must be in single quotes.
+priv fn test_definitions(db: u64, i: u64, when: str, inside: bool, strict: bool, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let quotes = k.r64(db + DB_FLAGS) & (CONN_DQS_DML | CONN_DQS_DDL)
+    if strict { set_setting(db, CONN_DQS_DML | CONN_DQS_DDL, false) }
+    let wrong: Option<(Entry, str)> = .None
+    for j in 0..2u64 {
+        if j == 1 && i == 1 { break }
+        for e in entries(db, if j == 1 { 1 } else { i }, arena)? {
+            if !is_definition(e) || wrong.is_some() { continue }
+            try { let _ = places(db, e, Sought { inside })? } catch { Nonsense { code, message } => {
+                let _ = code
+                wrong = .Some((e, message))
+            } }
+        }
+    }
+    k.w64(db + DB_FLAGS, k.r64(db + DB_FLAGS) | quotes)
+    if wrong is .Some(w) { if !setting(db, CONN_WRITABLE_SCHEMA) { in_error(db, w.0.type, w.0.name, when, w.1)? } }
+}
+/// The words for a definition that does not make sense.
+pub fn in_error(db: u64, type: u64, name: u64, when: str, why: str) needs { std.Unsafe, k.Sys } fails { sqlite.store.Fault } { raise(db, "error in ${k.cstr(type)} ${k.cstr(name)}${if when.is_empty() { "" } else { " " }}$when: $why")? }
+
+/// Puts texts that stand in double quotes into single ones, so that no column to come takes them for its name.
+priv fn requote(st: u64, i: u64, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    for j in 0..2u64 {
+        if j == 1 && i == 1 { break }
+        for e in entries(db, if j == 1 { 1 } else { i }, arena)? {
+            if !is_definition(e) { continue }
+            let found: Vec<Written> = []
+            try { found = places(db, e, Sought { what: SEEK_TEXTS, inside: true })? } catch { Nonsense { code, message } => {
+                let _ = message
+                if setting(db, CONN_WRITABLE_SCHEMA) { continue }
+                set_error(db, code)
+                fail sqlite.store.Fault { code }
+            } }
+            rewrite(st, e, found, 0, false, arena)?
+        }
+    }
+}
+
+/// Writes a definition with another name in the places that were found, or with their texts in
+/// single quotes if there is none.
+priv fn rewrite(st: u64, e: Entry, found: [Written], name: u64, quoted: bool, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    if found.is_empty() { return }
+    let one = e
+    one.sql = with_names(arena, e.sql, found, name, quoted)
+    write_entry(st, one)?
+}
+priv fn with_names(arena: u64, sql: u64, found: [Written], name: u64, quoted: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = Text.new()
+    let at: u64 = 0
+    for w in found {
+        let from = w.at.to_u64()
+        let end = from + w.len.to_u64()
+        t.add(sql + at, from - at)
+        let next = k.r8(sql + end)
+        if name == 0 {
+            t.say(text_literal(k.cstr(w.name)))
+            if next == '\'' { t.push(' ') }
+        } else if !quoted && is_name_byte(k.r8(sql + from)) { t.say(k.cstr(name)) } else {
+            t.say("\"${k.cstr(name).replace("\"", "\"\"")}\"")
+            // Two of them side by side would be one inside a name.
+            if next == '"' { t.push(' ') }
+        }
+        at = end
+    }
+    t.add(sql + at, k.cstr_len(sql + at))
+    let _ = t.ended()
+    let made = keep(arena, t.at, t.n)
+    t.free()
+    made
+}
+
+priv fn rename_column(st: u64, i: u64, t: u64, a: u64, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let sought = Sought { what: SEEK_COLUMN, inside: true, table: t, column: k.r64(a + A_COLUMN).to_i32() }
+    for j in 0..2u64 {
+        if j == 1 && i == 1 { break }
+        for e in entries(db, if j == 1 { 1 } else { i }, arena)? {
+            if !is_definition(e) || is_named(e.type, "index") && !same_name(e.table, k.r64(t)) { continue }
+            if j == 1 && !is_named(e.type, "trigger") && !is_named(e.type, "view") { continue }
+            rewrite(st, e, places_or_error(db, e, sought)?, k.r64(a + A_NEW), k.r64(a + A_QUOTED) != 0, arena)?
+        }
+    }
+}
+priv fn places_or_error(db: u64, e: Entry, sought: Sought) -> Vec<Written> needs { guest.App } fails { sqlite.store.Fault } {
+    let found: Vec<Written> = []
+    try { found = places(db, e, sought)? } catch { Nonsense { code, message } => {
+        let _ = code
+        if !setting(db, CONN_WRITABLE_SCHEMA) { in_error(db, e.type, e.name, "", message)? }
+    } }
+    found
+}
+
+priv fn rename_table(st: u64, i: u64, t: u64, new: u64, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let old = keep_name(arena, k.r64(t))
+    let legacy = setting(db, CONN_LEGACY_ALTER)
+    let sought = Sought { what: SEEK_TABLE, inside: !legacy, table: t, keys: !legacy || setting(db, CONN_FOREIGN_KEYS) }
+    for e in entries(db, i, arena)? {
+        if e.name == 0 || e.type == 0 { continue }
+        let one = e
+        if e.sql != 0 && !starts_with(e.name, "sqlite_") && !(is_named(e.type, "index") && !same_name(e.table, old)) {
+            let found = places_or_error(db, e, sought)?
+            if !found.is_empty() { one.sql = with_names(arena, e.sql, found, new, true) }
+        }
+        if e.table != 0 && same_name(e.table, old) && !is_named(e.type, "view") {
+            one.table = new
+            if is_named(e.type, "table") { one.name = new } else if is_named(e.type, "index") && starts_with(e.name, "sqlite_autoindex") { one.name = keep_text(arena, "sqlite_autoindex_${k.cstr(new)}${k.cstr(e.name + 17 + k.cstr_len(old))}") }
+        }
+        if one.sql != e.sql || one.table != e.table { write_entry(st, one)? }
+    }
+    if table_in(db, i, keep_text(arena, "sqlite_sequence")) != 0 { exec_quietly(db, "UPDATE ${written(k.r64(attached(db, i) + AT_NAME))}.sqlite_sequence SET name = ${text_literal(k.cstr(new))} WHERE name = ${text_literal(k.cstr(old))}")? }
+    if i != 1 {
+        for e in entries(db, 1, arena)? {
+            if e.sql == 0 || !is_named(e.type, "trigger") && !is_named(e.type, "view") { continue }
+            let found = places_or_error(db, e, sought)?
+            let one = e
+            if !found.is_empty() { one.sql = with_names(arena, e.sql, found, new, true) }
+            if is_named(e.type, "trigger") && same_name(e.table, old) && table_in(db, 1, old) == 0 { one.table = new }
+            if one.sql != e.sql || one.table != e.table { write_entry(st, one)? }
+        }
+    }
+    if is_virtual(t) { rename_virtual(db, t, new)? }
+}
+
+/// Cuts a column out of the definition of its table: from its name to that of the next, or for the last
+/// one from the comma in front of it to where the columns end.
+priv fn drop_column(st: u64, e: Entry, c: u64, arena: u64) needs { guest.App } fails { sqlite.store.Fault } {
+    let db = k.r64(st + ST_DB)
+    let p = parser(arena, e.sql, e.sql + k.cstr_len(e.sql))
+    p.renaming = true
+    p.max_depth = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    try {
+        let s = parse(mut p)?
+        let columns = k.r64(s + 24)
+        for w in p.written {
+            if w.name == k.r64(item(columns, c) + D_NAME) { from = w.at.to_u64() }
+            if c + 1 < count(columns) && w.name == k.r64(item(columns, c + 1) + D_NAME) { to = w.at.to_u64() }
+        }
+        if to == 0 {
+            to = k.r32(s + 64).to_u64()
+            while from > 0 && k.r8(e.sql + from) != ',' { from -= 1 }
+        }
+    } catch { Bad { code } => fail sqlite.store.Fault { code: code.to_u64() } }
+    let one = e
+    one.sql = keep_text(arena, "${k.text(e.sql, from)}${k.cstr(e.sql + to)}")
+    write_entry(st, one)?
+    let _ = db
+}

@@ -1,0 +1,433 @@
+/// `printf` as SQLite has it, for the SQL function `format` and for C's `sqlite3_mprintf`.
+namespace sqlite
+
+/// Bytes that grow, in a block of the app's heap.
+pub struct Text {
+    pub at: u64 = 0
+    pub n: u64 = 0
+    pub room: u64 = 0
+}
+
+pub fn Text.new() -> Text { Text {} }
+pub fn Text.want(mut t: Text, more: u64) needs { std.Unsafe, k.Sys } {
+    if t.n + more + 1 <= t.room { return }
+    let room = std.num.max(64, (t.n + more) * 3 / 2 + 1)
+    let new = heap.alloc(room)
+    if t.n > 0 { let _ = k.Sys.memcpy(new, t.at, t.n) }
+    if t.at != 0 { heap.free(t.at) }
+    t.at = new
+    t.room = room
+}
+pub fn Text.push(mut t: Text, c: u8) needs { std.Unsafe, k.Sys } {
+    t.want(1)
+    k.w8(t.at + t.n, c)
+    t.n += 1
+}
+pub fn Text.add(mut t: Text, at: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    if n == 0 { return }
+    t.want(n)
+    let _ = k.Sys.memcpy(t.at + t.n, at, n)
+    t.n += n
+}
+pub fn Text.say(mut t: Text, s: str) needs { std.Unsafe, k.Sys } {
+    t.want(s.len())
+    k.put_bytes(t.at + t.n, s)
+    t.n += s.len()
+}
+pub fn Text.repeat(mut t: Text, c: u8, times: u64) needs { std.Unsafe, k.Sys } {
+    t.want(times)
+    let _ = k.Sys.memset(t.at + t.n, c.to_i32(), times)
+    t.n += times
+}
+pub fn Text.int(mut t: Text, i: i64) needs { std.Unsafe, k.Sys } {
+    t.want(24)
+    t.n += cell.put_int(t.at + t.n, i)
+}
+/// Its block with a 0 at the end, which is the caller's from now on.
+pub fn Text.ended(mut t: Text) -> u64 needs { std.Unsafe, k.Sys } {
+    t.want(1)
+    k.w8(t.at + t.n, 0)
+    t.at
+}
+pub fn Text.free(t: Text) needs { std.Unsafe, k.Sys } { if t.at != 0 { heap.free(t.at) } }
+
+/// What the letters of a format take: values of SQL, or a `va_list` of C.
+pub struct Arguments {
+    /// The next value, and how many there are.
+    pub values: u64
+    pub left: u64
+    /// The next word of a `va_list`, or 0.
+    pub list: u64
+    pub db: u64
+    pub most: u64
+    pub failed: bool = false
+}
+
+priv fn Arguments.word(mut a: Arguments) -> u64 needs { std.Unsafe } {
+    let v = k.r64(a.list)
+    a.list += 8
+    v
+}
+priv fn Arguments.value(mut a: Arguments) -> u64 {
+    if a.left == 0 { return 0 }
+    a.left -= 1
+    a.values += cell.BYTES
+    a.values - cell.BYTES
+}
+priv fn Arguments.int(mut a: Arguments, long: bool) -> i64 needs { std.Unsafe, k.Sys } {
+    if a.list != 0 {
+        let v = a.word()
+        return if long { v.to_i64() } else { v.to_u32().to_i32().to_i64() }
+    }
+    let v = a.value()
+    if v == 0 { 0 } else { cell.to_int(v) }
+}
+priv fn Arguments.real(mut a: Arguments) -> f64 needs { std.Unsafe, k.Sys } {
+    if a.list != 0 { return std.f64.from_bits(a.word()) }
+    let v = a.value()
+    if v == 0 { 0.0 } else { cell.to_real(v) }
+}
+/// Address and length of a text; the address is 0 for NULL.
+priv fn Arguments.text(mut a: Arguments, limit: i64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    if a.list != 0 {
+        let at = a.word()
+        if at == 0 { return (0, 0) }
+        if limit < 0 { return (at, k.cstr_len(at)) }
+        // It may have no end if there is a limit.
+        let n: u64 = 0
+        while n < limit.to_u64() * 4 + 4 && k.r8(at + n) != 0 { n += 1 }
+        return (at, n)
+    }
+    let v = a.value()
+    if v == 0 || cell.is_null(v) { return (0, 0) }
+    let (at, n) = cell.text(v)
+    // A 0 inside ends it.
+    for i in 0..n { if k.r8(at + i) == 0 { return (at, i) } }
+    (at, n)
+}
+
+struct Spec {
+    left: bool = false
+    plus: u8 = 0
+    zero: bool = false
+    alternate: bool = false
+    exact: bool = false
+    comma: bool = false
+    width: u64 = 0
+    places: i64 = -1
+    long: bool = false
+}
+
+/// Writes what the format at `f` says.
+pub fn format(f: u64, mut a: Arguments) -> Text needs { std.Unsafe, k.Sys } {
+    let t = Text.new()
+    t.want(1)
+    let p = f
+    while true {
+        let c = k.r8(p)
+        if c == 0 { break }
+        if c != '%' {
+            let q = p
+            while k.r8(q) != 0 && k.r8(q) != '%' { q += 1 }
+            t.add(p, q - p)
+            p = q
+            continue
+        }
+        p += 1
+        if k.r8(p) == 0 {
+            t.push('%')
+            break
+        }
+        let s = Spec {}
+        while true {
+            match k.r8(p) {
+                '-' => { s.left = true }
+                '+' => { s.plus = '+' }
+                ' ' => { s.plus = ' ' }
+                '#' => { s.alternate = true }
+                '!' => { s.exact = true }
+                '0' => { s.zero = true }
+                ',' => { s.comma = true }
+                _ => break
+            }
+            p += 1
+        }
+        if k.r8(p) == '*' {
+            let w = a.int(false)
+            if w < 0 { s.left = true }
+            s.width = std.num.min(w.abs().to_u64(), 0x7fff_ffff)
+            p += 1
+        } else {
+            while is_digit(k.r8(p)) {
+                s.width = std.num.min(s.width * 10 + (k.r8(p) - '0').to_u64(), 0x7fff_ffff)
+                p += 1
+            }
+        }
+        if k.r8(p) == '.' {
+            p += 1
+            s.places = 0
+            if k.r8(p) == '*' {
+                s.places = a.int(false)
+                if s.places < 0 { s.places = if s.places == std.i64.MIN { -1 } else { -s.places } }
+                p += 1
+            } else {
+                while is_digit(k.r8(p)) {
+                    s.places = std.num.min(s.places * 10 + (k.r8(p) - '0').to_i64(), 0x7fff_ffff)
+                    p += 1
+                }
+            }
+        }
+        while k.r8(p) == 'l' {
+            s.long = true
+            p += 1
+        }
+        let letter = k.r8(p)
+        p += 1
+        if s.width > a.most || s.places > a.most.to_i64() {
+            a.failed = true
+            break
+        }
+        match letter {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p' | 'r' => whole(mut t, s, letter, if letter == 'p' { a.int(true) } else { a.int(s.long || a.list == 0) })
+            'f' | 'e' | 'E' | 'g' | 'G' => {
+                let r = a.real()
+                fraction(mut t, s, letter, r)
+            }
+            '%' => padded(mut t, s, 0, 1, "%")
+            'c' => {
+                let one: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let _ = one
+                let b = heap.alloc(8)
+                let n: u64 = 1
+                if a.list != 0 { n = put_utf8(b, a.int(false).to_u32()) } else {
+                    let (at, m) = a.text(-1)
+                    if m == 0 { k.w8(b, 0) } else {
+                        let (c, l) = utf8_at(at, at + m)
+                        let _ = c
+                        let _ = k.Sys.memcpy(b, at, l)
+                        n = l
+                    }
+                    if m == 0 { n = 0 }
+                }
+                let times = if s.places > 1 { s.places.to_u64() } else { 1 }
+                let all = heap.alloc(n * times + 1)
+                for i in 0..times { let _ = k.Sys.memcpy(all + i * n, b, n) }
+                s.exact = true
+                bytes(mut t, s, all, n * times)
+                heap.free(all)
+                heap.free(b)
+            }
+            's' | 'z' => {
+                let (at, n) = a.text(s.places)
+                let n = shortened(at, n, s)
+                bytes(mut t, s, at, n)
+                if letter == 'z' && a.list != 0 && at != 0 { heap.free(at) }
+            }
+            'q' | 'Q' | 'w' => {
+                let (at, n) = a.text(s.places)
+                if at == 0 { bytes_of(mut t, s, if letter == 'Q' { "NULL" } else { "(NULL)" }) } else {
+                    let n = shortened(at, n, s)
+                    let quote: u8 = if letter == 'w' { '"' } else { '\'' }
+                    let inner = Text.new()
+                    if letter == 'Q' { inner.push(quote) }
+                    for i in 0..n {
+                        let c = k.r8(at + i)
+                        inner.push(c)
+                        if c == quote { inner.push(c) }
+                    }
+                    if letter == 'Q' { inner.push(quote) }
+                    bytes(mut t, s, inner.at, inner.n)
+                    inner.free()
+                }
+            }
+            'n' => {}
+            // Whatever follows a letter nobody knows is left out.
+            _ => break
+        }
+        if t.n > a.most {
+            a.failed = true
+            break
+        }
+    }
+    let _ = t.ended()
+    t
+}
+
+/// How many bytes of a text the precision leaves.
+priv fn shortened(at: u64, n: u64, s: Spec) -> u64 needs { std.Unsafe } {
+    if s.places < 0 { return n }
+    if !s.exact { return std.num.min(n, s.places.to_u64()) }
+    let m: u64 = 0
+    for _ in 0..s.places.to_u64() {
+        if m >= n { break }
+        m += 1
+        while m < n && (k.r8(at + m) & 0xc0) == 0x80 { m += 1 }
+    }
+    m
+}
+priv fn bytes_of(mut t: Text, s: Spec, text: str) needs { std.Unsafe, k.Sys } { padded(mut t, s, 0, text.len(), text) }
+priv fn bytes(mut t: Text, s: Spec, at: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let wide = if s.exact { characters(at, n, false) } else { n }
+    let fill = if s.width > wide { s.width - wide } else { 0 }
+    if !s.left { t.repeat(' ', fill) }
+    t.add(at, n)
+    if s.left { t.repeat(' ', fill) }
+}
+priv fn padded(mut t: Text, s: Spec, _at: u64, n: u64, text: str) needs { std.Unsafe, k.Sys } {
+    let fill = if s.width > n { s.width - n } else { 0 }
+    if !s.left { t.repeat(' ', fill) }
+    t.say(text)
+    if s.left { t.repeat(' ', fill) }
+}
+
+/// Puts sign, zeros and digits together.
+priv fn number(mut t: Text, s: Spec, front: str, digits: [u8]) needs { std.Unsafe, k.Sys } {
+    let n = front.len() + digits.len()
+    let fill = if s.width > n { s.width - n } else { 0 }
+    if !s.left && !s.zero { t.repeat(' ', fill) }
+    t.say(front)
+    if !s.left && s.zero { t.repeat('0', fill) }
+    for d in digits { t.push(d) }
+    if s.left { t.repeat(' ', fill) }
+}
+
+priv fn whole(mut t: Text, s: Spec, letter: u8, v: i64) needs { std.Unsafe, k.Sys } {
+    let signed = letter == 'd' || letter == 'i' || letter == 'r'
+    let base: u64 = match letter {
+        'x' | 'X' | 'p' => 16
+        'o' => 8
+        _ => 10
+    }
+    let u = if signed && v < 0 { (~v.to_u64()).wrapping_add(1) } else if !signed && !s.long && false { v.to_u32().to_u64() } else { v.to_u64() }
+    let front = if signed && v < 0 { "-" } else if signed && s.plus != 0 { if s.plus == '+' { "+" } else { " " } } else { "" }
+    if letter == 'p' { front = "" }
+    let out: Vec<u8> = []
+    let rest = u
+    while true {
+        let d = (rest % base).to_u8()
+        out.push(if d < 10 { '0' + d } else if letter == 'X' { 'A' + d - 10 } else { 'a' + d - 10 })
+        rest = rest / base
+        if rest == 0 { break }
+    }
+    let least = if s.places > 0 { s.places.to_u64() } else { 1 }
+    if s.zero && !s.left && s.width > front.len() && s.width - front.len() > least && !s.comma { least = s.width - front.len() }
+    while out.len() < least { out.push('0') }
+    out.reverse()
+    if s.comma && base == 10 {
+        let with: Vec<u8> = []
+        for i in 0..out.len() {
+            if i > 0 && (out.len() - i) % 3 == 0 { with.push(',') }
+            with.push(out[i])
+        }
+        out = with
+    }
+    if letter == 'r' {
+        let end = match u % 10 {
+            1 if u % 100 != 11 => "st"
+            2 if u % 100 != 12 => "nd"
+            3 if u % 100 != 13 => "rd"
+            _ => "th"
+        }
+        for i in 0..end.len() { out.push(end.byte(i)) }
+    }
+    if s.alternate && u != 0 && base != 10 { front = if base == 8 { "0" } else if letter == 'X' { "0X" } else { "0x" } }
+    number(mut t, s, front, out)
+}
+
+priv fn fraction(mut t: Text, s: Spec, letter: u8, r: f64) needs { std.Unsafe, k.Sys } {
+    let places = if s.places < 0 { 6 } else { std.num.min(s.places, 100_000_000) }
+    let general = letter == 'g' || letter == 'G'
+    if general && places == 0 { places = 1 }
+    if r.is_nan() { return bytes_of(mut t, s, if s.zero { "null" } else { "NaN" }) }
+    if r.is_infinite() {
+        if s.zero { return number(mut t, s, if r < 0.0 { "-" } else { "" }, b"9.0e+999") }
+        return bytes_of(mut t, s, if r < 0.0 { "-Inf" } else if s.plus != 0 { if s.plus == '+' { "+Inf" } else { " Inf" } } else { "Inf" })
+    }
+    let d = cell.digits_of(r, if letter == 'f' { places } else if general { places } else { places + 1 }, letter == 'f', if s.exact { 26 } else { 16 })
+    let front = if d.negative { "-" } else if s.plus == '+' { "+" } else if s.plus == ' ' { " " } else { "" }
+    let e = d.point - 1
+    let power = letter == 'e' || letter == 'E'
+    let strip = s.exact
+    if general {
+        places -= 1
+        strip = !s.alternate
+        if e < -4 || e > places { power = true } else { places -= e }
+    }
+    let out: Vec<u8> = []
+    let next: u64 = 0
+    // Before the point.
+    if power {
+        out.push(if d.digits.is_empty() { '0' } else { d.digits[0] })
+        next = 1
+    } else if d.point <= 0 { out.push('0') } else {
+        for i in 0..d.point.to_u64() { out.push(if i < d.digits.len() { d.digits[i] } else { '0' }) }
+        next = d.point.to_u64()
+    }
+    if s.comma && !power {
+        let with: Vec<u8> = []
+        for i in 0..out.len() {
+            if i > 0 && (out.len() - i) % 3 == 0 { with.push(',') }
+            with.push(out[i])
+        }
+        out = with
+    }
+    // Behind it.
+    let point = places > 0 || s.alternate || s.exact
+    if point { out.push('.') }
+    let lead = if power || d.point >= 0 { 0 } else { -d.point }
+    for i in 0..std.num.max(places, 0) {
+        if i < lead { out.push('0') } else {
+            out.push(if next < d.digits.len() { d.digits[next] } else { '0' })
+            next += 1
+        }
+    }
+    if strip && point {
+        while out[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+        if out[out.len() - 1] == '.' { if s.exact { out.push('0') } else { out.truncate(out.len() - 1) } }
+    } else if point && out[out.len() - 1] == '.' && s.exact { out.push('0') }
+    if power {
+        let e = if d.digits.is_empty() { 0 } else { e }
+        out.push(if letter == 'E' || letter == 'G' { 'E' } else { 'e' })
+        out.push(if e < 0 { '-' } else { '+' })
+        let x = e.abs().to_u64()
+        if x >= 100 { out.push('0' + (x / 100).to_u8()) }
+        out.push('0' + (x / 10 % 10).to_u8())
+        out.push('0' + (x % 10).to_u8())
+    }
+    number(mut t, s, front, out)
+}
+
+/// A value as it would be written in a statement.
+pub fn quote_value(mut t: Text, v: u64) needs { std.Unsafe, k.Sys } {
+    match cell.kind(v) {
+        cell.INTEGER => t.int(cell.int(v))
+        cell.REAL => {
+            let r = cell.real(v)
+            if r.is_infinite() { return t.say(if r < 0.0 { "-9.0e+999" } else { "9.0e+999" }) }
+            t.want(40)
+            let n = cell.put_real(t.at + t.n, r)
+            if cell.read_real(t.at + t.n, n) == r { t.n += n } else { fraction(mut t, Spec { exact: true, places: 20 }, 'e', r) }
+        }
+        cell.TEXT => {
+            let (at, n) = cell.text(v)
+            t.push('\'')
+            for i in 0..n {
+                let c = k.r8(at + i)
+                if c == 0 { break }
+                t.push(c)
+                if c == '\'' { t.push(c) }
+            }
+            t.push('\'')
+        }
+        cell.BLOB => {
+            let (at, n) = cell.text(v)
+            t.say("X'")
+            for i in 0..n {
+                t.push(HEX.byte((k.r8(at + i) >> 4).to_u64()))
+                t.push(HEX.byte((k.r8(at + i) & 15).to_u64()))
+            }
+            t.push('\'')
+        }
+        _ => t.say("NULL")
+    }
+}

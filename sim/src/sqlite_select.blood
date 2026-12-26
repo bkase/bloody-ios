@@ -1,0 +1,1216 @@
+/// Queries as instructions: [[code_select]] writes one down and sends its rows to a [[Dest]].
+namespace sqlite
+
+/// Where the rows of a query go.
+pub struct Dest {
+    pub kind: u32
+    /// A cursor, a register or a co-routine's register, as the kind says.
+    pub at: i32 = 0
+    pub n: i32 = 0
+    pub letters: u64 = 0
+    /// Registers that a row is put into, if it matters which.
+    pub first: i32 = 0
+    /// The order of the sorter at `at`, for [[TO_SORTER]] and queues.
+    pub order: u64 = 0
+    /// Rows that were there already, for a recursive `UNION`.
+    pub seen: i32 = -1
+    /// About how many rows came.
+    pub rows: i32 = 0
+}
+
+/// To the app.
+pub const TO_OUTPUT: u32 = 1
+/// Registers from `at` on hold the row.
+pub const TO_MEMORY: u32 = 2
+/// Register `at` is 1.
+pub const TO_EXISTS: u32 = 3
+/// Into index `at`, with affinities.
+pub const TO_SET: u32 = 4
+/// Into table `at`, one after the other.
+pub const TO_TABLE: u32 = 5
+/// To whoever waits by register `at`.
+pub const TO_COROUTINE: u32 = 6
+/// Into index `at`, or out of it.
+pub const TO_UNION: u32 = 7
+pub const TO_EXCEPT: u32 = 8
+/// Into the queue of a recursive query.
+pub const TO_QUEUE: u32 = 9
+pub const TO_SORTER: u32 = 10
+pub const TO_NOWHERE: u32 = 11
+/// Into table `at` under the number that comes first.
+pub const TO_ROWS: u32 = 12
+
+/// Rows on their way through a sorter.
+pub struct Sorting {
+    pub cursor: i32
+    pub order: u64
+    /// For each result where it is in the sorter's row.
+    pub places: Vec<i32> = []
+    pub width: i32 = 0
+}
+
+/// How doubles are left out.
+pub struct Doubles {
+    pub kind: u32 = DISTINCT_NO
+    pub cursor: i32 = -1
+    /// The row before this one, and whether there was one.
+    pub before: i32 = 0
+    pub order: u64 = 0
+}
+
+/// Writes a query down.
+pub fn code_select(mut b: Build, select: u64, mut dest: Dest) needs { guest.App } fails { Bad } {
+    b.depth += 1
+    if b.depth > 400 { b.bad("parser stack overflow")? }
+    if b.ask(21, 0, 0, 0)? {
+        b.depth -= 1
+        return
+    }
+    let s = select
+    let flags = k.r32(s + S_FLAGS)
+    // Order says nothing where only the set of rows counts.
+    if (dest.kind == TO_EXISTS || dest.kind == TO_UNION || dest.kind == TO_EXCEPT || dest.kind == TO_SET) && k.r64(s + S_LIMIT) == 0 || dest.kind == TO_EXISTS {
+        k.w64(s + S_ORDER, 0)
+        if dest.kind == TO_EXISTS { k.w32(s + S_FLAGS, flags & ~SF_DISTINCT) }
+    }
+    if k.r64(s + S_PRIOR) != 0 { code_compound(mut b, s, mut dest)? } else { code_simple(mut b, s, mut dest)? }
+    b.depth -= 1
+}
+
+// ---- Limits ---------------------------------------------------------------------------------------------------------
+
+/// Works out `LIMIT` and `OFFSET` into registers; to `leave` if no row is wanted.
+pub fn limits(mut b: Build, s: u64, leave: i32) needs { guest.App } fails { Bad } {
+    if k.r32(s + S_LIMIT_REG) != 0 || k.r64(s + S_LIMIT) == 0 { return }
+    let limit = b.reg()
+    k.w32(s + S_LIMIT_REG, limit.to_u32())
+    let e = k.r64(s + S_LIMIT)
+    if int_of(e) is .Some(n) {
+        b.int_to(n, limit)
+        if n == 0 { b.goto(leave) }
+    } else {
+        value_into(mut b, e, limit)?
+        let _ = b.emit(O_MUST_BE_INT, limit, 0, 0)
+        let _ = b.emit(O_IF_NOT, limit, leave, 0)
+    }
+    let o = k.r64(s + S_OFFSET)
+    if o != 0 {
+        let offset = b.regs(2)
+        k.w32(s + S_OFFSET_REG, offset.to_u32())
+        value_into(mut b, o, offset)?
+        let _ = b.emit(O_MUST_BE_INT, offset, 0, 0)
+        let _ = b.emit(O_OFFSET_LIMIT, limit, offset + 1, offset)
+    }
+}
+/// The number a `LIMIT` says, if it says one: for the planner.
+priv fn limit_known(s: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    let n = int_of(k.r64(s + S_LIMIT)) ?? -1
+    if n < 0 { return -1 }
+    let o = if k.r64(s + S_OFFSET) == 0 { 0 } else { int_of(k.r64(s + S_OFFSET)) ?? 0 }
+    n.checked_add(std.num.max(o, 0)) ?? -1
+}
+/// Leaves this row out if it is one of the first.
+priv fn skip_offset(mut b: Build, s: u64, next: i32) needs { std.Unsafe } {
+    let r = k.r32(s + S_OFFSET_REG).to_i32()
+    if r != 0 { let _ = b.emit(O_IF_POSITIVE, r, next, 1) }
+}
+priv fn count_limit(mut b: Build, s: u64, leave: i32) needs { std.Unsafe } {
+    let r = k.r32(s + S_LIMIT_REG).to_i32()
+    if r != 0 { let _ = b.emit(O_DECREMENT_JUMP_ZERO, r, leave, 0) }
+}
+
+// ---- Rows ------------------------------------------------------------------------------------------------------------
+
+/// The order that a list of terms means, for a sorter or an index.
+pub fn order_of_terms(mut b: Build, list: u64, extra: u64, compared: u64) -> u64 needs { guest.App } fails { Bad } {
+    let columns: Vec<(u64, u64)> = []
+    for i in 0..count(list) {
+        let one = item(list, i)
+        columns.push((b.comparing(k.r64(one), 0)?, direction(k.r32(one + I_FLAGS))))
+    }
+    for _ in 0..extra { columns.push((0u64, 0u64)) }
+    b.order_of(columns, compared)
+}
+pub fn direction(flags: u32) -> u64 {
+    let down = (flags & IF_DESC) != 0
+    let out: u64 = if down { sqlite.record.DESCENDING } else { 0 }
+    // NULLs come first going up and last going down, if nobody says otherwise.
+    if (flags & IF_NULLS_FIRST) != 0 && down || (flags & IF_NULLS_LAST) != 0 && !down { out = out | sqlite.record.NULLS_LAST }
+    out
+}
+
+/// Sends the row in registers from `r` on to where it is wanted.
+pub fn deliver(mut b: Build, dest: Dest, r: i32, n: i32) needs { guest.App } fails { Bad } {
+    match dest.kind {
+        TO_OUTPUT => { let _ = b.emit(O_RESULT_ROW, r, n, 0) }
+        TO_MEMORY => if r != dest.at { let _ = b.emit(O_COPY, r, dest.at, n - 1) }
+        TO_EXISTS => b.int_to(1, dest.at)
+        TO_SET => {
+            let record = b.temp()
+            let _ = b.emit4(O_MAKE_RECORD, r, n, record, dest.letters, 0)
+            let _ = b.emit(O_INDEX_INSERT, dest.at, record, 0)
+            b.give(record)
+        }
+        TO_TABLE => {
+            let record = b.temp()
+            let row = b.temp()
+            let _ = b.emit4(O_MAKE_RECORD, r, n, record, dest.letters, 0)
+            let _ = b.emit(O_NEW_ROWID, dest.at, row, 0)
+            let _ = b.emit4(O_INSERT, dest.at, record, row, 0, P5_APPEND)
+            b.give(record)
+            b.give(row)
+        }
+        TO_ROWS => {
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, r, n, record)
+            let _ = b.emit(O_INSERT, dest.at, record, r)
+            b.give(record)
+        }
+        TO_COROUTINE => { let _ = b.emit(O_YIELD, dest.at, 0, 0) }
+        TO_UNION => {
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, r, n, record)
+            let _ = b.emit(O_INDEX_INSERT, dest.at, record, 0)
+            b.give(record)
+        }
+        TO_EXCEPT => { let _ = b.emit(O_INDEX_DELETE, dest.at, r, n) }
+        TO_QUEUE => {
+            let over = b.label()
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, r, n, record)
+            if dest.seen >= 0 {
+                let _ = b.emit4(O_FOUND, dest.seen, over, r, n.to_u64(), 0)
+                let _ = b.emit(O_INDEX_INSERT, dest.seen, record, 0)
+            }
+            if dest.order == 0 {
+                let row = b.temp()
+                let _ = b.emit(O_NEW_ROWID, dest.at, row, 0)
+                let _ = b.emit4(O_INSERT, dest.at, record, row, 0, P5_APPEND)
+                b.give(row)
+            } else {
+                // Terms of the order, a number that tells rows apart, the row.
+                let m = count(dest.order).to_i32()
+                let key = b.regs(m.to_u64() + 2)
+                for i in 0..m { let _ = b.emit(O_COPY, r + k.r32(item(dest.order, i.to_u64()) + I_COLUMN).to_i32() - 1, key + i, 0) }
+                let _ = b.emit(O_SEQUENCE, dest.at, key + m, 0)
+                let _ = b.emit(O_COPY, record, key + m + 1, 0)
+                let whole = b.temp()
+                let _ = b.emit(O_MAKE_RECORD, key, m + 2, whole)
+                let _ = b.emit(O_INDEX_INSERT, dest.at, whole, 0)
+                b.give(whole)
+            }
+            b.give(record)
+            b.place(over)
+        }
+        TO_SORTER => {
+            let m = count(dest.order).to_i32()
+            let key = b.regs((m + n).to_u64())
+            for i in 0..m { let _ = b.emit(O_COPY, r + k.r32(item(dest.order, i.to_u64()) + I_COLUMN).to_i32() - 1, key + i, 0) }
+            let _ = b.emit(O_COPY, r, key + m, n - 1)
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, key, m + n, record)
+            let _ = b.emit(O_SORTER_INSERT, dest.at, record, 0)
+            b.give(record)
+        }
+        _ => {}
+    }
+}
+
+/// Registers for a row on its way to `dest`.
+priv fn row_for(mut b: Build, dest: Dest, n: u64) -> i32 {
+    if dest.first != 0 { return dest.first }
+    if dest.kind == TO_MEMORY { return dest.at }
+    b.regs(n)
+}
+
+/// Gets ready to leave out doubles.
+pub fn doubles_begin(mut b: Build, results: u64, kind: u32) -> Doubles needs { guest.App } fails { Bad } {
+    let d = Doubles { kind }
+    if kind == DISTINCT_NO || kind == DISTINCT_UNIQUE { return d }
+    d.order = order_of_terms_plain(mut b, results)?
+    d.cursor = b.cursor()
+    let _ = b.emit4(O_OPEN_EPHEMERAL, d.cursor, count(results).to_i32(), 0, d.order, 0)
+    d
+}
+priv fn order_of_terms_plain(mut b: Build, list: u64) -> u64 needs { guest.App } fails { Bad } {
+    let columns: Vec<(u64, u64)> = []
+    for i in 0..count(list) { columns.push((b.comparing(k.r64(item(list, i)), 0)?, 0u64)) }
+    b.order(columns)
+}
+priv fn doubles_check(mut b: Build, d: Doubles, r: i32, n: u64, next: i32) {
+    if d.cursor < 0 { return }
+    let _ = b.emit4(O_FOUND, d.cursor, next, r, n, 0)
+    let record = b.temp()
+    let _ = b.emit(O_MAKE_RECORD, r, n.to_i32(), record)
+    let _ = b.emit(O_INDEX_INSERT, d.cursor, record, 0)
+    b.give(record)
+}
+
+/// Opens a sorter for the rows of `s`: keys first, then results that are none of them.
+pub fn sorting_begin(mut b: Build, s: u64) -> Sorting needs { guest.App } fails { Bad } {
+    let order = k.r64(s + S_ORDER)
+    let results = k.r64(s + S_COLUMNS)
+    let m = count(order)
+    let o = Sorting { cursor: b.cursor(), order, width: m.to_i32() }
+    for i in 0..count(results) {
+        let at: i32 = -1
+        for j in 0..m { if at < 0 && k.r32(item(order, j) + I_COLUMN).to_u64() == i + 1 { at = j.to_i32() } }
+        if at < 0 {
+            at = o.width
+            o.width += 1
+        }
+        o.places.push(at)
+    }
+    let _ = b.emit4(O_OPEN_SORTER, o.cursor, o.width, 0, order_of_terms(mut b, order, o.width.to_u64() - m, m)?, 0)
+    o
+}
+
+/// What is done with a row of the loops: into the sorter, or out.
+pub fn emit_row(mut b: Build, s: u64, dest: Dest, sorting: Option<Sorting>, d: Doubles, next: i32, leave: i32) needs { guest.App } fails { Bad } {
+    let results = k.r64(s + S_COLUMNS)
+    let n = count(results)
+    let sorted = sorting.is_some()
+    if !sorted && d.cursor < 0 { skip_offset(mut b, s, next) }
+    if dest.kind == TO_EXISTS && d.cursor < 0 && !sorted {
+        b.int_to(1, dest.at)
+        count_limit(mut b, s, leave)
+        return
+    }
+    if sorting is .Some(o) {
+        let m = count(o.order)
+        let first = b.regs(o.width.to_u64())
+        if d.cursor >= 0 {
+            let r = b.regs(n)
+            values_into(mut b, results, r)?
+            doubles_check(mut b, d, r, n, next)
+            for i in 0..n { let _ = b.emit(O_COPY, r + i.to_i32(), first + o.places[i], 0) }
+        }
+        for j in 0..m {
+            if d.cursor >= 0 && o.places.contains(j.to_i32()) { continue }
+            value_into(mut b, k.r64(item(o.order, j)), first + j.to_i32())?
+        }
+        if d.cursor < 0 { for i in 0..n { if o.places[i] >= m.to_i32() { value_into(mut b, k.r64(item(results, i)), first + o.places[i])? } } }
+        let record = b.temp()
+        let _ = b.emit(O_MAKE_RECORD, first, o.width, record)
+        let _ = b.emit(O_SORTER_INSERT, o.cursor, record, 0)
+        b.give(record)
+        return
+    }
+    let r = row_for(mut b, dest, n)
+    values_into(mut b, results, r)?
+    if d.cursor >= 0 {
+        doubles_check(mut b, d, r, n, next)
+        skip_offset(mut b, s, next)
+    }
+    deliver(mut b, dest, r, n.to_i32())?
+    count_limit(mut b, s, leave)
+}
+
+/// Sends the rows out of the sorter.
+pub fn sorting_end(mut b: Build, s: u64, dest: Dest, o: Sorting, satisfied: i32, leave: i32) needs { guest.App } fails { Bad } {
+    let _ = b.line(if satisfied > 0 { "USE TEMP B-TREE FOR ${if count(o.order).to_i32() - satisfied > 1 { "RIGHT PART" } else { "RIGHT PART" }} OF ORDER BY" } else { "USE TEMP B-TREE FOR ORDER BY" })
+    b.forget_spare()
+    let n = o.places.len()
+    let _ = b.emit(O_SORT, o.cursor, leave, 0)
+    let top = b.here()
+    let next = b.label()
+    skip_offset(mut b, s, next)
+    let r = row_for(mut b, dest, n)
+    if dest.kind == TO_EXISTS { b.int_to(1, dest.at) } else {
+        for i in 0..n { let _ = b.emit(O_COLUMN, o.cursor, o.places[i], r + i.to_i32()) }
+        deliver(mut b, dest, r, n.to_i32())?
+    }
+    count_limit(mut b, s, leave)
+    b.place(next)
+    let _ = b.emit(O_NEXT, o.cursor, top, 0)
+}
+
+// ---- One query -----------------------------------------------------------------------------------------------------------
+
+priv fn code_simple(mut b: Build, select: u64, mut dest: Dest) needs { guest.App } fails { Bad } {
+    let s = select
+    if k.r64(s + S_WINDOWS) != 0 { rewrite_windows(mut b, s)? }
+    simplify_joins(s)
+    let leave = b.label()
+    let from = k.r64(s + S_FROM)
+    code_sources(mut b, s)?
+    let results = k.r64(s + S_COLUMNS)
+    let flags = k.r32(s + S_FLAGS)
+    if k.r64(s + S_WINDOWS) != 0 {
+        code_window_select(mut b, s, mut dest, leave)?
+        b.place(leave)
+        return
+    }
+    if (flags & SF_AGGREGATE) != 0 {
+        code_aggregate(mut b, s, mut dest, leave)?
+        b.place(leave)
+        return
+    }
+    let distinct = (flags & SF_DISTINCT) != 0
+    let order = k.r64(s + S_ORDER)
+    let wanted = if order != 0 { order } else if distinct { results } else { 0u64 }
+    limits(mut b, s, leave)?
+    let where_flags: u32 = if distinct { WF_WANT_DISTINCT | (if order == 0 { WF_DISTINCT } else { 0 }) } else { 0 }
+    let p = plan_for(mut b, from, k.r64(s + S_WHERE), wanted, results, where_flags, limit_known(s))?
+    dest.rows = p.rows
+    let kind = if !distinct { DISTINCT_NO } else if p.distinct == DISTINCT_NO { DISTINCT_UNORDERED } else { p.distinct }
+    let d = doubles_begin(mut b, results, kind)?
+    let sorted = order != 0 && p.satisfied < count(order).to_i32()
+    let o: Option<Sorting> = .None
+    if sorted { o = .Some(sorting_begin(mut b, s)?) }
+    let w = where_begin(mut b, mut p)?
+    // Without a sorter the last row wanted ends it all.
+    emit_row(mut b, s, dest.clone_of(), o, d, w.next, leave)?
+    where_end(mut b, mut w)?
+    if kind == DISTINCT_UNORDERED { let _ = b.line("USE TEMP B-TREE FOR DISTINCT") }
+    if o is .Some(x) { sorting_end(mut b, s, dest.clone_of(), x, p.satisfied, leave)? }
+    b.place(leave)
+}
+
+pub fn Dest.clone_of(d: Dest) -> Dest { Dest { kind: d.kind, at: d.at, n: d.n, letters: d.letters, first: d.first, order: d.order, seen: d.seen, rows: d.rows } }
+
+/// A LEFT JOIN whose right side must have a row for the `WHERE` to be true is an ordinary one.
+priv fn simplify_joins(s: u64) needs { std.Unsafe } {
+    let from = k.r64(s + S_FROM)
+    let again = true
+    while again {
+        again = false
+        for i in 1..count(from) {
+            let f = item(from, i)
+            let join = k.r32(f + F_JOIN)
+            if (join & JT_LEFT) == 0 || (join & (JT_RIGHT | JT_LTORJ)) != 0 { continue }
+            if !not_true_without(k.r64(s + S_WHERE), k.r32(f + F_CURSOR)) { continue }
+            k.w32(f + F_JOIN, join & ~(JT_LEFT | JT_OUTER))
+            becomes_inner(k.r64(s + S_WHERE), k.r32(f + F_CURSOR))
+            again = true
+        }
+    }
+}
+priv fn becomes_inner(e: u64, cursor: u32) needs { std.Unsafe } {
+    let _ = any_in(e, { x =>
+        if has_flag(x, EF_OUTER_ON) && k.r32(x + E_JOIN) == cursor {
+            clear_flag(x, EF_OUTER_ON)
+            set_flag(x, EF_INNER_ON)
+        }
+        false
+    })
+}
+/// Can a condition not be true for a row in which all columns of a table are NULL?
+priv fn not_true_without(e: u64, cursor: u32) -> bool needs { std.Unsafe } {
+    if e == 0 || has_flag(e, EF_OUTER_ON) { return false }
+    let left = if has_flag(e, EF_INT) { 0u64 } else { k.r64(e + E_LEFT) }
+    match op_of(e) {
+        T_AND => not_true_without(left, cursor) || not_true_without(k.r64(e + E_RIGHT), cursor)
+        T_OR => not_true_without(left, cursor) && not_true_without(k.r64(e + E_RIGHT), cursor)
+        X_NOTNULL | T_NOT => null_without(left, cursor)
+        _ => null_without(e, cursor)
+    }
+}
+priv fn null_without(e: u64, cursor: u32) -> bool needs { std.Unsafe } {
+    if e == 0 { return false }
+    let left = if has_flag(e, EF_INT) { 0u64 } else { k.r64(e + E_LEFT) }
+    match op_of(e) {
+        X_COLUMN => has_flag(e, EF_RESOLVED) && k.r32(e + E_CURSOR) == cursor
+        T_EQ | T_NE | T_LT | T_LE | T_GT | T_GE | T_PLUS | T_MINUS | T_STAR | T_SLASH | T_REM | T_BITAND | T_BITOR | T_LSHIFT | T_RSHIFT | T_CONCAT => values_of(left) == 1 && (null_without(left, cursor) || null_without(k.r64(e + E_RIGHT), cursor))
+        T_COLLATE | X_UPLUS | X_UMINUS | T_BITNOT | T_NOT | T_CAST => null_without(left, cursor)
+        T_IN => !has_flag(e, EF_SELECT) && count(k.r64(e + E_LIST)) > 0 && values_of(left) == 1 && null_without(left, cursor)
+        T_BETWEEN => values_of(left) == 1 && null_without(left, cursor)
+        _ => false
+    }
+}
+
+// ---- Queries in FROM ----------------------------------------------------------------------------------------------------------
+
+/// Writes down the queries that stand in `FROM`: beside this one, or into a table of their own.
+priv fn code_sources(mut b: Build, s: u64) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + S_FROM)
+    for i in 0..count(from) {
+        let f = item(from, i)
+        let inner = k.r64(f + F_SELECT)
+        let t = k.r64(f + F_TABLE)
+        if (k.r32(f + F_FLAGS) & FF_RECURSIVE) != 0 { continue }
+        if inner == 0 {
+            // For the authorizer: a table is read even if none of its columns are.
+            if k.r64(f + F_USED) == 0 && k.r64(b.db + DB_AUTHORIZER) != 0 { let _ = b.ask(20, k.r64(t), keep_text(b.trees, ""), k.r64(attached(b.db, k.r32(t + TB_DB).to_u64()) + AT_NAME))? }
+            continue
+        }
+        let inside = b.authorizing
+        if is_view(t) || k.r64(f + F_CTE) != 0 { b.authorizing = k.r64(t) }
+        let n = columns_of(t).to_u64()
+        let join = k.r32(f + F_JOIN)
+        let next_join = if i + 1 < count(from) { k.r32(item(from, i + 1) + F_JOIN) } else { 0 }
+        let beside = i == 0 && (count(from) == 1 || (next_join & (JT_CROSS | JT_OUTER)) != 0) && (join & (JT_LTORJ | JT_RIGHT)) == 0 && materialized_how(f) != 1 && (k.r32(s + S_FLAGS) & SF_WHERE_BEGIN) == 0
+        let rows: i32 = 200
+        if beside {
+            let back = b.reg()
+            let first = b.regs(n)
+            let start = b.label()
+            let init = b.emit(O_INIT_COROUTINE, back, 0, start)
+            b.place(start)
+            b.forget_spare()
+            let was = b.down("CO-ROUTINE ${source_name(f)}")
+            let dest = Dest { kind: TO_COROUTINE, at: back, n: n.to_i32(), first }
+            b.in_place += 1
+            code_select(mut b, inner, mut dest)?
+            b.in_place -= 1
+            let _ = b.emit(O_END_COROUTINE, back, 0, 0)
+            b.land(init)
+            b.forget_spare()
+            b.up(was)
+            k.w32(f + F_FLAGS, k.r32(f + F_FLAGS) | FF_CO_ROUTINE)
+            k.w32(f + F_RETURN, back.to_u32())
+            k.w32(f + F_RESULT, first.to_u32())
+            b.in_registers.push((k.r32(f + F_CURSOR).to_i32(), first))
+            rows = dest.rows
+        } else {
+            let once: i32 = -1
+            if (k.r32(f + F_FLAGS) & FF_CORRELATED) == 0 {
+                let flag = b.reg()
+                once = b.emit(O_ONCE, flag, 0, 0)
+            }
+            let was = b.down("MATERIALIZE ${source_name(f)}")
+            let _ = b.emit(O_OPEN_EPHEMERAL, k.r32(f + F_CURSOR).to_i32(), n.to_i32(), 0)
+            let dest = Dest { kind: TO_TABLE, at: k.r32(f + F_CURSOR).to_i32(), n: n.to_i32() }
+            code_select(mut b, inner, mut dest)?
+            b.up(was)
+            if once >= 0 { b.land(once) }
+            rows = dest.rows
+        }
+        b.authorizing = inside
+        k.w16(t + TB_ROWS, std.num.max(rows, 0).to_u16())
+    }
+}
+priv fn materialized_how(f: u64) -> u32 needs { std.Unsafe } {
+    let c = k.r64(f + F_CTE)
+    if c == 0 { 0 } else { k.r32(c + C_HOW) }
+}
+
+// ---- Compounds -------------------------------------------------------------------------------------------------------------------
+
+/// The collation of column `i` of a compound: the leftmost query's that has one.
+priv fn compound_collation(mut b: Build, s: u64, i: u64) -> u64 needs { guest.App } fails { Bad } {
+    let name = compound_collation_name(s, i)
+    if name is .Some(n) { b.collation(n)? } else { sqlite.record.BINARY }
+}
+priv fn compound_collation_name(s: u64, i: u64) -> Option<u64> needs { std.Unsafe } {
+    if k.r64(s + S_PRIOR) != 0 { if compound_collation_name(k.r64(s + S_PRIOR), i) is .Some(n) { return .Some(n) } }
+    let list = k.r64(s + S_COLUMNS)
+    if i < count(list) { collation_in(k.r64(item(list, i))) } else { .None }
+}
+priv fn compound_order_of(mut b: Build, s: u64, n: u64) -> u64 needs { guest.App } fails { Bad } {
+    let columns: Vec<(u64, u64)> = []
+    for i in 0..n { columns.push((compound_collation(mut b, s, i)?, 0u64)) }
+    b.order(columns)
+}
+
+priv fn code_compound(mut b: Build, s: u64, mut dest: Dest) needs { guest.App } fails { Bad } {
+    let n = count(k.r64(first_of(s) + S_COLUMNS))
+    let op = k.r32(s)
+    let leave = b.label()
+    let order = k.r64(s + S_ORDER)
+    if (k.r32(s + S_FLAGS) & SF_RECURSIVE) != 0 { return code_recursive(mut b, s, mut dest)? }
+    let deep: u32 = 0
+    let one = s
+    while one != 0 {
+        deep += 1
+        one = k.r64(one + S_PRIOR)
+    }
+    if (k.r32(s + S_FLAGS) & SF_VALUES) == 0 && deep > limit_of(b.db, LIMIT_COMPOUND) { b.bad("too many terms in compound SELECT")? }
+    limits(mut b, s, leave)?
+    if order != 0 {
+        // All rows into a sorter, and out again.
+        let m = count(order)
+        let columns: Vec<(u64, u64)> = []
+        for i in 0..m {
+            let one = item(order, i)
+            let e = k.r64(one)
+            let c = if op_of(e) == T_COLLATE { b.collation(k.r64(e + E_TEXT))? } else { compound_collation(mut b, s, k.r32(one + I_COLUMN).to_u64() - 1)? }
+            columns.push((c, direction(k.r32(one + I_FLAGS))))
+        }
+        for _ in 0..n { columns.push((0u64, 0u64)) }
+        let sorter = b.cursor()
+        let _ = b.emit4(O_OPEN_SORTER, sorter, (m + n).to_i32(), 0, b.order_of(columns, m), 0)
+        let was = b.down("MERGE (${compound_name(op)})")
+        let to = Dest { kind: TO_SORTER, at: sorter, n: n.to_i32(), order }
+        k.w64(s + S_ORDER, 0)
+        let (limit, offset) = (k.r32(s + S_LIMIT_REG), k.r32(s + S_OFFSET_REG))
+        let (limit_e, offset_e) = (k.r64(s + S_LIMIT), k.r64(s + S_OFFSET))
+        k.w32(s + S_LIMIT_REG, 0)
+        k.w32(s + S_OFFSET_REG, 0)
+        k.w64(s + S_LIMIT, 0)
+        k.w64(s + S_OFFSET, 0)
+        code_compound_rows(mut b, s, mut to, n)?
+        b.up(was)
+        k.w64(s + S_ORDER, order)
+        k.w32(s + S_LIMIT_REG, limit)
+        k.w32(s + S_OFFSET_REG, offset)
+        k.w64(s + S_LIMIT, limit_e)
+        k.w64(s + S_OFFSET, offset_e)
+        let _ = b.emit(O_SORT, sorter, leave, 0)
+        let top = b.here()
+        let next = b.label()
+        skip_offset(mut b, s, next)
+        let r = row_for(mut b, dest, n)
+        for i in 0..n { let _ = b.emit(O_COLUMN, sorter, (m + i).to_i32(), r + i.to_i32()) }
+        deliver(mut b, dest, r, n.to_i32())?
+        count_limit(mut b, s, leave)
+        b.place(next)
+        let _ = b.emit(O_NEXT, sorter, top, 0)
+        dest.rows = to.rows
+        b.place(leave)
+        return
+    }
+    code_compound_rows(mut b, s, mut dest, n)?
+    b.place(leave)
+}
+
+/// The rows of a compound without its order.
+priv fn code_compound_rows(mut b: Build, s: u64, mut dest: Dest, n: u64) needs { guest.App } fails { Bad } {
+    let prior = k.r64(s + S_PRIOR)
+    let op = k.r32(s)
+    let leave = b.label()
+    let values = (k.r32(s + S_FLAGS) & SF_VALUES) != 0 && (k.r32(s + S_FLAGS) & SF_MULTI_VALUES) != 0
+    let plan = !values && !b.compound
+    let was = b.plan_parent
+    let whole = b.compound
+    if plan { was = b.down("COMPOUND QUERY") }
+    b.compound = true
+    match op {
+        T_ALL => {
+            // Both parts count down the same limit.
+            for at in [S_LIMIT, S_OFFSET] { k.w64(prior + at, k.r64(s + at)) }
+            for at in [S_LIMIT_REG, S_OFFSET_REG] { k.w32(prior + at, k.r32(s + at)) }
+            code_part(mut b, prior, mut dest, values, "LEFT-MOST SUBQUERY")?
+            let rows = dest.rows
+            if k.r32(s + S_LIMIT_REG) != 0 { let _ = b.emit(O_IF_NOT, k.r32(s + S_LIMIT_REG).to_i32(), leave, 0) }
+            code_own(mut b, s, mut dest, values, "UNION ALL")?
+            dest.rows = log_add(rows, dest.rows)
+        }
+        T_UNION | T_EXCEPT => {
+            let into = if dest.kind == TO_UNION && op == T_UNION && k.r64(s + S_LIMIT) == 0 { dest.at } else { -1 }
+            let made = into < 0
+            let columns = compound_order_of(mut b, s, n)?
+            if made {
+                into = b.cursor()
+                let _ = b.emit4(O_OPEN_EPHEMERAL, into, n.to_i32(), 0, columns, 0)
+            }
+            let to = Dest { kind: TO_UNION, at: into, n: n.to_i32() }
+            code_part(mut b, prior, mut to, false, "LEFT-MOST SUBQUERY")?
+            let rows = to.rows
+            // Nothing to take away from: in an ordered query nobody looks at the other part then.
+            if op == T_EXCEPT && dest.kind == TO_SORTER { let _ = b.emit(O_REWIND, into, leave, 0) }
+            to.kind = if op == T_UNION { TO_UNION } else { TO_EXCEPT }
+            let (limit, offset) = (k.r64(s + S_LIMIT), k.r64(s + S_OFFSET))
+            let (limit_reg, offset_reg) = (k.r32(s + S_LIMIT_REG), k.r32(s + S_OFFSET_REG))
+            no_limit(s)
+            code_own(mut b, s, mut to, false, "${compound_name(op)} USING TEMP B-TREE")?
+            k.w64(s + S_LIMIT, limit)
+            k.w64(s + S_OFFSET, offset)
+            k.w32(s + S_LIMIT_REG, limit_reg)
+            k.w32(s + S_OFFSET_REG, offset_reg)
+            dest.rows = if op == T_UNION { log_add(rows, to.rows) } else { rows }
+            if made {
+                let _ = b.emit(O_REWIND, into, leave, 0)
+                let top = b.here()
+                let next = b.label()
+                scan_out(mut b, s, dest.clone_of(), into, n, next, leave)?
+                b.place(next)
+                let _ = b.emit(O_NEXT, into, top, 0)
+            }
+        }
+        _ => {
+            let columns = compound_order_of(mut b, s, n)?
+            let one = b.cursor()
+            let two = b.cursor()
+            let _ = b.emit4(O_OPEN_EPHEMERAL, one, n.to_i32(), 0, columns, 0)
+            let to = Dest { kind: TO_UNION, at: one, n: n.to_i32() }
+            code_part(mut b, prior, mut to, false, "LEFT-MOST SUBQUERY")?
+            let rows = to.rows
+            if dest.kind == TO_SORTER { let _ = b.emit(O_REWIND, one, leave, 0) }
+            let _ = b.emit4(O_OPEN_EPHEMERAL, two, n.to_i32(), 0, columns, 0)
+            let other = Dest { kind: TO_UNION, at: two, n: n.to_i32() }
+            let (limit, offset) = (k.r64(s + S_LIMIT), k.r64(s + S_OFFSET))
+            let (limit_reg, offset_reg) = (k.r32(s + S_LIMIT_REG), k.r32(s + S_OFFSET_REG))
+            no_limit(s)
+            code_own(mut b, s, mut other, false, "INTERSECT USING TEMP B-TREE")?
+            k.w64(s + S_LIMIT, limit)
+            k.w64(s + S_OFFSET, offset)
+            k.w32(s + S_LIMIT_REG, limit_reg)
+            k.w32(s + S_OFFSET_REG, offset_reg)
+            dest.rows = std.num.min(rows, other.rows)
+            let _ = b.emit(O_REWIND, one, leave, 0)
+            let top = b.here()
+            let next = b.label()
+            let record = b.temp()
+            let _ = b.emit(O_ROW_DATA, one, record, 0)
+            let _ = b.emit4(O_NOT_FOUND, two, next, record, 0, 0)
+            b.give(record)
+            scan_out(mut b, s, dest.clone_of(), one, n, next, leave)?
+            b.place(next)
+            let _ = b.emit(O_NEXT, one, top, 0)
+        }
+    }
+    b.compound = whole
+    b.up(was)
+    b.place(leave)
+}
+priv fn no_limit(s: u64) needs { std.Unsafe } {
+    k.w64(s + S_LIMIT, 0)
+    k.w64(s + S_OFFSET, 0)
+    k.w32(s + S_LIMIT_REG, 0)
+    k.w32(s + S_OFFSET_REG, 0)
+}
+/// The part of a compound on the left.
+priv fn code_part(mut b: Build, prior: u64, mut dest: Dest, values: bool, word: str) needs { guest.App } fails { Bad } {
+    if k.r64(prior + S_PRIOR) != 0 {
+        code_compound_rows(mut b, prior, mut dest, count(k.r64(prior + S_COLUMNS)))?
+        return
+    }
+    let was = if values { b.plan_parent } else { b.down(word) }
+    let whole = b.compound
+    b.compound = false
+    code_simple(mut b, prior, mut dest)?
+    b.compound = whole
+    b.up(was)
+}
+/// Its last query alone.
+priv fn code_own(mut b: Build, s: u64, mut dest: Dest, values: bool, word: str) needs { guest.App } fails { Bad } {
+    let was = if values { b.plan_parent } else { b.down(word) }
+    let whole = b.compound
+    b.compound = false
+    code_simple(mut b, s, mut dest)?
+    b.compound = whole
+    b.up(was)
+}
+/// A row of a tree that a compound was gathered in.
+priv fn scan_out(mut b: Build, s: u64, dest: Dest, cursor: i32, n: u64, next: i32, leave: i32) needs { guest.App } fails { Bad } {
+    skip_offset(mut b, s, next)
+    let r = row_for(mut b, dest, n)
+    for i in 0..n { let _ = b.emit(O_COLUMN, cursor, i.to_i32(), r + i.to_i32()) }
+    deliver(mut b, dest, r, n.to_i32())?
+    count_limit(mut b, s, leave)
+}
+
+/// `WITH RECURSIVE`: rows wait in a queue; each is shown, and then asked for more.
+priv fn code_recursive(mut b: Build, s: u64, mut dest: Dest) needs { guest.App } fails { Bad } {
+    let n = count(k.r64(first_of(s) + S_COLUMNS))
+    let leave = b.label()
+    if (k.r32(s + S_FLAGS) & SF_AGGREGATE) != 0 || (k.r32(s + S_FLAGS) & SF_HAS_AGG) != 0 { b.bad("recursive aggregate queries not supported")? }
+    if k.r64(s + S_WINDOWS) != 0 { b.bad("cannot use window functions in recursive queries")? }
+    limits(mut b, s, leave)?
+    let order = k.r64(s + S_ORDER)
+    let (limit, offset) = (k.r32(s + S_LIMIT_REG), k.r32(s + S_OFFSET_REG))
+    // The queries that name the table, and what is before them.
+    let first = s
+    let current: Vec<u64> = []
+    while (k.r32(first + S_FLAGS) & SF_RECURSIVE) != 0 {
+        current.push(first)
+        first = k.r64(first + S_PRIOR)
+    }
+    let union = k.r32(s) == T_UNION
+    let columns = compound_order_of(mut b, s, n)?
+    let queue = b.cursor()
+    let row = b.reg()
+    // Each of them reads the row that is shown.
+    for part in current {
+        let from = k.r64(part + S_FROM)
+        for i in 0..count(from) {
+            let f = item(from, i)
+            if (k.r32(f + F_FLAGS) & FF_RECURSIVE) != 0 { let _ = b.emit(O_OPEN_PSEUDO, k.r32(f + F_CURSOR).to_i32(), row, n.to_i32()) }
+        }
+    }
+    let to = Dest { kind: TO_QUEUE, at: queue, n: n.to_i32(), order }
+    if order != 0 {
+        let keys: Vec<(u64, u64)> = []
+        for i in 0..count(order) {
+            let one = item(order, i)
+            let e = k.r64(one)
+            let c = if op_of(e) == T_COLLATE { b.collation(k.r64(e + E_TEXT))? } else { compound_collation(mut b, s, k.r32(one + I_COLUMN).to_u64() - 1)? }
+            keys.push((c, direction(k.r32(one + I_FLAGS))))
+        }
+        keys.push((0u64, 0u64))
+        keys.push((0u64, 0u64))
+        let _ = b.emit4(O_OPEN_EPHEMERAL, queue, keys.len().to_i32(), 0, b.order_of(keys, keys.len() - 1), 0)
+        let _ = b.line("USE TEMP B-TREE FOR ORDER BY")
+    } else { let _ = b.emit(O_OPEN_EPHEMERAL, queue, n.to_i32(), 0) }
+    if union {
+        to.seen = b.cursor()
+        let _ = b.emit4(O_OPEN_EPHEMERAL, to.seen, n.to_i32(), 0, columns, 0)
+    }
+    let after = k.r64(first + S_NEXT)
+    k.w64(first + S_NEXT, 0)
+    k.w64(s + S_ORDER, 0)
+    let was = b.down("SETUP")
+    code_select(mut b, first, mut to)?
+    b.up(was)
+    dest.rows = to.rows
+    k.w64(first + S_NEXT, after)
+    let top = b.here()
+    let _ = b.emit(O_REWIND, queue, leave, 0)
+    if order != 0 { let _ = b.emit(O_COLUMN, queue, count(order).to_i32() + 1, row) } else { let _ = b.emit(O_ROW_DATA, queue, row, 0) }
+    let _ = b.emit(O_DELETE, queue, 0, 0)
+    let next = b.label()
+    k.w32(s + S_LIMIT_REG, limit)
+    k.w32(s + S_OFFSET_REG, offset)
+    skip_offset(mut b, s, next)
+    let shown = b.cursor()
+    let _ = b.emit(O_OPEN_PSEUDO, shown, row, n.to_i32())
+    let r = row_for(mut b, dest, n)
+    for i in 0..n { let _ = b.emit(O_COLUMN, shown, i.to_i32(), r + i.to_i32()) }
+    deliver(mut b, dest, r, n.to_i32())?
+    count_limit(mut b, s, leave)
+    b.place(next)
+    no_limit(s)
+    // From the row to those that follow from it.
+    let i = current.len()
+    while i > 0 {
+        i -= 1
+        let part = current[i]
+        k.w32(part + S_FLAGS, k.r32(part + S_FLAGS) & ~SF_RECURSIVE)
+        if (k.r32(part + S_FLAGS) & (SF_AGGREGATE | SF_HAS_AGG)) != 0 { b.bad("recursive aggregate queries not supported")? }
+        let was = b.down("RECURSIVE STEP")
+        b.in_place += 1
+        let step = to.clone_of()
+        code_simple(mut b, part, mut step)?
+        b.in_place -= 1
+        b.up(was)
+    }
+    b.goto(top)
+    b.place(leave)
+}
+
+// ---- Adding rows up -----------------------------------------------------------------------------------------------------------------
+
+/// Finds the aggregates of a query and the columns outside of them.
+priv fn gather(mut b: Build, s: u64, a: u64) needs { guest.App } fails { Bad } {
+    for at in [S_COLUMNS, S_ORDER] {
+        let list = k.r64(s + at)
+        for i in 0..count(list) { gather_in(mut b, a, k.r64(item(list, i)), false)? }
+    }
+    gather_in(mut b, a, k.r64(s + S_HAVING), false)?
+}
+priv fn gather_list(mut b: Build, a: u64, list: u64, inside: bool) needs { guest.App } fails { Bad } { for i in 0..count(list) { gather_in(mut b, a, k.r64(item(list, i)), inside)? } }
+
+/// Turns what belongs to query `a` into places among what it gathers.
+priv fn gather_in(mut b: Build, a: u64, e: u64, inside: bool) needs { guest.App } fails { Bad } {
+    if e == 0 || has_flag(e, EF_INT) { return }
+    match op_of(e) {
+        X_COLUMN => {
+            if !has_flag(e, EF_RESOLVED) || has_flag(e, EF_FIXED_COLUMN) { return }
+            if !b.aggs[a].owns(k.r32(e + E_CURSOR)) { return }
+            let cursor = k.r32(e + E_CURSOR).to_i32()
+            let column = k.r32(e + E_COLUMN).to_i32()
+            let i: u64 = 0
+            while i < b.aggs[a].columns.len() && (b.aggs[a].columns[i].cursor != cursor || b.aggs[a].columns[i].column != column) { i += 1 }
+            if i == b.aggs[a].columns.len() { b.aggs[a].columns.push(AggColumn { cursor, column, table: k.r64(e + E_TABLE), reg: b.reg(), place: -1, inside }) } else if !inside { b.aggs[a].columns[i].inside = false }
+            k.w32(e, X_AGG_COLUMN)
+            k.w32(e + E_REG, a.to_u32())
+            k.w32(e + E_AGG, i.to_u32())
+            return
+        }
+        X_AGG_COLUMN => {
+            if k.r32(e + E_REG).to_u64() == a && !inside { b.aggs[a].columns[k.r32(e + E_AGG).to_u64()].inside = false }
+            return
+        }
+        X_AGG_FUNCTION => {
+            // Is it this query's, or one's further out?
+            if k.r32(e + E_AGG) == 0xffff_ffff && k.r32(e + E_REG) == 0 {
+                let i: u64 = 0
+                while i < b.aggs[a].functions.len() && compare_exprs(b.aggs[a].functions[i].e, e, -1) != 0 { i += 1 }
+                if i == b.aggs[a].functions.len() {
+                    let reg = b.reg()
+                    b.aggs[a].functions.push(AggFunction { e, reg, distinct: -1, sorter: -1, site: 0 })
+                    gather_list(mut b, a, k.r64(e + E_LIST), true)?
+                    let order = k.r64(e + E_RIGHT)
+                    if order != 0 { gather_list(mut b, a, k.r64(order + E_LIST), true)? }
+                    let w = k.r64(e + E_TABLE)
+                    if w != 0 { gather_in(mut b, a, k.r64(w + W_FILTER), true)? }
+                }
+                k.w32(e + E_CURSOR, a.to_u32())
+                k.w32(e + E_AGG, i.to_u32())
+                return
+            }
+        }
+        _ => {}
+    }
+    gather_in(mut b, a, k.r64(e + E_LEFT), inside)?
+    gather_in(mut b, a, k.r64(e + E_RIGHT), inside)?
+    if has_flag(e, EF_SELECT) { gather_select(mut b, a, k.r64(e + E_LIST), inside)? } else { gather_list(mut b, a, k.r64(e + E_LIST), inside)? }
+}
+/// Queries inside may name columns and aggregates of this one.
+priv fn gather_select(mut b: Build, a: u64, select: u64, inside: bool) needs { guest.App } fails { Bad } {
+    let s = select
+    // Aggregates in there that belong here are one query further out than they are written.
+    while s != 0 {
+        outward(s, -1)
+        for at in [S_COLUMNS, S_GROUP, S_ORDER] { gather_list(mut b, a, k.r64(s + at), inside)? }
+        for at in [S_WHERE, S_HAVING, S_LIMIT, S_OFFSET] { gather_in(mut b, a, k.r64(s + at), inside)? }
+        let from = k.r64(s + S_FROM)
+        for i in 0..count(from) {
+            let f = item(from, i)
+            if k.r64(f + F_SELECT) != 0 { gather_select(mut b, a, k.r64(f + F_SELECT), inside)? }
+            gather_list(mut b, a, k.r64(f + F_ARGS), inside)?
+        }
+        outward(s, 1)
+        s = k.r64(s + S_PRIOR)
+    }
+}
+/// Counts the queries between an aggregate and the one it belongs to.
+priv fn outward(s: u64, by: i32) needs { std.Unsafe } {
+    for at in [S_COLUMNS, S_GROUP, S_ORDER] {
+        let list = k.r64(s + at)
+        for i in 0..count(list) { shift_owner(k.r64(item(list, i)), by) }
+    }
+    for at in [S_WHERE, S_HAVING, S_LIMIT, S_OFFSET] { shift_owner(k.r64(s + at), by) }
+}
+priv fn shift_owner(e: u64, by: i32) needs { std.Unsafe } {
+    let _ = any_in(e, { x =>
+        if op_of(x) == X_AGG_FUNCTION && k.r32(x + E_AGG) == 0xffff_ffff { k.w32(x + E_REG, (k.r32(x + E_REG).to_i32() + by).to_u32()) }
+        false
+    })
+}
+pub fn Agg.owns(a: Agg, cursor: u32) -> bool needs { std.Unsafe } {
+    for i in 0..count(a.from) { if k.r32(item(a.from, i) + F_CURSOR) == cursor { return true } }
+    false
+}
+
+/// Empties what is gathered, for a new group.
+priv fn agg_cursors(mut b: Build, a: u64) needs { guest.App } fails { Bad } {
+    for i in 0..b.aggs[a].functions.len() {
+        let e = b.aggs[a].functions[i].e
+        if has_flag(e, EF_DISTINCT) {
+            if count(k.r64(e + E_LIST)) != 1 { b.bad("DISTINCT aggregates must have exactly one argument")? }
+            b.aggs[a].functions[i].distinct = b.cursor()
+        }
+        if k.r64(e + E_RIGHT) != 0 { b.aggs[a].functions[i].sorter = b.cursor() }
+    }
+}
+priv fn agg_reset(mut b: Build, a: u64) needs { guest.App } fails { Bad } {
+    for i in 0..b.aggs[a].columns.len() { b.null_to(b.aggs[a].columns[i].reg) }
+    for i in 0..b.aggs[a].functions.len() {
+        let f = b.aggs[a].functions[i]
+        b.null_to(f.reg)
+        let list = k.r64(f.e + E_LIST)
+        if f.distinct >= 0 {
+            if b.explain == 2 { let _ = b.line("USE TEMP B-TREE FOR ${agg_name(f.e)}(DISTINCT)") }
+            let _ = b.emit4(O_OPEN_EPHEMERAL, f.distinct, 1, 0, order_of_terms_plain(mut b, list)?, 0)
+        }
+        if f.sorter >= 0 {
+            let terms = k.r64(k.r64(f.e + E_RIGHT) + E_LIST)
+            let n = count(terms) + count(list)
+            let _ = b.emit4(O_OPEN_SORTER, f.sorter, n.to_i32(), 0, order_of_terms(mut b, terms, count(list), count(terms))?, 0)
+        }
+    }
+}
+priv fn agg_name(e: u64) -> str needs { std.Unsafe, k.Sys } { k.cstr(k.r64(e + E_TEXT)) }
+
+/// Adds the row at hand to everything that is gathered. `used` is a register that is 0 for the first row
+/// of a group, or 0.
+priv fn agg_step(mut b: Build, a: u64, used: i32) needs { guest.App } fails { Bad } {
+    let hit: i32 = 0
+    for i in 0..b.aggs[a].functions.len() {
+        let f = b.aggs[a].functions[i]
+        let list = k.r64(f.e + E_LIST)
+        let n = count(list)
+        let skip = b.label()
+        let w = k.r64(f.e + E_TABLE)
+        let best = k.r32(f.e + E_COLUMN) == DO_MIN || k.r32(f.e + E_COLUMN) == DO_MAX
+        if w != 0 && k.r64(w + W_FILTER) != 0 {
+            if best && used != 0 && any_outside(b.aggs[a]) {
+                // The first row of a group is kept even if no row is good enough to be the smallest.
+                if hit == 0 { hit = b.reg() }
+                let _ = b.emit(O_COPY, used, hit, 0)
+            }
+            jump_unless(mut b, k.r64(w + W_FILTER), skip, true)?
+        }
+        if f.site == 0 {
+            b.aggs[a].functions[i].site = call_site(mut b, f.e)?
+            f = b.aggs[a].functions[i]
+        }
+        let first = b.regs(std.num.max(n, 1))
+        if f.sorter >= 0 {
+            // The arguments wait until the group is complete.
+            let terms = k.r64(k.r64(f.e + E_RIGHT) + E_LIST)
+            let m = count(terms)
+            let row = b.regs(m + n)
+            values_into(mut b, list, row + m.to_i32())?
+            if f.distinct >= 0 { doubles_check(mut b, Doubles { kind: DISTINCT_UNORDERED, cursor: f.distinct }, row + m.to_i32(), 1, skip) }
+            values_into(mut b, terms, row)?
+            let record = b.temp()
+            let _ = b.emit(O_MAKE_RECORD, row, (m + n).to_i32(), record)
+            let _ = b.emit(O_SORTER_INSERT, f.sorter, record, 0)
+            b.give(record)
+            b.place(skip)
+            continue
+        }
+        for j in 0..n {
+            let at = value_to(mut b, k.r64(item(list, j)), first + j.to_i32())?
+            if at != first + j.to_i32() { let _ = b.emit(O_LEND, at, first + j.to_i32(), 0) }
+        }
+        if f.distinct >= 0 { doubles_check(mut b, Doubles { kind: DISTINCT_UNORDERED, cursor: f.distinct }, first, 1, skip) }
+        if best && any_outside(b.aggs[a]) {
+            if hit == 0 { hit = b.reg() }
+            k.w32(f.site + CL_HIT, hit.to_u32())
+            b.int_to(0, hit)
+        }
+        let _ = b.emit4(O_AGGREGATE_STEP, 0, first, f.reg, f.site, n.to_u16())
+        b.place(skip)
+    }
+    let over: i32 = -1
+    if hit != 0 { over = b.emit(O_IF, hit, 0, 0) } else if used != 0 && any_outside(b.aggs[a]) { over = b.emit(O_IF, used, 0, 0) }
+    for i in 0..b.aggs[a].columns.len() {
+        let c = b.aggs[a].columns[i]
+        if c.inside { continue }
+        let e = expr_new(b.trees, X_AGG_COLUMN, 0, 0)
+        k.w32(e + E_REG, a.to_u32())
+        k.w32(e + E_AGG, i.to_u32())
+        value_into(mut b, e, c.reg)?
+    }
+    if over >= 0 { b.land(over) }
+}
+priv fn any_outside(a: Agg) -> bool {
+    for c in a.columns { if !c.inside { return true } }
+    false
+}
+/// Turns what was gathered into answers.
+priv fn agg_finish(mut b: Build, a: u64) needs { guest.App } fails { Bad } {
+    for i in 0..b.aggs[a].functions.len() {
+        let f = b.aggs[a].functions[i]
+        if f.sorter >= 0 {
+            let n = count(k.r64(f.e + E_LIST))
+            let m = count(k.r64(k.r64(f.e + E_RIGHT) + E_LIST))
+            let first = b.regs(std.num.max(n, 1))
+            let none = b.emit(O_SORT, f.sorter, 0, 0)
+            let top = b.here()
+            for j in 0..n { let _ = b.emit(O_COLUMN, f.sorter, (m + j).to_i32(), first + j.to_i32()) }
+            let _ = b.emit4(O_AGGREGATE_STEP, 0, first, f.reg, f.site, n.to_u16())
+            let _ = b.emit(O_NEXT, f.sorter, top, 0)
+            b.land(none)
+        }
+        if f.site == 0 {
+            b.aggs[a].functions[i].site = call_site(mut b, f.e)?
+            f = b.aggs[a].functions[i]
+        }
+        let _ = b.emit4(O_AGGREGATE_FINAL, f.reg, count(k.r64(f.e + E_LIST)).to_i32(), 0, f.site, 0)
+    }
+}
+
+/// A query with aggregates.
+priv fn code_aggregate(mut b: Build, s: u64, mut dest: Dest, leave: i32) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + S_FROM)
+    let a = b.aggs.len()
+    b.aggs.push(Agg { select: s, from })
+    let groups = k.r64(s + S_GROUP)
+    let results = k.r64(s + S_COLUMNS)
+    let order = k.r64(s + S_ORDER)
+    // The order of the groups may be what is asked for already.
+    let same_order = groups != 0 && order != 0 && same_terms(order, groups)
+    if same_order {
+        for i in 0..count(order) { k.w32(item(groups, i) + I_FLAGS, k.r32(item(order, i) + I_FLAGS)) }
+        k.w64(s + S_ORDER, 0)
+        order = 0
+    }
+    limits(mut b, s, leave)?
+    gather(mut b, s, a)?
+    agg_cursors(mut b, a)?
+    let distinct = (k.r32(s + S_FLAGS) & SF_DISTINCT) != 0
+    if groups == 0 {
+        if order != 0 { order = 0 }
+        k.w64(s + S_ORDER, 0)
+        dest.rows = 0
+        if code_count(mut b, s, a)? {} else {
+            agg_reset(mut b, a)?
+            let used: i32 = 0
+            if any_outside(b.aggs[a]) {
+                used = b.reg()
+                b.int_to(0, used)
+            }
+            // `min(x)` alone: the first row in the order of x.
+            let wanted = best_order(mut b, a)
+            let p = plan_for(mut b, from, k.r64(s + S_WHERE), wanted, 0, if wanted != 0 { WF_FIRST } else { 0 }, -1)?
+            let w = where_begin(mut b, mut p)?
+            b.aggs[a].direct = true
+            agg_step(mut b, a, used)?
+            if used != 0 { b.int_to(1, used) }
+            if wanted != 0 && p.satisfied > 0 && !w.levels.is_empty() {
+                // Rows with NULL do not count.
+                let (r, t) = value(mut b, k.r64(item(k.r64(b.aggs[a].functions[0].e + E_LIST), 0)))?
+                let _ = b.emit(O_NOT_NULL, r, w.leave, 0)
+                b.give(t)
+            }
+            b.aggs[a].direct = false
+            where_end(mut b, mut w)?
+            agg_finish(mut b, a)?
+        }
+        let next = b.label()
+        jump_unless(mut b, k.r64(s + S_HAVING), next, true)?
+        emit_row(mut b, s, dest.clone_of(), .None, Doubles {}, next, leave)?
+        b.place(next)
+        return
+    }
+    code_groups(mut b, s, a, mut dest, distinct, same_order, leave)?
+}
+/// `ORDER BY` the same terms as `GROUP BY`.
+priv fn same_terms(order: u64, groups: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if count(order) != count(groups) { return false }
+    for i in 0..count(order) { if compare_exprs(k.r64(item(order, i)), k.r64(item(groups, i)), -1) != 0 { return false } }
+    true
+}
+
+/// The order in which the first row has the answer, if there is one.
+priv fn best_order(mut b: Build, a: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if b.aggs[a].functions.len() != 1 { return 0 }
+    let e = b.aggs[a].functions[0].e
+    let id = k.r32(e + E_COLUMN)
+    if id != DO_MIN && id != DO_MAX || count(k.r64(e + E_LIST)) != 1 || k.r64(e + E_TABLE) != 0 || count(b.aggs[a].from) == 0 { return 0 }
+    let copy = copy_expr(b.trees, k.r64(item(k.r64(e + E_LIST), 0)))
+    back_to_columns(b.aggs[a], copy)
+    let list = append(b.trees, 0, copy)
+    if id == DO_MAX { k.w32(item(list, 0) + I_FLAGS, IF_DESC) }
+    list
+}
+/// For the planner columns are columns.
+priv fn back_to_columns(a: Agg, e: u64) needs { std.Unsafe } {
+    let _ = any_in(e, { x =>
+        if op_of(x) == X_AGG_COLUMN { k.w32(x, X_COLUMN) }
+        false
+    })
+    let _ = a.from
+}
+
+/// `SELECT count(*) FROM t`: the tree knows.
+priv fn code_count(mut b: Build, s: u64, a: u64) -> bool needs { guest.App } fails { Bad } {
+    let from = k.r64(s + S_FROM)
+    if count(from) != 1 || k.r64(s + S_WHERE) != 0 || b.aggs[a].functions.len() != 1 || !b.aggs[a].columns.is_empty() { return false }
+    let f = b.aggs[a].functions[0]
+    if k.r32(f.e + E_COLUMN) != DO_COUNT || count(k.r64(f.e + E_LIST)) != 0 || k.r64(f.e + E_TABLE) != 0 || k.r32(f.e + E_COLUMN) == 0 { return false }
+    if find_function(b.db, k.r64(f.e + E_TEXT), 0).0.app != 0 { return false }
+    let source = item(from, 0)
+    let t = k.r64(source + F_TABLE)
+    if k.r64(source + F_SELECT) != 0 || k.r32(t + TB_KIND) != TK_TABLE || (k.r32(source + F_FLAGS) & FF_RECURSIVE) != 0 { return false }
+    let i = k.r32(t + TB_DB).to_u64()
+    b.use_db(i)
+    let cursor = b.cursor()
+    // The smallest index that has all rows will do.
+    let best: u64 = 0
+    let x = k.r64(t + TB_INDEXES)
+    if (k.r32(source + F_FLAGS) & FF_NOT_INDEXED) == 0 && k.r64(source + F_INDEX) == 0 { while x != 0 {
+        if k.r64(x + IX_WHERE) == 0 && x != k.r64(t + TB_PK_INDEX) && k.r16(x + IX_WIDTH) < k.r16(t + TB_WIDTH) && (best == 0 || k.r16(x + IX_WIDTH) < k.r16(best + IX_WIDTH)) { best = x }
+        x = k.r64(x + IX_NEXT)
+    } }
+    if best != 0 { let _ = b.emit4(O_OPEN_READ, cursor, k.r32(best + IX_ROOT).to_i32(), i.to_i32(), index_order(mut b, best)?, 0) } else { open_table(mut b, cursor, t, false)? }
+    let _ = b.line("SCAN ${source_name(source)}${if best != 0 { " USING COVERING INDEX ${k.cstr(k.r64(best))}" } else { "" }}")
+    let _ = b.emit(O_COUNT, cursor, f.reg, 0)
+    let _ = b.emit(O_CLOSE, cursor, 0, 0)
+    true
+}
+
+/// `GROUP BY`: rows of a group come one after the other, by an index or by sorting.
+priv fn code_groups(mut b: Build, s: u64, a: u64, mut dest: Dest, distinct: bool, same_order: bool, leave: i32) needs { guest.App } fails { Bad } {
+    let from = k.r64(s + S_FROM)
+    let groups = k.r64(s + S_GROUP)
+    let results = k.r64(s + S_COLUMNS)
+    let n = count(groups)
+    let used = b.reg()
+    let stop = b.reg()
+    let output = b.reg()
+    let reset = b.reg()
+    let output_at = b.label()
+    let reset_at = b.label()
+    let end = b.label()
+    let key = b.regs(n)
+    let new = b.regs(n)
+    b.int_to(0, used)
+    b.int_to(0, stop)
+    let _ = b.emit(O_NULL, 0, key, key + n.to_i32() - 1)
+    let plain: u64 = copy_list(b.trees, groups)
+    let p = plan_for(mut b, from, k.r64(s + S_WHERE), plain, 0, if same_order { 0 } else { WF_GROUP }, -1)?
+    let sorted = p.satisfied < n.to_i32()
+    dest.rows = std.num.max(p.rows - 10, 0)
+    let order = order_of_terms(mut b, groups, 0, n)?
+    let sorter: i32 = -1
+    let order_sorting: Option<Sorting> = .None
+    let d = doubles_begin(mut b, results, if distinct { DISTINCT_UNORDERED } else { DISTINCT_NO })?
+    if k.r64(s + S_ORDER) != 0 { order_sorting = .Some(sorting_begin(mut b, s)?) }
+    if sorted {
+        // Groups, then every column that is needed.
+        for i in 0..b.aggs[a].columns.len() { b.aggs[a].columns[i].place = (n + i).to_i32() }
+        // What the arguments need is known only after they were looked at, which they were.
+        let width = n + b.aggs[a].columns.len()
+        sorter = b.cursor()
+        let _ = b.emit4(O_OPEN_SORTER, sorter, width.to_i32(), 0, order_of_terms(mut b, groups, width - n, n)?, 0)
+        let _ = b.emit(O_GOSUB, reset, reset_at, 0)
+        let w = where_begin(mut b, mut p)?
+        let row = b.regs(width)
+        values_into(mut b, groups, row)?
+        for i in 0..b.aggs[a].columns.len() {
+            let c = b.aggs[a].columns[i]
+            let to = row + (n + i).to_i32()
+            let at = column_to(mut b, c.table, c.column, c.cursor, to, 0)?
+            if at != to { let _ = b.emit(O_COPY, at, to, 0) }
+        }
+        let record = b.temp()
+        let _ = b.emit(O_MAKE_RECORD, row, width.to_i32(), record)
+        let _ = b.emit(O_SORTER_INSERT, sorter, record, 0)
+        b.give(record)
+        where_end(mut b, mut w)?
+        let _ = b.line("USE TEMP B-TREE FOR GROUP BY")
+        let _ = b.emit(O_SORT, sorter, end, 0)
+        let top = b.here()
+        for i in 0..n { let _ = b.emit(O_COLUMN, sorter, i.to_i32(), new + i.to_i32()) }
+        b.aggs[a].sorted = sorter
+        group_row(mut b, a, key, new, n, order, used, stop, output, output_at, reset, reset_at, end)?
+        b.aggs[a].sorted = -1
+        let _ = b.emit(O_NEXT, sorter, top, 0)
+    } else {
+        let _ = b.emit(O_GOSUB, reset, reset_at, 0)
+        let w = where_begin(mut b, mut p)?
+        values_into(mut b, groups, new)?
+        b.aggs[a].direct = true
+        group_row(mut b, a, key, new, n, order, used, stop, output, output_at, reset, reset_at, end)?
+        b.aggs[a].direct = false
+        where_end(mut b, mut w)?
+    }
+    // The last group.
+    let _ = b.emit(O_GOSUB, output, output_at, 0)
+    b.goto(end)
+    // Shows a group.
+    let enough = b.here()
+    b.int_to(1, stop)
+    let _ = b.emit(O_RETURN, output, 0, 0)
+    b.place(output_at)
+    b.forget_spare()
+    let some = b.emit(O_IF_POSITIVE, used, 0, 0)
+    let _ = b.emit(O_RETURN, output, 0, 0)
+    b.land(some)
+    agg_finish(mut b, a)?
+    let skip = b.label()
+    jump_unless(mut b, k.r64(s + S_HAVING), skip, true)?
+    emit_row(mut b, s, dest.clone_of(), order_sorting, d, skip, enough)?
+    b.place(skip)
+    let _ = b.emit(O_RETURN, output, 0, 0)
+    b.place(reset_at)
+    b.forget_spare()
+    agg_reset(mut b, a)?
+    b.int_to(0, used)
+    let _ = b.emit(O_RETURN, reset, 0, 0)
+    b.place(end)
+    b.forget_spare()
+    if distinct { let _ = b.line("USE TEMP B-TREE FOR DISTINCT") }
+    if order_sorting is .Some(o) { sorting_end(mut b, s, dest.clone_of(), o, 0, leave)? }
+}
+
+/// Is this row of another group than the one before it? Then that one is complete.
+priv fn group_row(mut b: Build, a: u64, key: i32, new: i32, n: u64, order: u64, used: i32, stop: i32, output: i32, output_at: i32, reset: i32, reset_at: i32, end: i32) needs { guest.App } fails { Bad } {
+    let same = b.label()
+    let _ = b.emit4(O_COMPARE, key, new, n.to_i32(), order, 0)
+    let other = b.here() + 1
+    let _ = b.emit(O_JUMP, other, same, other)
+    let _ = b.emit(O_GOSUB, output, output_at, 0)
+    let _ = b.emit(O_COPY, new, key, n.to_i32() - 1)
+    let _ = b.emit(O_IF_POSITIVE, stop, end, 0)
+    let _ = b.emit(O_GOSUB, reset, reset_at, 0)
+    b.place(same)
+    agg_step(mut b, a, used)?
+    b.int_to(1, used)
+}
