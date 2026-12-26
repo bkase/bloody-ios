@@ -49,11 +49,17 @@ for g in "$@"; do
     # A first line `// flags: …` adds compiler flags, such as -fobjc-arc.
     head -1 "$source" | grep -q '^// flags: ' && extra=$(head -1 "$source" | sed 's|^// flags: ||')
     clang $target $flags $extra -c "$source" -o "$out/$g.o"
-    # `// links: NAME` as the first line: it uses the library /usr/lib/libNAME.dylib too, whose names are among ours.
+    # A line `// links: sqlite3 CoreData` names what an app uses besides: libraries of the system, which begin with a
+    # small letter and whose names are among ours; and frameworks that ours only come to when an app links them. What
+    # those have is in the one library above, so they are empty.
     also=""
-    for l in $(head -1 "$source" | sed -n 's|^// links: ||p'); do
-        sed "s|/usr/lib/libSystem.B.dylib|/usr/lib/lib$l.dylib|" "$out/sdk/usr/lib/libSystem.tbd" >"$out/sdk/usr/lib/lib$l.tbd"
-        also="$also -l$l"
-    done
+    for l in $(sed -n 's|^// links: ||p' "$source"); do case $l in
+        [a-z]*)
+            sed "s|/usr/lib/libSystem.B.dylib|/usr/lib/lib$l.dylib|" "$out/sdk/usr/lib/libSystem.tbd" >"$out/sdk/usr/lib/lib$l.tbd"
+            also="$also -l$l" ;;
+        *)
+            printf -- "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios-simulator ]\ninstall-name: '/System/Library/Frameworks/%s.framework/%s'\n...\n" "$l" "$l" >"$out/sdk/$l.tbd"
+            also="$also -needed_library $out/sdk/$l.tbd" ;;
+    esac; done
     ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $also $libraries "$out/$g.o" -o "$out/$g"
 done

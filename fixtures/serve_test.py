@@ -479,6 +479,16 @@ def test_static_files(folder):
         check(status in (400, 404) and b"secret" not in body, f"{target} leads nowhere: {status}")
     check(request(s.port, "/", method="POST")[0] == 405, "only GET")
 
+    # Fonts for other scripts come from wherever this machine keeps them: the server of the page has none.
+    status, headers, body = request(s.port, "/fonts/script-0")
+    check(status == 404 or (status, headers["content-type"]) == (200, "font/ttf") and body[:4] in (b"\0\1\0\0", b"OTTO", b"ttcf"),
+          f"a font for Greek and Cyrillic, or none: {status}")
+    head = request(s.port, "/fonts/script-0", method="HEAD")
+    check((head[0], head[2]) == (status, b"") and (status == 404 or head[1]["content-length"] == str(len(body))), "HEAD of a font")
+    for target in ["/fonts/script-", "/fonts/script-x", "/fonts/script-99999999999999999999", "/fonts/script-0/../../secret"]:
+        status, _, body = request(s.port, target)
+        check(status in (200, 400, 404) and b"secret" not in body, f"{target} leads nowhere: {status}")
+
     # Several requests on one connection, in pieces.
     with socket.create_connection(("127.0.0.1", s.port), timeout=5) as c:
         one = f"GET /deep/shim.js HTTP/1.1\r\nHost: localhost:{s.port}\r\n\r\n".encode()

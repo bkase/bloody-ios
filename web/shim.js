@@ -39,6 +39,14 @@ const rounded = (x, y, w, h, r) => {
 }
 
 let explored = false
+const get = async (name) => {
+  const answer = await fetch(name)
+  if (!answer.ok) throw Error(`${name}: ${answer.status}`)
+  return answer.arrayBuffer()
+}
+// Large fonts come late, or never: the page does not wait for them.
+const later = (name) => get(`fonts/${name}`).then((file) => lend([utf8.encode(name), new Uint8Array(file)], (args) => call('page_font', page, ...args)), () => {})
+
 const env = {
   env_begin(rgba) {
     ink.setTransform(density, 0, 0, density, 0, 0)
@@ -125,6 +133,7 @@ const env = {
     if (ms > 0) timer = setTimeout(ask, ms)
     else ask()
   },
+  env_font: (script) => { later(`script-${script}`) },
   env_now: () => performance.now(),
 }
 
@@ -199,11 +208,6 @@ function listen() {
 }
 
 async function start() {
-  const get = async (name) => {
-    const answer = await fetch(name)
-    if (!answer.ok) throw Error(`${name}: ${answer.status}`)
-    return answer.arrayBuffer()
-  }
   const [code, ...fonts] = await Promise.all(['viewer.wasm', ...FONTS.map((name) => `fonts/${name}.ttf`)].map(get))
   document.fonts.add(await new FontFace('Inter', fonts[0], { weight: '100 900' }).load())
   blood = (await WebAssembly.instantiate(code, { env })).instance.exports
@@ -212,9 +216,7 @@ async function start() {
   FONTS.forEach((name, i) => lend([utf8.encode(`${name}.ttf`), new Uint8Array(fonts[i])], (args) => call('page_font', page, ...args)))
   listen()
   canvas.focus()
-  // The font of emoji is ten megabytes: the page does not wait for it.
-  const emoji = 'NotoColorEmoji.ttf'
-  get(`fonts/${emoji}`).then((file) => lend([utf8.encode(emoji), new Uint8Array(file)], (args) => call('page_font', page, ...args)), () => {})
+  later('NotoColorEmoji.ttf')
 }
 
 start().catch((error) => fail(error))

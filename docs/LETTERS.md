@@ -59,8 +59,11 @@ soft square stands for each letter. The layout does not depend on that: `foreign
 size, weight and neighbours (Arabic letters are narrower where they join, marks have no room, letters of India lose their
 stem before another). `rightward.blood` joins Arabic letters and orders text that runs to the left.
 
+`syllables.blood` puts the letters of nine Indian scripts into the order in which fonts want them and lets the font's
+own rules join them.
+
 Whoever draws asks `Renderer.wanted()` after drawing, reads those files (`fonts.blood`) and draws again. The files stay
-in the renderer, so this happens once for each script.
+in the renderer, so this happens once for each script. The web page fetches them as `fonts/script-N` from the server.
 
 ## Setting text
 
@@ -108,9 +111,8 @@ strokes in `strokes.blood`. To add an attribute: a row in `rich_read` and in `Ri
 
 - Letters differ from Apple's in shape everywhere, and in strokes most for New York's heaviest weights (a sixth
   thinner) and heavy compressed ones. Ligatures of named fonts are ignored; pairs with dashes are unmeasured there.
-- Joined signs of Indian scripts are drawn as single letters, and vowels that belong before a letter stand behind it.
-  Carets and selections in text that runs to the left are where they would be in Latin. The web page has soft squares
-  for other scripts: its server sends only the files in `fonts/`.
+- Khmer, Burmese, Sinhala and Tibetan letters stand beside each other instead of joining, and the few signs of
+  Bengali that lie under others stay beside them. Carets and selections in text that runs to the left are where they would be in Latin.
 - Justified lines are widened, never squeezed. Hyphenation is accepted and does nothing.
 - `CTFrame` in other paths than rectangles uses the box around them. Text around shapes can be 2.5 points off for ovals.
 - HTML: no pictures, tables become lines. RTF: tables become lines, no pictures; RTFD is not read.
