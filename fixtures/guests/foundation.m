@@ -491,5 +491,10 @@ int main(int argc, char **argv) {
     @autoreleasepool { archives(); }
     @autoreleasepool { core(); }
     printf("\npeople left %d\n", alivePeople);
+    // Walking through a folder.
+    { NSFileManager *m = [NSFileManager defaultManager]; NSString *top = [NSTemporaryDirectory() stringByAppendingPathComponent:@"walk"]; [m createDirectoryAtPath:[top stringByAppendingPathComponent:@"a/deep/er"] withIntermediateDirectories:YES attributes:nil error:0]; [m createDirectoryAtPath:[top stringByAppendingPathComponent:@"P.app"] withIntermediateDirectories:YES attributes:nil error:0];
+    for (NSString *n in @[@"a/one", @".hidden", @"P.app/code", @"z"]) [@"1234" writeToFile:[top stringByAppendingPathComponent:n] atomically:NO encoding:4 error:0];
+    NSDirectoryEnumerator *e = [m enumeratorAtPath:top]; NSString *n; int count = 0; while ((n = [e nextObject])) { count++; if ([n isEqual:@"a"]) [e skipDescendants]; if ([n isEqual:@"z"]) printf("walk %s level %lu size %llu\n", [n UTF8String], (unsigned long)[e level], [[[e fileAttributes] objectForKey:@"NSFileSize"] unsignedLongLongValue]); } printf("walk saw %d, none %d\n", count, [m enumeratorAtPath:@"/nowhere"] == nil);
+    for (int o = 0; o < 8; o++) printf("%lu ", (unsigned long)[[[m enumeratorAtURL:[NSURL fileURLWithPath:top] includingPropertiesForKeys:nil options:o errorHandler:nil] allObjects] count]); printf("walked\n"); }
     return 0;
 }

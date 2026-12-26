@@ -856,6 +856,10 @@ typedef NSString *NSNotificationName;
 @property (readonly, copy) NSString *globallyUniqueString, *operatingSystemVersionString;
 @end
 
+@class NSFileManager;
+@interface NSDirectoryEnumerator : NSEnumerator
+- (void)skipDescendants; - (unsigned long)level; - (NSDictionary *)fileAttributes;
+@end
 @interface NSFileManager : NSObject
 @property (class, readonly, strong) NSFileManager *defaultManager;
 - (BOOL)fileExistsAtPath:(NSString *)path;
