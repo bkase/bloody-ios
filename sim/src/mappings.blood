@@ -1,0 +1,120 @@
+/// Memory the app asks `mmap` for: a range of addresses of its own, whose free stretches are in a
+/// list by address. Language runtimes with their own memory management depend on what `malloc`
+/// cannot do: they reserve much more than they touch, give back the ends of a stretch to have the
+/// middle aligned, ask for the addresses next to what they have, and map over what they have.
+///
+/// What is free may not be touched, so it does not count as memory of ours. What the app has costs
+/// nothing until it is touched, and a copy of the app shares it with the others like the rest.
+namespace mappings
+
+/// Apple's pages have 16 KB.
+const PAGE: u64 = 16384
+// A free stretch.
+const FROM: u64 = 0
+const TO: u64 = 8
+const NEXT: u64 = 16
+const HOLE_BYTES: u64 = 24
+
+priv fn hole(from: u64, to: u64, next: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let h = heap.alloc(HOLE_BYTES)
+    k.w64(h + FROM, from)
+    k.w64(h + TO, to)
+    k.w64(h + NEXT, next)
+    h
+}
+/// Fresh memory in place of whatever was at some addresses, if we may still have so much.
+priv fn open(at: u64, bytes: u64) -> bool needs { k.Sys } {
+    if k.Sys.mmap(at, bytes, k.PROT_RW, k.MAP_ANON_AT, -1, 0) != at { return false }
+    let _ = k.Sys.madvise(at, bytes, 15)
+    true
+}
+priv fn close(at: u64, bytes: u64) -> bool needs { k.Sys } { k.Sys.mmap(at, bytes, 0, k.MAP_ANON_AT, -1, 0) == at }
+priv fn start() needs { std.Unsafe, k.Sys } {
+    if k.r64(world.MAP_HOLES) != 0 { return }
+    let _ = close(world.MAPS, world.MAPS_BYTES)
+    // The first one is empty and stays, so that every other one has one before it.
+    k.w64(world.MAP_HOLES, hole(world.MAPS, world.MAPS, hole(world.MAPS + PAGE, world.MAPS + world.MAPS_BYTES, 0)))
+}
+priv fn is_ours(at: u64, bytes: u64) -> bool { at > world.MAPS && at < world.MAPS + world.MAPS_BYTES && bytes <= world.MAPS + world.MAPS_BYTES - at }
+
+/// Takes what is free of a range out of the list.
+priv fn take(from: u64, to: u64) needs { std.Unsafe, k.Sys } {
+    let before = k.r64(world.MAP_HOLES)
+    while k.r64(before + NEXT) != 0 {
+        let h = k.r64(before + NEXT)
+        let (a, b) = (k.r64(h + FROM), k.r64(h + TO))
+        if a >= to { return }
+        if b <= from {
+            before = h
+            continue
+        }
+        if a < from && b > to {
+            k.w64(h + TO, from)
+            k.w64(h + NEXT, hole(to, b, k.r64(h + NEXT)))
+            return
+        }
+        if a < from { k.w64(h + TO, from) } else if b > to { k.w64(h + FROM, to) } else {
+            k.w64(before + NEXT, k.r64(h + NEXT))
+            heap.free(h)
+            continue
+        }
+        before = h
+    }
+}
+
+/// Zeroed memory at `wish` if that is free, or anywhere else; 0 if there is none.
+pub fn near(wish: u64, size: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if size == 0 || size > world.MAPS_BYTES { return 0 }
+    start()
+    let bytes = k.round_up(size, PAGE)
+    let found: u64 = 0
+    let h = k.r64(k.r64(world.MAP_HOLES) + NEXT)
+    while h != 0 {
+        let (a, b) = (k.r64(h + FROM), k.r64(h + TO))
+        if wish % PAGE == 0 && wish >= a && wish < b && bytes <= b - wish {
+            found = wish
+            break
+        }
+        if found == 0 && b - a >= bytes { found = a }
+        if found != 0 && (wish < b || !is_ours(wish, 0)) { break }
+        h = k.r64(h + NEXT)
+    }
+    if found == 0 || !open(found, bytes) { return 0 }
+    take(found, found + bytes)
+    found
+}
+
+/// Zeroed memory at exactly `at`, in place of whatever was there; 0 where we have none to give.
+pub fn at(at: u64, size: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if size == 0 || size > world.MAPS_BYTES || at % PAGE != 0 { return 0 }
+    start()
+    let bytes = k.round_up(size, PAGE)
+    if !is_ours(at, bytes) { return 0 }
+    if !open(at, bytes) { return 0 }
+    take(at, at + bytes)
+    at
+}
+
+/// Gives a range back, whether it is all of what was mapped once, a part, or several.
+pub fn end(at: u64, size: u64) needs { std.Unsafe, k.Sys } {
+    let bytes = k.round_up(size, PAGE)
+    if k.r64(world.MAP_HOLES) == 0 || !is_ours(at, bytes) { return }
+    if !close(at, bytes) { return }
+    // What was free already is not to be in the list twice.
+    take(at, at + bytes)
+    let before = k.r64(world.MAP_HOLES)
+    while k.r64(before + NEXT) != 0 && k.r64(k.r64(before + NEXT) + FROM) < at { before = k.r64(before + NEXT) }
+    let after = k.r64(before + NEXT)
+    let one = if k.r64(before + TO) == at {
+        k.w64(before + TO, at + bytes)
+        before
+    } else {
+        k.w64(before + NEXT, hole(at, at + bytes, after))
+        k.r64(before + NEXT)
+    }
+    if after != 0 && k.r64(after + FROM) == at + bytes {
+        k.w64(one + TO, k.r64(after + TO))
+        k.w64(one + NEXT, k.r64(after + NEXT))
+        heap.free(after)
+    }
+}
