@@ -36,6 +36,8 @@ const OPEN_APPEND: u64 = 8
 const OPEN_CREATE: u64 = 0x200
 const OPEN_EMPTY: u64 = 0x400
 const OPEN_NEW: u64 = 0x800
+const OPEN_NO_LINK: u64 = 0x100
+const OPEN_FOLDER: u64 = 0x10_0000
 /// Closed when the app starts another program; only remembered, as no app can do that.
 const OPEN_PRIVATE: u64 = 0x100_0000
 /// Not one of C's: this number belongs to its handle, which it does not keep.
@@ -45,16 +47,19 @@ const OF_ITS_HANDLE: u64 = 1 << 32
 const COPIED: u64 = 0xff_ffff
 
 // What can go wrong, as `errno` says it.
+const NOT_PERMITTED: u64 = 1
 const NO_ENTRY: u64 = 2
 const BAD_NUMBER: u64 = 9
 const NOT_ALLOWED: u64 = 13
 const ALREADY_THERE: u64 = 17
+const ACROSS_DISKS: u64 = 18
 const NOT_A_FOLDER: u64 = 20
 const A_FOLDER: u64 = 21
 const BAD_ARGUMENT: u64 = 22
 const TOO_MANY: u64 = 24
 const NO_TERMINAL: u64 = 25
 const NO_PLACES: u64 = 29
+const TOO_MANY_LINKS: u64 = 62
 const NOT_EMPTY: u64 = 66
 
 // ---- numbers ----
@@ -115,17 +120,20 @@ priv fn close_number(n: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
 
 /// `open`: a number, or what is wrong.
 priv fn open_number(path: str, flags: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
-    let p = real_path(path)
+    let p = spot(path, (flags & OPEN_NO_LINK) == 0)?
     let access = flags & OPEN_ACCESS
     let writes = access != 0
     let there = exists(p)
     if there && (flags & OPEN_CREATE) != 0 && (flags & OPEN_NEW) != 0 { return .Err(ALREADY_THERE) }
-    if !there && (flags & OPEN_CREATE) == 0 { return .Err(NO_ENTRY) }
+    if !there && (flags & OPEN_CREATE) == 0 { return .Err(missing(p)) }
+    if (flags & OPEN_NO_LINK) != 0 && link_target(p) is .Some(_) { return .Err(TOO_MANY_LINKS) }
+    if there && (flags & OPEN_FOLDER) != 0 && !is_folder(p) { return .Err(NOT_A_FOLDER) }
     if is_folder(p) { return if writes { .Err(A_FOLDER) } else { numbered(new_handle(0, ON_NOTHING, 0), flags, p) } }
     if on_host(p) && writes { return .Err(NOT_ALLOWED) }
+    if there && (access != OPEN_WRITE && (permissions(p) & MAY_BE_READ) == 0 || writes && (permissions(p) & MAY_BE_WRITTEN) == 0) { return .Err(NOT_ALLOWED) }
     if !there || (writes && (flags & OPEN_EMPTY) != 0) {
         if on_host(p) { return .Err(NOT_ALLOWED) }
-        if !is_folder(without_last(p)) { return .Err(NO_ENTRY) }
+        if !is_folder(without_last(p)) { return .Err(missing(p)) }
         // Who has it open already has the same contents, which are emptied and not replaced.
         if there {
             let old = contents_of(p)
@@ -192,11 +200,17 @@ priv fn move_number(n: u64, by: i64, whence: u64) -> Result<u64, u64> needs { st
     .Ok(slot(h, 3))
 }
 
+// What a file is, in the `st_mode` of a `struct stat`.
+const IS_PIPE: u64 = 0o10000
+const IS_FOLDER: u64 = 0o40000
+const IS_FILE: u64 = 0o100000
+const IS_LINK: u64 = 0o120000
+
 /// Fills in a `struct stat`.
-priv fn put_status(to: u64, folder: bool, size: u64, inode: u64, pipe: bool) needs { std.Unsafe, k.Sys } {
+priv fn put_status(to: u64, mode: u64, names: u64, size: u64, inode: u64) needs { std.Unsafe, k.Sys } {
     let _ = k.Sys.memset(to, 0, 144)
-    k.w16(to + 4, if folder { 0o40755 } else if pipe { 0o10600 } else { 0o100644 })
-    k.w16(to + 6, 1)
+    k.w16(to + 4, mode.to_u16())
+    k.w16(to + 6, names.to_u16())
     k.w64(to + 8, inode)
     k.w32(to + 16, 501)
     k.w32(to + 20, 501)
@@ -210,13 +224,18 @@ priv fn put_status(to: u64, folder: bool, size: u64, inode: u64, pipe: bool) nee
     k.w32(to + 112, 4096)
 }
 
-priv fn status_of_path(path: str, to: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
-    let p = real_path(path)
-    if !exists(p) { return .Err(NO_ENTRY) }
-    let folder = is_folder(p)
-    let size = if folder { 64 } else if on_host(p) { (read_file(p) ?? []).len() } else { slot(get_text(disk(), p), 1) }
-    let name = objc.autorelease(new_string(p))
-    put_status(to, folder, size, hash_of(name), false)
+/// `stat`, or `lstat` if a link at the end is not followed.
+priv fn status_of_path(path: str, to: u64, last: bool) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = spot_there(path, last)?
+    let link: Option<str> = if last { .None } else { link_target(p) }
+    let (names, first) = file_names(p)
+    let inode = hash_of(objc.autorelease(new_string(first)))
+    match link {
+        .Some(target) => put_status(to, IS_LINK | 0o755, 1, target.len(), inode)
+        .None => if is_folder(p) { put_status(to, IS_FOLDER | permissions(p), 2, 64, inode) } else {
+            put_status(to, IS_FILE | permissions(p), names, if on_host(p) { (read_file(p) ?? []).len() } else { slot(get_text(disk(), p), 1) }, inode)
+        }
+    }
     // When it was read, changed, and changed in any way, and when it was made.
     let (changed, new) = (fact(p, MODIFIED), fact(p, CREATED))
     for i in 0..4u64 {
@@ -233,17 +252,21 @@ priv fn status_of_number(n: u64, to: u64) -> Result<u64, u64> needs { std.Unsafe
     let h = handle_numbered(n)
     if h == 0 { return .Err(BAD_NUMBER) }
     let path = k.r64(file_row(n) + N_PATH)
-    if path != 0 && is_folder(text(path)) { return status_of_path(text(path), to) }
-    put_status(to, false, if slot(h, 2) == ON_FILE { slot(slot(h, 1), 1) } else { 0 }, if path != 0 { hash_of(path) } else { h }, slot(h, 2) == ON_CHANNEL)
+    if path != 0 && is_folder(text(path)) { return status_of_path(text(path), to, true) }
+    let mode = if slot(h, 2) == ON_CHANNEL { IS_PIPE | 0o600 } else if path != 0 { IS_FILE | permissions(text(path)) } else { IS_FILE | 0o644 }
+    put_status(to, mode, 1, if slot(h, 2) == ON_FILE { slot(slot(h, 1), 1) } else { 0 }, if path != 0 { hash_of(objc.autorelease(new_string(file_names(text(path)).1))) } else { h })
     .Ok(0)
 }
 
+/// A folder, and not a link to one.
+priv fn is_true_folder(p: str) -> bool needs { std.Unsafe, k.Sys, k.Call } { is_folder(p) && link_target(p) is .None }
+
 /// `unlink`, `rmdir` and `remove`: takes a file away, an empty folder, or whichever it is.
 priv fn take_away(path: str, folders: bool, files: bool) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
-    let p = real_path(path)
-    if !exists(p) { return .Err(NO_ENTRY) }
+    if path.is_empty() { return .Err(NO_ENTRY) }
+    let p = spot_there(path, false)?
     if on_host(p) { return .Err(NOT_ALLOWED) }
-    let folder = is_folder(p)
+    let folder = is_true_folder(p)
     if folder && !folders { return .Err(1) }
     if !folder && !files { return .Err(NOT_A_FOLDER) }
     if folder && !list_folder(p).is_empty() { return .Err(NOT_EMPTY) }
@@ -255,12 +278,16 @@ priv fn take_away(path: str, folders: bool, files: bool) -> Result<u64, u64> nee
 /// `rename`, which puts the file in the place of another one. The contents stay the same object,
 /// so whoever has the file open still has it.
 priv fn rename(from: str, to: str) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
-    let (a, b) = (real_path(from), real_path(to))
-    if !exists(a) || !is_folder(without_last(b)) { return .Err(NO_ENTRY) }
+    let (a, b) = (spot_there(from, false)?, spot(to, false)?)
+    if !is_folder(without_last(b)) { return .Err(missing(b)) }
     if on_host(a) || on_host(b) { return .Err(NOT_ALLOWED) }
     if a == b { return .Ok(0) }
-    if is_folder(b) != is_folder(a) && exists(b) { return .Err(if is_folder(b) { A_FOLDER } else { NOT_A_FOLDER }) }
-    if is_folder(b) && !list_folder(b).is_empty() { return .Err(NOT_EMPTY) }
+    if is_true_folder(b) != is_true_folder(a) && exists(b) { return .Err(if is_true_folder(b) { A_FOLDER } else { NOT_A_FOLDER }) }
+    if is_true_folder(b) && !list_folder(b).is_empty() { return .Err(NOT_EMPTY) }
+    // A folder cannot go into itself.
+    if b.starts_with("$a/") { return .Err(BAD_ARGUMENT) }
+    // Two names of one file: nothing is to be done.
+    if family(get_text(disk(), a)) == DATA && get_text(disk(), a) == get_text(disk(), b) { return .Ok(0) }
     let names: Vec<str> = [""]
     for n in list_below(a) { names.push(n.clone()) }
     for n in names {
@@ -360,7 +387,7 @@ pub fn flags_of_mode(mode: str) -> Option<u64> {
 }
 
 /// Reads up to `n` bytes from a stream, fewer only at the end.
-priv fn read_stream(s: u64, to: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+pub fn read_stream(s: u64, to: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     let got: u64 = 0
     if n > 0 && k.r64(s + F_BACK) != 0 {
         k.w8(to, (k.r64(s + F_BACK) - 1).to_u8())
@@ -417,22 +444,44 @@ priv fn read_until(line: u64, room: u64, stop: u8, s: u64) -> u64 needs { std.Un
 
 // ---- folders ----
 
-priv fn open_folder(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
-    if !is_folder(path) {
-        set_errno(if exists(path) { NOT_A_FOLDER } else { NO_ENTRY })
-        return 0
-    }
+priv fn open_folder(path: str) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = spot_there(path, true)?
+    if !is_folder(p) { return .Err(NOT_A_FOLDER) }
     let names: Vec<str> = [".", ".."]
-    for n in list_folder(path) { names.push(n.clone()) }
+    for n in list_folder(p) { names.push(n.clone()) }
     // The kinds are asked for now: the folder may be gone when its last entry is read.
     let y = heap.zalloc(Y_ENTRY + ENTRY_BYTES)
     let list = new_mutable_array(names.len() * 2)
     for n in names {
         push_owned(list, new_string(n))
-        push(list, boolean(n == "." || n == ".." || is_folder(join_path(path, n))))
+        let here = join_path(p, n)
+        push_owned(list, new_int(if n == "." || n == ".." { 4 } else if link_target(here) is .Some(_) { 10 } else if is_folder(here) { 4 } else { 8 }))
     }
     k.w64(y + Y_NAMES, list)
-    y
+    .Ok(y)
+}
+
+/// `access`: whether a file may be read (4), written (2), run (1).
+priv fn may(path: str, what: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = spot_there(path, true)?
+    let has = permissions(p)
+    if (what & 4) != 0 && (has & MAY_BE_READ) == 0 || (what & 2) != 0 && (on_host(p) || (has & MAY_BE_WRITTEN) == 0) || (what & 1) != 0 && (has & MAY_BE_RUN) == 0 { return .Err(NOT_ALLOWED) }
+    .Ok(0)
+}
+
+priv fn new_folder(path: str, mode: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let p = spot_free(path)?
+    if !make_folder(p, false, 0) { return .Err(NO_ENTRY) }
+    let wanted = mode & 0o7755
+    if wanted == permissions(p) { .Ok(0) } else { set_permissions(p, wanted, false) }
+}
+
+/// `readlink`: the text of a link, without an end.
+priv fn read_link(path: str, to: u64, most: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let .Some(target) = link_target(spot_there(path, false)?) else { return .Err(BAD_ARGUMENT) }
+    let n = std.num.min(target.len(), most)
+    k.put_bytes(to, std.bytes.of_str(target)[0..n])
+    .Ok(n)
 }
 
 /// The next entry of a folder at `to`; false at its end.
@@ -445,7 +494,7 @@ priv fn next_entry(y: u64, to: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } 
     k.w64(to + 8, i / 2)
     k.w16(to + 16, ENTRY_BYTES.to_u16())
     k.w16(to + 18, name.len().to_u16())
-    k.w8(to + 20, if items(list)[i + 1] == boolean(true) { 4 } else { 8 })
+    k.w8(to + 20, as_int(items(list)[i + 1]).to_u8())
     k.put_cstr(to + 21, name)
     k.w64(y + Y_NEXT, i + 2)
     true
@@ -463,8 +512,8 @@ priv fn fill_pattern(at: u64) needs { std.Unsafe, k.Sys, k.Call } {
 
 @derive(Copy, Eq, Show)
 priv enum CFileFn {
-    Open, Close, Read, ReadAt, ReadMany, Write, WriteAt, WriteMany, Move, Cut, CutPath, Copy, CopyTo, Control, Status, StatusOf, Access, Unlink, RemoveFolder, RemoveAny, MakeFolder,
-    Rename, Pipe, Nothing, FolderNow, MakeTemporary, MakeTemporaryFolder, RealPath, Terminal,
+    Open, Close, Read, ReadAt, ReadMany, Write, WriteAt, WriteMany, Move, Cut, CutPath, Copy, CopyTo, Control, Status, StatusOfLink, StatusOf, Access, Unlink, RemoveFolder, RemoveAny, MakeFolder,
+    Rename, MakeLink, ReadLink, NameAgain, Permit, PermitNumber, Pipe, Nothing, FolderNow, MakeTemporary, MakeTemporaryFolder, RealPath, Terminal,
     OpenFolder, NextEntry, NextEntryTo, FirstEntry, CloseFolder,
     StreamOpen, StreamReopen, StreamOf, StreamClose, StreamRead, StreamWrite, StreamPut, StreamPutByte, StreamLine, StreamGrowing, StreamByte, KeyboardByte, StreamBack,
     StreamAtEnd, StreamFailed, StreamClear, StreamMove, StreamPlace, StreamStart, StreamNumber, Complain,
@@ -473,13 +522,14 @@ priv enum CFileFn {
 
 /// C's names, and those of the Swift functions that stand for what Swift cannot call itself: macros,
 /// and functions with a varying number of arguments.
-const C_TABLE: [(str, CFileFn); 107] = [
+const C_TABLE: [(str, CFileFn); 112] = [
     ("_open", .Open), ("_close", .Close), ("_read", .Read), ("_pread", .ReadAt), ("_readv", .ReadMany)
     ("_write", .Write), ("_pwrite", .WriteAt), ("_writev", .WriteMany), ("_lseek", .Move), ("_ftruncate", .Cut)
     ("_truncate", .CutPath), ("_dup", .Copy), ("_dup2", .CopyTo), ("_fcntl", .Control), ("_stat", .Status)
-    ("_lstat", .Status), ("_fstat", .StatusOf), ("_access", .Access), ("_unlink", .Unlink), ("_rmdir", .RemoveFolder)
+    ("_lstat", .StatusOfLink), ("_fstat", .StatusOf), ("_access", .Access), ("_unlink", .Unlink), ("_rmdir", .RemoveFolder)
     ("_remove", .RemoveAny), ("_mkdir", .MakeFolder), ("_rename", .Rename), ("_pipe", .Pipe), ("_fsync", .Nothing)
-    ("_fchmod", .Nothing), ("_flock", .Nothing), ("_futimes", .Nothing), ("_getcwd", .FolderNow), ("_mkstemp", .MakeTemporary)
+    ("_symlink", .MakeLink), ("_readlink", .ReadLink), ("_link", .NameAgain), ("_chmod", .Permit), ("_lchmod", .Permit)
+    ("_fchmod", .PermitNumber), ("_flock", .Nothing), ("_futimes", .Nothing), ("_getcwd", .FolderNow), ("_mkstemp", .MakeTemporary)
     ("_mkdtemp", .MakeTemporaryFolder), ("_realpath$$DARWIN_EXTSN", .RealPath), ("_isatty", .Terminal), ("_opendir", .OpenFolder), ("_readdir", .NextEntry)
     ("_readdir_r", .NextEntryTo), ("_rewinddir", .FirstEntry), ("_closedir", .CloseFolder), ("_fopen", .StreamOpen), ("_freopen", .StreamReopen)
     ("_fdopen", .StreamOf), ("_fclose", .StreamClose), ("_fread", .StreamRead), ("_fwrite", .StreamWrite), ("_fputs", .StreamPut)
@@ -614,21 +664,23 @@ priv fn call_cfile(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
                 _ => f.ret(0)
             }
         }
-        .Status => answer(f, status_of_path(k.cstr(me), f.x(1)))
+        .Status => answer(f, status_of_path(k.cstr(me), f.x(1), true))
+        .StatusOfLink => answer(f, status_of_path(k.cstr(me), f.x(1), false))
         .StatusOf => answer(f, status_of_number(file_arg(f), f.x(1)))
-        .Access => {
-            let p = real_path(k.cstr(me))
-            let (write, run) = ((f.x(1) & 2) != 0, (f.x(1) & 1) != 0)
-            answer(f, if !exists(p) { .Err(NO_ENTRY) } else if (write && on_host(p)) || (run && !is_folder(p)) { .Err(NOT_ALLOWED) } else { .Ok(0) })
-        }
+        .Access => answer(f, may(k.cstr(me), f.x(1)))
         .Unlink => answer(f, take_away(k.cstr(me), false, true))
         .RemoveFolder => answer(f, take_away(k.cstr(me), true, false))
         .RemoveAny => answer(f, take_away(k.cstr(me), true, true))
-        .MakeFolder => {
-            let p = real_path(k.cstr(me))
-            answer(f, if exists(p) { .Err(ALREADY_THERE) } else if on_host(p) { .Err(NOT_ALLOWED) } else if make_folder(p, false, 0) { .Ok(0) } else { .Err(NO_ENTRY) })
-        }
+        .MakeFolder => answer(f, new_folder(k.cstr(me), f.x(1)))
         .Rename => answer(f, rename(k.cstr(me), k.cstr(f.x(1))))
+        .MakeLink => answer(f, link_to(k.cstr(me), k.cstr(f.x(1))))
+        .ReadLink => answer(f, read_link(k.cstr(me), f.x(1), f.x(2)))
+        .NameAgain => answer(f, name_again(k.cstr(me), k.cstr(f.x(1))))
+        .Permit => answer(f, set_permissions(k.cstr(me), f.x(1), true))
+        .PermitNumber => {
+            let path = path_of_number(file_arg(f))
+            answer(f, if path.is_empty() { .Err(BAD_NUMBER) } else { set_permissions(path, f.x(1), true) })
+        }
         .Pipe => {
             let p = new(PIPE)
             fill_pipe(p)
@@ -654,10 +706,12 @@ priv fn call_cfile(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
             }
         }
         .RealPath => {
-            let p = real_path(k.cstr(me))
-            if !exists(p) {
-                set_errno(NO_ENTRY)
-                return f.ret(0)
+            let p = match spot_there(k.cstr(me), true) {
+                .Ok(p) => p
+                .Err(e) => {
+                    set_errno(e)
+                    return f.ret(0)
+                }
             }
             let to = if f.x(1) == 0 { heap.alloc(1024) } else { f.x(1) }
             k.put_cstr(to, p)
@@ -668,7 +722,13 @@ priv fn call_cfile(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call
             f.ret(0)
         }
 
-        .OpenFolder => f.ret(open_folder(k.cstr(me)))
+        .OpenFolder => match open_folder(k.cstr(me)) {
+            .Ok(y) => f.ret(y)
+            .Err(e) => {
+                set_errno(e)
+                f.ret(0)
+            }
+        }
         .NextEntry => f.ret(if next_entry(me, me + Y_ENTRY) { me + Y_ENTRY } else { 0 })
         .NextEntryTo => {
             k.w64(f.x(2), if next_entry(me, f.x(1)) { f.x(1) } else { 0 })

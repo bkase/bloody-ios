@@ -3,20 +3,51 @@
 # There is no Apple SDK here: headers in sdk/ declare just what the tests use, and the library to
 # link against is written by the simulator itself, from the list of what it implements.
 #
-#   sh fixtures/guests/build.sh            all of them
-#   sh fixtures/guests/build.sh workers    one
+#   sh fixtures/guests/build.sh                  all of them
+#   sh fixtures/guests/build.sh workers          one
+#   sh fixtures/guests/build.sh --linux cxx_text a C++ one for this machine, as NAME.linux
 set -eu
 cd "$(dirname "$0")"
-PATH="$HOME/.local/llvm-20/bin:$PATH"
+llvm="$HOME/.local/llvm-20"
+PATH="$llvm/bin:$PATH"
 out=../../build/guests
 mkdir -p "$out/sdk/usr/lib"
+
+# C++ apps are compiled with the headers of LLVM's C++ library, which are what Apple's are made from.
+#   -nostdinc++ -nostdlibinc   none of this machine's own headers, neither for C++ nor for C;
+#   sdk/c/c++config            comes first: its __config_site says what Apple's build of the library
+#                              says, that the names are in std::__1 above all. That the length of short
+#                              strings comes last (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT) the headers know
+#                              by themselves from the target;
+#   sdk/c                      the C library's headers, written here;
+#   -D_LIBCPP_DISABLE_AVAILABILITY  or the headers refuse what an old iOS did not have.
+cxx="-std=c++20 -nostdinc++ -nostdlibinc -isystem sdk/c/c++config -isystem $llvm/include/c++/v1 -isystem sdk/c -D_LIBCPP_DISABLE_AVAILABILITY"
+
+if [ "${1:-}" = --linux ]; then
+    shift
+    for g in "$@"; do
+        clang++ -std=c++20 -O2 -stdlib=libc++ -Wno-everything -pthread "$g.cpp" -o "$out/$g.linux" \
+            -L"$llvm/lib/aarch64-unknown-linux-gnu" -Wl,-rpath,"$llvm/lib/aarch64-unknown-linux-gnu" -lc++ -lc++abi
+    done
+    exit
+fi
+
 ../../build/bloody stubs "$out/sdk/usr/lib/libSystem.tbd"
-flags="-target arm64-apple-ios17.0-simulator -O2 -fno-objc-arc -fblocks -fobjc-runtime=ios-17.0 -Isdk -Wno-everything"
-if [ $# = 0 ]; then set -- $(find . -maxdepth 1 -name '*.m' | sed 's|^\./||; s|\.m$||'); fi
+target="-target arm64-apple-ios17.0-simulator -O2 -Wno-everything"
+objc="-fno-objc-arc -fblocks -fobjc-runtime=ios-17.0 -Isdk"
+if [ $# = 0 ]; then set -- $(find . -maxdepth 1 -name '*.m' -o -maxdepth 1 -name '*.cpp' -o -maxdepth 1 -name '*.mm' | sed 's|^\./||; s|\.[a-z]*$||'); fi
 for g in "$@"; do
+    libraries=-lSystem
+    if [ -f "$g.m" ]; then source="$g.m" flags="$objc"
+    else
+        source="$g.cpp" flags="$cxx"
+        [ -f "$g.mm" ] && source="$g.mm" flags="$cxx $objc"
+        [ -f "$out/sdk/usr/lib/libc++.tbd" ] && [ "$out/sdk/usr/lib/libc++.tbd" -nt ../../build/bloody ] || ../../build/bloody stubs "$out/sdk/usr/lib/libc++.tbd" libc++.1.dylib
+        libraries="-lc++ -lSystem"
+    fi
     extra=""
     # A first line `// flags: …` adds compiler flags, such as -fobjc-arc.
-    head -1 "$g.m" | grep -q '^// flags: ' && extra=$(head -1 "$g.m" | sed 's|^// flags: ||')
-    clang $flags $extra -c "$g.m" -o "$out/$g.o"
-    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains -lSystem "$out/$g.o" -o "$out/$g"
+    head -1 "$source" | grep -q '^// flags: ' && extra=$(head -1 "$source" | sed 's|^// flags: ||')
+    clang $target $flags $extra -c "$source" -o "$out/$g.o"
+    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $libraries "$out/$g.o" -o "$out/$g"
 done
