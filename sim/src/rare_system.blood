@@ -74,6 +74,14 @@ priv fn fill_group(to: u64) needs { std.Unsafe, k.Sys } {
 
 const SERVICES: [(str, u64); 12] = [("http", 80), ("https", 443), ("ftp", 21), ("ssh", 22), ("telnet", 23), ("smtp", 25), ("domain", 53), ("pop3", 110), ("ntp", 123), ("imap", 143), ("imaps", 993), ("ftp-data", 20)]
 const PROTOCOLS: [(str, u64); 5] = [("ip", 0), ("icmp", 1), ("tcp", 6), ("udp", 17), ("ipv6", 41)]
+pub fn port_of_service(name: str) -> Option<u64> {
+    for (n, port) in SERVICES { if n == name { return .Some(port) } }
+    .None
+}
+pub fn service_at_port(port: u64) -> str {
+    for (n, p) in SERVICES { if p == port { return n.clone() } }
+    ""
+}
 /// `struct servent`; numbers of ports are written with the high byte first.
 priv fn service(name: str, port: u64, kind: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let at = constant([objc.sel(name), constant([0]), (port & 0xff) << 8 | port >> 8, if kind == 0 { objc.sel("tcp") } else { kind }])
@@ -538,7 +546,10 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
             if low(b) == 0x4004_667f {
                 k.w32(k.r64(f.stack()), foundation.waiting_at(a & 0xffff_ffff).to_u32())
                 f.ret(0)
-            } else if low(b) == 0x8004_667e { f.ret(0) } else { refuse(f, 25) }
+            } else if low(b) == 0x8004_667e {
+                foundation.set_hurry(a & 0xffff_ffff, k.r32(k.r64(f.stack())) != 0)
+                f.ret(0)
+            } else { refuse(f, 25) }
         }
         "fstatvfs" => f.ret(ask("statvfs", [objc.sel("/"), b]))
         "fdopendir" => f.ret(with_path("opendir", foundation.path_of_number(a & 0xffff_ffff), []))
@@ -826,11 +837,16 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
             put_bytes(b, c & 0xffff_ffff, std.bytes.of_str(s))
             f.ret(s.len())
         }
-        "getpeereid" | "sendmsg" | "recvmsg" | "socketpair" | "kqueue" | "kevent" | "kevent64" => refuse(f, NOT_PERMITTED)
+        "getpeereid" | "sendmsg" | "recvmsg" | "socketpair" | "kqueue" | "kevent" | "kevent64" | "gethostbyname2" => foundation.call_network(name, f)
 
-        // Names of the network's things. The phone is not on any.
-        "gethostbyname2" | "gethostbyaddr" | "if_indextoname" => f.ret(0)
-        "if_nameindex" => f.ret(constant([0, 0]))
+        // Names of the network's things. The phone is not on any but its own.
+        "gethostbyaddr" => f.ret(0)
+        "if_indextoname" => {
+            if low(a) != 1 { return refuse(f, 6) }
+            k.put_cstr(b, "lo0")
+            f.ret(b)
+        }
+        "if_nameindex" => f.ret(constant([1, objc.sel("lo0"), 0, 0]))
         "getservbyname" => {
             for (n, port) in SERVICES { if n == k.cstr(a) { return f.ret(service(n, port, b)) } }
             f.ret(0)
@@ -1082,8 +1098,7 @@ priv fn scan_folder(f: frame.Frame, blocks: bool) needs { guest.App } {
 }
 
 /// Is there something to read (or room to write) behind a file's number?
-priv fn is_ready(n: u64, writing: bool) -> bool needs { std.Unsafe, k.Sys } { writing || foundation.is_plain_file(n) || foundation.waiting_at(n) > 0 }
-const WAIT_STEP: u64 = 5_000_000
+priv fn is_ready(n: u64, writing: bool) -> bool needs { std.Unsafe, k.Sys } { if writing { foundation.is_writable_now(n) } else { foundation.is_readable_now(n) } }
 
 /// `select`: sets of 1024 bits, of which those stay that are ready.
 priv fn wait_for_sets(f: frame.Frame, fine: bool) needs { guest.App } {
@@ -1101,7 +1116,7 @@ priv fn wait_for_sets(f: frame.Frame, fine: bool) needs { guest.App } {
             for (s, i) in ready { k.w32(f.x(s) + i / 32 * 4, k.r32(f.x(s) + i / 32 * 4) | 1u32 << (i % 32).to_u32()) }
             return f.ret(ready.len())
         }
-        sched.sleep(std.num.min(WAIT_STEP, deadline - sched.now()))
+        let _ = foundation.wait_for_change(deadline)
     }
 }
 /// `poll`: a row of file, what is wanted, what is there.
@@ -1114,12 +1129,20 @@ priv fn wait_for_list(f: frame.Frame) needs { guest.App } {
         for i in 0..n {
             let row = at + i * 8
             let (file, wants) = (k.r32(row), k.r16(row + 4))
-            let has = (if (wants & 0x41) != 0 && is_ready(file.to_u64(), false) { wants & 0x41 } else { 0u16 }) | wants & 4
+            // A number below 0 means a row that does not count.
+            if file >= 0x8000_0000 {
+                k.w16(row + 6, 0)
+                continue
+            }
+            let n = file.to_u64()
+            let has = if foundation.handle_numbered(n) == 0 { 0x20u16 } else {
+                (if (wants & 0x41) != 0 && is_ready(n, false) { wants & 0x41 } else { 0u16 }) | (if (wants & 4) != 0 && is_ready(n, true) { 4u16 } else { 0u16 }) | (if foundation.is_cut_off(n) { 0x10u16 } else { 0u16 })
+            }
             k.w16(row + 6, has)
             if has != 0 { ready += 1 }
         }
         if ready > 0 || sched.now() >= deadline { return f.ret(ready) }
-        sched.sleep(std.num.min(WAIT_STEP, deadline - sched.now()))
+        let _ = foundation.wait_for_change(deadline)
     }
 }
 
