@@ -1,0 +1,848 @@
+/// The values of JavaScript and where they are kept. Everything lies in the app's memory, so that a
+/// frozen phone with a script in it can be forked like any other.
+///
+/// A value is 64 bits: a number is itself, everything else is a number that is none, with a tag in
+/// the upper 16 bits. A cell is a block of memory that starts with
+///
+///     +0  kind (8 bits), marked (1 bit), bits of the kind; from bit 32 how often somebody outside holds it
+///     +8  the cell made before it
+///
+/// [[collect]] frees what nobody can reach. It runs when no script does, or between two steps of the
+/// outermost one, when all there is to reach is in the frames.
+namespace js
+
+/// A script threw this value.
+pub struct Thrown { pub value: u64 }
+
+/// What a run of scripts needs at hand. Patterns are compiled once per run; they are the only thing
+/// that is not in the app's memory.
+pub struct Run {
+    /// The context: a block with the words below.
+    pub c: u64
+    patterns: Map<str, regex.PcreMatcher>
+    /// The text last searched, how UTF-8 has it, and where each of its letters is there if not all take one byte.
+    /// Arrays that are being joined, so that one within itself ends.
+    around: Vec<u64>
+    subject: u64
+    bytes: Vec<u8>
+    places: Vec<u32>
+    /// How many of our own functions are around the script that runs.
+    depth: u64
+}
+
+// ---- values ----
+
+const TAGS: u64 = 0xffff_0000_0000_0000
+const T_TEXT: u64 = 0xfffa_0000_0000_0000
+const T_OBJECT: u64 = 0xfffb_0000_0000_0000
+const T_SYMBOL: u64 = 0xfffc_0000_0000_0000
+const T_SPECIAL: u64 = 0xfffd_0000_0000_0000
+/// No value of the script's: a function, a box or a frame, as cells hold them.
+const T_CELL: u64 = 0xfffe_0000_0000_0000
+
+pub const UNDEF: u64 = 0xfffd_0000_0000_0000
+pub const NULL: u64 = 0xfffd_0000_0000_0001
+pub const FALSE: u64 = 0xfffd_0000_0000_0002
+pub const TRUE: u64 = 0xfffd_0000_0000_0003
+/// Nothing at all: a place in an array that was left out, a variable before its declaration.
+pub const GAP: u64 = 0xfffd_0000_0000_0004
+const NAN: u64 = 0x7ff8_0000_0000_0000
+
+pub fn num(v: f64) -> u64 { if v != v { NAN } else { v.to_bits() } }
+pub fn int(v: i64) -> u64 { v.to_f64().to_bits() }
+pub fn count(v: u64) -> u64 { v.to_f64().to_bits() }
+pub fn bool_(v: bool) -> u64 { if v { TRUE } else { FALSE } }
+pub fn is_num(v: u64) -> bool { v < T_TEXT }
+pub fn is_text(v: u64) -> bool { (v & TAGS) == T_TEXT }
+pub fn is_object(v: u64) -> bool { (v & TAGS) == T_OBJECT }
+pub fn is_symbol(v: u64) -> bool { (v & TAGS) == T_SYMBOL }
+pub fn is_bool(v: u64) -> bool { v == TRUE || v == FALSE }
+pub fn nothing(v: u64) -> bool { v == UNDEF || v == NULL }
+/// The number in a value that is one.
+pub fn real(v: u64) -> f64 { f64.from_bits(v) }
+/// The cell of a value that has one.
+pub fn cell(v: u64) -> u64 { v & ~TAGS }
+priv fn has_cell(v: u64) -> bool { let t = v & TAGS; t == T_TEXT || t == T_OBJECT || t == T_SYMBOL || t == T_CELL }
+
+// ---- cells ----
+
+const K_TEXT: u64 = 1
+const K_SYMBOL: u64 = 2
+const K_OBJECT: u64 = 3
+const K_BOX: u64 = 4
+const K_CODE: u64 = 5
+const K_FRAME: u64 = 6
+const K_ACCESSOR: u64 = 7
+/// `count` values from +24.
+const K_LIST: u64 = 8
+
+const MARKED: u64 = 0x100
+/// Of a text: it is among the names, and two names with the same letters are the same cell.
+const IS_NAME: u64 = 0x200
+/// Of a text: two texts one behind the other, not put together yet.
+const JOINED: u64 = 0x400
+/// Of an object: nothing can be added.
+const CLOSED: u64 = 0x200
+/// Of an object: it can be called.
+const CALLABLE: u64 = 0x400
+/// Of an object: it can make others.
+const MAKES: u64 = 0x800
+/// Of a list: it is of values nobody holds by it.
+const HELD_ONE: u64 = 1 << 32
+
+// The context.
+const C_CELLS: u64 = 0
+const C_BYTES: u64 = 8
+const C_NEXT_COLLECT: u64 = 16
+const C_NAMES: u64 = 24
+const C_NAMES_USED: u64 = 32
+const C_NAMES_SIZE: u64 = 40
+const C_GLOBAL: u64 = 48
+/// What `let`, `const` and `class` declare outside of functions.
+const C_LETS: u64 = 56
+/// The frame that runs.
+const C_FRAME: u64 = 64
+/// Jobs of promises: a list cell.
+const C_JOBS: u64 = 72
+const C_JOBS_AT: u64 = 80
+const C_RANDOM: u64 = 88
+/// The object of Objective-C's this context belongs to.
+pub const C_OWNER: u64 = 96
+const C_BUSY: u64 = 104
+/// How many JavaScript frames are one in another.
+const C_DEEP: u64 = 112
+/// Timers of a page, by number.
+pub const C_TIMERS: u64 = 120
+pub const C_TIMER_AT: u64 = 128
+/// The names the engine itself uses, then the prototypes.
+/// How many of our own functions are around an app's function that a script called.
+const C_NESTED: u64 = 152
+/// Counts the scripts that were compiled.
+const C_SCRIPTS: u64 = 160
+/// What `Symbol.for` gave.
+const C_SYMBOLS: u64 = 168
+const C_WORDS: u64 = 192
+const C_PROTOS: u64 = C_WORDS + 8 * 80
+const C_BYTES_ALL: u64 = C_PROTOS + 8 * 48
+
+/// Gives a cell of `n` bytes, zeroed.
+priv fn make(c: u64, kind: u64, n: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = heap.zalloc(n)
+    k.w64(p, kind)
+    k.w64(p + 8, k.r64(c + C_CELLS))
+    k.w64(c + C_CELLS, p)
+    k.w64(c + C_BYTES, k.r64(c + C_BYTES) + n)
+    p
+}
+priv fn kind_of(p: u64) -> u64 needs { std.Unsafe } { k.r64(p) & 0xff }
+priv fn bits(p: u64) -> u64 needs { std.Unsafe } { k.r64(p) }
+priv fn set_bits(p: u64, b: u64) needs { std.Unsafe } { k.w64(p, k.r64(p) | b) }
+
+/// Somebody outside holds a value, or lets it go.
+pub fn hold(v: u64) needs { std.Unsafe } { if has_cell(v) { k.w64(cell(v), k.r64(cell(v)) + HELD_ONE) } }
+pub fn let_go(v: u64) needs { std.Unsafe } { if has_cell(v) { k.w64(cell(v), k.r64(cell(v)) - HELD_ONE) } }
+
+// ---- texts ----
+//
+//     +16 length   +24 the letters, or the first half   +32 the second half   +40 hash, 0 unknown
+
+const TEXT_BYTES: u64 = 48
+
+pub fn text(c: u64, s: [u16]) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_TEXT, TEXT_BYTES)
+    k.w64(p + 16, s.len())
+    if s.len() > 0 {
+        let at = heap.alloc(s.len() * 2)
+        for i in 0..s.len() { k.w16(at + i * 2, s[i]) }
+        k.w64(p + 24, at)
+        k.w64(c + C_BYTES, k.r64(c + C_BYTES) + s.len() * 2)
+    }
+    T_TEXT | p
+}
+pub fn words(c: u64, s: str) -> u64 needs { std.Unsafe, k.Sys } { text(c, units(s)) }
+
+pub fn length(v: u64) -> u64 needs { std.Unsafe } { k.r64(cell(v) + 16) }
+
+/// Two texts as one. The letters are only copied when somebody looks at them, or a text grown letter
+/// by letter would cost the square of its length.
+pub fn join(c: u64, a: u64, b: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let (n, m) = (length(a), length(b))
+    if n == 0 { return b }
+    if m == 0 { return a }
+    let p = make(c, K_TEXT, TEXT_BYTES)
+    k.w64(p + 16, n + m)
+    if n + m < 24 {
+        let at = heap.alloc((n + m) * 2)
+        let (x, y) = (letters(a), letters(b))
+        for i in 0..n { k.w16(at + i * 2, k.r16(x + i * 2)) }
+        for i in 0..m { k.w16(at + (n + i) * 2, k.r16(y + i * 2)) }
+        k.w64(p + 24, at)
+        return T_TEXT | p
+    }
+    k.w64(p + 24, a)
+    k.w64(p + 32, b)
+    set_bits(p, JOINED)
+    T_TEXT | p
+}
+
+/// Where the letters of a text are.
+pub fn letters(v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = cell(v)
+    if (bits(p) & JOINED) == 0 { return k.r64(p + 24) }
+    let n = k.r64(p + 16)
+    let at = heap.alloc(n * 2)
+    // From the right, as long chains grow to the left.
+    let end = at + n * 2
+    let left: Vec<u64> = [v]
+    while (try left.pop()).ok() is .Some(x) {
+        let q = cell(x)
+        if (bits(q) & JOINED) != 0 {
+            left.push(k.r64(q + 24))
+            left.push(k.r64(q + 32))
+        } else {
+            let m = k.r64(q + 16) * 2
+            end -= m
+            if m > 0 { let _ = k.Sys.memcpy(end, k.r64(q + 24), m) }
+        }
+    }
+    k.w64(p + 24, at)
+    k.w64(p + 32, 0)
+    k.w64(p, bits(p) & ~JOINED)
+    at
+}
+pub fn letter(v: u64, i: u64) -> u16 needs { std.Unsafe, k.Sys } { k.r16(letters(v) + i * 2) }
+pub fn units_of(v: u64) -> Vec<u16> needs { std.Unsafe, k.Sys } {
+    let (at, n) = (letters(v), length(v))
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    for i in 0..n { out.push(k.r16(at + i * 2)) }
+    out
+}
+/// A text of the script's as one of ours.
+pub fn str_of(v: u64) -> str needs { std.Unsafe, k.Sys } { text_of(units_of(v)) }
+pub fn part(c: u64, v: u64, from: u64, to: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if from == 0 && to == length(v) { return v }
+    let at = letters(v)
+    let p = make(c, K_TEXT, TEXT_BYTES)
+    let n = to - from
+    k.w64(p + 16, n)
+    if n > 0 {
+        let new = heap.alloc(n * 2)
+        let _ = k.Sys.memcpy(new, at + from * 2, n * 2)
+        k.w64(p + 24, new)
+        k.w64(c + C_BYTES, k.r64(c + C_BYTES) + n * 2)
+    }
+    T_TEXT | p
+}
+pub fn same_text(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if a == b { return true }
+    let n = length(a)
+    if n != length(b) || (bits(cell(a)) & bits(cell(b)) & IS_NAME) != 0 { return false }
+    let (x, y) = (letters(a), letters(b))
+    for i in 0..n { if k.r16(x + i * 2) != k.r16(y + i * 2) { return false } }
+    true
+}
+pub fn text_less(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let (n, m) = (length(a), length(b))
+    let (x, y) = (letters(a), letters(b))
+    for i in 0..std.num.min(n, m) {
+        let (p, q) = (k.r16(x + i * 2), k.r16(y + i * 2))
+        if p != q { return p < q }
+    }
+    n < m
+}
+priv fn hash_text(v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = cell(v)
+    if k.r64(p + 40) != 0 { return k.r64(p + 40) }
+    let at = letters(v)
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..length(v) { h = (h ^ k.r16(at + i * 2).to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h = (h ^ h >> 29) | 1
+    k.w64(p + 40, h)
+    h
+}
+
+/// The one text with these letters that names properties and variables.
+pub fn name(c: u64, v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if !is_text(v) || (bits(cell(v)) & IS_NAME) != 0 { return v }
+    let size = k.r64(c + C_NAMES_SIZE)
+    if (k.r64(c + C_NAMES_USED) + 1) * 4 > size * 3 {
+        let new = if size == 0 { 1024 } else { size * 2 }
+        let (table, old) = (heap.zalloc(new * 8), k.r64(c + C_NAMES))
+        for i in 0..size {
+            let x = k.r64(old + i * 8)
+            if x == 0 { continue }
+            let at = hash_text(x) & (new - 1)
+            while k.r64(table + at * 8) != 0 { at = (at + 1) & (new - 1) }
+            k.w64(table + at * 8, x)
+        }
+        if old != 0 { heap.free(old) }
+        k.w64(c + C_NAMES, table)
+        k.w64(c + C_NAMES_SIZE, new)
+        size = new
+    }
+    let table = k.r64(c + C_NAMES)
+    let at = hash_text(v) & (size - 1)
+    while k.r64(table + at * 8) != 0 {
+        if same_text(k.r64(table + at * 8), v) { return k.r64(table + at * 8) }
+        at = (at + 1) & (size - 1)
+    }
+    k.w64(table + at * 8, v)
+    k.w64(c + C_NAMES_USED, k.r64(c + C_NAMES_USED) + 1)
+    set_bits(cell(v), IS_NAME)
+    v
+}
+pub fn named(c: u64, s: str) -> u64 needs { std.Unsafe, k.Sys } { name(c, words(c, s)) }
+
+/// The texts that the engine itself looks for.
+@derive(Copy, Eq)
+pub enum W {
+    Length, Prototype, Constructor, Name, Message, Stack, Value, Done, Next, Return, Throw, Then, ToString, ValueOf, ToJson, Index, Input, Groups
+    LastIndex, Get, Set, Enumerable, Configurable, Writable, Callee, Raw, Cause, Errors, Line, Column, Source, Flags, Join, Undefined, Null, True, False
+    Object, Function, Number, Text, Boolean, Symbol, Default, Empty, Proto, Status, Reason, Add, Has, Exec, Indices
+}
+const WORD_TEXTS: [str; 52] = [
+    "length", "prototype", "constructor", "name", "message", "stack", "value", "done", "next", "return", "throw", "then", "toString", "valueOf", "toJSON", "index", "input", "groups"
+    "lastIndex", "get", "set", "enumerable", "configurable", "writable", "callee", "raw", "cause", "errors", "line", "column", "source", "flags", "join", "undefined", "null", "true", "false"
+    "object", "function", "number", "string", "boolean", "symbol", "default", "", "__proto__", "status", "reason", "add", "has", "exec", "indices"
+]
+pub fn w(c: u64, of: W) -> u64 needs { std.Unsafe } { k.r64(c + C_WORDS + of.to_u64() * 8) }
+
+// ---- symbols: +16 the description or UNDEF ----
+
+pub fn symbol(c: u64, about: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_SYMBOL, 24)
+    k.w64(p + 16, about)
+    T_SYMBOL | p
+}
+/// The symbols of the language: kept behind the words.
+@derive(Copy, Eq)
+pub enum Known { Iterator, AsyncIterator, ToPrimitive, ToStringTag, HasInstance, Species, Fields }
+const KNOWN_TEXTS: [str; 7] = ["Symbol.iterator", "Symbol.asyncIterator", "Symbol.toPrimitive", "Symbol.toStringTag", "Symbol.hasInstance", "Symbol.species", "fields"]
+pub fn known(c: u64, of: Known) -> u64 needs { std.Unsafe } { k.r64(c + C_WORDS + (60 + of.to_u64()) * 8) }
+
+// ---- objects ----
+//
+//     +16 class   +24 prototype, a value   +32 the properties   +40 how many places are used, of how many (32 bits each)
+//     +48 places by hash, or 0   +56 how many properties there are   +64 … +104 what the class says
+
+const OBJECT_BYTES: u64 = 112
+const A: u64 = 64
+const B: u64 = 72
+const D: u64 = 80
+const E: u64 = 88
+const G: u64 = 96
+const H: u64 = 104
+
+/// What an object is, beyond its properties. `A`, `B`, … are the words above.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    /// Nothing more.
+    Plain
+    /// A the elements, B how many, D for how many there is room.
+    List
+    /// A the code, B a list of boxes, D what `this` is in it or GAP, E the object its method belongs to, G the class's fields
+    Function
+    /// A which of ours, B what it knows, D how many arguments it says it takes
+    Native
+    /// A what is called, B with which `this`, D a list of the first arguments
+    Bound
+    /// A the value
+    Boxed
+    Error
+    /// A the time
+    Date
+    /// A the source, B the options, D the pattern as our engine reads it
+    Pattern
+    /// A keys, B values (lists), D a table of hashes, E its size, G how many are there still
+    Table, Keys, WeakTable, WeakKeys, WeakRef
+    /// A the state: 0 waiting, 1 fulfilled, 2 rejected; B the value; D a list of who waits; E 1 if somebody would hear of a rejection
+    Promise
+    /// A the frame, B the state: 0 new, 1 waiting, 2 running, 3 over; D what an async one is asked for
+    Generator, AsyncGenerator
+    /// A what it goes through, B where it is, D what it gives
+    Walk
+    Arguments
+    /// A the block of bytes, B how many
+    Bytes
+    /// A the buffer, B where in it, D how many, E which kind
+    View, DataView
+    /// A its target, B its handler
+    Proxy
+    /// A an object of Objective-C's
+    Foreign
+}
+
+/// Where the prototypes are.
+@derive(Copy, Eq)
+pub enum P {
+    Object, Function, Array, Text, Number, Boolean, Symbol, Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, UriError, AggregateError
+    Date, Pattern, Map, Set, WeakMap, WeakSet, WeakRef, Promise, Generator, AsyncGenerator, Iterator, ArrayIterator, TextIterator, TableIterator, MatchIterator, Bytes, DataView, View
+    GeneratorFunction, AsyncFunction, AsyncGeneratorFunction, AsyncIterator, IteratorHelper
+    /// From here on one for each kind of view.
+    Views
+}
+pub fn proto(c: u64, of: P) -> u64 needs { std.Unsafe } { k.r64(c + C_PROTOS + of.to_u64() * 8) }
+priv fn set_proto(c: u64, of: P, v: u64) needs { std.Unsafe } { k.w64(c + C_PROTOS + of.to_u64() * 8, v) }
+
+pub fn object(c: u64, class: Class, proto: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_OBJECT, OBJECT_BYTES)
+    k.w64(p + 16, class.to_u64())
+    k.w64(p + 24, proto)
+    T_OBJECT | p
+}
+pub fn plain(c: u64) -> u64 needs { std.Unsafe, k.Sys } { object(c, .Plain, proto(c, .Object)) }
+pub fn is(v: u64, class: Class) -> bool needs { std.Unsafe } { is_object(v) && k.r64(cell(v) + 16) == class.to_u64() }
+priv fn class_at(v: u64) -> u64 needs { std.Unsafe } { if is_object(v) { k.r64(cell(v) + 16) } else { 999 } }
+pub fn get_word(v: u64, at: u64) -> u64 needs { std.Unsafe } { k.r64(cell(v) + at) }
+pub fn set_word(v: u64, at: u64, x: u64) needs { std.Unsafe } { k.w64(cell(v) + at, x) }
+pub fn parent(v: u64) -> u64 needs { std.Unsafe } { k.r64(cell(v) + 24) }
+pub fn callable(v: u64) -> bool needs { std.Unsafe } { is_object(v) && (bits(cell(v)) & CALLABLE) != 0 }
+pub fn makes(v: u64) -> bool needs { std.Unsafe } { is_object(v) && (bits(cell(v)) & MAKES) != 0 }
+pub fn is_closed(v: u64) -> bool needs { std.Unsafe } { (bits(cell(v)) & CLOSED) != 0 }
+pub fn close_object(v: u64) needs { std.Unsafe } { set_bits(cell(v), CLOSED) }
+
+// Of a property: whether it can be written, is seen when one goes through all, can be taken away; and
+// whether functions stand for it.
+pub const WRITE: u64 = 1
+pub const SEEN: u64 = 2
+pub const FREE: u64 = 4
+pub const CODE: u64 = 8
+pub const ALL: u64 = 7
+/// What methods of the language have.
+pub const QUIET: u64 = 5
+const PLACE: u64 = 24
+
+/// Where the property is in the object itself, or 0: +0 its name, +8 the value, +16 its bits.
+pub fn place(o: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = cell(o)
+    let (table, n) = (k.r64(p + 32), k.r32(p + 40).to_u64())
+    let index = k.r64(p + 48)
+    if index == 0 {
+        for i in 0..n { if k.r64(table + i * PLACE) == name { return table + i * PLACE } }
+        return 0
+    }
+    let mask = k.r32(p + 44).to_u64() * 2 - 1
+    let at = name >> 4 & mask
+    loop {
+        let i = k.r32(index + at * 4).to_u64()
+        if i == 0 { return 0 }
+        if k.r64(table + (i - 1) * PLACE) == name { return table + (i - 1) * PLACE }
+        at = (at + 1) & mask
+    }
+}
+
+/// Adds a property that is not there, or replaces the one that is, without asking anybody.
+pub fn put(o: u64, name: u64, v: u64, how: u64) needs { std.Unsafe, k.Sys } {
+    let at = place(o, name)
+    if at == 0 { at = add_place(o, name) }
+    k.w64(at + 8, v)
+    k.w64(at + 16, how)
+}
+priv fn add_place(o: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = cell(o)
+    let (n, room) = (k.r32(p + 40), k.r32(p + 44))
+    if n == room {
+        let live = k.r64(p + 56).to_u32()
+        let new: u32 = if live + 1 > room / 2 { if room == 0 { 4 } else { room * 2 } } else { room }
+        let (old, table) = (k.r64(p + 32), heap.alloc(new.to_u64() * PLACE))
+        let m: u64 = 0
+        for i in 0..n.to_u64() {
+            if k.r64(old + i * PLACE) == 0 { continue }
+            let _ = k.Sys.memcpy(table + m * PLACE, old + i * PLACE, PLACE)
+            m += 1
+        }
+        if old != 0 { heap.free(old) }
+        if k.r64(p + 48) != 0 { heap.free(k.r64(p + 48)) }
+        k.w64(p + 32, table)
+        k.w32(p + 40, m.to_u32())
+        k.w32(p + 44, new)
+        k.w64(p + 48, 0)
+        n = m.to_u32()
+        if new > 8 {
+            // Few names are found faster one after the other.
+            let index = heap.zalloc(new.to_u64() * 8)
+            k.w64(p + 48, index)
+            for i in 0..m { enter(index, new.to_u64() * 2 - 1, k.r64(table + i * PLACE), i) }
+        }
+    }
+    let at = k.r64(p + 32) + n.to_u64() * PLACE
+    k.w64(at, name)
+    if k.r64(p + 48) != 0 { enter(k.r64(p + 48), k.r32(p + 44).to_u64() * 2 - 1, name, n.to_u64()) }
+    k.w32(p + 40, n + 1)
+    k.w64(p + 56, k.r64(p + 56) + 1)
+    at
+}
+priv fn enter(index: u64, mask: u64, name: u64, i: u64) needs { std.Unsafe } {
+    let at = name >> 4 & mask
+    while k.r32(index + at * 4) != 0 { at = (at + 1) & mask }
+    k.w32(index + at * 4, (i + 1).to_u32())
+}
+pub fn remove(o: u64, name: u64) needs { std.Unsafe, k.Sys } {
+    let at = place(o, name)
+    if at == 0 { return }
+    // The place stays, without a name.
+    k.w64(at, 0)
+    k.w64(at + 8, UNDEF)
+    k.w64(cell(o) + 56, k.r64(cell(o) + 56) - 1)
+}
+/// The names of an object's own properties, in the order they came; numbers first, by size.
+pub fn own_names(o: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let p = cell(o)
+    let (numbers, rest): (Vec<(u64, u64)>, Vec<u64>) = ([], [])
+    for i in 0..k.r32(p + 40).to_u64() {
+        let name = k.r64(k.r64(p + 32) + i * PLACE)
+        if name == 0 { continue }
+        if index_of(name) is .Some(n) { numbers.push((n, name)) } else { rest.push(name) }
+    }
+    if numbers.is_empty() { return rest }
+    numbers.sort_by() { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out = [x.1 for x in numbers]
+    for x in rest { out.push(x) }
+    out
+}
+
+/// The number that a name is, if it is that of an element.
+pub fn index_of(name: u64) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    if !is_text(name) { return .None }
+    let n = length(name)
+    if n == 0 || n > 10 { return .None }
+    let at = letters(name)
+    if k.r16(at) == '0' && n > 1 { return .None }
+    let v: u64 = 0
+    for i in 0..n {
+        let d = digit(k.r16(at + i * 2))
+        if d > 9 { return .None }
+        v = v * 10 + d.to_u64()
+    }
+    if v < 0xffff_ffff { .Some(v) } else { .None }
+}
+
+/// Functions in place of a value: +16 the one that gets, +24 the one that sets, or UNDEF.
+pub fn accessor(c: u64, get: u64, set: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_ACCESSOR, 32)
+    k.w64(p + 16, get)
+    k.w64(p + 24, set)
+    T_CELL | p
+}
+
+// ---- arrays ----
+
+pub fn list(c: u64, items: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(c, .List, proto(c, .Array))
+    if items.len() > 0 {
+        room_for(c, o, items.len())
+        for i in 0..items.len() { k.w64(get_word(o, A) + i * 8, items[i]) }
+        set_word(o, B, items.len())
+    }
+    o
+}
+pub fn count_of(o: u64) -> u64 needs { std.Unsafe } { k.r64(cell(o) + B) }
+pub fn item(o: u64, i: u64) -> u64 needs { std.Unsafe } { if i < count_of(o) { k.r64(k.r64(cell(o) + A) + i * 8) } else { GAP } }
+pub fn items_of(o: u64) -> Vec<u64> needs { std.Unsafe } { [k.r64(get_word(o, A) + i * 8) for i in 0..count_of(o)] }
+priv fn room_for(c: u64, o: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let have = get_word(o, D)
+    if n <= have { return }
+    let new = std.num.max(n, have + have / 2 + 4)
+    set_word(o, A, if have == 0 { heap.alloc(new * 8) } else { heap.realloc(get_word(o, A), new * 8) })
+    set_word(o, D, new)
+    k.w64(c + C_BYTES, k.r64(c + C_BYTES) + (new - have) * 8)
+}
+pub fn append(c: u64, o: u64, v: u64) needs { std.Unsafe, k.Sys } {
+    let n = count_of(o)
+    if n == get_word(o, D) { room_for(c, o, n + 1) }
+    k.w64(get_word(o, A) + n * 8, v)
+    set_word(o, B, n + 1)
+}
+/// Makes an array shorter or longer; what is new is not there.
+pub fn resize(c: u64, o: u64, n: u64) needs { std.Unsafe, k.Sys } {
+    let have = count_of(o)
+    if n > have {
+        room_for(c, o, n)
+        for i in have..n { k.w64(get_word(o, A) + i * 8, GAP) }
+    }
+    set_word(o, B, n)
+}
+pub fn set_item(c: u64, o: u64, i: u64, v: u64) needs { std.Unsafe, k.Sys } {
+    if i >= count_of(o) { resize(c, o, i + 1) }
+    k.w64(get_word(o, A) + i * 8, v)
+}
+
+/// A list no script sees: +16 how many, then the values.
+priv fn values(c: u64, items: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_LIST, 24 + items.len() * 8)
+    k.w64(p + 16, items.len())
+    for i in 0..items.len() { k.w64(p + 24 + i * 8, items[i]) }
+    T_CELL | p
+}
+priv fn values_in(v: u64) -> Vec<u64> needs { std.Unsafe } { if v == 0 || v == UNDEF { [] } else { [k.r64(cell(v) + 24 + i * 8) for i in 0..k.r64(cell(v) + 16)] } }
+
+/// What several functions share of one variable: +16 the value.
+priv fn box_(c: u64, v: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_BOX, 24)
+    k.w64(p + 16, v)
+    T_CELL | p
+}
+
+// ---- collecting ----
+
+priv fn reach(mut todo: Vec<u64>, v: u64) needs { std.Unsafe } {
+    if !has_cell(v) { return }
+    let p = cell(v)
+    if p == 0 || (k.r64(p) & MARKED) != 0 { return }
+    k.w64(p, k.r64(p) | MARKED)
+    if (k.r64(p) & 0xff) != K_TEXT || (k.r64(p) & JOINED) != 0 { todo.push(p) }
+}
+priv fn mark_all(mut todo: Vec<u64>, at: u64, n: u64) needs { std.Unsafe } { for i in 0..n { reach(mut todo, k.r64(at + i * 8)) } }
+
+/// Marks what a cell holds.
+priv fn follow(mut todo: Vec<u64>, p: u64) needs { std.Unsafe } {
+    match k.r64(p) & 0xff {
+        K_TEXT => mark_all(mut todo, p + 24, 2)
+        K_SYMBOL | K_BOX => reach(mut todo, k.r64(p + 16))
+        K_ACCESSOR => mark_all(mut todo, p + 16, 2)
+        K_LIST => mark_all(mut todo, p + 24, k.r64(p + 16))
+        K_CODE => {
+            mark_all(mut todo, k.r64(p + CODE_VALUES), k.r64(p + CODE_NVALUES))
+            reach(mut todo, k.r64(p + CODE_NAME))
+            reach(mut todo, k.r64(p + CODE_TEXT))
+        }
+        K_FRAME => {
+            mark_all(mut todo, p + FRAME_VALUES, FRAME_NVALUES)
+            // What lies above the top of the stack is old.
+            mark_all(mut todo, p + FRAME_BYTES, (k.r64(p + FRAME_TOP) - p - FRAME_BYTES) / 8)
+        }
+        K_OBJECT => {
+            reach(mut todo, k.r64(p + 24))
+            let table = k.r64(p + 32)
+            for i in 0..k.r32(p + 40).to_u64() {
+                reach(mut todo, k.r64(table + i * PLACE))
+                reach(mut todo, k.r64(table + i * PLACE + 8))
+            }
+            // A foreign object, bytes and places are no values: their tags are 0.
+            mark_all(mut todo, p + A, 6)
+            if k.r64(p + 16) == Class.List.to_u64() { mark_all(mut todo, k.r64(p + A), k.r64(p + B)) }
+        }
+        _ => {}
+    }
+}
+
+/// Frees every cell that nobody can reach.
+pub fn collect(c: u64) needs { guest.App } {
+    let todo: Vec<u64> = []
+    mark_all(mut todo, c + C_WORDS, (C_BYTES_ALL - C_WORDS) / 8)
+    for at in [C_GLOBAL, C_LETS, C_JOBS, C_TIMERS, C_SYMBOLS, C_RETURNED] { reach(mut todo, k.r64(c + at)) }
+    let f = k.r64(c + C_FRAME)
+    while f != 0 {
+        if (k.r64(f + FRAME_BITS) & FB_KEPT) != 0 { reach(mut todo, T_CELL | f) } else { follow(mut todo, f) }
+        f = k.r64(f + FRAME_CALLER)
+    }
+    let p = k.r64(c + C_CELLS)
+    while p != 0 {
+        if (k.r64(p) >> 32) != 0 { reach(mut todo, T_CELL | p) }
+        p = k.r64(p + 8)
+    }
+    while (try todo.pop()).ok() is .Some(x) { follow(mut todo, x) }
+    // Names that nobody uses go, too.
+    let (table, size) = (k.r64(c + C_NAMES), k.r64(c + C_NAMES_SIZE))
+    let kept = [k.r64(table + i * 8) for i in 0..size if k.r64(table + i * 8) != 0 && (k.r64(cell(k.r64(table + i * 8))) & MARKED) != 0]
+    for i in 0..size { k.w64(table + i * 8, 0) }
+    for x in kept {
+        let at = hash_text(x) & (size - 1)
+        while k.r64(table + at * 8) != 0 { at = (at + 1) & (size - 1) }
+        k.w64(table + at * 8, x)
+    }
+    k.w64(c + C_NAMES_USED, kept.len())
+    let (before, bytes) = (c + C_CELLS - 8, 0u64)
+    p = k.r64(c + C_CELLS)
+    while p != 0 {
+        let next = k.r64(p + 8)
+        if (k.r64(p) & MARKED) != 0 {
+            k.w64(p, k.r64(p) & ~MARKED)
+            bytes += weight(p)
+            before = p
+        } else {
+            k.w64(before + 8, next)
+            free_cell(p)
+        }
+        p = next
+    }
+    k.w64(c + C_BYTES, bytes)
+    k.w64(c + C_NEXT_COLLECT, std.num.max(bytes * 2, FIRST_COLLECT))
+}
+const FIRST_COLLECT: u64 = 0x200_0000
+
+priv fn weight(p: u64) -> u64 needs { std.Unsafe } {
+    match k.r64(p) & 0xff {
+        K_TEXT => TEXT_BYTES + k.r64(p + 16) * 2
+        K_OBJECT => OBJECT_BYTES + if k.r64(p + 16) == Class.List.to_u64() { k.r64(p + D) * 8 } else { 0 }
+        _ => 64
+    }
+}
+priv fn free_cell(p: u64) needs { guest.App } {
+    match k.r64(p) & 0xff {
+        K_TEXT => if (k.r64(p) & JOINED) == 0 && k.r64(p + 24) != 0 { heap.free(k.r64(p + 24)) }
+        K_CODE => for at in [CODE_VALUES, CODE_STEPS, CODE_LINES] { if k.r64(p + at) != 0 { heap.free(k.r64(p + at)) } }
+        K_OBJECT => {
+            if k.r64(p + 32) != 0 { heap.free(k.r64(p + 32)) }
+            if k.r64(p + 48) != 0 { heap.free(k.r64(p + 48)) }
+            let class = k.r64(p + 16)
+            if class == Class.List.to_u64() && k.r64(p + D) != 0 || class == Class.Bytes.to_u64() && k.r64(p + A) != 0 { heap.free(k.r64(p + A)) }
+            if (class == Class.Table.to_u64() || class == Class.Keys.to_u64()) && k.r64(p + D) != 0 { heap.free(k.r64(p + D)) }
+            if class == Class.Foreign.to_u64() { objc.release(k.r64(p + A)) }
+        }
+        _ => {}
+    }
+    heap.free(p)
+}
+
+/// Gives back everything a context has.
+pub fn end(c: u64) needs { guest.App } {
+    let p = k.r64(c + C_CELLS)
+    while p != 0 {
+        let next = k.r64(p + 8)
+        free_cell(p)
+        p = next
+    }
+    if k.r64(c + C_NAMES) != 0 { heap.free(k.r64(c + C_NAMES)) }
+    heap.free(c)
+}
+
+// Their numbers.
+pub fn W.to_u64(x: W) -> u64 {
+    match x {
+        .Length => 0
+        .Prototype => 1
+        .Constructor => 2
+        .Name => 3
+        .Message => 4
+        .Stack => 5
+        .Value => 6
+        .Done => 7
+        .Next => 8
+        .Return => 9
+        .Throw => 10
+        .Then => 11
+        .ToString => 12
+        .ValueOf => 13
+        .ToJson => 14
+        .Index => 15
+        .Input => 16
+        .Groups => 17
+        .LastIndex => 18
+        .Get => 19
+        .Set => 20
+        .Enumerable => 21
+        .Configurable => 22
+        .Writable => 23
+        .Callee => 24
+        .Raw => 25
+        .Cause => 26
+        .Errors => 27
+        .Line => 28
+        .Column => 29
+        .Source => 30
+        .Flags => 31
+        .Join => 32
+        .Undefined => 33
+        .Null => 34
+        .True => 35
+        .False => 36
+        .Object => 37
+        .Function => 38
+        .Number => 39
+        .Text => 40
+        .Boolean => 41
+        .Symbol => 42
+        .Default => 43
+        .Empty => 44
+        .Proto => 45
+        .Status => 46
+        .Reason => 47
+        .Add => 48
+        .Has => 49
+        .Exec => 50
+        .Indices => 51
+    }
+}
+pub fn Known.to_u64(x: Known) -> u64 {
+    match x {
+        .Iterator => 0
+        .AsyncIterator => 1
+        .ToPrimitive => 2
+        .ToStringTag => 3
+        .HasInstance => 4
+        .Species => 5
+        .Fields => 6
+    }
+}
+pub fn Class.to_u64(x: Class) -> u64 {
+    match x {
+        .Plain => 0
+        .List => 1
+        .Function => 2
+        .Native => 3
+        .Bound => 4
+        .Boxed => 5
+        .Error => 6
+        .Date => 7
+        .Pattern => 8
+        .Table => 9
+        .Keys => 10
+        .WeakTable => 11
+        .WeakKeys => 12
+        .WeakRef => 13
+        .Promise => 14
+        .Generator => 15
+        .AsyncGenerator => 16
+        .Walk => 17
+        .Arguments => 18
+        .Bytes => 19
+        .View => 20
+        .DataView => 21
+        .Proxy => 22
+        .Foreign => 23
+    }
+}
+pub fn P.to_u64(x: P) -> u64 {
+    match x {
+        .Object => 0
+        .Function => 1
+        .Array => 2
+        .Text => 3
+        .Number => 4
+        .Boolean => 5
+        .Symbol => 6
+        .Error => 7
+        .TypeError => 8
+        .RangeError => 9
+        .SyntaxError => 10
+        .ReferenceError => 11
+        .EvalError => 12
+        .UriError => 13
+        .AggregateError => 14
+        .Date => 15
+        .Pattern => 16
+        .Map => 17
+        .Set => 18
+        .WeakMap => 19
+        .WeakSet => 20
+        .WeakRef => 21
+        .Promise => 22
+        .Generator => 23
+        .AsyncGenerator => 24
+        .Iterator => 25
+        .ArrayIterator => 26
+        .TextIterator => 27
+        .TableIterator => 28
+        .MatchIterator => 29
+        .Bytes => 30
+        .DataView => 31
+        .View => 32
+        .GeneratorFunction => 33
+        .AsyncFunction => 34
+        .AsyncGeneratorFunction => 35
+        .AsyncIterator => 36
+        .IteratorHelper => 37
+        .Views => 38
+    }
+}

@@ -1,0 +1,1996 @@
+/// Runs the steps that [[js]]'s compiler makes.
+///
+/// Each call of a function has a frame in the app's memory: what it was called with, its variables, its
+/// stack. A function of the script's that calls another does not call us again: the new frame knows the
+/// old one, and the loop goes on in it. Only our own functions that call the script's nest. What a
+/// generator or an `async` function leaves behind when it waits is its frame, and nothing else.
+namespace js
+
+// A frame: how many words follow its head, then values, then numbers.
+const FRAME_USED: u64 = 16
+const FRAME_VALUES: u64 = 24
+const FRAME_NVALUES: u64 = 5
+const FRAME_CODE: u64 = 24
+const FRAME_FUNCTION: u64 = 32
+/// The object that `new` made.
+const FRAME_MADE: u64 = 40
+/// Every argument, if somebody asks for them.
+const FRAME_ARGS: u64 = 48
+const FRAME_SPARE: u64 = 56
+const FRAME_CALLER: u64 = 64
+const FRAME_AT: u64 = 72
+const FRAME_TOP: u64 = 80
+const FRAME_BITS: u64 = 88
+/// How a generator was asked to go on.
+const FRAME_MODE: u64 = 96
+const FRAME_BYTES: u64 = 104
+
+/// Whoever called this frame is one of our functions.
+const FB_STOP: u64 = 1
+const FB_NEW: u64 = 2
+/// It is a cell of its own: that of a generator.
+const FB_KEPT: u64 = 4
+
+/// Why a frame stopped.
+const OVER: u64 = 0
+const YIELDS: u64 = 1
+const WAITS: u64 = 2
+
+/// Thrown by a generator that somebody ended with `return()`: runs what is `finally` and no `catch`.
+const RETURNING: u64 = T_SPECIAL + 5
+const C_RETURNED: u64 = 136
+/// Why the last frame stopped.
+const C_WHY: u64 = 144
+
+const MOST_DEEP: u64 = 6000
+const MOST_NESTED: u64 = 160
+
+/// What a function is called with: words in the app's memory.
+@derive(Copy)
+pub struct Args { pub at: u64, pub n: u64 }
+pub fn Args.get(a: Args, i: u64) -> u64 needs { std.Unsafe } { if i < a.n { k.r64(a.at + i * 8) } else { UNDEF } }
+pub fn Args.all(a: Args) -> Vec<u64> needs { std.Unsafe } { [k.r64(a.at + i * 8) for i in 0..a.n] }
+
+pub fn Run.of(c: u64) -> Run needs { std.Unsafe } { Run { c, patterns: Map.new(), around: [], subject: 0, bytes: [], places: [], depth: k.r64(c + C_NESTED) } }
+
+// ---- throwing ----
+
+pub fn throw_value<T>(v: u64) -> T fails { Thrown } { fail Thrown { value: v } }
+/// Throws a new error with this text.
+pub fn wrong<T>(mut r: Run, kind: P, what: str) -> T needs { guest.App } fails { Thrown } { fail Thrown { value: error(mut r, kind, what) } }
+
+pub fn error(mut r: Run, kind: P, what: str) -> u64 needs { guest.App } {
+    let o = object(r.c, .Error, proto(r.c, kind))
+    put(o, w(r.c, .Message), words(r.c, what), QUIET)
+    place_error(mut r, o)
+    o
+}
+/// Notes where in the script an error was made.
+priv fn place_error(mut r: Run, o: u64) needs { guest.App } {
+    let f = k.r64(r.c + C_FRAME)
+    let trace: Vec<str> = []
+    let first = true
+    while f != 0 && trace.len() < 30 {
+        let code = cell(k.r64(f + FRAME_CODE))
+        let (at, _) = part_of(f)
+        let (row, column) = row_of(code, at)
+        if first {
+            put(o, w(r.c, .Line), count(row), QUIET)
+            put(o, w(r.c, .Column), count(column), QUIET)
+            first = false
+        }
+        let name = str_of(k.r64(code + CODE_NAME))
+        trace.push("${if name.is_empty() { "global code" } else { name }}@:$row:$column")
+        f = k.r64(f + FRAME_CALLER)
+    }
+    put(o, w(r.c, .Stack), words(r.c, std.text.join(trace, "\n")), QUIET)
+}
+/// The part of the text that a frame's present step is from.
+priv fn part_of(f: u64) -> (u32, u32) needs { std.Unsafe } {
+    let code = cell(k.r64(f + FRAME_CODE))
+    let (lines, n, at) = (k.r64(code + CODE_LINES), k.r64(code + CODE_NLINES), k.r64(f + FRAME_AT).to_u32())
+    let (from, to) = (k.r64(code + CODE_FROM).to_u32(), k.r64(code + CODE_FROM).to_u32())
+    for i in 0..n {
+        if k.r32(lines + i * 12) > at { break }
+        from = k.r32(lines + i * 12 + 4)
+        to = k.r32(lines + i * 12 + 8)
+    }
+    (from, to)
+}
+priv fn row_of(code: u64, at: u32) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let t = k.r64(code + CODE_TEXT)
+    let s = letters(t)
+    let (row, column) = (1u64, 1u64)
+    for i in 0..std.num.min(at.to_u64(), length(t)) { if k.r16(s + i * 2) == 10 {
+        row += 1
+        column = 1
+    } else { column += 1 } }
+    (row, column)
+}
+/// The text of the present step, as messages quote it.
+priv fn quoted(r: Run) -> str needs { std.Unsafe, k.Sys } {
+    let f = k.r64(r.c + C_FRAME)
+    if f == 0 { return "" }
+    let (from, to) = part_of(f)
+    let t = k.r64(cell(k.r64(f + FRAME_CODE)) + CODE_TEXT)
+    if from >= to || to.to_u64() > length(t) || to - from > 200 { return "" }
+    text_of([k.r16(letters(t) + i.to_u64() * 2) for i in from..to])
+}
+/// "undefined is not an object (evaluating 'a.b')"
+priv fn not_an_object<T>(mut r: Run, v: u64) -> T needs { guest.App } fails { Thrown } {
+    let q = quoted(r)
+    let what = if v == NULL { "null" } else { "undefined" }
+    wrong(mut r, .TypeError, if q.is_empty() { "$what is not an object" } else { "$what is not an object (evaluating '$q')" })?
+}
+/// How a message calls a value.
+priv fn shown(mut r: Run, v: u64) -> str needs { guest.App } {
+    if is_text(v) { return "\"${str_of(v)}\"" }
+    if callable(v) { return "function" }
+    if is_symbol(v) { return "Symbol()" }
+    if is_object(v) { return "[object Object]" }
+    let t = (try text_for(mut r, v)).ok() ?? return ""
+    str_of(t)
+}
+
+// ---- values as others ----
+
+/// A number as the language writes it.
+pub fn show_number(v: f64) -> str {
+    if v != v { return "NaN" }
+    if v == 0.0 { return "0" }
+    if std.f64.is_infinite(v) { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    let small = v.abs()
+    if small < 9_007_199_254_740_992.0 && small == std.f64.floor(small) { return "${v.to_i64()}" }
+    let (list, point) = cxx.numbers.shortest(small, false)
+    let out = std.bytes.Bytes.new()
+    if v < 0.0 { out.push_byte('-') }
+    let n = list.len().to_i64()
+    if point > 21 || point < -5 {
+        out.push_byte(list[0])
+        if n > 1 { out.push_byte('.') }
+        for i in 1..list.len() { out.push_byte(list[i]) }
+        out.push_byte('e')
+        out.push_byte(if point > 0 { '+' } else { '-' })
+        out.push_i64(if point > 0 { point - 1 } else { 1 - point })
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point) { out.push_byte('0') }
+        for d in list { out.push_byte(d) }
+    } else {
+        for i in 0..std.num.max(point, n) {
+            if i == point { out.push_byte('.') }
+            out.push_byte(if i < n { list[i.to_u64()] } else { '0' })
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The number a text says, NaN if it says none.
+pub fn number_in(s: [u16]) -> f64 {
+    let (from, to) = (0u64, s.len())
+    while from < to && is_space(s[from]) { from += 1 }
+    while to > from && is_space(s[to - 1]) { to -= 1 }
+    if from == to { return 0.0 }
+    if to - from > 2 && s[from] == '0' && digit(s[from + 1]) > 9 {
+        let base = match s[from + 1] | 32 {
+            'x' => 16u32
+            'o' => 8
+            'b' => 2
+            _ => 0
+        }
+        if base != 0 {
+            let v = 0.0
+            for i in (from + 2)..to {
+                if digit(s[i]) >= base { return f64.from_bits(NAN) }
+                v = v * base.to_f64() + digit(s[i]).to_f64()
+            }
+            return v
+        }
+    }
+    let end = decimal_end(s, from, to)
+    if end != to { return f64.from_bits(NAN) }
+    decimal(s, from, to)
+}
+/// Where the decimal number that starts at `from` ends; `from` if there is none.
+pub fn decimal_end(s: [u16], from: u64, to: u64) -> u64 {
+    let i = from
+    if i < to && (s[i] == '-' || s[i] == '+') { i += 1 }
+    if to - i >= 8 && text_of(s[i..i + 8]) == "Infinity" { return i + 8 }
+    let (digits, start) = (0u64, i)
+    while i < to && digit(s[i]) < 10 { i += 1 }
+    digits = i - start
+    if i < to && s[i] == '.' {
+        let j = i + 1
+        while j < to && digit(s[j]) < 10 { j += 1 }
+        digits += j - i - 1
+        if digits > 0 { i = j }
+    }
+    if digits == 0 { return from }
+    if i < to && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        if j < to && (s[j] == '-' || s[j] == '+') { j += 1 }
+        if j < to && digit(s[j]) < 10 {
+            while j < to && digit(s[j]) < 10 { j += 1 }
+            i = j
+        }
+    }
+    i
+}
+pub fn decimal(s: [u16], from: u64, to: u64) -> f64 {
+    let t = std.bytes.Bytes.new()
+    let i = from
+    let minus = s[i] == '-'
+    if s[i] == '-' || s[i] == '+' { i += 1 }
+    if s[i] == 'I' { return if minus { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    if s[i] == '.' { t.push_byte('0') }
+    while i < to {
+        // `1.` and `1.e5`
+        if s[i] == '.' && (i + 1 == to || digit(s[i + 1]) > 9) {
+            i += 1
+            continue
+        }
+        t.push_byte(s[i].to_u8())
+        i += 1
+    }
+    let v = std.num.parse_f64(t.to_str() ?? "0") ?? 0.0
+    if minus { -v } else { v }
+}
+
+/// What is left of an object when only a number or a text will do.
+pub fn primitive(mut r: Run, v: u64, text_first: bool) -> u64 needs { guest.App } fails { Thrown } { primitive_as(mut r, v, if text_first { "string" } else { "number" })? }
+priv fn primitive_as(mut r: Run, v: u64, hint: str) -> u64 needs { guest.App } fails { Thrown } {
+    if !is_object(v) { return v }
+    let own = get(mut r, v, known(r.c, .ToPrimitive))?
+    if !nothing(own) {
+        let hint_text = words(r.c, hint)
+        let x = call(mut r, own, v, [hint_text])?
+        if !is_object(x) { return x }
+        return wrong(mut r, .TypeError, "Symbol.toPrimitive returned an object")?
+    }
+    for i in 0..2u64 {
+        let f = get(mut r, v, w(r.c, if (i == 0) == (hint == "string") { .ToString } else { .ValueOf }))?
+        if !callable(f) { continue }
+        let x = call(mut r, f, v, [])?
+        if !is_object(x) { return x }
+    }
+    return wrong(mut r, .TypeError, "No default value")?
+}
+pub fn number(mut r: Run, v: u64) -> f64 needs { guest.App } fails { Thrown } {
+    if is_num(v) { return real(v) }
+    if is_text(v) { return number_in(units_of(v)) }
+    if v == TRUE { return 1.0 }
+    if v == FALSE || v == NULL { return 0.0 }
+    if v == UNDEF { return f64.from_bits(NAN) }
+    if is_symbol(v) { return wrong(mut r, .TypeError, "Cannot convert a symbol to a number")? }
+    let p = primitive(mut r, v, false)?
+    number(mut r, p)?
+}
+/// Towards zero; what is no number is 0.
+pub fn integer(mut r: Run, v: u64) -> f64 needs { guest.App } fails { Thrown } {
+    let x = number(mut r, v)?
+    if x != x { 0.0 } else { std.f64.trunc(x) }
+}
+pub fn bits32(mut r: Run, v: u64) -> u32 needs { guest.App } fails { Thrown } {
+    let x = if is_num(v) { real(v) } else { number(mut r, v)? }
+    low_bits(x)
+}
+priv fn low_bits(x: f64) -> u32 {
+    if x > -2_147_483_649.0 && x < 2_147_483_648.0 { return x.to_i64().to_i32().to_u32() }
+    if x != x || std.f64.is_infinite(x) { return 0 }
+    let whole = std.f64.trunc(x.abs())
+    // The lowest 32 bits of a number of any size.
+    let b = whole.to_bits()
+    let power = (b >> 52).to_i64() - 1075
+    let m = (b & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let low = if power >= 32 { 0u64 } else if power >= 0 { m << power.to_u64() } else if power > -53 { m >> (-power).to_u64() } else { 0 }
+    let v = (low & 0xffff_ffff).to_u32()
+    if x < 0.0 { 0u32.wrapping_sub(v) } else { v }
+}
+pub fn truth(v: u64) -> bool needs { std.Unsafe } {
+    if is_num(v) {
+        let x = real(v)
+        return x == x && x != 0.0
+    }
+    if is_text(v) { return length(v) > 0 }
+    v != FALSE && v != UNDEF && v != NULL && v != GAP
+}
+/// Any value as a text.
+pub fn text_for(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_text(v) { return v }
+    if is_num(v) { return words(r.c, show_number(real(v))) }
+    match v {
+        UNDEF | GAP => return w(r.c, .Undefined)
+        NULL => return w(r.c, .Null)
+        TRUE => return w(r.c, .True)
+        FALSE => return w(r.c, .False)
+        _ => {}
+    }
+    if is_symbol(v) { return wrong(mut r, .TypeError, "Cannot convert a symbol to a string")? }
+    let p = primitive(mut r, v, true)?
+    text_for(mut r, p)?
+}
+pub fn str_for(mut r: Run, v: u64) -> str needs { guest.App } fails { Thrown } {
+    let t = text_for(mut r, v)?
+    str_of(t)
+}
+/// The name of a property.
+pub fn key(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_text(v) { return name(r.c, v) }
+    if is_symbol(v) { return v }
+    let p = if is_object(v) { primitive(mut r, v, true)? } else { v }
+    if is_symbol(p) { return p }
+    let t = text_for(mut r, p)?
+    name(r.c, t)
+}
+pub fn index_name(c: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } { named(c, "$i") }
+/// A value as an object: numbers and texts get one around them.
+pub fn object_for(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_object(v) { return v }
+    if nothing(v) { return not_an_object(mut r, v)? }
+    let o = object(r.c, .Boxed, proto_for(r, v))
+    set_word(o, A, v)
+    o
+}
+priv fn proto_for(r: Run, v: u64) -> u64 needs { std.Unsafe } { proto(r.c, if is_text(v) { .Text } else if is_num(v) { .Number } else if is_symbol(v) { .Symbol } else { .Boolean }) }
+
+// ---- properties ----
+
+@derive(Copy)
+pub struct Own { pub v: u64, pub how: u64 }
+
+/// Has it elements that are numbered?
+pub fn listy(v: u64) -> bool needs { std.Unsafe } { let c = class_at(v); c == Class.List.to_u64() || c == Class.Arguments.to_u64() }
+
+/// What an object says itself about a property.
+pub fn own(mut r: Run, o: u64, key: u64) -> Option<Own> needs { guest.App } {
+    let class = class_at(o)
+    if class == Class.List.to_u64() || class == Class.Arguments.to_u64() {
+        if index_of(key) is .Some(i) {
+            if i < count_of(o) {
+                let v = item(o, i)
+                return if v == GAP { .None } else { .Some(Own { v, how: if is_closed(o) { frozen_bits(o) } else { ALL } }) }
+            }
+        } else if key == w(r.c, .Length) { return .Some(Own { v: count(count_of(o)), how: WRITE }) }
+    }
+    let at = place(o, key)
+    if at != 0 { return .Some(Own { v: k.r64(at + 8), how: k.r64(at + 16) }) }
+    if class == Class.Function.to_u64() || class == Class.Native.to_u64() || class == Class.Bound.to_u64() { return own_of_function(mut r, o, key, class) }
+    if class == Class.Boxed.to_u64() && is_text(get_word(o, A)) {
+        let t = get_word(o, A)
+        if key == w(r.c, .Length) { return .Some(Own { v: count(length(t)), how: 0 }) }
+        if index_of(key) is .Some(i) { if i < length(t) { return .Some(Own { v: part(r.c, t, i, i + 1), how: SEEN }) } }
+    }
+    if class == Class.View.to_u64() { if index_of(key) is .Some(i) { if i < get_word(o, D) { return .Some(Own { v: view_get(o, i), how: WRITE | SEEN | FREE }) } } }
+    if class == Class.Foreign.to_u64() { if foreign_member(mut r, o, key) is .Some(v) { return .Some(Own { v, how: ALL }) } }
+    .None
+}
+/// A closed array: one that is frozen says so with a property no script sees.
+priv fn frozen_bits(o: u64) -> u64 needs { std.Unsafe } { if get_word(o, G) == TRUE { SEEN } else { WRITE | SEEN } }
+
+/// Functions have their name, length and prototype without anybody having put them there; the prototype
+/// is made when somebody first asks.
+priv fn own_of_function(mut r: Run, o: u64, key: u64, class: u64) -> Option<Own> needs { guest.App } {
+    if key != w(r.c, .Prototype) && key != w(r.c, .Name) && key != w(r.c, .Length) || get_word(o, H) == TRUE && key != w(r.c, .Prototype) { return .None }
+    if class == Class.Native.to_u64() {
+        if key == w(r.c, .Name) { return .Some(Own { v: words(r.c, native_name(get_word(o, A))), how: FREE }) }
+        return if key == w(r.c, .Length) { .Some(Own { v: count(get_word(o, D)), how: FREE }) } else { .None }
+    }
+    if class == Class.Bound.to_u64() {
+        if key == w(r.c, .Name) { return .Some(Own { v: words(r.c, "bound"), how: FREE }) }
+        return if key == w(r.c, .Length) { .Some(Own { v: count(0), how: FREE }) } else { .None }
+    }
+    let code = cell(get_word(o, A))
+    if key == w(r.c, .Name) { return .Some(Own { v: k.r64(code + CODE_NAME), how: FREE }) }
+    if key == w(r.c, .Length) { return .Some(Own { v: count(k.r64(code + CODE_LENGTH)), how: FREE }) }
+    let b = k.r64(code + CODE_BITS)
+    if (b & F_GENERATES) != 0 {
+        let p = object(r.c, .Plain, proto(r.c, if (b & F_ASYNC) != 0 { .AsyncGenerator } else { .Generator }))
+        put(o, key, p, WRITE)
+        return .Some(Own { v: p, how: WRITE })
+    }
+    if (b & (F_ARROW | F_METHOD | F_ASYNC | F_CLASS)) != 0 { return .None }
+    let p = plain(r.c)
+    put(p, w(r.c, .Constructor), o, QUIET)
+    put(o, key, p, WRITE)
+    .Some(Own { v: p, how: WRITE })
+}
+
+/// `v[key]` for any value.
+pub fn get(mut r: Run, v: u64, key: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_object(v) { return get_as(mut r, v, key, v)? }
+    if is_text(v) {
+        if key == w(r.c, .Length) { return count(length(v)) }
+        if index_of(key) is .Some(i) { if i < length(v) { return part(r.c, v, i, i + 1) } }
+    }
+    if nothing(v) || v == GAP { return not_an_object(mut r, v)? }
+    get_as(mut r, proto_for(r, v), key, v)?
+}
+/// The property as `this` sees it.
+pub fn get_as(mut r: Run, from: u64, key: u64, this: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let o = from
+    while is_object(o) {
+        let class = class_at(o)
+        if class == Class.Plain.to_u64() || class == Class.Error.to_u64() {
+            // Nothing but properties: most objects.
+            let at = place(o, key)
+            if at != 0 { return if (k.r64(at + 16) & CODE) == 0 { k.r64(at + 8) } else { ask_getter(mut r, k.r64(at + 8), this)? } }
+        } else if class == Class.Proxy.to_u64() { return proxy_get(mut r, o, key, this)? } else if own(mut r, o, key) is .Some(p) {
+            return if (p.how & CODE) == 0 { p.v } else { ask_getter(mut r, p.v, this)? }
+        }
+        o = parent(o)
+    }
+    UNDEF
+}
+priv fn ask_getter(mut r: Run, a: u64, this: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let f = k.r64(cell(a) + 16)
+    if f == UNDEF { UNDEF } else { call(mut r, f, this, [])? }
+}
+pub fn get_named(mut r: Run, v: u64, name: str) -> u64 needs { guest.App } fails { Thrown } {
+    let key = named(r.c, name)
+    get(mut r, v, key)?
+}
+pub fn get_index(mut r: Run, v: u64, i: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if listy(v) && i < count_of(v) && item(v, i) != GAP { return item(v, i) }
+    if class_at(v) == Class.View.to_u64() && i < get_word(v, D) { return view_get(v, i) }
+    let key = index_name(r.c, i)
+    get(mut r, v, key)?
+}
+pub fn has(mut r: Run, from: u64, key: u64) -> bool needs { guest.App } fails { Thrown } {
+    let o = from
+    while is_object(o) {
+        if class_at(o) == Class.Proxy.to_u64() { return proxy_has(mut r, o, key)? }
+        if own(mut r, o, key) is .Some(_) { return true }
+        o = parent(o)
+    }
+    false
+}
+
+/// `v[key] = x`.
+pub fn set(mut r: Run, v: u64, key: u64, x: u64) needs { guest.App } fails { Thrown } {
+    if !is_object(v) {
+        if nothing(v) || v == GAP { return not_an_object(mut r, v)? }
+        // Forgotten at once, unless a setter hears of it.
+        let _ = set_as(mut r, proto_for(r, v), key, x, v)?
+        return
+    }
+    if !set_as(mut r, v, key, x, v)? && is_strict(r) { return wrong(mut r, .TypeError, "Attempted to assign to readonly property.")? }
+}
+priv fn is_strict(r: Run) -> bool needs { std.Unsafe } {
+    let f = k.r64(r.c + C_FRAME)
+    f != 0 && (k.r64(cell(k.r64(f + FRAME_CODE)) + CODE_BITS) & F_STRICT) != 0
+}
+/// False if it cannot be written.
+pub fn set_as(mut r: Run, from: u64, key: u64, x: u64, this: u64) -> bool needs { guest.App } fails { Thrown } {
+    let o = from
+    while is_object(o) {
+        let class = class_at(o)
+        if class == Class.Plain.to_u64() && o == this {
+            let at = place(o, key)
+            if at != 0 && (k.r64(at + 16) & (CODE | WRITE)) == WRITE {
+                k.w64(at + 8, x)
+                return true
+            }
+        }
+        if class == Class.Proxy.to_u64() { return proxy_set(mut r, o, key, x, this)? }
+        if class == Class.View.to_u64() { if index_of(key) is .Some(i) {
+            let n = number(mut r, x)?
+            view_set(o, i, n)
+            return true
+        } }
+        if class == Class.Foreign.to_u64() && foreign_set(mut r, o, key, x)? { return true }
+        if own(mut r, o, key) is .Some(p) {
+            if (p.how & CODE) != 0 {
+                let f = k.r64(cell(p.v) + 24)
+                if f == UNDEF { return false }
+                let _ = call(mut r, f, this, [x])?
+                return true
+            }
+            if (p.how & WRITE) == 0 { return false }
+            if o == this { return change(mut r, o, key, x)? }
+            break
+        }
+        o = parent(o)
+    }
+    if !is_object(this) { return false }
+    if own(mut r, this, key) is .Some(p) { return if (p.how & (CODE | WRITE)) == WRITE { change(mut r, this, key, x)? } else { false } }
+    if is_closed(this) { return false }
+    if listy(this) { if index_of(key) is .Some(i) {
+        if i > count_of(this) + 50_000_000 { return wrong(mut r, .RangeError, "Out of memory")? }
+        set_item(r.c, this, i, x)
+        return true
+    } }
+    put(this, key, x, ALL)
+    true
+}
+/// A new value for a property that is there.
+priv fn change(mut r: Run, o: u64, key: u64, x: u64) -> bool needs { guest.App } fails { Thrown } {
+    if listy(o) {
+        if index_of(key) is .Some(i) {
+            set_item(r.c, o, i, x)
+            return true
+        }
+        if key == w(r.c, .Length) && place(o, key) == 0 {
+            let n = number(mut r, x)?
+            if n < 0.0 || n != std.f64.floor(n) || n > 4_294_967_295.0 { return wrong(mut r, .RangeError, "Invalid array length")? }
+            resize(r.c, o, n.to_u64())
+            return true
+        }
+    }
+    let at = place(o, key)
+    if at != 0 { k.w64(at + 8, x) } else { put(o, key, x, WRITE | FREE) }
+    true
+}
+pub fn set_named(mut r: Run, v: u64, name: str, x: u64) needs { guest.App } fails { Thrown } {
+    let key = named(r.c, name)
+    set(mut r, v, key, x)?
+}
+/// Puts a property in place, whatever was there.
+pub fn define(mut r: Run, o: u64, key: u64, x: u64, how: u64) needs { guest.App } fails { Thrown } {
+    if listy(o) && (how & ALL) == ALL && (how & CODE) == 0 { if index_of(key) is .Some(i) { return set_item(r.c, o, i, x) } }
+    put(o, key, x, how)
+}
+pub fn delete(mut r: Run, o: u64, key: u64) -> bool needs { guest.App } fails { Thrown } {
+    if class_at(o) == Class.Proxy.to_u64() { return proxy_delete(mut r, o, key)? }
+    let p = own(mut r, o, key) ?? return true
+    if (p.how & FREE) == 0 { return false }
+    if listy(o) { if index_of(key) is .Some(i) {
+        if i < count_of(o) { set_item(r.c, o, i, GAP) }
+        return true
+    } }
+    if place(o, key) == 0 && (class_at(o) == Class.Function.to_u64() || class_at(o) == Class.Native.to_u64()) { set_word(o, H, TRUE) }
+    remove(o, key)
+    true
+}
+
+/// The names of an object's own properties: texts, and symbols if asked for.
+pub fn own_keys(mut r: Run, o: u64, symbols: bool, hidden: bool) -> Vec<u64> needs { guest.App } fails { Thrown } {
+    let out: Vec<u64> = []
+    let class = class_at(o)
+    if class == Class.Proxy.to_u64() { return proxy_keys(mut r, o)? }
+    if listy(o) { for i in 0..count_of(o) { if item(o, i) != GAP { out.push(index_name(r.c, i)) } } }
+    if class == Class.View.to_u64() { for i in 0..get_word(o, D) { out.push(index_name(r.c, i)) } }
+    if class == Class.Boxed.to_u64() && is_text(get_word(o, A)) {
+        for i in 0..length(get_word(o, A)) { out.push(index_name(r.c, i)) }
+        if hidden { out.push(w(r.c, .Length)) }
+    }
+    if class == Class.List.to_u64() && hidden { out.push(w(r.c, .Length)) }
+    if class == Class.Function.to_u64() && hidden { for x in [W.Length, W.Name, W.Prototype] {
+        let key = w(r.c, x)
+        if place(o, key) == 0 && own(mut r, o, key) is .Some(_) && place(o, key) == 0 { out.push(key) }
+    } }
+    if class == Class.Foreign.to_u64() { for x in foreign_keys(mut r, o) { out.push(x) } }
+    let names = own_names(o)
+    for x in names {
+        if is_symbol(x) || length(x) > 0 && letter(x, 0) == HIDDEN { continue }
+        if hidden || (k.r64(place(o, x) + 16) & SEEN) != 0 { out.push(x) }
+    }
+    if symbols { for x in names { if is_symbol(x) && (hidden || (k.r64(place(o, x) + 16) & SEEN) != 0) { out.push(x) } } }
+    out
+}
+
+// ---- operators ----
+
+pub fn same(a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if is_num(a) && is_num(b) { return real(a) == real(b) }
+    a == b || is_text(a) && is_text(b) && same_text(a, b)
+}
+/// As `Object.is` and the keys of a `Map` see it; those take 0 and -0 for the same.
+pub fn alike(a: u64, b: u64, zeros: bool) -> bool needs { std.Unsafe, k.Sys } {
+    if is_num(a) && is_num(b) {
+        let (x, y) = (real(a), real(b))
+        if x != x { return y != y }
+        return x == y && (zeros || a == b)
+    }
+    same(a, b)
+}
+pub fn equal(mut r: Run, a: u64, b: u64) -> bool needs { guest.App } fails { Thrown } {
+    if is_num(a) && is_num(b) || is_text(a) && is_text(b) { return same(a, b) }
+    if a == b { return true }
+    if nothing(a) || nothing(b) { return nothing(a) && nothing(b) }
+    if is_object(a) && is_object(b) { return false }
+    if is_object(a) || is_object(b) {
+        let (x, y) = (primitive_as(mut r, a, "default")?, primitive_as(mut r, b, "default")?)
+        return equal(mut r, x, y)?
+    }
+    if is_symbol(a) || is_symbol(b) { return false }
+    let (x, y) = (number(mut r, a)?, number(mut r, b)?)
+    x == y
+}
+priv fn add(mut r: Run, a: u64, b: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let (x, y) = (primitive_as(mut r, a, "default")?, primitive_as(mut r, b, "default")?)
+    if is_text(x) || is_text(y) {
+        let (s, t) = (text_for(mut r, x)?, text_for(mut r, y)?)
+        if length(s) + length(t) > 0x3fff_ffff { return wrong(mut r, .RangeError, "Out of memory")? }
+        return join(r.c, s, t)
+    }
+    let (n, m) = (number(mut r, x)?, number(mut r, y)?)
+    num(n + m)
+}
+/// Is `a` less than `b`? `swapped`: `b` is looked at first. Nothing if one is no number.
+priv fn less(mut r: Run, a: u64, b: u64, swapped: bool) -> Option<bool> needs { guest.App } fails { Thrown } {
+    let (x, y) = (a, b)
+    if swapped {
+        y = primitive(mut r, b, false)?
+        x = primitive(mut r, a, false)?
+    } else {
+        x = primitive(mut r, a, false)?
+        y = primitive(mut r, b, false)?
+    }
+    if is_text(x) && is_text(y) { return .Some(text_less(x, y)) }
+    let (n, m) = (number(mut r, x)?, number(mut r, y)?)
+    if n != n || m != m { .None } else { .Some(n < m) }
+}
+pub fn remainder(a: f64, b: f64) -> f64 {
+    if a != a || b != b || std.f64.is_infinite(a) || b == 0.0 { return f64.from_bits(NAN) }
+    if std.f64.is_infinite(b) || a == 0.0 { return a }
+    let (x, y) = (a.abs(), b.abs())
+    if x < 9.0e15 && y < 9.0e15 && x == std.f64.floor(x) && y == std.f64.floor(y) {
+        let v = (x.to_u64() % y.to_u64()).to_f64()
+        return if a < 0.0 { -v } else { v }
+    }
+    // Bit by bit, or digits would get lost.
+    while x >= y {
+        let part = y
+        let shift = ((x.to_bits() >> 52).to_i64() - (y.to_bits() >> 52).to_i64())
+        if shift > 0 && (y.to_bits() >> 52) != 0 {
+            part = f64.from_bits(y.to_bits() + (shift.to_u64() << 52))
+            if part > x { part = f64.from_bits(y.to_bits() + ((shift - 1).to_u64() << 52)) }
+        }
+        x -= part
+    }
+    if a < 0.0 { -x } else { x }
+}
+pub fn power(a: f64, b: f64) -> f64 {
+    if b != b || a.abs() == 1.0 && std.f64.is_infinite(b) { return f64.from_bits(NAN) }
+    if b == 0.0 { return 1.0 }
+    if b == std.f64.floor(b) && b > 0.0 && b < 64.0 && a == std.f64.floor(a) {
+        // Whole numbers stay whole.
+        let v = 1.0
+        for _ in 0..b.to_u64() { v *= a }
+        if v.abs() < 9.0e15 { return v }
+    }
+    std.f64.pow(a, b)
+}
+pub fn type_name(r: Run, v: u64) -> u64 needs { std.Unsafe } {
+    w(r.c, if is_num(v) { .Number } else if is_text(v) { .Text } else if is_bool(v) { .Boolean } else if v == NULL { .Object } else if is_symbol(v) { .Symbol } else if callable(v) { .Function } else if is_object(v) { .Object } else { .Undefined })
+}
+pub fn instance_of(mut r: Run, v: u64, f: u64) -> bool needs { guest.App } fails { Thrown } {
+    if !is_object(f) { return wrong(mut r, .TypeError, "Right hand side of instanceof is not an object")? }
+    let own_way = get(mut r, f, known(r.c, .HasInstance))?
+    if !nothing(own_way) && !is(own_way, .Native) {
+        let answer = call(mut r, own_way, f, [v])?
+        return truth(answer)
+    }
+    ordinary_instance(mut r, v, f)?
+}
+pub fn ordinary_instance(mut r: Run, v: u64, f: u64) -> bool needs { guest.App } fails { Thrown } {
+    if !callable(f) { return wrong(mut r, .TypeError, "Right hand side of instanceof is not callable")? }
+    if is(f, .Bound) { return instance_of(mut r, v, get_word(f, A))? }
+    if !is_object(v) { return false }
+    let p = get(mut r, f, w(r.c, .Prototype))?
+    let o = parent(v)
+    while is_object(o) {
+        if o == p { return true }
+        o = parent(o)
+    }
+    false
+}
+
+// ---- calling ----
+
+/// Calls any function with these.
+pub fn call(mut r: Run, f: u64, this: u64, args: [u64]) -> u64 needs { guest.App } fails { Thrown } {
+    let at = heap.alloc(args.len() * 8 + 8)
+    defer { heap.free(at) }
+    for i in 0..args.len() { k.w64(at + i * 8, args[i]) }
+    call_at(mut r, f, this, Args { at, n: args.len() })?
+}
+pub fn call_at(mut r: Run, f: u64, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    if !callable(f) {
+        let what = shown(mut r, f)
+        return wrong(mut r, .TypeError, "$what is not a function")?
+    }
+    match_class(mut r, f, this, a)?
+}
+priv fn match_class(mut r: Run, f: u64, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let class = class_at(f)
+    if class == Class.Native.to_u64() {
+        nest(mut r)?
+        defer { r.depth -= 1 }
+        return native(mut r, f, this, a, UNDEF)?
+    }
+    if class == Class.Bound.to_u64() {
+        let args = values_in(get_word(f, D))
+        for x in a.all() { args.push(x) }
+        return call(mut r, get_word(f, A), get_word(f, B), args)?
+    }
+    if class == Class.Proxy.to_u64() { return proxy_call(mut r, f, this, a)? }
+    let bits = k.r64(cell(get_word(f, A)) + CODE_BITS)
+    if (bits & F_CLASS) != 0 { return wrong(mut r, .TypeError, "Cannot call a class constructor ${str_of(k.r64(cell(get_word(f, A)) + CODE_NAME))} without |new|")? }
+    if (bits & (F_ASYNC | F_GENERATES)) != 0 { return start_waiting(mut r, f, this, a, bits)? }
+    let frame = start(mut r, f, this, a, UNDEF, FB_STOP)?
+    run(mut r, frame, 0, UNDEF)?
+}
+priv fn nest(mut r: Run) needs { guest.App } fails { Thrown } {
+    if r.depth > MOST_NESTED { return wrong(mut r, .RangeError, "Maximum call stack size exceeded.")? }
+    r.depth += 1
+}
+
+/// `new f(…)`; `target` is what `new.target` says.
+pub fn construct(mut r: Run, f: u64, args: [u64], target: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let at = heap.alloc(args.len() * 8 + 8)
+    defer { heap.free(at) }
+    for i in 0..args.len() { k.w64(at + i * 8, args[i]) }
+    construct_at(mut r, f, Args { at, n: args.len() }, target)?
+}
+pub fn construct_at(mut r: Run, f: u64, a: Args, target: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if !makes(f) {
+        let (what, q) = (shown(mut r, f), quoted(r))
+        return wrong(mut r, .TypeError, "$what is not a constructor${if q.is_empty() { "" } else { " (evaluating '$q')" }}")?
+    }
+    let class = class_at(f)
+    if class == Class.Native.to_u64() {
+        nest(mut r)?
+        defer { r.depth -= 1 }
+        return native(mut r, f, UNDEF, a, target)?
+    }
+    if class == Class.Bound.to_u64() {
+        let args = values_in(get_word(f, D))
+        for x in a.all() { args.push(x) }
+        return construct(mut r, get_word(f, A), args, if target == f { get_word(f, A) } else { target })?
+    }
+    if class == Class.Proxy.to_u64() { return proxy_construct(mut r, f, a, target)? }
+    let bits = k.r64(cell(get_word(f, A)) + CODE_BITS)
+    if (bits & (F_DERIVED | F_DEFAULT)) == (F_DERIVED | F_DEFAULT) {
+        let o = construct_at(mut r, parent(f), a, target)?
+        run_fields(mut r, f, o)?
+        return o
+    }
+    let this = if (bits & F_DERIVED) != 0 { GAP } else { made_for(mut r, target, .Plain, .Object)? }
+    let frame = start(mut r, f, this, a, target, FB_STOP | FB_NEW)?
+    run(mut r, frame, 0, UNDEF)?
+}
+/// A new object with the prototype that `target` has for it.
+pub fn made_for(mut r: Run, target: u64, class: Class, usual: P) -> u64 needs { guest.App } fails { Thrown } {
+    let p = if is_object(target) { get(mut r, target, w(r.c, .Prototype))? } else { UNDEF }
+    object(r.c, class, if is_object(p) { p } else { proto(r.c, usual) })
+}
+/// Gives a new object the fields that a class says.
+priv fn run_fields(mut r: Run, class: u64, o: u64) needs { guest.App } fails { Thrown } {
+    let f = get_word(class, G)
+    if is_object(f) { let _ = call(mut r, f, o, [])? }
+}
+
+/// Makes the frame for a call of one of the script's functions.
+priv fn start(mut r: Run, f: u64, this: u64, a: Args, target: u64, how: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if k.r64(c + C_DEEP) > MOST_DEEP { return wrong(mut r, .RangeError, "Maximum call stack size exceeded.")? }
+    let code = cell(get_word(f, A))
+    let room = k.r64(code + CODE_ROOM)
+    let bits = k.r64(code + CODE_BITS)
+    let kept = (how & FB_KEPT) != 0
+    let p = if kept { make(c, K_FRAME, FRAME_BYTES + room * 8) } else { heap.zalloc(FRAME_BYTES + room * 8) }
+    if !kept { k.w64(p, K_FRAME) }
+    k.w64(p + FRAME_USED, room)
+    k.w64(p + FRAME_CODE, get_word(f, A))
+    k.w64(p + FRAME_FUNCTION, f)
+    k.w64(p + FRAME_MADE, this)
+    k.w64(p + FRAME_ARGS, UNDEF)
+    k.w64(p + FRAME_SPARE, UNDEF)
+    k.w64(p + FRAME_BITS, how)
+    let locals = p + FRAME_BYTES
+    let n = k.r64(code + CODE_LOCALS)
+    k.w64(p + FRAME_TOP, locals + n * 8)
+    let params = k.r64(code + CODE_PARAMS)
+    let given = std.num.min(params, a.n)
+    for i in 0..given { k.w64(locals + i * 8, k.r64(a.at + i * 8)) }
+    for i in given..n { k.w64(locals + i * 8, UNDEF) }
+    if (bits & F_REST) != 0 { k.w64(locals + params * 8, list(c, [k.r64(a.at + i * 8) for i in params..a.n])) }
+    let at = k.r64(code + CODE_THIS)
+    if at != 0 {
+        let v = this
+        if (bits & F_STRICT) == 0 && (how & FB_NEW) == 0 {
+            if nothing(v) { v = k.r64(c + C_GLOBAL) } else if !is_object(v) { v = object_for(mut r, v)? }
+        }
+        k.w64(locals + at * 8 - 8, v)
+    }
+    at = k.r64(code + CODE_ARGUMENTS)
+    if at != 0 {
+        let o = list(c, a.all())
+        set_word(o, 16, Class.Arguments.to_u64())
+        set_word(o, 24, proto(c, .Object))
+        put(o, w(c, .Length), count(a.n), QUIET)
+        put(o, known(c, .Iterator), k.r64(place(proto(c, .Array), known(c, .Iterator)) + 8), QUIET)
+        k.w64(locals + at * 8 - 8, o)
+    }
+    at = k.r64(code + CODE_SELF)
+    if at != 0 { k.w64(locals + at * 8 - 8, f) }
+    at = k.r64(code + CODE_TARGET)
+    if at != 0 { k.w64(locals + at * 8 - 8, target) }
+    let boxed = k.r64(code + CODE_BOXED)
+    for i in 0..k.r64(code + CODE_NBOXED) {
+        let x = locals + k.r32(boxed + i * 4).to_u64() * 8
+        k.w64(x, box_(c, k.r64(x)))
+    }
+    p
+}
+
+/// Runs a script's code.
+pub fn run_code(mut r: Run, code: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let f = function_of(r.c, code, [])
+    let frame = start(mut r, f, k.r64(r.c + C_GLOBAL), Args { at: 0, n: 0 }, UNDEF, FB_STOP)?
+    run(mut r, frame, 0, UNDEF)?
+}
+/// A function with this code and these boxes from outside.
+pub fn function_of(c: u64, code: u64, boxes: [u64]) -> u64 needs { std.Unsafe, k.Sys } {
+    let bits = k.r64(cell(code) + CODE_BITS)
+    let o = object(c, .Function, proto(c, match bits & (F_ASYNC | F_GENERATES) {
+        0 => .Function
+        F_ASYNC => .AsyncFunction
+        F_GENERATES => .GeneratorFunction
+        _ => .AsyncGeneratorFunction
+    }))
+    set_word(o, A, code)
+    set_word(o, B, if boxes.is_empty() { UNDEF } else { values(c, boxes) })
+    set_word(o, E, UNDEF)
+    set_bits(cell(o), if (bits & (F_ARROW | F_METHOD | F_ASYNC | F_GENERATES)) != 0 { CALLABLE } else { CALLABLE | MAKES })
+    o
+}
+
+/// Runs a frame until it is over, yields or waits; [[C_WHY]] says which. `how`: 0 goes on, 1 throws
+/// `v` where it stands, 2 returns `v` from there.
+priv fn run(mut r: Run, frame: u64, how: u64, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if r.depth > MOST_NESTED {
+        if (k.r64(frame + FRAME_BITS) & FB_KEPT) == 0 { heap.free(frame) }
+        return wrong(mut r, .RangeError, "Maximum call stack size exceeded.")?
+    }
+    k.w64(frame + FRAME_CALLER, k.r64(c + C_FRAME))
+    k.w64(c + C_FRAME, frame)
+    k.w64(c + C_DEEP, k.r64(c + C_DEEP) + 1)
+    r.depth += 1
+    defer { r.depth -= 1 }
+    let (now, x) = (how, v)
+    loop {
+        if now != 0 {
+            if now == 2 { k.w64(c + C_RETURNED, x) }
+            if !unwind(c, frame, if now == 2 { RETURNING } else { x }) {
+                if now == 2 {
+                    k.w64(c + C_WHY, OVER)
+                    return x
+                }
+                return throw_value(x)?
+            }
+        }
+        match try steps(mut r) {
+            .Ok(answer) => return answer
+            .Err(e) => {
+                now = if e.value == RETURNING { 2 } else { 1 }
+                x = if now == 2 { k.r64(c + C_RETURNED) } else { e.value }
+            }
+        }
+    }
+}
+/// Finds who catches a value, from the innermost frame out to `last`. False if nobody does; then all
+/// those frames are gone.
+priv fn unwind(c: u64, last: u64, v: u64) -> bool needs { std.Unsafe, k.Sys } {
+    loop {
+        let f = k.r64(c + C_FRAME)
+        let code = cell(k.r64(f + FRAME_CODE))
+        let (tries, at) = (k.r64(code + CODE_TRIES), k.r64(f + FRAME_AT).to_u32())
+        for i in 0..k.r64(code + CODE_NTRIES) {
+            let t = tries + i * 16
+            if at < k.r32(t) || at >= k.r32(t + 4) { continue }
+            let why = k.r32(t + 12).to_u64()
+            if v == RETURNING && why == 0 { continue }
+            let locals = f + FRAME_BYTES
+            let top = locals + k.r64(code + CODE_LOCALS) * 8
+            if v == RETURNING {
+                // Past the steps that note what was thrown.
+                k.w64(locals + (why - 1) * 8, int(2))
+                k.w64(locals + why * 8, k.r64(c + C_RETURNED))
+                k.w64(f + FRAME_AT, (k.r32(t + 8) + 3).to_u64())
+            } else {
+                k.w64(top, v)
+                top += 8
+                k.w64(f + FRAME_AT, k.r32(t + 8).to_u64())
+            }
+            k.w64(f + FRAME_TOP, top)
+            return true
+        }
+        drop_frame(c, f)
+        if f == last { return false }
+    }
+}
+priv fn drop_frame(c: u64, f: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(c + C_FRAME, k.r64(f + FRAME_CALLER))
+    k.w64(c + C_DEEP, k.r64(c + C_DEEP) - 1)
+    k.w64(f + FRAME_CALLER, 0)
+    if (k.r64(f + FRAME_BITS) & FB_KEPT) == 0 { heap.free(f) }
+}
+
+/// Frees memory. What we know of a text may be of another one afterwards.
+priv fn tidy(mut r: Run) needs { guest.App } {
+    r.subject = 0
+    collect(r.c)
+}
+/// Whether a loop should look at the time or free memory now.
+priv fn breathe(mut r: Run) needs { guest.App } {
+    if r.depth == 1 && k.r64(r.c + C_BUSY) == 0 && k.r64(r.c + C_BYTES) > k.r64(r.c + C_NEXT_COLLECT) { tidy(mut r) }
+}
+
+/// The loop. It goes on in other frames as functions are called and return, and ends when one is over
+/// that one of our functions called, or that waits.
+priv fn steps(mut r: Run) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let f = k.r64(c + C_FRAME)
+    let code = cell(k.r64(f + FRAME_CODE))
+    let steps = k.r64(code + CODE_STEPS)
+    let values = k.r64(code + CODE_VALUES)
+    let locals = f + FRAME_BYTES
+    let at = k.r64(f + FRAME_AT)
+    // Where the next value goes.
+    let top = k.r64(f + FRAME_TOP)
+    loop {
+        let s = k.r32(steps + at * 4)
+        k.w64(f + FRAME_AT, at)
+        at += 1
+        let n = (s >> 8).to_u64()
+        // Calls and returns say in here what to do in the end.
+        let called: u64 = 0
+        let (callee, this, args) = (UNDEF, UNDEF, 0u64)
+        match s & 0xff {
+            S_VALUE => {
+                k.w64(top, k.r64(values + n * 8))
+                top += 8
+            }
+            S_INT => {
+                k.w64(top, count(n))
+                top += 8
+            }
+            S_SPECIAL => {
+                k.w64(top, T_SPECIAL + n)
+                top += 8
+            }
+            S_POP => top -= 8
+            S_DUP => {
+                k.w64(top, k.r64(top - 8))
+                top += 8
+            }
+            S_DUP2 => {
+                k.w64(top, k.r64(top - 16))
+                k.w64(top + 8, k.r64(top - 8))
+                top += 16
+            }
+            S_SWAP => {
+                let x = k.r64(top - 8)
+                k.w64(top - 8, k.r64(top - 16))
+                k.w64(top - 16, x)
+            }
+            S_ROT3 => {
+                let x = k.r64(top - 8)
+                k.w64(top - 8, k.r64(top - 16))
+                k.w64(top - 16, k.r64(top - 24))
+                k.w64(top - 24, x)
+            }
+            S_ROT4 => {
+                let x = k.r64(top - 8)
+                k.w64(top - 8, k.r64(top - 16))
+                k.w64(top - 16, k.r64(top - 24))
+                k.w64(top - 24, k.r64(top - 32))
+                k.w64(top - 32, x)
+            }
+            S_LOC => {
+                k.w64(top, k.r64(locals + n * 8))
+                top += 8
+            }
+            S_LOC_X => {
+                let v = k.r64(locals + n * 8)
+                if v == GAP { return too_early(mut r)? }
+                k.w64(top, v)
+                top += 8
+            }
+            S_LOC_SET => {
+                top -= 8
+                k.w64(locals + n * 8, k.r64(top))
+            }
+            S_LOC_SET_X => {
+                if k.r64(locals + n * 8) == GAP { return too_early(mut r)? }
+                top -= 8
+                k.w64(locals + n * 8, k.r64(top))
+            }
+            S_LOC_FRESH => k.w64(locals + n * 8, GAP)
+            S_LOC_COPY => {}
+            S_BOX => {
+                k.w64(top, k.r64(cell(k.r64(locals + n * 8)) + 16))
+                top += 8
+            }
+            S_BOX_X => {
+                let v = k.r64(cell(k.r64(locals + n * 8)) + 16)
+                if v == GAP { return too_early(mut r)? }
+                k.w64(top, v)
+                top += 8
+            }
+            S_BOX_SET => {
+                top -= 8
+                k.w64(cell(k.r64(locals + n * 8)) + 16, k.r64(top))
+            }
+            S_BOX_SET_X => {
+                let b = cell(k.r64(locals + n * 8)) + 16
+                if k.r64(b) == GAP { return too_early(mut r)? }
+                top -= 8
+                k.w64(b, k.r64(top))
+            }
+            S_BOX_FRESH => k.w64(locals + n * 8, box_(c, GAP))
+            S_BOX_COPY => k.w64(locals + n * 8, box_(c, k.r64(cell(k.r64(locals + n * 8)) + 16)))
+            S_OUT | S_OUT_X => {
+                let v = k.r64(cell(k.r64(cell(get_word(k.r64(f + FRAME_FUNCTION), B)) + 24 + n * 8)) + 16)
+                if v == GAP {
+                    if (s & 0xff) == S_OUT_X { return too_early(mut r)? }
+                    v = UNDEF
+                }
+                k.w64(top, v)
+                top += 8
+            }
+            S_OUT_SET | S_OUT_SET_X => {
+                let b = cell(k.r64(cell(get_word(k.r64(f + FRAME_FUNCTION), B)) + 24 + n * 8)) + 16
+                if (s & 0xff) == S_OUT_SET_X && k.r64(b) == GAP { return too_early(mut r)? }
+                top -= 8
+                k.w64(b, k.r64(top))
+            }
+            S_GLOBAL | S_GLOBAL_TYPE => {
+                let key = k.r64(values + n * 8)
+                let v = GAP
+                let p = place(k.r64(c + C_LETS), key)
+                if p != 0 {
+                    v = k.r64(p + 8)
+                    if v == GAP { return too_early(mut r)? }
+                } else {
+                    let g = k.r64(c + C_GLOBAL)
+                    let q = place(g, key)
+                    if q != 0 && (k.r64(q + 16) & CODE) == 0 { v = k.r64(q + 8) } else if has(mut r, g, key)? { v = get(mut r, g, key)? } else if (s & 0xff) == S_GLOBAL {
+                        return wrong(mut r, .ReferenceError, "Can't find variable: ${str_of(key)}")?
+                    } else { v = UNDEF }
+                }
+                k.w64(top, v)
+                top += 8
+            }
+            S_GLOBAL_SET => {
+                let key = k.r64(values + n * 8)
+                let p = place(k.r64(c + C_LETS), key)
+                if p != 0 {
+                    if k.r64(p + 8) == GAP { return too_early(mut r)? }
+                    if (k.r64(p + 16) & WRITE) == 0 { return wrong(mut r, .TypeError, "Attempted to assign to readonly property.")? }
+                    k.w64(p + 8, k.r64(top - 8))
+                } else {
+                    let g = k.r64(c + C_GLOBAL)
+                    if is_strict(r) && !has(mut r, g, key)? { return wrong(mut r, .ReferenceError, "Can't find variable: ${str_of(key)}")? }
+                    set(mut r, g, key, k.r64(top - 8))?
+                }
+                top -= 8
+            }
+            S_GLOBAL_VAR => {
+                let (g, key) = (k.r64(c + C_GLOBAL), k.r64(values + n * 8))
+                if place(g, key) == 0 { put(g, key, UNDEF, WRITE | SEEN) }
+            }
+            S_GLOBAL_LET => {
+                let (lets, key) = (k.r64(c + C_LETS), k.r64(values + (n >> 1) * 8))
+                if place(lets, key) != 0 { return wrong(mut r, .SyntaxError, "Can't create duplicate variable: '${str_of(key)}'")? }
+                put(lets, key, GAP, if (n & 1) != 0 { SEEN } else { WRITE | SEEN })
+            }
+            S_GLOBAL_INIT => {
+                top -= 8
+                let key = k.r64(values + n * 8)
+                let p = place(k.r64(c + C_LETS), key)
+                if p != 0 { k.w64(p + 8, k.r64(top)) } else { set(mut r, k.r64(c + C_GLOBAL), key, k.r64(top))? }
+            }
+            S_GLOBAL_FUN => {
+                top -= 8
+                put(k.r64(c + C_GLOBAL), k.r64(values + n * 8), k.r64(top), WRITE | SEEN)
+            }
+            S_GET => k.w64(top - 8, get(mut r, k.r64(top - 8), k.r64(values + n * 8))?)
+            S_GET_CALL => {
+                k.w64(top, get(mut r, k.r64(top - 8), k.r64(values + n * 8))?)
+                top += 8
+            }
+            S_GET_AT => {
+                let v = at_key(mut r, k.r64(top - 16), k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, v)
+            }
+            S_GET_AT_CALL => k.w64(top - 8, at_key(mut r, k.r64(top - 16), k.r64(top - 8))?)
+            S_SET => {
+                set(mut r, k.r64(top - 16), k.r64(values + n * 8), k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, k.r64(top))
+            }
+            S_SET_AT => {
+                let (o, x, v) = (k.r64(top - 24), k.r64(top - 16), k.r64(top - 8))
+                // `a[i] = v` within an array.
+                let i = if is_num(x) { real(x) } else { -1.0 }
+                if i >= 0.0 && is(o, .List) && i < count_of(o).to_f64() && i == std.f64.floor(i) && !is_closed(o) { k.w64(get_word(o, A) + i.to_u64() * 8, v) } else {
+                    if nothing(o) { return not_an_object(mut r, o)? }
+                    let name = key(mut r, x)?
+                    set(mut r, o, name, v)?
+                }
+                top -= 16
+                k.w64(top - 8, v)
+            }
+            S_DELETE => {
+                let o = object_for(mut r, k.r64(top - 8))?
+                let gone = delete(mut r, o, k.r64(values + n * 8))?
+                if !gone && is_strict(r) { return wrong(mut r, .TypeError, "Unable to delete property.")? }
+                k.w64(top - 8, bool_(gone))
+            }
+            S_DELETE_AT => {
+                let o = object_for(mut r, k.r64(top - 16))?
+                let x = key(mut r, k.r64(top - 8))?
+                let gone = delete(mut r, o, x)?
+                if !gone && is_strict(r) { return wrong(mut r, .TypeError, "Unable to delete property.")? }
+                top -= 8
+                k.w64(top - 8, bool_(gone))
+            }
+            S_SUPER => {
+                // this, name, the function
+                let home = get_word(k.r64(top - 8), E)
+                let x = key(mut r, k.r64(top - 16))?
+                let v = if is_object(home) { get_as(mut r, parent(home), x, k.r64(top - 24))? } else { UNDEF }
+                top -= 16
+                k.w64(top - 8, v)
+            }
+            S_SUPER_SET => {
+                let x = key(mut r, k.r64(top - 16))?
+                set(mut r, k.r64(top - 24), x, k.r64(top - 8))?
+                let v = k.r64(top - 8)
+                top -= 16
+                k.w64(top - 8, v)
+            }
+            S_PRIVATE | S_PRIVATE_SET => {
+                let sets = (s & 0xff) == S_PRIVATE_SET
+                let o = k.r64(top - if sets { 16 } else { 8 })
+                let p = if is_object(o) { place(o, k.r64(values + n * 8)) } else { 0 }
+                if p == 0 { return wrong(mut r, .TypeError, "Cannot access invalid private field (evaluating '${quoted(r)}')")? }
+                let (v, how) = (k.r64(p + 8), k.r64(p + 16))
+                if sets {
+                    let x = k.r64(top - 8)
+                    if (how & CODE) != 0 {
+                        let g = k.r64(cell(v) + 24)
+                        if g == UNDEF { return wrong(mut r, .TypeError, "Trying to access an undefined private setter")? }
+                        let _ = call(mut r, g, o, [x])?
+                    } else if (how & WRITE) == 0 { return wrong(mut r, .TypeError, "Trying to access a not defined private setter")? } else { k.w64(p + 8, x) }
+                    top -= 8
+                    k.w64(top - 8, x)
+                } else { k.w64(top - 8, if (how & CODE) != 0 { ask_getter(mut r, v, o)? } else { v }) }
+            }
+            S_PRIVATE_IN => {
+                let o = k.r64(top - 8)
+                k.w64(top - 8, bool_(is_object(o) && place(o, k.r64(values + n * 8)) != 0))
+            }
+            S_DEFINE => {
+                top -= 8
+                let (o, v) = (k.r64(top - 8), k.r64(top))
+                let x = k.r64(values + (n >> 1) * 8)
+                if (n & 1) != 0 { set_word(v, E, o) }
+                if (n & 1) == 0 && x == w(c, .Proto) { if is_object(v) || v == NULL { set_word(o, 24, v) } } else { put(o, x, v, ALL) }
+            }
+            S_DEFINE_AT => {
+                top -= 16
+                let (o, x, v) = (k.r64(top - 8), k.r64(top), k.r64(top + 8))
+                adopt(mut r, o, x, v, "")
+                define(mut r, o, x, v, n)?
+            }
+            S_DEFINE_CODE => {
+                top -= 16
+                let (o, x, v) = (k.r64(top - 8), k.r64(top), k.r64(top + 8))
+                adopt(mut r, o, x, v, if (n & 1) != 0 { "get " } else { "set " })
+                let p = place(o, x)
+                let (g, h) = if p != 0 && (k.r64(p + 16) & CODE) != 0 { (k.r64(cell(k.r64(p + 8)) + 16), k.r64(cell(k.r64(p + 8)) + 24)) } else { (UNDEF, UNDEF) }
+                if (n & 1) != 0 { g = v } else { h = v }
+                put(o, x, accessor(c, g, h), CODE | FREE | if (n & 4) != 0 { SEEN } else { 0 })
+            }
+            S_OBJECT => {
+                k.w64(top, plain(c))
+                top += 8
+            }
+            S_LIST => {
+                top -= n * 8
+                let o = object(c, .List, proto(c, .Array))
+                if n > 0 {
+                    room_for(c, o, n)
+                    let _ = k.Sys.memcpy(get_word(o, A), top, n * 8)
+                    set_word(o, B, n)
+                }
+                k.w64(top, o)
+                top += 8
+            }
+            S_ADD_ITEM => {
+                top -= 8
+                append(c, k.r64(top - 8), k.r64(top))
+            }
+            S_ADD_ALL => {
+                for v in all_of(mut r, k.r64(top - 8))? { append(c, k.r64(top - 16), v) }
+                top -= 8
+            }
+            S_ADD_FIELDS => {
+                top -= 8
+                copy_fields(mut r, k.r64(top - 8), k.r64(top), [])?
+            }
+            S_REST_FIELDS => {
+                let names = [k.r64(top - (n - i) * 8) for i in 0..n]
+                top -= n * 8
+                let o = plain(c)
+                copy_fields(mut r, o, k.r64(top - 8), names)?
+                k.w64(top - 8, o)
+            }
+            S_KEY => k.w64(top - 8, key(mut r, k.r64(top - 8))?)
+            S_CALL => {
+                args = top - n * 8
+                called = 1
+                callee = k.r64(args - 8)
+                this = k.r64(args - 16)
+            }
+            S_CALL_LIST => {
+                let o = k.r64(top - 8)
+                k.w64(f + FRAME_TOP, top)
+                let v = call_checked(mut r, k.r64(top - 16), k.r64(top - 24), Args { at: get_word(o, A), n: count_of(o) })?
+                top -= 16
+                k.w64(top - 8, v)
+            }
+            S_NEW => {
+                args = top - n * 8
+                let g = k.r64(args - 8)
+                k.w64(f + FRAME_TOP, top)
+                let v = construct_at(mut r, g, Args { at: args, n }, g)?
+                top = args
+                k.w64(top - 8, v)
+            }
+            S_NEW_LIST => {
+                let (g, o) = (k.r64(top - 16), k.r64(top - 8))
+                k.w64(f + FRAME_TOP, top)
+                let v = construct_at(mut r, g, Args { at: get_word(o, A), n: count_of(o) }, g)?
+                top -= 8
+                k.w64(top - 8, v)
+            }
+            S_SUPER_CALL | S_SUPER_LIST => {
+                // the arguments, the function, `new.target`
+                let (me, target) = (k.r64(top - 16), k.r64(top - 8))
+                k.w64(f + FRAME_TOP, top)
+                let many = (s & 0xff) == S_SUPER_LIST
+                let o = k.r64(top - 24)
+                let a = if many { Args { at: get_word(o, A), n: count_of(o) } } else { Args { at: top - 16 - n * 8, n } }
+                // The class whose constructor this is inside of.
+                let class = if (k.r64(cell(get_word(me, A)) + CODE_BITS) & F_CLASS) != 0 { me } else { UNDEF }
+                if class == UNDEF { return wrong(mut r, .SyntaxError, "super is not valid in this context.")? }
+                let v = construct_at(mut r, parent(class), a, target)?
+                top = if many { top - 24 } else { a.at }
+                k.w64(top, v)
+                top += 8
+            }
+            S_FIELDS => {
+                top -= 8
+                run_fields(mut r, k.r64(top), k.r64(top - 8))?
+            }
+            S_RUN_FIELDS => run_fields(mut r, k.r64(f + FRAME_FUNCTION), k.r64(f + FRAME_MADE))?
+            S_RETURN => {
+                let v = k.r64(top - 8)
+                let bits = k.r64(f + FRAME_BITS)
+                if (bits & FB_NEW) != 0 && !is_object(v) {
+                    v = k.r64(f + FRAME_MADE)
+                    if v == GAP {
+                        let t = k.r64(code + CODE_THIS)
+                        if t != 0 { v = k.r64(locals + t * 8 - 8) }
+                        if (v & TAGS) == T_CELL { v = k.r64(cell(v) + 16) }
+                        if v == GAP { return wrong(mut r, .ReferenceError, "'super()' must be called in derived constructor before accessing |this| or returning non-object.")? }
+                    }
+                }
+                drop_frame(c, f)
+                if (bits & FB_STOP) != 0 {
+                    k.w64(c + C_WHY, OVER)
+                    return v
+                }
+                f = k.r64(c + C_FRAME)
+                code = cell(k.r64(f + FRAME_CODE))
+                steps = k.r64(code + CODE_STEPS)
+                values = k.r64(code + CODE_VALUES)
+                locals = f + FRAME_BYTES
+                at = k.r64(f + FRAME_AT) + 1
+                top = k.r64(f + FRAME_TOP)
+                k.w64(top - 8, v)
+            }
+            S_THROW => {
+                let v = k.r64(top - 8)
+                return throw_value(v)?
+            }
+            S_GO => {
+                if n < at {
+                    k.w64(f + FRAME_TOP, top)
+                    breathe(mut r)
+                }
+                at = n
+            }
+            S_GO_TRUE => {
+                top -= 8
+                if truth(k.r64(top)) {
+                    if n < at {
+                    k.w64(f + FRAME_TOP, top)
+                    breathe(mut r)
+                }
+                    at = n
+                }
+            }
+            S_GO_FALSE => {
+                top -= 8
+                if !truth(k.r64(top)) { at = n }
+            }
+            S_KEEP_TRUE => if truth(k.r64(top - 8)) { at = n } else { top -= 8 }
+            S_KEEP_FALSE => if !truth(k.r64(top - 8)) { at = n } else { top -= 8 }
+            S_KEEP_SOME => if !nothing(k.r64(top - 8)) { at = n } else { top -= 8 }
+            S_KEEP_DEFINED => if k.r64(top - 8) != UNDEF { at = n } else { top -= 8 }
+            S_CHAIN => {
+                if nothing(k.r64(top - 8)) {
+                    top -= k.r32(steps + at * 4).to_u64() * 8
+                    k.w64(top, UNDEF)
+                    top += 8
+                    at = n
+                } else { at += 1 }
+            }
+            S_ADD => {
+                let (x, y) = (k.r64(top - 16), k.r64(top - 8))
+                let v = if is_num(x) && is_num(y) { num(real(x) + real(y)) } else { add(mut r, x, y)? }
+                top -= 8
+                k.w64(top - 8, v)
+            }
+            S_SUB | S_MUL | S_DIV | S_MOD | S_POW => {
+                let (x, y) = (k.r64(top - 16), k.r64(top - 8))
+                let p = if is_num(x) { real(x) } else { number(mut r, x)? }
+                let q = if is_num(y) { real(y) } else { number(mut r, y)? }
+                top -= 8
+                k.w64(top - 8, num(match s & 0xff {
+                    S_SUB => p - q
+                    S_MUL => p * q
+                    S_DIV => p / q
+                    S_MOD => remainder(p, q)
+                    _ => power(p, q)
+                }))
+            }
+            S_AND | S_OR | S_XOR | S_LEFT | S_RIGHT | S_RIGHT0 => {
+                let p = bits32(mut r, k.r64(top - 16))?
+                let q = bits32(mut r, k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, match s & 0xff {
+                    S_AND => int((p & q).to_i32().to_i64())
+                    S_OR => int((p | q).to_i32().to_i64())
+                    S_XOR => int((p ^ q).to_i32().to_i64())
+                    S_LEFT => int(((p.to_u64() << (q & 31).to_u64()) & 0xffff_ffff).to_u32().to_i32().to_i64())
+                    S_RIGHT => int((p.to_i32() >> (q & 31).to_i32()).to_i64())
+                    _ => count((p >> (q & 31)).to_u64())
+                })
+            }
+            S_LESS | S_MORE | S_LESS_EQ | S_MORE_EQ => {
+                let (x, y) = (k.r64(top - 16), k.r64(top - 8))
+                let v = if is_num(x) && is_num(y) {
+                    let (p, q) = (real(x), real(y))
+                    match s & 0xff {
+                        S_LESS => p < q
+                        S_MORE => p > q
+                        S_LESS_EQ => p <= q
+                        _ => p >= q
+                    }
+                } else {
+                    match s & 0xff {
+                        S_LESS => less(mut r, x, y, false)? ?? false
+                        S_MORE => less(mut r, y, x, true)? ?? false
+                        S_LESS_EQ => !(less(mut r, y, x, true)? ?? true)
+                        _ => !(less(mut r, x, y, false)? ?? true)
+                    }
+                }
+                top -= 8
+                k.w64(top - 8, bool_(v))
+            }
+            S_EQ | S_NE => {
+                let v = equal(mut r, k.r64(top - 16), k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, bool_(v == ((s & 0xff) == S_EQ)))
+            }
+            S_SAME | S_NOT_SAME => {
+                let v = same(k.r64(top - 16), k.r64(top - 8))
+                top -= 8
+                k.w64(top - 8, bool_(v == ((s & 0xff) == S_SAME)))
+            }
+            S_IN => {
+                let o = k.r64(top - 8)
+                if !is_object(o) {
+                    let what = shown(mut r, o)
+                    return wrong(mut r, .TypeError, "$what is not an Object. (evaluating '${quoted(r)}')")?
+                }
+                let x = key(mut r, k.r64(top - 16))?
+                let v = has(mut r, o, x)?
+                top -= 8
+                k.w64(top - 8, bool_(v))
+            }
+            S_IS => {
+                let v = instance_of(mut r, k.r64(top - 16), k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, bool_(v))
+            }
+            S_NEG => k.w64(top - 8, num(-number(mut r, k.r64(top - 8))?))
+            S_PLUS => k.w64(top - 8, num(number(mut r, k.r64(top - 8))?))
+            S_NOT => k.w64(top - 8, bool_(!truth(k.r64(top - 8))))
+            S_FLIP => k.w64(top - 8, int((bits32(mut r, k.r64(top - 8))? ^ 0xffff_ffff).to_i32().to_i64()))
+            S_TYPE => k.w64(top - 8, type_name(r, k.r64(top - 8)))
+            S_INC | S_DEC => {
+                let v = number(mut r, k.r64(top - 8))?
+                k.w64(top - 8, num(if (s & 0xff) == S_INC { v + 1.0 } else { v - 1.0 }))
+            }
+            S_CONCAT => {
+                let v = w(c, .Empty)
+                for i in 0..n {
+                    let t = text_for(mut r, k.r64(top - (n - i) * 8))?
+                    v = join(c, v, t)
+                }
+                top -= n * 8
+                k.w64(top, v)
+                top += 8
+            }
+            S_FUNCTION => {
+                let inner = k.r64(values + n * 8)
+                let (outer, m) = (k.r64(cell(inner) + CODE_OUTER), k.r64(cell(inner) + CODE_NOUTER))
+                let boxes: Vec<u64> = Vec.with_capacity<u64>(m)
+                for i in 0..m {
+                    let o = k.r32(outer + i * 4)
+                    let x = (o >> 1).to_u64()
+                    boxes.push(if (o & 1) == 0 { k.r64(locals + x * 8) } else { k.r64(cell(get_word(k.r64(f + FRAME_FUNCTION), B)) + 24 + x * 8) })
+                }
+                k.w64(top, function_of(c, inner, boxes))
+                top += 8
+            }
+            S_CLASS => {
+                let (of, g) = (k.r64(top - 16), k.r64(top - 8))
+                let p = plain(c)
+                if of == NULL { set_word(p, 24, NULL) } else if of != GAP {
+                    if !makes(of) {
+                        return wrong(mut r, .TypeError, "The superclass is not a constructor.")?
+                    }
+                    let q = get(mut r, of, w(c, .Prototype))?
+                    set_word(p, 24, if is_object(q) { q } else { NULL })
+                    set_word(g, 24, of)
+                }
+                put(p, w(c, .Constructor), g, QUIET)
+                put(g, w(c, .Prototype), p, 0)
+                set_word(g, E, p)
+                k.w64(top - 16, g)
+                k.w64(top - 8, p)
+            }
+            S_NAME_IT => {
+                let v = k.r64(top - 8)
+                top -= 8
+                if n == 0 {
+                    set_word(k.r64(top - 16), G, v)
+                    set_word(v, E, k.r64(top - 8))
+                } else if n == 1 {
+                    set_word(v, E, k.r64(top - 16))
+                    let _ = call(mut r, v, k.r64(top - 16), [])?
+                } else { set_word(k.r64(top - 8), E, get_word(v, E)) }
+            }
+            S_WALK => {
+                top -= 8
+                start_walk(mut r, locals + (n >> 1) * 8, k.r64(top), (n & 1) != 0)?
+            }
+            S_WALK_NEXT => {
+                if walk_next(mut r, locals + n * 8)? is .Some(v) {
+                    k.w64(top, v)
+                    top += 8
+                    at += 1
+                } else { at = k.r32(steps + at * 4).to_u64() }
+            }
+            S_WALK_VALUE => {
+                k.w64(top, walk_next(mut r, locals + n * 8)? ?? UNDEF)
+                top += 8
+            }
+            S_WALK_REST => {
+                let o = list(c, [])
+                k.w64(top, o)
+                top += 8
+                while walk_next(mut r, locals + n * 8)? is .Some(v) { append(c, o, v) }
+            }
+            S_WALK_CLOSE => {
+                let (it, next) = (k.r64(locals + n * 8), k.r64(locals + n * 8 + 8))
+                k.w64(locals + n * 8, UNDEF)
+                if is_object(it) && next != GAP {
+                    let g = get(mut r, it, w(c, .Return))?
+                    if !nothing(g) { let _ = call(mut r, g, it, [])? }
+                }
+            }
+            S_WALK_CALL => {
+                let q = locals + n * 8
+                let v = call(mut r, k.r64(q + 8), k.r64(q), [])?
+                k.w64(top, if k.r64(q + 16) == TRUE { settle_item(mut r, v)? } else { v })
+                top += 8
+            }
+            S_WALK_CHECK => {
+                let v = k.r64(top - 8)
+                if !is_object(v) { return wrong(mut r, .TypeError, "Iterator result interface is not an object.")? }
+                let done = get(mut r, v, w(c, .Done))?
+                let x = get(mut r, v, w(c, .Value))?
+                if truth(done) {
+                    if (n & 0x80_0000) != 0 {
+                        // The other generator was ended, so this one ends, too.
+                        if k.r64(f + FRAME_MODE) == 2 {
+                            k.w64(f + FRAME_MODE, 0)
+                            k.w64(c + C_RETURNED, x)
+                            return throw_value(RETURNING)?
+                        }
+                        k.w64(top - 8, x)
+                    } else {
+                        top -= 8
+                        k.w64(locals + n * 8, UNDEF)
+                    }
+                    at = k.r32(steps + at * 4).to_u64()
+                } else {
+                    k.w64(top - 8, x)
+                    at += 1
+                }
+            }
+            S_HAND_ON => {
+                let q = locals + n * 8
+                let (it, v, mode) = (k.r64(q), k.r64(top - 8), k.r64(f + FRAME_MODE))
+                if mode != 0 {
+                    let g = get(mut r, it, w(c, if mode == 1 { .Throw } else { .Return }))?
+                    if nothing(g) {
+                        if mode == 1 { return wrong(mut r, .TypeError, "Delegated generator does not have a 'throw' method.")? }
+                        k.w64(f + FRAME_MODE, 0)
+                        k.w64(c + C_RETURNED, v)
+                        return throw_value(RETURNING)?
+                    }
+                    if mode == 1 { k.w64(f + FRAME_MODE, 0) }
+                    k.w64(top - 8, call(mut r, g, it, [v])?)
+                } else { k.w64(top - 8, call(mut r, k.r64(q + 8), it, [v])?) }
+            }
+            S_KEYS => k.w64(top - 8, names_to_walk(mut r, k.r64(top - 8))?)
+            S_CHECK => if nothing(k.r64(top - 8)) {
+                let v = k.r64(top - 8)
+                return wrong(mut r, .TypeError, "Right side of assignment cannot be destructured${if v == NULL { "" } else { "" }}")?
+            }
+            S_START | S_YIELD | S_AWAIT => {
+                // The value that goes out; the one that comes back takes its place.
+                let v = if (s & 0xff) == S_START { UNDEF } else {
+                    top -= 8
+                    k.r64(top)
+                }
+                k.w64(f + FRAME_TOP, top)
+                k.w64(c + C_FRAME, k.r64(f + FRAME_CALLER))
+                k.w64(c + C_DEEP, k.r64(c + C_DEEP) - 1)
+                k.w64(f + FRAME_CALLER, 0)
+                k.w64(c + C_WHY, if (s & 0xff) == S_AWAIT { WAITS } else { YIELDS })
+                return v
+            }
+            S_PATTERN => {
+                let v = new_pattern(mut r, k.r64(top - 16), k.r64(top - 8))?
+                top -= 8
+                k.w64(top - 8, v)
+            }
+            S_READONLY => return wrong(mut r, .TypeError, "Attempted to assign to readonly property.")?
+            _ => return wrong(mut r, .Error, "step ${s & 0xff}")?
+        }
+        if called == 0 { continue }
+        k.w64(f + FRAME_TOP, args - 8)
+        // One of the script's own functions goes on right here.
+        if class_at(callee) == Class.Function.to_u64() && (k.r64(cell(get_word(callee, A)) + CODE_BITS) & (F_ASYNC | F_GENERATES | F_CLASS)) == 0 {
+            let g = start(mut r, callee, this, Args { at: args, n }, UNDEF, 0)?
+            k.w64(g + FRAME_CALLER, f)
+            k.w64(c + C_FRAME, g)
+            k.w64(c + C_DEEP, k.r64(c + C_DEEP) + 1)
+            f = g
+            code = cell(k.r64(f + FRAME_CODE))
+            steps = k.r64(code + CODE_STEPS)
+            values = k.r64(code + CODE_VALUES)
+            locals = f + FRAME_BYTES
+            at = 0
+            top = k.r64(f + FRAME_TOP)
+            continue
+        }
+        let v = call_checked(mut r, callee, this, Args { at: args, n })?
+        top = args - 8
+        k.w64(top - 8, v)
+    }
+}
+/// A function put into an object: it knows the object for `super`, and gets the property's name if it has none.
+priv fn adopt(mut r: Run, o: u64, x: u64, v: u64, before: str) needs { guest.App } {
+    if !is(v, .Function) { return }
+    let code = cell(get_word(v, A))
+    if (k.r64(code + CODE_BITS) & F_METHOD) != 0 && get_word(v, E) == UNDEF { set_word(v, E, o) }
+    if k.r64(code + CODE_NAME) == w(r.c, .Empty) && place(v, w(r.c, .Name)) == 0 {
+        let t = if is_symbol(x) { "[${str_of(if is_text(get_word(x, 16)) { get_word(x, 16) } else { w(r.c, .Empty) })}]" } else { str_of(x) }
+        put(v, w(r.c, .Name), words(r.c, "$before$t"), FREE)
+    }
+}
+priv fn call_checked(mut r: Run, f: u64, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    if !callable(f) {
+        let (q, what) = (quoted(r), shown(mut r, f))
+        return wrong(mut r, .TypeError, if q.is_empty() { "$what is not a function" } else { "$q is not a function. (In '$q(${if a.n == 0 { "" } else { "..." }})', '$q' is ${if is_object(f) { "an instance of Object" } else { what }})" })?
+    }
+    match_class(mut r, f, this, a)?
+}
+priv fn too_early<T>(mut r: Run) -> T needs { guest.App } fails { Thrown } {
+    let q = quoted(r)
+    wrong(mut r, .ReferenceError, if q.is_empty() { "Cannot access uninitialized variable." } else { "Cannot access '$q' before initialization." })?
+}
+/// `o[x]`.
+priv fn at_key(mut r: Run, o: u64, x: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_num(x) {
+        let v = real(x)
+        if v >= 0.0 && v < 4_294_967_295.0 && v == std.f64.floor(v) {
+            let i = v.to_u64()
+            if listy(o) {
+                let v = item(o, i)
+                if v != GAP { return v }
+            } else if is_text(o) {
+                if i < length(o) { return part(r.c, o, i, i + 1) }
+            } else if class_at(o) == Class.View.to_u64() { return if i < get_word(o, D) { view_get(o, i) } else { UNDEF } }
+        }
+    }
+    if nothing(o) { return not_an_object(mut r, o)? }
+    let name = key(mut r, x)?
+    get(mut r, o, name)?
+}
+priv fn has_value(all: [u64], x: u64) -> bool {
+    for v in all { if v == x { return true } }
+    false
+}
+/// Copies an object's own properties that are seen.
+pub fn copy_fields(mut r: Run, to: u64, from: u64, but: [u64]) needs { guest.App } fails { Thrown } {
+    if nothing(from) { return }
+    let o = object_for(mut r, from)?
+    for x in own_keys(mut r, o, true, false)? {
+        if has_value(but, x) { continue }
+        let v = get(mut r, o, x)?
+        define(mut r, to, x, v, ALL)?
+    }
+}
+/// What `for (… in …)` goes through: the names in an object and in those behind it.
+priv fn names_to_walk(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let out = list(r.c, [])
+    if nothing(v) { return out }
+    let o = object_for(mut r, v)?
+    let seen: Set<u64> = []
+    let first = true
+    while is_object(o) {
+        for x in own_keys(mut r, o, false, false)? { if seen.insert(x) { append(r.c, out, x) } }
+        // What is hidden in front hides what is behind.
+        if !first || is_object(parent(o)) { for x in own_names(o) { let _ = seen.insert(x) } }
+        first = false
+        o = if class_at(o) == Class.Proxy.to_u64() { NULL } else { parent(o) }
+    }
+    out
+}
+
+// ---- going through things ----
+//
+// Three words: what is gone through, the function that gives the next, and something else. An array
+// whose iterator nobody changed needs neither: the second is GAP and the third a place in it.
+
+priv fn start_walk(mut r: Run, at: u64, v: u64, waits: bool) needs { guest.App } fails { Thrown } {
+    k.w64(at + 16, UNDEF)
+    if waits {
+        let g = get(mut r, v, known(r.c, .AsyncIterator))?
+        if !nothing(g) {
+            let it = call(mut r, g, v, [])?
+            k.w64(at, it)
+            k.w64(at + 8, get(mut r, it, w(r.c, .Next))?)
+            return
+        }
+    } else if usual_list(r, v) {
+        k.w64(at, v)
+        k.w64(at + 8, GAP)
+        k.w64(at + 16, 0)
+        return
+    }
+    let g = if nothing(v) { UNDEF } else { get(mut r, v, known(r.c, .Iterator))? }
+    if !callable(g) {
+        let what = shown(mut r, v)
+        return wrong(mut r, .TypeError, if nothing(v) { "undefined is not a function (near '...${quoted(r)}...')" } else { "$what is not iterable" })?
+    }
+    let it = call(mut r, g, v, [])?
+    if !is_object(it) { return wrong(mut r, .TypeError, "Iterator is not an object.")? }
+    k.w64(at, it)
+    k.w64(at + 8, get(mut r, it, w(r.c, .Next))?)
+    if waits { k.w64(at + 16, TRUE) }
+}
+priv fn usual_list(r: Run, v: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if !is(v, .List) || parent(v) != proto(r.c, .Array) { return false }
+    let at = place(parent(v), known(r.c, .Iterator))
+    at != 0 && is(k.r64(at + 8), .Native) && place(v, known(r.c, .Iterator)) == 0
+}
+priv fn walk_next(mut r: Run, at: u64) -> Option<u64> needs { guest.App } fails { Thrown } {
+    let (it, next) = (k.r64(at), k.r64(at + 8))
+    if it == UNDEF { return .None }
+    if next == GAP {
+        let i = real(k.r64(at + 16)).to_u64()
+        if i >= count_of(it) {
+            k.w64(at, UNDEF)
+            return .None
+        }
+        k.w64(at + 16, count(i + 1))
+        let v = item(it, i)
+        return .Some(if v == GAP { UNDEF } else { v })
+    }
+    let x = call(mut r, next, it, [])?
+    if !is_object(x) { return wrong(mut r, .TypeError, "Iterator result interface is not an object.")? }
+    let done = get(mut r, x, w(r.c, .Done))?
+    if truth(done) {
+        k.w64(at, UNDEF)
+        return .None
+    }
+    .Some(get(mut r, x, w(r.c, .Value))?)
+}
+/// Everything that something gives when gone through.
+pub fn all_of(mut r: Run, v: u64) -> Vec<u64> needs { guest.App } fails { Thrown } {
+    if usual_list(r, v) { return [if x == GAP { UNDEF } else { x } for x in items_of(v)] }
+    let at = heap.alloc(24)
+    defer { heap.free(at) }
+    start_walk(mut r, at, v, false)?
+    let out: Vec<u64> = []
+    // They must not be freed while only we know them.
+    let kept = list(r.c, [])
+    while walk_next(mut r, at)? is .Some(x) {
+        out.push(x)
+        append(r.c, kept, x)
+    }
+    out
+}
+
+/// What an iterator gives: a value, and whether that was all.
+pub fn step_result(c: u64, v: u64, done: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = plain(c)
+    put(o, w(c, .Value), v, ALL)
+    put(o, w(c, .Done), bool_(done), ALL)
+    o
+}
+
+// ---- generators and functions that wait ----
+
+/// Calls a function whose frame outlives the call.
+priv fn start_waiting(mut r: Run, f: u64, this: u64, a: Args, bits: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let generates = (bits & F_GENERATES) != 0
+    if generates {
+        let frame = start(mut r, f, this, a, UNDEF, FB_STOP | FB_KEPT)?
+        let p = get(mut r, f, w(r.c, .Prototype))?
+        let is_async = (bits & F_ASYNC) != 0
+        let o = object(r.c, if is_async { .AsyncGenerator } else { .Generator }, if is_object(p) { p } else { proto(r.c, if is_async { .AsyncGenerator } else { .Generator }) })
+        set_word(o, A, T_CELL | frame)
+        set_word(o, B, 0)
+        set_word(o, D, if is_async { list(r.c, []) } else { UNDEF })
+        // Up to where the body starts.
+        let _ = run(mut r, frame, 0, UNDEF)?
+        k.w64(frame + FRAME_AT, k.r64(frame + FRAME_AT) + 1)
+        return o
+    }
+    let promise = new_promise(r.c)
+    let o = object(r.c, .Generator, NULL)
+    set_word(o, B, 0)
+    set_word(o, D, promise)
+    match try start(mut r, f, this, a, UNDEF, FB_STOP | FB_KEPT) {
+        .Ok(frame) => {
+            set_word(o, A, T_CELL | frame)
+            drive(mut r, o, 0, UNDEF)
+        }
+        .Err(e) => reject(mut r, promise, e.value)
+    }
+    promise
+}
+/// Goes on in a generator's frame.
+priv fn resume(mut r: Run, o: u64, how: u64, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let frame = cell(get_word(o, A))
+    let state = get_word(o, B)
+    set_word(o, B, 2)
+    let mode = how
+    if state == 1 {
+        // The step it stopped at is behind it, and has a value now.
+        let s = k.r32(k.r64(cell(k.r64(frame + FRAME_CODE)) + CODE_STEPS) + k.r64(frame + FRAME_AT) * 4)
+        if how == 0 || (s & 0xff) == S_YIELD && (s >> 8) == 1 {
+            let top = k.r64(frame + FRAME_TOP)
+            k.w64(top, v)
+            k.w64(frame + FRAME_TOP, top + 8)
+            k.w64(frame + FRAME_AT, k.r64(frame + FRAME_AT) + 1)
+            k.w64(frame + FRAME_MODE, if (s & 0xff) == S_YIELD { how } else { 0 })
+            mode = 0
+        }
+    }
+    let x = run(mut r, frame, mode, v) catch { Thrown { value } => {
+        set_word(o, B, 3)
+        return throw_value(value)?
+    } }
+    set_word(o, B, if k.r64(r.c + C_WHY) == OVER { 3 } else { 1 })
+    x
+}
+/// Lets an `async` function run until it waits again or is over.
+priv fn drive(mut r: Run, o: u64, how: u64, v: u64) needs { guest.App } {
+    let promise = get_word(o, D)
+    match try resume(mut r, o, how, v) {
+        .Ok(x) => if k.r64(r.c + C_WHY) == WAITS { wait_for(mut r, x, native_with(r.c, N_WAITOVER, o), native_with(r.c, N_WAITTHREW, o)) } else { resolve(mut r, promise, x) }
+        .Err(e) => reject(mut r, promise, e.value)
+    }
+}
+/// `next`, `throw` and `return` of a generator.
+priv fn generator_step(mut r: Run, o: u64, how: u64, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if !is(o, .Generator) { return wrong(mut r, .TypeError, "|this| should be a generator")? }
+    let state = get_word(o, B)
+    if state == 2 { return wrong(mut r, .TypeError, "Generator is executing")? }
+    if state == 3 || state == 0 && how != 0 {
+        set_word(o, B, 3)
+        if how == 1 { return throw_value(v)? }
+        return step_result(r.c, if how == 2 { v } else { UNDEF }, true)
+    }
+    let x = resume(mut r, o, how, v)?
+    step_result(r.c, x, get_word(o, B) == 3)
+}
+/// The same for one that waits: each wish gets a promise, and waits in a list for its turn.
+priv fn ask_async_generator(mut r: Run, o: u64, how: u64, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let promise = new_promise(r.c)
+    if !is(o, .AsyncGenerator) {
+        let e = error(mut r, .TypeError, "|this| should be an async generator")
+        reject(mut r, promise, e)
+        return promise
+    }
+    append(r.c, get_word(o, D), list(r.c, [count(how), v, promise]))
+    if get_word(o, B) != 2 && get_word(o, E) != TRUE { next_wish(mut r, o) }
+    promise
+}
+priv fn next_wish(mut r: Run, o: u64) needs { guest.App } {
+    while count_of(get_word(o, D)) > 0 {
+        let wish = item(get_word(o, D), 0)
+        let (how, v) = (real(item(wish, 0)).to_u64(), item(wish, 1))
+        let state = get_word(o, B)
+        if state == 3 || state == 0 && how != 0 {
+            set_word(o, B, 3)
+            if how == 2 {
+                set_word(o, E, TRUE)
+                return wait_for(mut r, v, native_with(r.c, N_WISHRETURNED, o), native_with(r.c, N_WISHTHREW, o))
+            }
+            grant(mut r, o, if how == 1 { v } else { step_result(r.c, UNDEF, true) }, how != 1)
+            continue
+        }
+        if !go_on_async(mut r, o, how, v) { return }
+    }
+}
+/// False if it waits for something now.
+priv fn go_on_async(mut r: Run, o: u64, how: u64, v: u64) -> bool needs { guest.App } {
+    match try resume(mut r, o, how, v) {
+        .Ok(x) => {
+            let why = k.r64(r.c + C_WHY)
+            if why == WAITS {
+                set_word(o, E, TRUE)
+                wait_for(mut r, x, native_with(r.c, N_TURNOVER, o), native_with(r.c, N_TURNTHREW, o))
+                return false
+            }
+            grant(mut r, o, step_result(r.c, x, why == OVER), true)
+        }
+        .Err(e) => grant(mut r, o, e.value, false)
+    }
+    true
+}
+/// The first in the list gets its answer.
+priv fn grant(mut r: Run, o: u64, v: u64, good: bool) needs { guest.App } {
+    let wishes = get_word(o, D)
+    let first = item(wishes, 0)
+    let rest = items_of(wishes)
+    for i in 1..rest.len() { k.w64(get_word(wishes, A) + (i - 1) * 8, rest[i]) }
+    set_word(wishes, B, rest.len() - 1)
+    if good { resolve(mut r, item(first, 2), v) } else { reject(mut r, item(first, 2), v) }
+}
+
+/// What an ordinary iterator gives where one that waits is wanted: the value is waited for, too.
+priv fn settle_item(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if !is_object(v) { return v }
+    let done = get(mut r, v, w(r.c, .Done))?
+    let x = get(mut r, v, w(r.c, .Value))?
+    let promise = new_promise(r.c)
+    let to = native_with(r.c, N_ITEMSETTLED, list(r.c, [promise, bool_(truth(done))]))
+    wait_for(mut r, x, to, native_with(r.c, N_REJECTIT, promise))
+    promise
+}
+
+// ---- promises ----
+
+pub fn new_promise(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(c, .Promise, proto(c, .Promise))
+    set_word(o, B, UNDEF)
+    set_word(o, D, UNDEF)
+    o
+}
+/// A function of ours that remembers something.
+pub fn native_with(c: u64, of: u64, about: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(c, .Native, proto(c, .Function))
+    set_word(o, A, of)
+    set_word(o, B, about)
+    set_word(o, D, 1)
+    set_bits(cell(o), CALLABLE)
+    o
+}
+/// Something to do when the script that runs is done.
+pub fn later(c: u64, what: [u64]) needs { std.Unsafe, k.Sys } { append(c, k.r64(c + C_JOBS), list(c, what)) }
+
+priv fn settle(mut r: Run, p: u64, state: u64, v: u64) needs { guest.App } {
+    if get_word(p, A) != 0 { return }
+    let waiting = get_word(p, D)
+    set_word(p, A, state)
+    set_word(p, B, v)
+    set_word(p, D, UNDEF)
+    if waiting != UNDEF { for x in items_of(waiting) { later(r.c, [item(x, state - 1), item(x, 2), v, item(x, 3)]) } }
+}
+pub fn reject(mut r: Run, p: u64, v: u64) needs { guest.App } { settle(mut r, p, 2, v) }
+/// Fulfils a promise, with what another one gives if `v` is one.
+pub fn resolve(mut r: Run, p: u64, v: u64) needs { guest.App } {
+    if get_word(p, A) != 0 || get_word(p, E) == TRUE { return }
+    if v == p {
+        let e = error(mut r, .TypeError, "Cannot resolve a promise with itself")
+        return reject(mut r, p, e)
+    }
+    if !is_object(v) { return settle(mut r, p, 1, v) }
+    match try get(mut r, v, w(r.c, .Then)) {
+        .Ok(then) => if callable(then) {
+            set_word(p, E, TRUE)
+            later(r.c, [native_with(r.c, N_CALLTHEN, list(r.c, [v, then, p])), count(1), UNDEF, UNDEF])
+        } else { settle(mut r, p, 1, v) }
+        .Err(e) => reject(mut r, p, e.value)
+    }
+}
+/// `v` as a promise.
+pub fn promise_of(mut r: Run, v: u64) -> u64 needs { guest.App } {
+    if is(v, .Promise) && parent(v) == proto(r.c, .Promise) { return v }
+    let p = new_promise(r.c)
+    resolve(mut r, p, v)
+    p
+}
+/// Calls one of the two when `v` is there; what they answer goes to nobody.
+priv fn wait_for(mut r: Run, v: u64, good: u64, bad: u64) needs { guest.App } {
+    let p = promise_of(mut r, v)
+    then(mut r, p, good, bad, UNDEF)
+}
+/// `next` gets what the function answers.
+pub fn then(mut r: Run, p: u64, good: u64, bad: u64, next: u64) needs { guest.App } {
+    set_word(p, G, TRUE)
+    let state = get_word(p, A)
+    if state == 0 {
+        if get_word(p, D) == UNDEF { set_word(p, D, list(r.c, [])) }
+        return append(r.c, get_word(p, D), list(r.c, [good, bad, count(1), next]))
+    }
+    later(r.c, [if state == 1 { good } else { bad }, count(state), get_word(p, B), next])
+}
+/// Does what is to do after a script, until nothing is left.
+pub fn finish_jobs(mut r: Run) needs { guest.App } {
+    if r.depth > 0 || k.r64(r.c + C_BUSY) != 0 { return }
+    k.w64(r.c + C_BUSY, 1)
+    let i: u64 = 0
+    loop {
+        let jobs = k.r64(r.c + C_JOBS)
+        if i >= count_of(jobs) { break }
+        let job = item(jobs, i)
+        // In a list so long, those that are done make room.
+        i += 1
+        if i > 1000 {
+            let rest = items_of(jobs)
+            for j in i..rest.len() { k.w64(get_word(jobs, A) + (j - i) * 8, rest[j]) }
+            set_word(jobs, B, rest.len() - i)
+            i = 0
+        }
+        run_job(mut r, job)
+        if k.r64(r.c + C_BYTES) > k.r64(r.c + C_NEXT_COLLECT) { tidy(mut r) }
+    }
+    set_word(k.r64(r.c + C_JOBS), B, 0)
+    k.w64(r.c + C_BUSY, 0)
+    if k.r64(r.c + C_BYTES) > k.r64(r.c + C_NEXT_COLLECT) { tidy(mut r) }
+}
+/// A job: a function or undefined, the state it is for, the value, the promise that gets the answer.
+priv fn run_job(mut r: Run, job: u64) needs { guest.App } {
+    let (f, state, v, next) = (item(job, 0), item(job, 1), item(job, 2), item(job, 3))
+    if !callable(f) {
+        // Nobody here cared: the next one hears it as it is.
+        if next == UNDEF { return }
+        return if state == count(2) { reject(mut r, next, v) } else { resolve(mut r, next, v) }
+    }
+    match try call(mut r, f, UNDEF, [v]) {
+        .Ok(x) => if next != UNDEF { resolve(mut r, next, x) }
+        .Err(e) => if next != UNDEF { reject(mut r, next, e.value) }
+    }
+}

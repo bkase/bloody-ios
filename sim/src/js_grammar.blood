@@ -1,0 +1,1489 @@
+/// Reads JavaScript: the text of a script becomes a list of nodes that name each other by number.
+/// [[js.code]] makes from it what [[js.run]] runs. Everything of the language of 2023 is here but
+/// modules, `with` and numbers of any size.
+///
+/// A pattern (`let {a, b = 2} = c`) is read as the expression it looks like; whoever assigns to it
+/// takes it as a pattern.
+namespace js
+
+/// No node, no text.
+pub const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    // expressions
+    Number, Text, Template, Tagged, Regex, Name, This, Super, Null, True, False, Array, Object, Function, Class, Unary, Step
+    Binary, Logical, Assign, Choice, Call, New, Member, Index, Private, Chain, Sequence, Spread, Yield, Await, Target, Hole, Property
+    // statements
+    Expression, Declare, One, Declared, Return, If, For, ForIn, ForOf, While, DoWhile, Break, Continue, Throw, Try, Switch, Case, Label, Block, Empty
+}
+
+/// What `a` to `d` are is said where a node is made.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub a: u32 = NONE
+    pub b: u32 = NONE
+    pub c: u32 = NONE
+    pub d: u32 = NONE
+    /// Where it stands in the text.
+    pub at: u32 = 0
+}
+
+/// A function as it is written.
+@derive(Copy)
+pub struct Fun {
+    pub name: u32
+    /// A list of patterns.
+    pub params: u32
+    /// A list of statements, or an expression.
+    pub body: u32
+    pub short: bool
+    pub arrow: bool
+    pub is_async: bool
+    pub generates: bool
+    pub strict: bool
+    /// Cannot be made anything with `new`.
+    pub method: bool
+    /// Of a class: 1, of one that extends another: 2.
+    pub makes: u8
+    /// Sets the fields of a new object.
+    pub fields: bool
+    pub from: u32
+    pub to: u32
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// Each list is its length and then what is in it.
+    pub lists: Vec<u32>
+    pub texts: Vec<Vec<u16>>
+    pub numbers: Vec<f64>
+    pub funs: Vec<Fun>
+    known: Map<Vec<u16>, u32>
+}
+
+/// The text is no script: what is wrong, and where.
+pub struct Wrong {
+    pub what: str
+    pub at: u32
+}
+
+pub fn Tree.list(t: Tree, l: u32) -> Vec<u32> {
+    if l == NONE { return [] }
+    [t.lists[l.to_u64() + 1 + i] for i in 0..t.lists[l.to_u64()].to_u64()]
+}
+pub fn Tree.node(t: Tree, n: u32) -> Node { t.nodes[n.to_u64()] }
+
+/// The number of a text; the same for the same one.
+pub fn Tree.text(mut t: Tree, move s: Vec<u16>) -> u32 {
+    if t.known.lookup(s) is .Some(i) { return i }
+    let i = t.texts.len().to_u32()
+    t.known.insert(s.clone(), i)
+    t.texts.push(s)
+    i
+}
+
+// ---- words ----
+
+@derive(Copy, Eq)
+enum Sort { End, Word, Mark, Number, Text, Template, Private }
+
+@derive(Copy)
+struct Token {
+    sort: Sort
+    /// Of a word, a text or a private name its text; of a mark its letters in one number.
+    of: u32
+    from: u32
+    to: u32
+    /// The first of its line.
+    first: bool
+    /// Of a template: another expression follows.
+    more: bool = false
+    /// Written with escapes, so it is no word of the language.
+    escaped: bool = false
+}
+
+/// The words of the language, which have the first numbers among texts.
+const WORDS: [str; 60] = [
+    "var", "let", "const", "function", "class", "return", "if", "else", "for", "while", "do", "break", "continue", "throw", "try", "catch"
+    "finally", "switch", "case", "default", "new", "this", "super", "null", "true", "false", "typeof", "void", "delete", "in", "instanceof"
+    "of", "async", "await", "yield", "get", "set", "static", "extends", "constructor", "undefined", "arguments", "eval", "use strict", "prototype"
+    "name", "debugger", "import", "export", "enum", "with", "target", "length", "raw", "index", "__proto__", "", "next", "done", "value"
+]
+/// Up to here a word cannot be a variable's name.
+const RESERVED: u32 = 31
+
+priv fn word(s: str) -> u32 {
+    for i in 0..WORDS.len() { if WORDS[i] == s { return i.to_u32() } }
+    NONE
+}
+pub const LET: u32 = 1
+pub const CONSTRUCTOR: u32 = 39
+pub const UNDEFINED: u32 = 40
+pub const ARGUMENTS: u32 = 41
+pub const PROTOTYPE: u32 = 44
+pub const NAME: u32 = 45
+pub const LENGTH: u32 = 52
+pub const RAW: u32 = 53
+pub const PROTO: u32 = 55
+pub const EMPTY: u32 = 56
+pub const NEXT: u32 = 57
+pub const DONE: u32 = 58
+pub const VALUE: u32 = 59
+const THIS: u32 = 21
+
+/// The letters of a mark in one number.
+pub fn mark(s: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.len() { n = n << 8 | s.byte(i).to_u32() }
+    n
+}
+
+struct Reader {
+    s: Vec<u16>
+    at: u64
+    tok: Token
+    tree: Tree
+    in_async: bool
+    in_generator: bool
+    strict: bool
+    /// Whether `in` is an operator here; it is not at the start of a `for`.
+    no_in: bool
+    depth: u64
+}
+
+pub fn units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len())
+    for c in s.chars() {
+        if c >= 0x10000 {
+            out.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        } else { out.push(c.to_u16()) }
+    }
+    out
+}
+pub fn text_of(s: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xe000 {
+            if c < 0xdc00 && i < s.len() && s[i] >= 0xdc00 && s[i] < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (s[i].to_u32() - 0xdc00)
+                i += 1
+            } else { c = 0xfffd }
+        }
+        if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+            out.push_byte((0xc0 | (c >> 6)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        } else if c < 0x10000 {
+            out.push_byte((0xe0 | (c >> 12)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        } else {
+            out.push_byte((0xf0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_space(c: u16) -> bool { c == 32 || c >= 9 && c <= 13 || c == 0xa0 || c == 0xfeff || c == 0x2028 || c == 0x2029 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x202f || c == 0x205f || c == 0x3000 }
+priv fn is_end(c: u16) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+priv fn is_letter(c: u16) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 0xaa && !is_space(c) }
+priv fn is_digit(c: u16) -> bool { c >= '0' && c <= '9' }
+/// What a digit is worth, 99 if it is none.
+pub fn digit(c: u16) -> u32 {
+    if is_digit(c) { (c - '0').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() + 10 } else { 99 }
+}
+
+/// Reads a whole script. With `inside` it is that of a function, which may wait.
+pub fn read(source: [u16], inside: bool, waits: bool) -> Tree fails { Wrong } {
+    let r = Reader {
+        s: [c for c in source], at: 0, tok: Token { sort: .End, of: 0, from: 0, to: 0, first: true }
+        tree: Tree { nodes: [], lists: [], texts: [], numbers: [], funs: [], known: Map.new() }
+        in_async: waits, in_generator: false, strict: false, no_in: false, depth: 0
+    }
+    for w in WORDS { let _ = r.tree.text(units(w)) }
+    if r.s.len() > 1 && r.s[0] == '#' && r.s[1] == '!' { while r.at < r.s.len() && !is_end(r.s[r.at]) { r.at += 1 } }
+    let main = r.tree.funs.len()
+    r.tree.funs.push(Fun { name: EMPTY, params: NONE, body: NONE, short: false, arrow: false, is_async: false, generates: false, strict: false, method: false, makes: 0, fields: false, from: 0, to: source.len().to_u32() })
+    advance(mut r)?
+    let body = statements(mut r, inside)?
+    r.tree.funs[main].strict = r.strict
+    r.tree.funs[main].body = body
+    r.tree
+}
+
+priv fn refuse<T>(r: Reader, what: str) -> T fails { Wrong } { fail Wrong { what: what.clone(), at: r.tok.from } }
+priv fn unit(r: Reader, i: u64) -> u16 { if i < r.s.len() { r.s[i] } else { 0 } }
+
+/// Goes to the next word or mark.
+priv fn advance(mut r: Reader) fails { Wrong } {
+    let first = r.at == 0
+    loop {
+        let c = unit(r, r.at)
+        if r.at < r.s.len() && is_space(c) {
+            if is_end(c) { first = true }
+            r.at += 1
+        } else if c == '/' && unit(r, r.at + 1) == '/' {
+            while r.at < r.s.len() && !is_end(r.s[r.at]) { r.at += 1 }
+        } else if c == '/' && unit(r, r.at + 1) == '*' {
+            r.at += 2
+            while r.at < r.s.len() && !(r.s[r.at] == '*' && unit(r, r.at + 1) == '/') {
+                if is_end(r.s[r.at]) { first = true }
+                r.at += 1
+            }
+            if r.at >= r.s.len() { return refuse(r, "Multiline comment was not closed properly")? }
+            r.at += 2
+        } else if c == '<' && unit(r, r.at + 1) == '!' && unit(r, r.at + 2) == '-' && unit(r, r.at + 3) == '-' {
+            while r.at < r.s.len() && !is_end(r.s[r.at]) { r.at += 1 }
+        } else { break }
+    }
+    let from = r.at.to_u32()
+    r.tok = Token { sort: .End, of: 0, from, to: from, first }
+    if r.at >= r.s.len() { return }
+    let c = r.s[r.at]
+    if is_letter(c) || c == '\\' {
+        let escaped = false
+        let w = name_text(mut r, mut escaped)?
+        r.tok.of = r.tree.text(w)
+        r.tok.sort = .Word
+        r.tok.escaped = escaped
+    } else if c == '#' {
+        r.at += 1
+        let escaped = false
+        let w: Vec<u16> = ['#']
+        for x in name_text(mut r, mut escaped)? { w.push(x) }
+        r.tok.of = r.tree.text(w)
+        r.tok.sort = .Private
+    } else if is_digit(c) || c == '.' && is_digit(unit(r, r.at + 1)) {
+        let v = read_number(mut r)?
+        r.tok.of = r.tree.numbers.len().to_u32()
+        r.tree.numbers.push(v)
+        r.tok.sort = .Number
+    } else if c == '"' || c == '\'' {
+        r.at += 1
+        let out: Vec<u16> = []
+        loop {
+            if r.at >= r.s.len() || r.s[r.at] == 10 || r.s[r.at] == 13 { return refuse(r, "Unexpected EOF")? }
+            let d = r.s[r.at]
+            if d == c { break }
+            if d == '\\' { let _ = escape(mut r, mut out, false)? } else {
+                out.push(d)
+                r.at += 1
+            }
+        }
+        r.at += 1
+        r.tok.of = r.tree.text(out)
+        r.tok.sort = .Text
+    } else if c == '`' {
+        r.at += 1
+        return template(mut r)?
+    } else {
+        // The longest mark that fits.
+        let n: u64 = 0
+        let of: u32 = 0
+        let best: u32 = 0
+        let size: u64 = 0
+        while n < 4 && unit(r, r.at + n) < 128 && unit(r, r.at + n) > 32 {
+            of = of << 8 | unit(r, r.at + n).to_u32()
+            n += 1
+            if is_mark(of, n) && !(of == mark("?.") && is_digit(unit(r, r.at + 2))) {
+                best = of
+                size = n
+            }
+        }
+        if size == 0 { return refuse(r, "Invalid character: '${text_of([c])}'")? }
+        r.at += size
+        r.tok.of = best
+        r.tok.sort = .Mark
+    }
+    r.tok.to = r.at.to_u32()
+}
+
+const MARKS: [str; 59] = [
+    "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "=", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", ".", "@"
+    "<=", ">=", "==", "!=", "=>", "++", "--", "<<", ">>", "&&", "||", "??", "?.", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**"
+    "===", "!==", "...", ">>>", "<<=", ">>=", "&&=", "||=", "??=", "**=", ">>>=", "#"
+]
+priv fn is_mark(of: u32, n: u64) -> bool {
+    if n == 1 {
+        let c = of.to_u8()
+        return !(c >= '0' && c <= '9') && c != '"' && c != '\'' && c != '`' && c != '\\' && c != '#' && !is_letter(c.to_u16())
+    }
+    for m in MARKS { if m.len() == n && mark(m) == of { return true } }
+    false
+}
+
+priv fn name_text(mut r: Reader, mut escaped: bool) -> Vec<u16> fails { Wrong } {
+    let out: Vec<u16> = []
+    while r.at < r.s.len() {
+        let c = r.s[r.at]
+        if is_letter(c) || is_digit(c) || c == 0x200c || c == 0x200d {
+            out.push(c)
+            r.at += 1
+        } else if c == '\\' && unit(r, r.at + 1) == 'u' {
+            escaped = true
+            let _ = escape(mut r, mut out, false)?
+        } else { break }
+    }
+    if out.is_empty() { return refuse(r, "Invalid character: '${text_of([unit(r, r.at)])}'")? }
+    out
+}
+
+/// What follows a backslash. In a template a wrong one is only wrong if somebody looks: false.
+priv fn escape(mut r: Reader, mut out: Vec<u16>, template: bool) -> bool fails { Wrong } {
+    let c = unit(r, r.at + 1)
+    r.at += 2
+    match c {
+        'n' => out.push(10)
+        't' => out.push(9)
+        'r' => out.push(13)
+        'b' => out.push(8)
+        'f' => out.push(12)
+        'v' => out.push(11)
+        13 => if unit(r, r.at) == 10 { r.at += 1 }
+        10 | 0x2028 | 0x2029 => {}
+        'x' => {
+            let (a, b) = (digit(unit(r, r.at)), digit(unit(r, r.at + 1)))
+            if a > 15 || b > 15 { return if template { false } else { refuse(r, "\\x can only be followed by a hex character sequence")? } }
+            out.push((a * 16 + b).to_u16())
+            r.at += 2
+        }
+        'u' => {
+            let v: u32 = 0
+            if unit(r, r.at) == '{' {
+                r.at += 1
+                let n: u64 = 0
+                while digit(unit(r, r.at)) < 16 && v <= 0x10ffff {
+                    v = v * 16 + digit(unit(r, r.at))
+                    r.at += 1
+                    n += 1
+                }
+                if unit(r, r.at) != '}' || n == 0 || v > 0x10ffff { return if template { false } else { refuse(r, "Invalid Unicode escape")? } }
+                r.at += 1
+            } else {
+                for i in 0..4u64 {
+                    let d = digit(unit(r, r.at + i))
+                    if d > 15 { return if template { false } else { refuse(r, "\\u can only be followed by a Unicode character sequence")? } }
+                    v = v * 16 + d
+                }
+                r.at += 4
+            }
+            if v >= 0x10000 {
+                out.push((0xd800 + ((v - 0x10000) >> 10)).to_u16())
+                out.push((0xdc00 + ((v - 0x10000) & 0x3ff)).to_u16())
+            } else { out.push(v.to_u16()) }
+        }
+        _ => {
+            if c >= '0' && c <= '7' {
+                // Old scripts write characters in eights.
+                let v = (c - '0').to_u32()
+                if c == '0' && !is_digit(unit(r, r.at)) { out.push(0) } else {
+                    if template { return false }
+                    let n: u64 = 1
+                    while n < 3 && unit(r, r.at) >= '0' && unit(r, r.at) <= '7' && v * 8 < 256 {
+                        v = v * 8 + (unit(r, r.at) - '0').to_u32()
+                        r.at += 1
+                        n += 1
+                    }
+                    out.push(v.to_u16())
+                }
+            } else { out.push(c) }
+        }
+    }
+    true
+}
+
+/// One stretch of a template, up to `${` or the end. Its node says the text and how it was written.
+priv fn template(mut r: Reader) fails { Wrong } {
+    let from = r.at
+    let out: Vec<u16> = []
+    let good = true
+    loop {
+        if r.at >= r.s.len() { return refuse(r, "Unexpected EOF")? }
+        let c = r.s[r.at]
+        if c == '`' || c == '$' && unit(r, r.at + 1) == '{' { break }
+        if c == '\\' { if !escape(mut r, mut out, true)? { good = false } } else {
+            if c == 13 {
+                if unit(r, r.at + 1) == 10 { r.at += 1 }
+                out.push(10)
+            } else { out.push(c) }
+            r.at += 1
+        }
+    }
+    let raw: Vec<u16> = [c for c in r.s.slice(from, r.at) if c != 13]
+    let more = r.s[r.at] == '$'
+    r.at += if more { 2 } else { 1 }
+    let a = if good { r.tree.text(out) } else { NONE }
+    let b = r.tree.text(raw)
+    r.tok = Token { sort: .Template, of: node(mut r, Node { kind: .Text, a, b }), from: from.to_u32(), to: r.at.to_u32(), first: false, more }
+}
+
+priv fn read_number(mut r: Reader) -> f64 fails { Wrong } {
+    let base: u32 = match unit(r, r.at + 1) | 32 {
+        'x' => 16
+        'o' => 8
+        'b' => 2
+        _ => 10
+    }
+    if r.s[r.at] == '0' && base != 10 {
+        r.at += 2
+        let v = 0.0f64
+        let n: u64 = 0
+        while digit(unit(r, r.at)) < base || unit(r, r.at) == '_' {
+            if r.s[r.at] != '_' { v = v * base.to_f64() + digit(r.s[r.at]).to_f64() }
+            r.at += 1
+            n += 1
+        }
+        if n == 0 { return refuse(r, "No digits after 0x")? }
+        if unit(r, r.at) == 'n' { r.at += 1 }
+        return v
+    }
+    if r.s[r.at] == '0' && is_digit(unit(r, r.at + 1)) {
+        let i = r.at
+        let eights = true
+        while is_digit(unit(r, i)) {
+            if r.s[i] > '7' { eights = false }
+            i += 1
+        }
+        if eights {
+            let v = 0.0f64
+            while r.at < i {
+                v = v * 8.0 + digit(r.s[r.at]).to_f64()
+                r.at += 1
+            }
+            return v
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    let (dot, power) = (false, false)
+    while r.at < r.s.len() {
+        let c = r.s[r.at]
+        if is_digit(c) { text.push_byte(c.to_u8()) } else if c == '_' {} else if c == '.' && !dot && !power {
+            dot = true
+            if text.len() == 0 { text.push_byte('0') }
+            if !is_digit(unit(r, r.at + 1)) {
+                r.at += 1
+                if unit(r, r.at) | 32 != 'e' { break }
+                continue
+            }
+            text.push_byte('.')
+        } else if (c == 'e' || c == 'E') && !power {
+            power = true
+            text.push_byte('e')
+            if unit(r, r.at + 1) == '-' || unit(r, r.at + 1) == '+' {
+                r.at += 1
+                text.push_byte(r.s[r.at].to_u8())
+            }
+            if !is_digit(unit(r, r.at + 1)) { return refuse(r, "Non-number found after exponent indicator")? }
+        } else { break }
+        r.at += 1
+    }
+    // The numbers of any size are like the others here.
+    if unit(r, r.at) == 'n' && !dot && !power { r.at += 1 }
+    if r.at < r.s.len() && is_letter(r.s[r.at]) { return refuse(r, "No identifiers allowed directly after numeric literal")? }
+    std.num.parse_f64(text.to_str() ?? "0") ?? 0.0
+}
+
+// ---- helpers ----
+
+priv fn node(mut r: Reader, n: Node) -> u32 {
+    r.tree.nodes.push(Node { at: if n.at != 0 { n.at } else { r.tok.from }, ..n })
+    (r.tree.nodes.len() - 1).to_u32()
+}
+priv fn list_up(mut r: Reader, l: [u32]) -> u32 {
+    let i = r.tree.lists.len().to_u32()
+    r.tree.lists.push(l.len().to_u32())
+    for x in l { r.tree.lists.push(x) }
+    i
+}
+priv fn at_mark(r: Reader, m: str) -> bool { r.tok.sort == .Mark && r.tok.of == mark(m) }
+priv fn says(r: Reader, w: str) -> bool { r.tok.sort == .Word && !r.tok.escaped && r.tok.of < WORDS.len().to_u32() && WORDS[r.tok.of.to_u64()] == w }
+priv fn take(mut r: Reader, m: str) -> bool fails { Wrong } {
+    if !at_mark(r, m) { return false }
+    advance(mut r)?
+    true
+}
+priv fn take_word(mut r: Reader, w: str) -> bool fails { Wrong } {
+    if !says(r, w) { return false }
+    advance(mut r)?
+    true
+}
+/// What stands here, for a message.
+priv fn written_as(r: Reader) -> str {
+    if r.tok.sort == .End { return "Unexpected end of script" }
+    let t = text_of(r.s.slice(r.tok.from.to_u64(), r.tok.to.to_u64()))
+    match r.tok.sort {
+        .Mark => "Unexpected token '$t'"
+        .Word => if r.tok.of < RESERVED { "Unexpected keyword '$t'" } else { "Unexpected identifier '$t'" }
+        .Number => "Unexpected number '$t'"
+        .Text => "Unexpected string literal $t"
+        _ => "Unexpected token '$t'"
+    }
+}
+priv fn want(mut r: Reader, m: str) fails { Wrong } { if !take(mut r, m)? { return refuse(r, "${written_as(r)}${if r.tok.sort == .End { "" } else { ". Expected '$m'." }}")? } }
+/// The end of a statement: a semicolon, or what lets one leave it out.
+priv fn finish(mut r: Reader) fails { Wrong } {
+    if take(mut r, ";")? || at_mark(r, "}") || r.tok.sort == .End || r.tok.first { return }
+    return refuse(r, "${written_as(r)}. Expected ';' after statement.")?
+}
+priv fn variable(mut r: Reader) -> u32 fails { Wrong } {
+    if r.tok.sort != .Word || r.tok.of < RESERVED && r.tok.of != LET { return refuse(r, "${written_as(r)}${if r.tok.sort == .End { "" } else { ". Expected an identifier." }}")? }
+    let w = r.tok.of
+    advance(mut r)?
+    w
+}
+
+/// Goes one deeper: a script can have any number of brackets, our stack cannot.
+priv fn deeper(mut r: Reader) fails { Wrong } {
+    r.depth += 1
+    if r.depth > 700 { return refuse(r, "Too deeply nested")? }
+}
+
+// ---- statements ----
+
+/// Statements up to a `}`, which stays, or the end of the script.
+priv fn statements(mut r: Reader, inside: bool) -> u32 fails { Wrong } {
+    let out: Vec<u32> = []
+    let start = true
+    while r.tok.sort != .End && !at_mark(r, "}") {
+        if start && r.tok.sort == .Text {
+            if r.tok.of == word("use strict") && r.tok.to - r.tok.from == 12 { r.strict = true }
+        } else { start = false }
+        out.push(statement(mut r, inside)?)
+    }
+    if at_mark(r, "}") && r.depth == 0 { return refuse(r, written_as(r))? }
+    list_up(mut r, out)
+}
+
+/// `{ … }`: a list.
+priv fn read_block(mut r: Reader) -> u32 fails { Wrong } {
+    want(mut r, "{")?
+    deeper(mut r)?
+    let out: Vec<u32> = []
+    while !at_mark(r, "}") {
+        if r.tok.sort == .End { return refuse(r, written_as(r))? }
+        out.push(statement(mut r, true)?)
+    }
+    r.depth -= 1
+    advance(mut r)?
+    list_up(mut r, out)
+}
+
+priv fn statement(mut r: Reader, inside: bool) -> u32 fails { Wrong } {
+    deeper(mut r)?
+    let n = one_statement(mut r, inside)?
+    r.depth -= 1
+    n
+}
+
+priv fn one_statement(mut r: Reader, inside: bool) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    if r.tok.sort == .Mark {
+        if at_mark(r, "{") {
+            // a: list
+            let l = read_block(mut r)?
+            return node(mut r, Node { kind: .Block, a: l, at: from })
+        }
+        if take(mut r, ";")? { return node(mut r, Node { kind: .Empty, at: from }) }
+    }
+    if r.tok.sort == .Word && !r.tok.escaped {
+        match r.tok.of {
+            0 | 2 => {
+                let n = declaration(mut r)?
+                finish(mut r)?
+                return n
+            }
+            1 => if lets(r) {
+                let n = declaration(mut r)?
+                finish(mut r)?
+                return n
+            }
+            3 => {
+                // a: its number
+                advance(mut r)?
+                let f = read_function(mut r, from, false, true)?
+                return node(mut r, Node { kind: .Declared, a: f, at: from })
+            }
+            32 => if follows(r, "function") {
+                advance(mut r)?
+                advance(mut r)?
+                let f = read_function(mut r, from, true, true)?
+                return node(mut r, Node { kind: .Declared, a: f, at: from })
+            }
+            4 => {
+                // As `let`.
+                let c = read_class(mut r)?
+                let name = node(mut r, Node { kind: .Name, a: r.tree.nodes[c.to_u64()].a, at: from })
+                let one = node(mut r, Node { kind: .One, a: name, b: c, at: from })
+                let l = list_up(mut r, [one])
+                return node(mut r, Node { kind: .Declare, a: 1, b: l, at: from })
+            }
+            5 => {
+                // a: the value
+                if !inside && r.depth <= 1 { return refuse(r, "Return statements are only valid inside functions.")? }
+                advance(mut r)?
+                let v = if at_mark(r, ";") || at_mark(r, "}") || r.tok.sort == .End || r.tok.first { NONE } else { expression(mut r)? }
+                finish(mut r)?
+                return node(mut r, Node { kind: .Return, a: v, at: from })
+            }
+            6 => {
+                // a: whether, b: then, c: else
+                advance(mut r)?
+                let a = condition(mut r)?
+                let b = statement(mut r, inside)?
+                let c = if take_word(mut r, "else")? { statement(mut r, inside)? } else { NONE }
+                return node(mut r, Node { kind: .If, a, b, c, at: from })
+            }
+            8 => return for_loop(mut r, inside)?
+            9 => {
+                advance(mut r)?
+                let a = condition(mut r)?
+                let b = statement(mut r, inside)?
+                return node(mut r, Node { kind: .While, a, b, at: from })
+            }
+            10 => {
+                advance(mut r)?
+                let b = statement(mut r, inside)?
+                if !take_word(mut r, "while")? { return refuse(r, "${written_as(r)}. Expected a 'while'.")? }
+                let a = condition(mut r)?
+                let _ = take(mut r, ";")?
+                return node(mut r, Node { kind: .DoWhile, a, b, at: from })
+            }
+            11 | 12 => {
+                // a: which label
+                let kind = if r.tok.of == 11 { Kind.Break } else { Kind.Continue }
+                advance(mut r)?
+                let a = if r.tok.sort == .Word && !r.tok.first && r.tok.of >= RESERVED { variable(mut r)? } else { NONE }
+                finish(mut r)?
+                return node(mut r, Node { kind, a, at: from })
+            }
+            13 => {
+                advance(mut r)?
+                if r.tok.first { return refuse(r, "Cannot have a newline after 'throw'")? }
+                let a = expression(mut r)?
+                finish(mut r)?
+                return node(mut r, Node { kind: .Throw, a, at: from })
+            }
+            14 => {
+                // a: list, b: what is caught, c: list, d: list at the end
+                advance(mut r)?
+                let a = read_block(mut r)?
+                let (b, c, d) = (NONE, NONE, NONE)
+                if take_word(mut r, "catch")? {
+                    if take(mut r, "(")? {
+                        b = pattern(mut r)?
+                        want(mut r, ")")?
+                    }
+                    c = read_block(mut r)?
+                }
+                if take_word(mut r, "finally")? { d = read_block(mut r)? }
+                if c == NONE && d == NONE { return refuse(r, "Try statements must have at least a catch or finally block.")? }
+                return node(mut r, Node { kind: .Try, a, b, c, d, at: from })
+            }
+            17 => {
+                // a: what, b: list of cases, each a: which, b: list
+                advance(mut r)?
+                let a = condition(mut r)?
+                want(mut r, "{")?
+                let cases: Vec<u32> = []
+                while !at_mark(r, "}") {
+                    let here = r.tok.from
+                    let which = NONE
+                    if take_word(mut r, "case")? { which = expression(mut r)? } else if !take_word(mut r, "default")? { return refuse(r, written_as(r))? }
+                    want(mut r, ":")?
+                    let body: Vec<u32> = []
+                    while !at_mark(r, "}") && !says(r, "case") && !says(r, "default") { body.push(statement(mut r, inside)?) }
+                    let l = list_up(mut r, body)
+                    cases.push(node(mut r, Node { kind: .Case, a: which, b: l, at: here }))
+                }
+                advance(mut r)?
+                let l = list_up(mut r, cases)
+                return node(mut r, Node { kind: .Switch, a, b: l, at: from })
+            }
+            46 => {
+                advance(mut r)?
+                finish(mut r)?
+                return node(mut r, Node { kind: .Empty, at: from })
+            }
+            47 | 48 => if !follows(r, "(") { return refuse(r, "Unexpected keyword '${text_of(r.tree.texts[r.tok.of.to_u64()])}'")? }
+            50 => return refuse(r, "'with' statements are not valid in strict mode.")?
+            _ => {}
+        }
+        if r.tok.of >= RESERVED && follows(r, ":") {
+            // a: name, b: what
+            let a = variable(mut r)?
+            advance(mut r)?
+            let b = statement(mut r, inside)?
+            return node(mut r, Node { kind: .Label, a, b, at: from })
+        }
+    }
+    // a: expression
+    let a = expression(mut r)?
+    finish(mut r)?
+    node(mut r, Node { kind: .Expression, a, at: from })
+}
+
+/// Is this mark or word next, on the same line if it is a word?
+priv fn follows(r: Reader, what: str) -> bool {
+    let i = r.at
+    while i < r.s.len() && (r.s[i] == ' ' || r.s[i] == 9 || what == ":" && is_space(r.s[i])) { i += 1 }
+    if i + what.len() > r.s.len() { return false }
+    for j in 0..what.len() { if r.s[i + j] != what.byte(j).to_u16() { return false } }
+    if is_letter(what.byte(0).to_u16()) { !is_letter(unit(r, i + what.len())) && !is_digit(unit(r, i + what.len())) } else { true }
+}
+/// Does `let` start a declaration here? In old scripts it may be a variable.
+priv fn lets(r: Reader) -> bool {
+    let i = r.at
+    while i < r.s.len() && is_space(r.s[i]) { i += 1 }
+    let c = unit(r, i)
+    if c == '{' || c == '[' || c == '\\' { return true }
+    is_letter(c) && !(c == 'i' && unit(r, i + 1) == 'n' && !is_letter(unit(r, i + 2)))
+}
+priv fn condition(mut r: Reader) -> u32 fails { Wrong } {
+    want(mut r, "(")?
+    let a = expression(mut r)?
+    want(mut r, ")")?
+    a
+}
+
+/// a: 0 `var`, 1 `let`, 2 `const`, b: list of a: pattern, b: value
+priv fn declaration(mut r: Reader) -> u32 fails { Wrong } {
+    let (kind, from) = (r.tok.of, r.tok.from)
+    advance(mut r)?
+    let out: Vec<u32> = []
+    loop {
+        let here = r.tok.from
+        let a = pattern(mut r)?
+        let b = if take(mut r, "=")? { assignment(mut r)? } else { NONE }
+        if b != NONE { call_it(mut r, b, a) }
+        out.push(node(mut r, Node { kind: .One, a, b, at: here }))
+        if !take(mut r, ",")? { break }
+    }
+    let b = list_up(mut r, out)
+    node(mut r, Node { kind: .Declare, a: kind, b, at: from })
+}
+
+/// A function without a name gets that of the variable it goes to.
+priv fn call_it(mut r: Reader, what: u32, to: u32) {
+    let t = r.tree.nodes[to.to_u64()]
+    if t.kind == .Name { name_it(mut r, what, t.a) }
+}
+priv fn name_it(mut r: Reader, what: u32, name: u32) {
+    let n = r.tree.nodes[what.to_u64()]
+    if n.kind == .Function && r.tree.funs[n.a.to_u64()].name == EMPTY {
+        r.tree.funs[n.a.to_u64()].name = name
+        // The name is not a variable inside it.
+        r.tree.nodes[what.to_u64()].b = 1
+    }
+    if n.kind == .Class && n.a == NONE { r.tree.nodes[what.to_u64()].at = n.at }
+    if n.kind == .Class && r.tree.funs[n.c.to_u64()].name == EMPTY { r.tree.funs[n.c.to_u64()].name = name }
+}
+
+/// A name, or names in brackets.
+priv fn pattern(mut r: Reader) -> u32 fails { Wrong } {
+    if at_mark(r, "[") || at_mark(r, "{") { return primary(mut r)? }
+    let from = r.tok.from
+    let a = variable(mut r)?
+    node(mut r, Node { kind: .Name, a, at: from })
+}
+
+priv fn for_loop(mut r: Reader, inside: bool) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    advance(mut r)?
+    let waits = take_word(mut r, "await")?
+    want(mut r, "(")?
+    let first = NONE
+    if !at_mark(r, ";") {
+        let here = r.tok.from
+        r.no_in = true
+        if says(r, "var") || says(r, "const") || says(r, "let") && lets(r) { first = declaration(mut r)? } else { first = expression(mut r)? }
+        r.no_in = false
+        let of = says(r, "of")
+        if of || says(r, "in") {
+            // a: a declaration or what is assigned to, b: of what, c: body, d: 1 if it waits
+            advance(mut r)?
+            let b = if of { assignment(mut r)? } else { expression(mut r)? }
+            want(mut r, ")")?
+            let c = statement(mut r, inside)?
+            let _ = here
+            return node(mut r, Node { kind: if of { Kind.ForOf } else { Kind.ForIn }, a: first, b, c, d: if waits { 1 } else { 0 }, at: from })
+        }
+    }
+    // a: first, b: whether, c: then, d: body
+    want(mut r, ";")?
+    let b = if at_mark(r, ";") { NONE } else { expression(mut r)? }
+    want(mut r, ";")?
+    let c = if at_mark(r, ")") { NONE } else { expression(mut r)? }
+    want(mut r, ")")?
+    let d = statement(mut r, inside)?
+    node(mut r, Node { kind: .For, a: first, b, c, d, at: from })
+}
+
+// ---- functions and classes ----
+
+/// What follows `function`. Answers its number.
+priv fn read_function(mut r: Reader, from: u32, is_async: bool, declared: bool) -> u32 fails { Wrong } {
+    let generates = take(mut r, "*")?
+    let name = if at_mark(r, "(") { EMPTY } else { variable(mut r)? }
+    if declared && name == EMPTY { return refuse(r, "Function statements must have a name.")? }
+    rest_of(mut r, Fun { name, params: NONE, body: NONE, short: false, arrow: false, is_async, generates, strict: false, method: false, makes: 0, fields: false, from, to: 0 })?
+}
+
+/// Parameters and body.
+priv fn rest_of(mut r: Reader, f: Fun) -> u32 fails { Wrong } {
+    let before = (r.in_async, r.in_generator, r.no_in)
+    r.in_async = f.is_async
+    r.in_generator = f.generates
+    r.no_in = false
+    want(mut r, "(")?
+    let out: Vec<u32> = []
+    while !at_mark(r, ")") {
+        let here = r.tok.from
+        if take(mut r, "...")? {
+            let a = pattern(mut r)?
+            out.push(node(mut r, Node { kind: .Spread, a, at: here }))
+            break
+        }
+        let a = pattern(mut r)?
+        if take(mut r, "=")? {
+            let b = assignment(mut r)?
+            call_it(mut r, b, a)
+            a = node(mut r, Node { kind: .Assign, a: mark("="), b: a, c: b, at: here })
+        }
+        out.push(a)
+        if !take(mut r, ",")? { break }
+    }
+    want(mut r, ")")?
+    let params = list_up(mut r, out)
+    let i = body_of(mut r, Fun { params, ..f })?
+    r.in_async = before.0
+    r.in_generator = before.1
+    r.no_in = before.2
+    i
+}
+priv fn body_of(mut r: Reader, f: Fun) -> u32 fails { Wrong } {
+    let strict = r.strict
+    if !at_mark(r, "{") { return refuse(r, "${written_as(r)}. Expected an opening '{' at the start of a function body.")? }
+    let brace = r.tok.from
+    // `/` after it starts an expression; the next word is read when the depth is right.
+    advance(mut r)?
+    deeper(mut r)?
+    let body = statements(mut r, true)?
+    if !at_mark(r, "}") { return refuse(r, written_as(r))? }
+    r.depth -= 1
+    let to = r.tok.to
+    let own = r.strict
+    r.strict = strict
+    let _ = brace
+    r.tree.funs.push(Fun { body, strict: own, to, ..f })
+    advance(mut r)?
+    (r.tree.funs.len() - 1).to_u32()
+}
+
+/// `x => …` and `(…) => …`, whose parameters are read.
+priv fn arrow(mut r: Reader, from: u32, params: u32, is_async: bool) -> u32 fails { Wrong } {
+    if r.tok.first { return refuse(r, written_as(r))? }
+    want(mut r, "=>")?
+    let before = (r.in_async, r.in_generator, r.no_in)
+    r.in_async = is_async
+    r.in_generator = false
+    let f = Fun { name: EMPTY, params, body: NONE, short: false, arrow: true, is_async, generates: false, strict: r.strict, method: false, makes: 0, fields: false, from, to: 0 }
+    let i = if at_mark(r, "{") {
+        r.no_in = false
+        body_of(mut r, f)?
+    } else {
+        let body = assignment(mut r)?
+        r.tree.funs.push(Fun { body, short: true, to: r.tree.nodes[body.to_u64()].at, ..f })
+        let at = r.tree.funs.len() - 1
+        // Up to what comes next, without the blanks.
+        let to = r.tok.from.to_u64()
+        if r.tok.sort == .End { to = r.s.len() }
+        while to > 0 && is_space(r.s[to - 1]) { to -= 1 }
+        r.tree.funs[at].to = to.to_u32()
+        at.to_u32()
+    }
+    r.in_async = before.0
+    r.in_generator = before.1
+    r.no_in = before.2
+    node(mut r, Node { kind: .Function, a: i, b: 1, at: from })
+}
+
+/// The name of a property: a: a text or an expression, c: 1 if it is computed.
+priv fn read_key(mut r: Reader) -> (u32, bool) fails { Wrong } {
+    let t = r.tok
+    match t.sort {
+        .Word | .Text | .Private => {
+            advance(mut r)?
+            (t.of, false)
+        }
+        .Number => {
+            let v = r.tree.numbers[t.of.to_u64()]
+            advance(mut r)?
+            (r.tree.text(units(show_number(v))), false)
+        }
+        _ => {
+            if !take(mut r, "[")? { return refuse(r, "${written_as(r)}. Expected a property name.")? }
+            let no_in = r.no_in
+            r.no_in = false
+            let e = assignment(mut r)?
+            r.no_in = no_in
+            want(mut r, "]")?
+            (e, true)
+        }
+    }
+}
+
+/// Is what follows `get`, `set`, `async` or `static` a name, so that the word says something?
+priv fn modifies(r: Reader) -> bool {
+    let i = r.at
+    while i < r.s.len() && is_space(r.s[i]) { i += 1 }
+    let c = unit(r, i)
+    !(c == '(' || c == ',' || c == '}' || c == ':' || c == '=' || c == ';' || i >= r.s.len())
+}
+
+/// One member of an object or class, from its name on.
+///
+/// Property: a: name, b: value, c: bits: 1 computed, 2 getter, 4 setter, 8 spread, 16 static, 32 a
+/// field, 64 a method, 128 only a name, 256 a block that runs once
+priv fn member(mut r: Reader, of_class: bool) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    let bits: u32 = 0
+    if of_class && says(r, "static") && modifies(r) {
+        bits |= 16
+        advance(mut r)?
+        if at_mark(r, "{") {
+            let f = body_of(mut r, Fun { name: EMPTY, params: NONE, body: NONE, short: false, arrow: false, is_async: false, generates: false, strict: true, method: true, makes: 0, fields: false, from, to: 0 })?
+            let b = node(mut r, Node { kind: .Function, a: f, b: 1, at: from })
+            return node(mut r, Node { kind: .Property, a: EMPTY, b, c: bits | 256, at: from })
+        }
+    }
+    let (is_async, generates) = (false, false)
+    if says(r, "async") && modifies(r) && !follows(r, "\n") {
+        advance(mut r)?
+        is_async = true
+    }
+    if take(mut r, "*")? { generates = true }
+    if !is_async && !generates && (says(r, "get") || says(r, "set")) && modifies(r) {
+        bits |= if says(r, "get") { 2 } else { 4 }
+        advance(mut r)?
+    }
+    let named = r.tok
+    let (a, computed) = read_key(mut r)?
+    if computed { bits |= 1 }
+    let name = if computed { EMPTY } else { a }
+    if at_mark(r, "(") {
+        let makes = if of_class && !computed && bits == 0 && a == CONSTRUCTOR { 1u8 } else { 0 }
+        let f = rest_of(mut r, Fun { name, params: NONE, body: NONE, short: false, arrow: false, is_async, generates, strict: r.strict, method: true, makes, fields: false, from, to: 0 })?
+        let b = node(mut r, Node { kind: .Function, a: f, b: 1, at: from })
+        return node(mut r, Node { kind: .Property, a, b, c: bits | 64, at: from })
+    }
+    if of_class {
+        // The value is a function that is called with the new object.
+        let b = NONE
+        if take(mut r, "=")? {
+            let before = (r.in_async, r.in_generator)
+            r.in_async = false
+            r.in_generator = false
+            b = assignment(mut r)?
+            r.in_async = before.0
+            r.in_generator = before.1
+            if !computed { name_it(mut r, b, a) }
+        }
+        finish(mut r)?
+        return node(mut r, Node { kind: .Property, a, b, c: bits | 32, at: from })
+    }
+    if take(mut r, ":")? {
+        let b = assignment(mut r)?
+        if !computed { name_it(mut r, b, a) }
+        return node(mut r, Node { kind: .Property, a, b, c: bits, at: from })
+    }
+    if computed || named.sort != .Word || a < RESERVED { return refuse(r, "${written_as(r)}. Expected a ':' following the property name '${text_of(r.tree.texts[(if computed { EMPTY } else { a }).to_u64()])}'.")? }
+    let b = node(mut r, Node { kind: .Name, a, at: from })
+    if take(mut r, "=")? {
+        let v = assignment(mut r)?
+        call_it(mut r, v, b)
+        b = node(mut r, Node { kind: .Assign, a: mark("="), b, c: v, at: from })
+    }
+    node(mut r, Node { kind: .Property, a, b, c: bits | 128, at: from })
+}
+
+/// a: name or nothing, b: what it extends, c: the number of the constructor, d: list of members
+priv fn read_class(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    advance(mut r)?
+    let strict = r.strict
+    r.strict = true
+    let a = if at_mark(r, "{") || says(r, "extends") { NONE } else { variable(mut r)? }
+    let b = if take_word(mut r, "extends")? { left_side(mut r)? } else { NONE }
+    want(mut r, "{")?
+    deeper(mut r)?
+    let out: Vec<u32> = []
+    let makes = NONE
+    while !at_mark(r, "}") {
+        if take(mut r, ";")? { continue }
+        let m = member(mut r, true)?
+        let n = r.tree.nodes[m.to_u64()]
+        if n.c == 64 && n.a == CONSTRUCTOR { makes = r.tree.nodes[n.b.to_u64()].a } else { out.push(m) }
+    }
+    r.depth -= 1
+    let to = r.tok.to
+    advance(mut r)?
+    r.strict = strict
+    if makes == NONE {
+        // `constructor(...args) { super(...args) }`, which [[js.run]] knows by its missing body.
+        r.tree.funs.push(Fun { name: EMPTY, params: NONE, body: NONE, short: false, arrow: false, is_async: false, generates: false, strict: true, method: false, makes: 1, fields: false, from, to })
+        makes = (r.tree.funs.len() - 1).to_u32()
+    }
+    let i = makes.to_u64()
+    r.tree.funs[i] = Fun { name: if a == NONE { EMPTY } else { a }, makes: if b == NONE { 1 } else { 2 }, method: false, from, to, ..r.tree.funs[i] }
+    let d = list_up(mut r, out)
+    node(mut r, Node { kind: .Class, a, b, c: makes, d, at: from })
+}
+
+// ---- expressions ----
+
+priv fn expression(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    let a = assignment(mut r)?
+    if !at_mark(r, ",") { return a }
+    // a: list
+    let out: Vec<u32> = [a]
+    while take(mut r, ",")? { out.push(assignment(mut r)?) }
+    let l = list_up(mut r, out)
+    node(mut r, Node { kind: .Sequence, a: l, at: from })
+}
+
+priv fn assignment(mut r: Reader) -> u32 fails { Wrong } {
+    deeper(mut r)?
+    let n = one_assignment(mut r)?
+    r.depth -= 1
+    n
+}
+
+const ASSIGNS: [str; 16] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&&=", "||=", "??=", "**=", ">>>="]
+
+priv fn one_assignment(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    if r.in_generator && says(r, "yield") {
+        // a: value, b: 1 for all of another
+        advance(mut r)?
+        let all = !r.tok.first && take(mut r, "*")?
+        let none = r.tok.first || r.tok.sort == .End || at_mark(r, ")") || at_mark(r, "]") || at_mark(r, "}") || at_mark(r, ",") || at_mark(r, ";") || at_mark(r, ":") || says(r, "in") || says(r, "of")
+        let a = if none && !all { NONE } else { assignment(mut r)? }
+        return node(mut r, Node { kind: .Yield, a, b: if all { 1 } else { 0 }, at: from })
+    }
+    if says(r, "async") && !follows(r, "function") {
+        // `async x => …`; `async (x) => …` is seen when the call before it is read.
+        let i = r.at
+        while i < r.s.len() && (r.s[i] == ' ' || r.s[i] == 9) { i += 1 }
+        if is_letter(unit(r, i)) && !follows(r, "in") && !follows(r, "of") && !follows(r, "instanceof") {
+            advance(mut r)?
+            let here = r.tok.from
+            let name = variable(mut r)?
+            let p = node(mut r, Node { kind: .Name, a: name, at: here })
+            let l = list_up(mut r, [p])
+            return arrow(mut r, from, l, true)?
+        }
+    }
+    let a = binary(mut r, 0)?
+    if at_mark(r, "?") {
+        // a: whether, b: then, c: else
+        advance(mut r)?
+        let no_in = r.no_in
+        r.no_in = false
+        let b = assignment(mut r)?
+        r.no_in = no_in
+        want(mut r, ":")?
+        let c = assignment(mut r)?
+        return node(mut r, Node { kind: .Choice, a, b, c, at: from })
+    }
+    let n = r.tree.nodes[a.to_u64()]
+    if at_mark(r, "=>") && n.kind == .Name && n.b != 1 {
+        let l = list_up(mut r, [a])
+        return arrow(mut r, from, l, false)?
+    }
+    if r.tok.sort != .Mark { return a }
+    for w in ASSIGNS {
+        if !at_mark(r, w) { continue }
+        // a: how, b: to what, c: what
+        let good = match n.kind {
+            .Name | .Member | .Index | .Private => true
+            .Array | .Object => w == "="
+            _ => false
+        }
+        if !good { return refuse(r, "Left side of assignment is not a reference.")? }
+        let how = r.tok.of
+        advance(mut r)?
+        let c = assignment(mut r)?
+        call_it(mut r, c, a)
+        return node(mut r, Node { kind: .Assign, a: how, b: a, c, at: from })
+    }
+    a
+}
+
+/// How tightly an operator binds; 0 for what is none.
+priv fn strength(r: Reader) -> u32 {
+    if r.tok.sort == .Word { return if r.tok.escaped { 0 } else if says(r, "instanceof") { 8 } else if says(r, "in") && !r.no_in { 8 } else { 0 } }
+    if r.tok.sort != .Mark { return 0 }
+    let m = r.tok.of
+    if m < 256 {
+        return match m.to_u8() {
+            '*' | '/' | '%' => 11
+            '+' | '-' => 10
+            '<' | '>' => 8
+            '&' => 6
+            '^' => 5
+            '|' => 4
+            _ => 0
+        }
+    }
+    if m == mark("===") || m == mark("!==") || m == mark("==") || m == mark("!=") { return 7 }
+    if m == mark("&&") { return 3 }
+    if m == mark("||") { return 2 }
+    if m == mark("??") { return 1 }
+    if m == mark("<=") || m == mark(">=") { return 8 }
+    if m == mark("<<") || m == mark(">>") || m == mark(">>>") { return 9 }
+    if m == mark("**") { return 12 }
+    0
+}
+
+priv fn binary(mut r: Reader, least: u32) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    let a = NONE
+    if r.tok.sort == .Private && follows(r, "in ") {
+        // `#name in object`
+        let name = r.tok.of
+        advance(mut r)?
+        a = node(mut r, Node { kind: .Private, a: NONE, b: name, at: from })
+    } else { a = unary(mut r)? }
+    loop {
+        let s = strength(r)
+        if s == 0 || s <= least { return a }
+        // a: how, b, c: of what
+        let how = if r.tok.sort == .Word { if says(r, "in") { mark("in") } else { mark("is") } } else { r.tok.of }
+        advance(mut r)?
+        let b = binary(mut r, if s == 12 { 11 } else { s })?
+        a = node(mut r, Node { kind: if s <= 3 { Kind.Logical } else { Kind.Binary }, a: how, b: a, c: b, at: from })
+    }
+}
+
+/// a: how, b: of what. A word as an operator is its first two letters.
+priv fn unary(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    if r.tok.sort == .Mark {
+        if at_mark(r, "!") || at_mark(r, "-") || at_mark(r, "+") || at_mark(r, "~") {
+            let a = r.tok.of
+            advance(mut r)?
+            deeper(mut r)?
+            let b = unary(mut r)?
+            r.depth -= 1
+            let n = r.tree.nodes[b.to_u64()]
+            if a == mark("-") && n.kind == .Number {
+                r.tree.numbers.push(-r.tree.numbers[n.a.to_u64()])
+                return node(mut r, Node { kind: .Number, a: (r.tree.numbers.len() - 1).to_u32(), at: from })
+            }
+            return node(mut r, Node { kind: .Unary, a, b, at: from })
+        }
+        if at_mark(r, "++") || at_mark(r, "--") {
+            // a: how, b: what, c: 1 if the old value counts
+            let a = r.tok.of
+            advance(mut r)?
+            let b = unary(mut r)?
+            check_target(r, b)?
+            return node(mut r, Node { kind: .Step, a, b, c: 0, at: from })
+        }
+    } else if r.tok.sort == .Word && !r.tok.escaped {
+        let a = if says(r, "typeof") { mark("ty") } else if says(r, "void") { mark("vo") } else if says(r, "delete") { mark("de") } else { 0 }
+        if a != 0 {
+            advance(mut r)?
+            deeper(mut r)?
+            let b = unary(mut r)?
+            r.depth -= 1
+            return node(mut r, Node { kind: .Unary, a, b, at: from })
+        }
+        if r.in_async && says(r, "await") {
+            advance(mut r)?
+            let b = unary(mut r)?
+            return node(mut r, Node { kind: .Await, a: b, at: from })
+        }
+    }
+    let b = left_side(mut r)?
+    if (at_mark(r, "++") || at_mark(r, "--")) && !r.tok.first {
+        let a = r.tok.of
+        check_target(r, b)?
+        advance(mut r)?
+        return node(mut r, Node { kind: .Step, a, b, c: 1, at: from })
+    }
+    b
+}
+priv fn check_target(r: Reader, n: u32) fails { Wrong } {
+    match r.tree.nodes[n.to_u64()].kind {
+        .Name | .Member | .Index | .Private => {}
+        _ => return refuse(r, "Postfix ++ operator applied to value that is not a reference.")?
+    }
+}
+
+/// What a call hands over: a list in brackets, the first of which is read.
+priv fn arguments(mut r: Reader) -> u32 fails { Wrong } {
+    let out: Vec<u32> = []
+    let no_in = r.no_in
+    r.no_in = false
+    while !at_mark(r, ")") {
+        let from = r.tok.from
+        if take(mut r, "...")? {
+            let a = assignment(mut r)?
+            out.push(node(mut r, Node { kind: .Spread, a, at: from }))
+        } else { out.push(assignment(mut r)?) }
+        if !take(mut r, ",")? { break }
+    }
+    r.no_in = no_in
+    want(mut r, ")")?
+    list_up(mut r, out)
+}
+
+/// Members, calls and `new`.
+priv fn left_side(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    let is_async = says(r, "async")
+    let n = if says(r, "new") { made(mut r)? } else { primary(mut r)? }
+    let chain = false
+    loop {
+        let here = r.tok.from
+        let maybe: u32 = 0
+        if at_mark(r, "?.") {
+            // d: 1 if nothing happens to `null`. Around all of it is a Chain.
+            advance(mut r)?
+            chain = true
+            maybe = 1
+            if !at_mark(r, "(") && !at_mark(r, "[") {
+                n = named_member(mut r, n, here, maybe)?
+                continue
+            }
+        }
+        if maybe == 0 && take(mut r, ".")? { n = named_member(mut r, n, here, maybe)? } else if take(mut r, "[")? {
+            // a: of what, b: which
+            let no_in = r.no_in
+            r.no_in = false
+            let b = expression(mut r)?
+            r.no_in = no_in
+            want(mut r, "]")?
+            n = node(mut r, Node { kind: .Index, a: n, b, d: maybe, at: here })
+        } else if at_mark(r, "(") {
+            // a: what, b: list
+            let first = r.tok.first
+            advance(mut r)?
+            let b = arguments(mut r)?
+            if is_async && !first && at_mark(r, "=>") && r.tree.nodes[n.to_u64()].kind == .Name { return arrow(mut r, from, b, true)? }
+            n = node(mut r, Node { kind: .Call, a: n, b, d: maybe, at: here })
+        } else if r.tok.sort == .Template {
+            let l = template_parts(mut r)?
+            n = node(mut r, Node { kind: .Tagged, a: n, b: l, at: here })
+        } else { break }
+    }
+    if chain { node(mut r, Node { kind: .Chain, a: n, at: from }) } else { n }
+}
+
+/// Member: a: of what, b: name. Private is the same for `#name`.
+priv fn named_member(mut r: Reader, of: u32, from: u32, maybe: u32) -> u32 fails { Wrong } {
+    let t = r.tok
+    if t.sort != .Word && t.sort != .Private { return refuse(r, "${written_as(r)}. Expected a property name after '.'.")? }
+    advance(mut r)?
+    node(mut r, Node { kind: if t.sort == .Private { Kind.Private } else { Kind.Member }, a: of, b: t.of, d: maybe, at: t.from })
+}
+
+/// `new X(…)`: a: what, b: list
+priv fn made(mut r: Reader) -> u32 fails { Wrong } {
+    let from = r.tok.from
+    advance(mut r)?
+    if take(mut r, ".")? {
+        if !says(r, "target") { return refuse(r, "\"new.\" can only be followed with target")? }
+        advance(mut r)?
+        return node(mut r, Node { kind: .Target, at: from })
+    }
+    let a = if says(r, "new") { made(mut r)? } else { primary(mut r)? }
+    loop {
+        let here = r.tok.from
+        if take(mut r, ".")? { a = named_member(mut r, a, here, 0)? } else if take(mut r, "[")? {
+            let b = expression(mut r)?
+            want(mut r, "]")?
+            a = node(mut r, Node { kind: .Index, a, b, at: here })
+        } else { break }
+    }
+    let b = if take(mut r, "(")? { arguments(mut r)? } else { list_up(mut r, []) }
+    node(mut r, Node { kind: .New, a, b, at: from })
+}
+
+/// Texts and expressions in turn, a text first and last.
+priv fn template_parts(mut r: Reader) -> u32 fails { Wrong } {
+    let out: Vec<u32> = []
+    loop {
+        let t = r.tok
+        out.push(t.of)
+        advance_after(mut r, t)?
+        if !t.more { break }
+        let no_in = r.no_in
+        r.no_in = false
+        out.push(expression(mut r)?)
+        r.no_in = no_in
+        if !at_mark(r, "}") { return refuse(r, "${written_as(r)}. Expected '}'.")? }
+        r.at = r.tok.to.to_u64()
+        template(mut r)?
+    }
+    list_up(mut r, out)
+}
+priv fn advance_after(mut r: Reader, t: Token) fails { Wrong } {
+    r.at = t.to.to_u64()
+    advance(mut r)?
+}
+
+priv fn primary(mut r: Reader) -> u32 fails { Wrong } {
+    let t = r.tok
+    let from = t.from
+    match t.sort {
+        .Number | .Text => {
+            // a: which
+            advance(mut r)?
+            return node(mut r, Node { kind: if t.sort == .Number { Kind.Number } else { Kind.Text }, a: t.of, at: from })
+        }
+        .Template => {
+            let l = template_parts(mut r)?
+            return node(mut r, Node { kind: .Template, a: l, at: from })
+        }
+        .Word => {
+            if t.escaped { advance(mut r)? ; return node(mut r, Node { kind: .Name, a: t.of, at: from }) }
+            match t.of {
+                3 => {
+                    // a: its number, b: 1 if its name is no variable
+                    advance(mut r)?
+                    let a = read_function(mut r, from, false, false)?
+                    let b = if r.tree.funs[a.to_u64()].name == EMPTY { 1u32 } else { 0 }
+                    return node(mut r, Node { kind: .Function, a, b, at: from })
+                }
+                4 => return read_class(mut r)?
+                32 => if follows(r, "function") {
+                    advance(mut r)?
+                    advance(mut r)?
+                    let a = read_function(mut r, from, true, false)?
+                    let b = if r.tree.funs[a.to_u64()].name == EMPTY { 1u32 } else { 0 }
+                    return node(mut r, Node { kind: .Function, a, b, at: from })
+                }
+                _ => {}
+            }
+            let simple = match t.of {
+                21 => Kind.This
+                22 => Kind.Super
+                23 => Kind.Null
+                24 => Kind.True
+                25 => Kind.False
+                _ => Kind.Name
+            }
+            if simple != .Name {
+                advance(mut r)?
+                return node(mut r, Node { kind: simple, at: from })
+            }
+            let a = variable(mut r)?
+            return node(mut r, Node { kind: .Name, a, at: from })
+        }
+        .Mark => {}
+        _ => return refuse(r, written_as(r))?
+    }
+    if take(mut r, "(")? {
+        // An expression in brackets, or the parameters of an arrow.
+        let no_in = r.no_in
+        r.no_in = false
+        let out: Vec<u32> = []
+        let only_params = false
+        while !at_mark(r, ")") {
+            let here = r.tok.from
+            if take(mut r, "...")? {
+                let a = pattern(mut r)?
+                out.push(node(mut r, Node { kind: .Spread, a, at: here }))
+                only_params = true
+                break
+            }
+            out.push(assignment(mut r)?)
+            if !take(mut r, ",")? { break }
+            if at_mark(r, ")") { only_params = true }
+        }
+        r.no_in = no_in
+        want(mut r, ")")?
+        if at_mark(r, "=>") {
+            let l = list_up(mut r, out)
+            return arrow(mut r, from, l, false)?
+        }
+        if out.is_empty() || only_params { return refuse(r, "${written_as(r)}. Expected '=>'.")? }
+        if out.len() == 1 {
+            // A name in brackets is no parameter, and an object in brackets no pattern.
+            if r.tree.nodes[out[0].to_u64()].kind == .Name { r.tree.nodes[out[0].to_u64()].b = 1 }
+            return out[0]
+        }
+        let l = list_up(mut r, out)
+        return node(mut r, Node { kind: .Sequence, a: l, at: from })
+    }
+    if take(mut r, "[")? {
+        // a: list
+        let no_in = r.no_in
+        r.no_in = false
+        let out: Vec<u32> = []
+        while !at_mark(r, "]") {
+            let here = r.tok.from
+            if take(mut r, ",")? {
+                out.push(node(mut r, Node { kind: .Hole, at: here }))
+                continue
+            }
+            if take(mut r, "...")? {
+                let a = assignment(mut r)?
+                out.push(node(mut r, Node { kind: .Spread, a, at: here }))
+            } else { out.push(assignment(mut r)?) }
+            if !at_mark(r, "]") { want(mut r, ",")? }
+        }
+        advance(mut r)?
+        r.no_in = no_in
+        let l = list_up(mut r, out)
+        return node(mut r, Node { kind: .Array, a: l, at: from })
+    }
+    if take(mut r, "{")? {
+        // a: list of properties
+        let no_in = r.no_in
+        r.no_in = false
+        let out: Vec<u32> = []
+        while !at_mark(r, "}") {
+            let here = r.tok.from
+            if take(mut r, "...")? {
+                let b = assignment(mut r)?
+                out.push(node(mut r, Node { kind: .Property, a: EMPTY, b, c: 8, at: here }))
+            } else { out.push(member(mut r, false)?) }
+            if !at_mark(r, "}") { want(mut r, ",")? }
+        }
+        advance(mut r)?
+        r.no_in = no_in
+        let l = list_up(mut r, out)
+        return node(mut r, Node { kind: .Object, a: l, at: from })
+    }
+    if at_mark(r, "/") || at_mark(r, "/=") {
+        // a: pattern, b: options
+        let i = from.to_u64() + 1
+        let set = false
+        loop {
+            if i >= r.s.len() || is_end(r.s[i]) { return refuse(r, "Invalid regular expression: missing /")? }
+            let c = r.s[i]
+            if c == '\\' { i += 1 } else if c == '[' { set = true } else if c == ']' { set = false } else if c == '/' && !set { break }
+            i += 1
+        }
+        let a = r.tree.text(r.s.slice(from.to_u64() + 1, i))
+        let j = i + 1
+        while j < r.s.len() && is_letter(r.s[j]) { j += 1 }
+        let b = r.tree.text(r.s.slice(i + 1, j))
+        r.at = j
+        advance(mut r)?
+        return node(mut r, Node { kind: .Regex, a, b, at: from })
+    }
+    return refuse(r, written_as(r))?
+}
