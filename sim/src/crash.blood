@@ -17,6 +17,14 @@ const OURS: u64 = WORDS + 64
 /// A little stack for the way back to the host: the app's own may be the thing that broke.
 const LANDING: u64 = WORDS + 72
 const LANDING_BYTES: u64 = 512
+/// Where the actions are that were there before ours, if only the app wants to hear of faults and
+/// nobody keeps the pieces: [[listen]].
+const BEFORE: u64 = WORDS + 120
+const ACTION_BYTES: u64 = 160
+/// Room behind the landing for where the app was when it last got a signal of its own; see [[hand_over]].
+const HANDED_BYTES: u64 = 32
+/// Where a handler of the app's returns to: nowhere.
+const NOWHERE: u64 = 0xbad0
 
 const SIGILL: u64 = 4
 const SIGTRAP: u64 = 5
@@ -40,7 +48,8 @@ const EXIT_GROUP: u32 = 94
 
 /// Catches crashes from now on, in this process and every fork of it.
 pub fn guard() needs { std.Unsafe, k.Sys } {
-    k.w64(LANDING, world.statics(LANDING_BYTES) + LANDING_BYTES - 16)
+    if k.r64(BEFORE) != 0 { k.w64(BEFORE, 0) }
+    k.w64(LANDING, world.statics(LANDING_BYTES + HANDED_BYTES) + LANDING_BYTES - 16)
     let at = heap.zalloc(160)
     k.w64(at, k.Sys.a_crash().raw())
     k.w32(at + 136, FLAGS)
@@ -48,6 +57,27 @@ pub fn guard() needs { std.Unsafe, k.Sys } {
     heap.free(at)
     catch_exits()
 }
+
+/// The app has a handler for signal `n` of Darwin's. If that is a fault, it is told about it even
+/// where nobody else guards against those.
+pub fn listen(n: u64) needs { std.Unsafe, k.Sys } {
+    let signal = if n == 10 { SIGBUS } else { n }
+    if !matters(signal) || k.r64(LANDING) != 0 && k.r64(BEFORE) == 0 { return }
+    if k.r64(LANDING) == 0 {
+        k.w64(LANDING, world.statics(LANDING_BYTES + HANDED_BYTES) + LANDING_BYTES - 16)
+        k.w64(BEFORE, world.statics(12 * ACTION_BYTES))
+    }
+    let old = k.r64(BEFORE) + signal * ACTION_BYTES
+    if k.r64(old + 152) != 0 { return }
+    let at = heap.zalloc(ACTION_BYTES)
+    k.w64(at, k.Sys.a_crash().raw())
+    k.w32(at + 136, FLAGS)
+    let _ = k.Sys.sigaction(signal.to_i32(), at, old)
+    k.w64(old + 152, 1)
+    heap.free(at)
+}
+/// Is it one of the faults that an app can hear of?
+priv fn matters(signal: u64) -> bool { signal == SIGILL || signal == SIGTRAP || signal == SIGBUS || signal == SIGFPE || signal == SIGSEGV }
 
 /// Our own code gives up by leaving the process: a trap such as an index out of bounds, or
 /// `k.die`. Has the kernel turn that call into a signal, so it is handled like any other crash.
@@ -81,16 +111,34 @@ pub fn h_crash(signal: u64, info: u64, context: u64) {
     provide { std.Unsafe } { provide { k.Sys } {
         // Linux describes a caught exit as a system call: its argument is still in x0.
         let detail = if signal == SIGSYS { k.r64(context + REGS) } else { k.r64(info + 16) }
+        if k.r64(BEFORE) != 0 {
+            if !sched.visiting() && hand_over(signal, detail, context) { return }
+            // As if we had never been there: it happens again, for whoever was there before.
+            if k.r64(context + REG_PC) == NOWHERE {
+                let saved = k.r64(LANDING) + 16
+                k.w64(context + REG_PC, k.r64(saved))
+                k.w64(context + REGS + 30 * 8, k.r64(saved + 8))
+                k.w64(context + REGS + 29 * 8, k.r64(saved + 16))
+            }
+            let _ = k.Sys.sigaction(signal.to_i32(), k.r64(BEFORE) + signal * ACTION_BYTES, 0)
+            return
+        }
         if sched.visiting() {
             // Not on a stack of the app's: there is nowhere to go back to.
             node.last_words("${name(signal, detail, k.r64(world.CUR) == 0 || k.r64(world.IN_HOST) != 0)}\n  at ${own_calls(context)}")
             leave(if signal == SIGSYS { detail.to_i32() } else { 128 + signal.to_i32() })
         }
+        if hand_over(signal, detail, context) { return }
         k.w64(SIGNAL, signal)
         k.w64(DETAIL, detail)
         k.w64(PC, k.r64(context + REG_PC))
         k.w64(LR, k.r64(context + REGS + 30 * 8))
         k.w64(FP, k.r64(context + REGS + 29 * 8))
+        if k.r64(PC) == NOWHERE {
+            // The handler of the app's returned: then it is what that was about.
+            for i in 0..3u64 { k.w64(PC + i * 8, k.r64(k.r64(LANDING) + 16 + i * 8)) }
+            k.w64(DETAIL, k.r64(k.r64(LANDING) + 40))
+        }
         k.w64(OURS, k.r64(world.IN_HOST))
         k.w64(world.IN_HOST, 1)
         k.w64(world.EXITED, 1)
@@ -102,6 +150,44 @@ pub fn h_crash(signal: u64, info: u64, context: u64) {
         k.w64(context + REGS, k.r64(LANDING))
         k.w64(context + REGS + 8, k.r64(world.HOST_SP))
     } }
+}
+
+/// An app may have a handler for what it does wrong, usually to try out what the CPU can do and to
+/// jump out of the handler if it cannot. True if that runs next, as if it was called from where
+/// the fault is.
+priv fn hand_over(signal: u64, detail: u64, context: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if k.r64(world.IN_HOST) != 0 || k.r64(world.SIGNALS) == 0 || !matters(signal) { return false }
+    let number = if signal == SIGBUS { 10u64 } else { signal }
+    let action = k.r64(world.SIGNALS) + number * 16
+    let handler = k.r64(action)
+    let (sp, pc) = (k.r64(context + REG_SP), k.r64(context + REG_PC))
+    // One who overran the stack has no room for a handler.
+    if handler <= signals.IGNORE || pc == NOWHERE || detail < sp + 65536 && sp < detail + 65536 { return false }
+    if (k.r32(action + 12) & 4) != 0 { k.w64(action, signals.DEFAULT) }
+    let saved = k.r64(LANDING) + 16
+    k.w64(saved, pc)
+    k.w64(saved + 8, k.r64(context + REGS + 30 * 8))
+    k.w64(saved + 16, k.r64(context + REGS + 29 * 8))
+    k.w64(saved + 24, detail)
+    // `siginfo_t`, `ucontext_t` and `mcontext_t`, below what the function may still have there.
+    let about = (sp - 128 - 1024) & ~15u64
+    let _ = k.Sys.memset(about, 0, 1024)
+    let (whole, registers) = (about + 112, about + 176)
+    k.w32(about, number.to_u32())
+    k.w64(about + 24, detail)
+    k.w64(whole + 40, 816)
+    k.w64(whole + 48, registers)
+    k.w64(registers, detail)
+    for i in 0..31u64 { k.w64(registers + 16 + i * 8, k.r64(context + REGS + i * 8)) }
+    k.w64(registers + 16 + 31 * 8, sp)
+    k.w64(registers + 16 + 32 * 8, pc)
+    k.w64(context + REGS, number)
+    k.w64(context + REGS + 8, about)
+    k.w64(context + REGS + 16, whole)
+    k.w64(context + REGS + 30 * 8, NOWHERE)
+    k.w64(context + REG_SP, about)
+    k.w64(context + REG_PC, handler)
+    true
 }
 
 /// Where our own code was, as distances from the handler: a build with symbols has names for them.
