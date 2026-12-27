@@ -15,6 +15,8 @@ pub struct Linker {
     pub bundle: str
     /// The number of the image whose imports are being bound, if one's are.
     image: Option<u64> = .None
+    /// Whether the images being mapped are ones nothing links: their names come after all others.
+    late: bool = false
 }
 
 const BASE_AT: u64 = 0
@@ -25,6 +27,8 @@ const INITED: u64 = 32
 /// Its tables for [[unwind]], once somebody needed them.
 pub const UNWIND: u64 = 40
 pub const FRAMES: u64 = 48
+/// Not 0 while an image that nothing links waits for the app to open it.
+const ASLEEP: u64 = 56
 const ROW: u64 = 64
 
 /// What an iPhone runs, and what Apple's simulator does. To us they are the same: arm64 code with the
@@ -111,6 +115,7 @@ priv fn bad(path: str, why: str) -> LoadError { LoadError { path: path.clone(), 
 pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
     let ours: Vec<str> = []
     map_image(mut l, path, mut ours)?
+    if (std.sys.Fs.exists("${l.bundle}/Frameworks") ?? false) { map_mentioned(mut l, mut ours) }
     add_ours(mut l, mut ours)
     for i in 0..k.r64(world.NIMAGES) { fix(mut l, i)? }
     k.w64(world.LINKED, k.r64(world.NIMAGES))
@@ -263,6 +268,69 @@ priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsa
     }
 }
 
+/// Libraries of the app's own that nothing links, and whose path some image has as a text: `dlopen`
+/// is going to ask for them. They are linked with the others, but asleep: until then none of their
+/// code runs and `dlsym` does not find them.
+priv fn map_mentioned(mut l: Linker, mut ours: Vec<str>) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } {
+    let i: u64 = 0
+    while i < k.r64(world.NIMAGES) {
+        let (at, bytes) = section(image_base(i), "__TEXT", "__cstring")
+        let end = at + bytes
+        while at < end {
+            let len = k.cstr_len(at)
+            if len > 14 && len < 1024 && ends_like_library(at, len) {
+                let text = k.text(at, len)
+                let from = text.rfind("Frameworks/") ?? len
+                if from < len && !text.contains("%") && !text.starts_with("/") {
+                    let file = std.path.normalize("${l.bundle}/${text[from..]}")
+                    if (std.sys.Fs.exists(file) ?? false) && !already(file) {
+                        let had = k.r64(world.NIMAGES)
+                        l.late = true
+                        map_image(mut l, file, mut ours) catch { _ => () }
+                        l.late = false
+                        for n in had..k.r64(world.NIMAGES) { k.w64(image(n) + ASLEEP, 1) }
+                    }
+                }
+            }
+            at += len + 1
+        }
+        i += 1
+    }
+}
+
+/// `….dylib`, or `…/Name.framework/Name`.
+priv fn ends_like_library(at: u64, len: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if k.r32(at + len - 4) == 0x6269_6c79 { return true }
+    let text = k.text(at, len)
+    let slash = text.rfind("/") ?? 0
+    let folder = "/${text[slash + 1..]}.framework"
+    slash > 0 && text[..slash].ends_with(folder)
+}
+
+/// Whether this image still waits to be opened.
+pub fn is_asleep(i: u64) -> bool needs { std.Unsafe } { k.r64(image(i) + ASLEEP) != 0 }
+
+/// Opens an image for the app: it and those it links run their start-up functions, once.
+pub fn open(i: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if !is_asleep(i) { return }
+    rouse(i)
+    run_initializers()
+}
+
+priv fn rouse(i: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(image(i) + ASLEEP, 0)
+    let at = image_base(i) + 32
+    for _ in 0..k.r32(image_base(i) + 16) {
+        // Linked, linked if there is one, and linked and passed on.
+        let kind = k.r32(at)
+        if kind == 0xc || kind == 0x8000_0018 || kind == 0x8000_001f {
+            let name = k.cstr(at + k.r32(at + 8).to_u64())
+            if name.starts_with("@") && image_named(name) is .Some(n) && is_asleep(n) { rouse(n) }
+        }
+        at += k.r32(at + 4).to_u64()
+    }
+}
+
 priv fn close(move m: std.ReadMap) needs { std.os.Libc } { m.close() catch { _ => () } }
 
 /// Where a library reference points inside the app, or nothing if iOS itself provides it.
@@ -393,7 +461,7 @@ priv fn add_exports(mut l: Linker, m: binfmt.Mach64File, base: u64, text: u64) n
             let flags = uleb(mut r)
             if (flags & 0x8) == 0 {
                 let v = uleb(mut r)
-                l.names.insert(n.name.clone(), if (flags & 3) == 2 { v } else { base + v })
+                if !l.late || !l.names.contains_str(n.name) { l.names.insert(n.name.clone(), if (flags & 3) == 2 { v } else { base + v }) }
             }
         }
         let c = Reader { at: kids + 1 }
@@ -763,7 +831,7 @@ pub fn run_initializers() needs { std.Unsafe, k.Sys, k.Call } {
     let n = k.r64(world.NIMAGES)
     for back in 0..n {
         let i = n - 1 - back
-        if k.r64(image(i) + INITED) != 0 { continue }
+        if k.r64(image(i) + INITED) != 0 || is_asleep(i) { continue }
         k.w64(image(i) + INITED, 1)
         let base = image_base(i)
         objc.run_load(base)
