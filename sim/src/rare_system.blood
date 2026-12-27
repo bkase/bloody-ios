@@ -103,7 +103,24 @@ const E_INFO: u64 = 88
 const E_WISH: u64 = 92
 const E_STATUS: u64 = 96
 const E_NAME: u64 = 104
+const E_LINK: u64 = 16
+const E_ERROR: u64 = 56
+const E_INODE: u64 = 72
+const E_LINKS: u64 = 84
+// In front of an entry: the first of those in it, and whether they have been looked for.
+const E_BEFORE: u64 = 16
+const E_INSIDE: u64 = 0
+const E_KNOWN: u64 = 8
+// The options of `fts_open` that matter here.
+const W_FOLLOW_NAMED: u64 = 1
+const W_LOGICAL: u64 = 2
+const W_DOTS: u64 = 32
 const IS_FOLDER: u16 = 1
+const SOMETHING: u16 = 3
+const DOT: u16 = 5
+const NO_STATUS: u16 = 10
+const IS_LINK: u16 = 12
+const LINK_TO_NOTHING: u16 = 13
 const AFTER_FOLDER: u16 = 6
 const IS_FILE: u16 = 8
 const SKIP: u16 = 4
@@ -112,9 +129,10 @@ fn last_part(path: str) -> str {
     let all = path.split("/")
     if all.is_empty() { "" } else { all[all.len() - 1].clone() }
 }
-priv fn new_entry(path: str, parent: u64, level: u64, info: u16) -> u64 needs { guest.App } {
-    let name = last_part(path)
-    let e = heap.zalloc(E_NAME + name.len() + 1)
+/// An entry of a walk: Apple's `FTSENT`, with ours in front of it. `ways` are the options of
+/// `fts_open`, `named` says that the app named the path itself.
+priv fn new_entry(path: str, name: str, parent: u64, level: u64, ways: u64, named: bool) -> u64 needs { guest.App } {
+    let e = heap.zalloc(E_BEFORE + E_NAME + name.len() + 1) + E_BEFORE
     let p = new_text(path)
     k.w64(e + E_PARENT, parent)
     k.w64(e + E_ACCESS, p)
@@ -122,14 +140,22 @@ priv fn new_entry(path: str, parent: u64, level: u64, info: u16) -> u64 needs { 
     k.w16(e + E_PATH_LENGTH, path.len().to_u16())
     k.w16(e + E_NAME_LENGTH, name.len().to_u16())
     k.w16(e + E_LEVEL, level.to_u16())
-    k.w16(e + E_INFO, info)
-    k.w64(e + E_STATUS, heap.zalloc(144))
-    let _ = ask("stat", [p, k.r64(e + E_STATUS)])
+    let status = heap.zalloc(144)
+    k.w64(e + E_STATUS, status)
     k.put_cstr(e + E_NAME, name)
+    let follows = (ways & W_LOGICAL) != 0 || named && (ways & W_FOLLOW_NAMED) != 0
+    let bad = low(ask(if follows { "stat" } else { "lstat" }, [p, status])) != 0
+    // Following a link that leads nowhere: what counts is the link.
+    let lost = bad && follows && low(ask("lstat", [p, status])) == 0
+    let kind = k.r16(status + 4) & 0xf000
+    k.w16(e + E_INFO, if bad && !lost { NO_STATUS } else if lost { LINK_TO_NOTHING } else if kind == 0x4000 { if !named && (name == "." || name == "..") { DOT } else { IS_FOLDER } } else if kind == 0x8000 { IS_FILE } else if kind == 0xa000 { IS_LINK } else { SOMETHING })
+    if bad && !lost { k.w32(e + E_ERROR, 2) }
+    k.w64(e + E_INODE, k.r64(status + 8))
+    k.w16(e + E_LINKS, k.r16(status + 6))
     e
 }
 /// Orders entries as the app's function wants them: it gets the addresses of two addresses.
-priv fn in_order(all: Vec<u64>, compare: u64) -> Vec<u64> needs { guest.App } {
+priv fn in_order(all: Vec<u64>, compare: u64, block: u64) -> Vec<u64> needs { guest.App } {
     if compare == 0 { return all.clone() }
     let two = heap.alloc(16)
     let out: Vec<u64> = []
@@ -138,7 +164,7 @@ priv fn in_order(all: Vec<u64>, compare: u64) -> Vec<u64> needs { guest.App } {
         while i > 0 {
             k.w64(two, out[i - 1])
             k.w64(two + 8, e)
-            if low(guest.call(compare, two, two + 8, 0, 0)).to_i32() <= 0 { break }
+            if low(if block == 0 { guest.call(compare, two, two + 8, 0, 0) } else { guest.call(compare, block, two, two + 8, 0) }).to_i32() <= 0 { break }
             i -= 1
         }
         out = [if j < i { out[j] } else if j == i { e } else { out[j - 1] } for j in 0..(out.len() + 1)]
@@ -146,45 +172,142 @@ priv fn in_order(all: Vec<u64>, compare: u64) -> Vec<u64> needs { guest.App } {
     heap.free(two)
     out
 }
-/// Adds what is below an entry, and the entry again behind a folder.
-priv fn walk(mut out: Vec<u64>, e: u64, compare: u64) needs { guest.App } {
-    out.push(e)
-    if k.r16(e + E_INFO) != IS_FOLDER { return }
-    let path = k.cstr(k.r64(e + E_PATH))
-    let inside: Vec<u64> = []
-    for n in foundation.list_folder(path) {
-        let p = "$path/$n"
-        inside.push(new_entry(p, e, k.r16(e + E_LEVEL).to_u64() + 1, if foundation.is_folder(p) { IS_FOLDER } else { IS_FILE }))
-    }
-    for i in in_order(inside, compare) { walk(mut out, i, compare) }
-    out.push(new_entry(path, k.r64(e + E_PARENT), k.r16(e + E_LEVEL).to_u64(), AFTER_FOLDER))
+
+// A walk, which is the app's `FTS`: where it is, the first of the paths it was given, what orders
+// entries (a function, and what it gets in front: a block, or nothing), the options, and an entry
+// above all.
+const W_AT: u64 = 0
+const W_FIRST: u64 = 8
+const W_COMPARE: u64 = 16
+const W_BLOCK: u64 = 24
+const W_WAYS: u64 = 32
+const W_ABOVE: u64 = 40
+const W_BYTES: u64 = 48
+
+/// Puts entries in order and links them; gives the first.
+priv fn in_a_row(w: u64, all: Vec<u64>) -> u64 needs { guest.App } {
+    let row = in_order(all, k.r64(w + W_COMPARE), k.r64(w + W_BLOCK))
+    for i in 1..std.num.max(row.len(), 1) { k.w64(row[i - 1] + E_LINK, row[i]) }
+    if row.is_empty() { 0 } else { row[0] }
 }
-priv fn start_walk(paths: u64, compare: u64) -> u64 needs { guest.App } {
-    let out: Vec<u64> = []
+priv fn start_walk(paths: u64, ways: u64, compare: u64, block: u64) -> u64 needs { guest.App } {
+    let w = heap.zalloc(W_BYTES)
+    k.w64(w + W_COMPARE, compare)
+    k.w64(w + W_BLOCK, block)
+    k.w64(w + W_WAYS, ways)
+    let above = heap.zalloc(E_BEFORE + E_NAME + 1) + E_BEFORE
+    k.w16(above + E_LEVEL, 0xffff)
+    k.w64(w + W_ABOVE, above)
     let i: u64 = 0
     let roots: Vec<u64> = []
     while k.r64(paths + i * 8) != 0 {
         let p = k.cstr(k.r64(paths + i * 8))
-        roots.push(new_entry(p, 0, 0, if foundation.is_folder(p) { IS_FOLDER } else if foundation.exists(p) { IS_FILE } else { 10 }))
+        roots.push(new_entry(p, if p.ends_with("/") || last_part(p).is_empty() { p.clone() } else { last_part(p) }, above, 0, ways, true))
         i += 1
     }
-    for e in in_order(roots, compare) { walk(mut out, e, compare) }
-    let w = heap.alloc(16 + out.len() * 8)
-    k.w64(w, 0)
-    k.w64(w + 8, out.len())
-    for j in 0..out.len() { k.w64(w + 16 + j * 8, out[j]) }
+    k.w64(w + W_FIRST, in_a_row(w, roots))
     w
 }
-priv fn next_of_walk(w: u64) -> u64 needs { std.Unsafe } {
-    let i = k.r64(w)
-    // A folder the app does not want: on to where it ends.
-    if i > 0 && k.r16(k.r64(w + 8 + i * 8) + E_INFO) == IS_FOLDER && k.r16(k.r64(w + 8 + i * 8) + E_WISH) == SKIP {
-        let level = k.r16(k.r64(w + 8 + i * 8) + E_LEVEL)
-        while i < k.r64(w + 8) && !(k.r16(k.r64(w + 16 + i * 8) + E_INFO) == AFTER_FOLDER && k.r16(k.r64(w + 16 + i * 8) + E_LEVEL) == level) { i += 1 }
+/// What is in a folder, read when it is first asked for: the first entry.
+priv fn inside(w: u64, e: u64) -> u64 needs { guest.App } {
+    if k.r64(e - E_BEFORE + E_KNOWN) != 0 { return k.r64(e - E_BEFORE + E_INSIDE) }
+    let path = k.cstr(k.r64(e + E_PATH))
+    let ways = k.r64(w + W_WAYS)
+    let front = if path.ends_with("/") { path.clone() } else { "$path/" }
+    let all: Vec<u64> = []
+    if (ways & W_DOTS) != 0 { for n in [".", ".."] { all.push(new_entry("$front$n", n, e, k.r16(e + E_LEVEL).to_u64() + 1, ways, false)) } }
+    for n in foundation.list_folder(path) { all.push(new_entry("$front$n", n, e, k.r16(e + E_LEVEL).to_u64() + 1, ways, false)) }
+    let first = in_a_row(w, all)
+    k.w64(e - E_BEFORE + E_INSIDE, first)
+    k.w64(e - E_BEFORE + E_KNOWN, 1)
+    first
+}
+/// `fts_children`: what comes next below where the walk is, linked.
+priv fn below(w: u64) -> u64 needs { guest.App } {
+    let e = k.r64(w + W_AT)
+    if e == 0 { k.r64(w + W_FIRST) } else if k.r16(e + E_INFO) == IS_FOLDER { inside(w, e) } else { 0 }
+}
+/// `fts_read`: a folder comes before what is in it, and once more after that.
+priv fn next_of_walk(w: u64) -> u64 needs { guest.App } {
+    let e = k.r64(w + W_AT)
+    let next = if e == 0 { k.r64(w + W_FIRST) } else if e == k.r64(w + W_ABOVE) { return 0 } else if k.r16(e + E_INFO) == IS_FOLDER {
+        let first = if k.r16(e + E_WISH) == SKIP { 0 } else { inside(w, e) }
+        if first == 0 {
+            k.w16(e + E_INFO, AFTER_FOLDER)
+            e
+        } else { first }
+    } else if k.r64(e + E_LINK) != 0 { k.r64(e + E_LINK) } else {
+        let up = k.r64(e + E_PARENT)
+        if up != k.r64(w + W_ABOVE) {
+            forget_entries(k.r64(up - E_BEFORE + E_INSIDE))
+            k.w64(up - E_BEFORE + E_INSIDE, 0)
+            k.w16(up + E_INFO, AFTER_FOLDER)
+        }
+        up
     }
-    if i >= k.r64(w + 8) { return 0 }
-    k.w64(w, i + 1)
-    k.r64(w + 16 + i * 8)
+    k.w64(w + W_AT, next)
+    if next == k.r64(w + W_ABOVE) { 0 } else { next }
+}
+priv fn forget_entries(first: u64) needs { std.Unsafe, k.Sys } {
+    let e = first
+    while e != 0 {
+        let next = k.r64(e + E_LINK)
+        forget_entries(k.r64(e - E_BEFORE + E_INSIDE))
+        heap.free(k.r64(e + E_PATH))
+        heap.free(k.r64(e + E_STATUS))
+        heap.free(e - E_BEFORE)
+        e = next
+    }
+}
+
+/// The rights `old` after a change like `755` or `u+x,go-w`; nothing if it makes no sense.
+priv fn changed_rights(said: str, old: u64) -> Option<u64> {
+    let bytes = std.bytes.of_str(said)
+    if bytes.is_empty() { return .None }
+    if bytes[0] >= '0' && bytes[0] <= '7' {
+        let n: u64 = 0
+        for b in bytes {
+            if b < '0' || b > '7' || n > 0o7777 { return .None }
+            n = n * 8 + (b - '0').to_u64()
+        }
+        return .Some(old & 0xf000 | n & 0o7777)
+    }
+    let mode = old
+    for part in said.split(",") {
+        let p = std.bytes.of_str(part)
+        let i: u64 = 0
+        let who: u64 = 0
+        while i < p.len() && (p[i] == 'u' || p[i] == 'g' || p[i] == 'o' || p[i] == 'a') {
+            who = who | if p[i] == 'u' { 0o4700 } else if p[i] == 'g' { 0o2070 } else if p[i] == 'o' { 0o1007 } else { 0o7777 }
+            i += 1
+        }
+        // Who is not named is everybody, except for what nobody else gets by himself.
+        if who == 0 { who = 0o7755 | 0o444 }
+        if i >= p.len() { return .None }
+        while i < p.len() {
+            let what = p[i]
+            if what != '+' && what != '-' && what != '=' { return .None }
+            i += 1
+            let bits: u64 = 0
+            while i < p.len() && p[i] != '+' && p[i] != '-' && p[i] != '=' {
+                bits = bits | match p[i] {
+                    'r' => 0o444
+                    'w' => 0o222
+                    'x' => 0o111
+                    'X' => if mode & 0o111 != 0 || mode & 0xf000 == 0x4000 { 0o111 } else { 0 }
+                    's' => 0o6000
+                    't' => 0o1000
+                    'u' => (mode >> 6 & 7) * 0o111
+                    'g' => (mode >> 3 & 7) * 0o111
+                    'o' => (mode & 7) * 0o111
+                    _ => return .None
+                }
+                i += 1
+            }
+            mode = if what == '+' { mode | bits & who } else if what == '-' { mode & (0xffff ^ bits & who) } else { mode & (0xffff ^ who & 0o777) | bits & who }
+        }
+    }
+    .Some(mode)
 }
 
 // ---- names with stars ----
@@ -599,7 +722,7 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
         "ftw" | "nftw" => {
             let paths = heap.zalloc(16)
             k.w64(paths, a)
-            let w = start_walk(paths, 0)
+            let w = start_walk(paths, if name == "nftw" && (d & 1) != 0 { 16 } else { W_LOGICAL }, 0, 0)
             let place = heap.zalloc(8)
             let answer: u64 = 0
             while answer == 0 {
@@ -610,20 +733,27 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
                 if info == (if deep { IS_FOLDER } else { AFTER_FOLDER }) { continue }
                 k.w32(place, (k.r16(e + E_PATH_LENGTH) - k.r16(e + E_NAME_LENGTH)).to_u32())
                 k.w32(place + 4, k.r16(e + E_LEVEL).to_u32())
-                answer = low(guest.call(b, k.r64(e + E_PATH), k.r64(e + E_STATUS), if info == IS_FILE { 0 } else if deep { 5 } else { 1 }, place)).to_u64()
+                answer = low(guest.call(b, k.r64(e + E_PATH), k.r64(e + E_STATUS), match info {
+                    IS_FOLDER => 1
+                    AFTER_FOLDER => 3
+                    NO_STATUS => 4
+                    IS_LINK => 5
+                    LINK_TO_NOTHING => if name == "nftw" { 6 } else { 5 }
+                    _ => 0
+                }, place)).to_u64()
             }
             heap.free(place)
             heap.free(paths)
             end_walk(w)
             f.ret(answer)
         }
-        "fts_open" | "fts_open_b" => f.ret(start_walk(a, if c == 0 || name == "fts_open" { c } else { 0 }))
+        "fts_open" | "fts_open_b" => f.ret(if name == "fts_open" || c == 0 { start_walk(a, b & 0xffff_ffff, c, 0) } else { start_walk(a, b & 0xffff_ffff, k.r64(c + 16), c) })
         "fts_read" => f.ret(next_of_walk(a))
         "fts_set" => {
             k.w16(b + E_WISH, (c & 0xffff).to_u16())
             f.ret(0)
         }
-        "fts_children" => f.ret(0)
+        "fts_children" => f.ret(below(a))
         "fts_close" => {
             end_walk(a)
             f.ret(0)
@@ -713,6 +843,12 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
         "getlogin_r" => {
             put_bytes(a, b, std.bytes.of_str("mobile"))
             f.ret(0)
+        }
+        "user_from_uid" | "group_from_gid" => {
+            // `nameless` says that who has no name gets none; else it is the number.
+            let n = a & 0xffff_ffff
+            let known = if n == USER { "mobile" } else if n == 0 { if name == "user_from_uid" { "root" } else { "wheel" } } else { "" }
+            f.ret(if !known.is_empty() { objc.sel(known) } else if (b & 0xffff_ffff) != 0 { 0 } else { objc.sel("$n") })
         }
         "getpwuid" | "getpwnam" => {
             if name == "getpwuid" && (a & 0xffff_ffff) != USER || name == "getpwnam" && k.cstr(a) != "mobile" { return f.ret(0) }
@@ -808,7 +944,7 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
             }
             refuse(f, 2)
         }
-        "_NSGetEnviron" => f.ret(constant([foundation.environment_list()]))
+        "_NSGetEnviron" => f.ret(foundation.environ_at())
         "_NSGetArgc" => f.ret(constant([1]))
         "_NSGetArgv" => f.ret(constant([constant([loader.image_path(0), 0])]))
         "_NSGetProgname" => f.ret(constant([ask("getprogname", [])]))
@@ -1048,6 +1184,21 @@ priv fn c_system(name: str, f: frame.Frame) needs { guest.App } {
             for i in 0..9u64 { s = "$s${if (a >> (8 - i) & 1) != 0 { ["r", "w", "x"][i % 3] } else { "-" }}" }
             put_text(b, "$s ")
         }
+        // Rights as `chmod` is told them are kept as they are said, and read when they are applied.
+        "setmode" => {
+            let said = k.cstr(a)
+            let fine = !said.is_empty()
+            for i in 0..said.len() { if !"01234567ugoarwxXst+-=,".contains(said[i..(i + 1)]) { fine = false } }
+            f.ret(if fine && changed_rights(said, 0) is .Some(_) { new_text(said) } else { 0 })
+        }
+        "getmode" => f.ret(changed_rights(k.cstr(a), b & 0xffff) ?? (b & 0xffff))
+        // Files have no flags here.
+        "fflagstostr" => f.ret(new_text(""))
+        "strtofflags" => {
+            if b != 0 { k.w32(b, 0) }
+            if c != 0 { k.w32(c, 0) }
+            f.ret(0)
+        }
         "radixsort" | "sradixsort" => {
             let all = [(k.cstr(k.r64(a + i * 8)), k.r64(a + i * 8)) for i in 0..(b & 0xffff_ffff)]
             all.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
@@ -1092,12 +1243,8 @@ pub fn with_two(name: str, from: str, to: str) -> u64 needs { guest.App } {
 }
 priv fn host_order(x: u64, y: u64) -> i64 needs { guest.App } { low(host("strcmp", [x, y])).to_i32().to_i64() }
 priv fn end_walk(w: u64) needs { std.Unsafe, k.Sys } {
-    for i in 0..k.r64(w + 8) {
-        let e = k.r64(w + 16 + i * 8)
-        heap.free(k.r64(e + E_PATH))
-        heap.free(k.r64(e + E_STATUS))
-        heap.free(e)
-    }
+    forget_entries(k.r64(w + W_FIRST))
+    heap.free(k.r64(w + W_ABOVE) - E_BEFORE)
     heap.free(w)
 }
 
@@ -1117,7 +1264,7 @@ priv fn scan_folder(f: frame.Frame, blocks: bool) needs { guest.App } {
         all.push(own)
     }
     let _ = ask("closedir", [folder])
-    let sorted = if blocks { all.clone() } else { in_order(all.clone(), f.x(3)) }
+    let sorted = if blocks { all.clone() } else { in_order(all.clone(), f.x(3), 0) }
     let list = heap.alloc(sorted.len() * 8 + 8)
     for i in 0..sorted.len() { k.w64(list + i * 8, sorted[i]) }
     k.w64(f.x(1), list)
