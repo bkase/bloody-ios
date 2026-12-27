@@ -1,0 +1,709 @@
+/// Writes files in the portable document format: pages of our own drawing operations, and pages taken
+/// over from other files with everything they need. Letters are written as their outlines, which look the
+/// same everywhere, with the text itself lying invisibly over them, so that it can be found and copied.
+namespace pdf
+
+pub struct Writer {
+    out: Vec<u8>
+    /// Where each object is; the first has number 1.
+    places: Vec<u64>
+    key: Vec<u8>
+    lock: Value
+    pictures: Map<u64, u64>
+    /// Objects of the file that is taken over, and what they are here.
+    taken: Map<u64, u64>
+    chars: Map<u32, u32>
+    list: Vec<u32>
+    font: u64
+    /// For the app's own fonts: what a glyph is a picture of.
+    meant: Map<u64, Map<u32, u32>>
+}
+
+pub fn amount(v: f64) -> Value { .Number { v } }
+pub fn word(s: str) -> Value { .Name { s: s.clone() } }
+pub fn ref_to(n: u64) -> Value { .Ref { n } }
+pub fn row(v: [f64]) -> Value { .List { items: [amount(x) for x in v] } }
+/// A text for people, in Latin letters if they are enough.
+pub fn text(s: str) -> Value {
+    let b: [u8] = s
+    if b.all({ c => c < 128 }) { return .Text { b: b.to_vec() } }
+    let out: Vec<u8> = [254, 255]
+    for c in s.chars() { for u in units(c) { out.push(u) } }
+    .Text { b: out }
+}
+priv fn units(c: u32) -> Vec<u8> {
+    if c < 0x1_0000 { return [(c >> 8).to_u8(), c.to_u8()] }
+    let (high, low) = (0xd800 + ((c - 0x1_0000) >> 10), 0xdc00 + ((c - 0x1_0000) & 0x3ff))
+    [(high >> 8).to_u8(), high.to_u8(), (low >> 8).to_u8(), low.to_u8()]
+}
+/// The other way around.
+pub fn said_by(b: [u8]) -> str {
+    if b.starts_with(b"\xfe\xff") { return wide(b[2..]) }
+    if b.starts_with(b"\xff\xfe") {
+        let out: Vec<u8> = []
+        for i in 1..b.len() / 2 {
+            out.push(b[i * 2 + 1])
+            out.push(b[i * 2])
+        }
+        return wide(out)
+    }
+    if b.starts_with(b"\xef\xbb\xbf") { return latin(b[3..]) }
+    let out = ""
+    for c in b { out = "$out${text_from(if c >= 128 && c < 160 { WINDOWS[c.to_u64()].to_u32() } else { c.to_u32() })}" }
+    out
+}
+
+pub fn writer() -> Writer {
+    let w = Writer { out: [], places: [], key: [], lock: .Nil, pictures: Map.new(), taken: Map.new(), chars: Map.new(), list: [], font: 0, meant: Map.new() }
+    for c in b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n" { w.out.push(c) }
+    w
+}
+priv const ID: [u8; 16] = b"bloody-ios-files"
+
+/// Everything written from now on can be read with one of two passwords only.
+pub fn Writer.lock_with(mut w: Writer, user: [u8], owner: [u8], rights: u32) {
+    let h = hashed(.Md5, [padded(if owner.is_empty() { user } else { owner })])
+    for _ in 0..50u64 { h = hashed(.Md5, [h]) }
+    let o = padded(user)
+    for i in 0..20u64 { o = rc4([c ^ i.to_u8() for c in h], o) }
+    let k = hashed(.Md5, [padded(user), o.clone(), [(rights >> (i * 8) & 255).to_u8() for i in 0..4u32], ID.to_vec()])
+    for _ in 0..50u64 { k = hashed(.Md5, [k]) }
+    let u = rc4(k, hashed(.Md5, [PADDING.to_vec(), ID.to_vec()]))
+    for i in 1..20u64 { u = rc4([c ^ i.to_u8() for c in k], u) }
+    while u.len() < 32 { u.push(0) }
+    w.key = k
+    let filter: Vec<(str, Value)> = [("Type", word("CryptFilter")), ("CFM", word("AESV2")), ("AuthEvent", word("DocOpen")), ("Length", amount(16.0))]
+    w.lock = .Dict { items: [
+        ("Filter", word("Standard")), ("V", amount(4.0)), ("R", amount(4.0)), ("Length", amount(128.0)), ("P", amount(rights.to_i32().to_f64())), ("O", .Text { b: o }), ("U", .Text { b: u })
+        ("CF", .Dict { items: [("StdCF", .Dict { items: filter })] }), ("StmF", word("StdCF")), ("StrF", word("StdCF"))
+    ] }
+}
+priv fn Writer.locked(w: Writer, b: [u8], n: u64) -> Vec<u8> {
+    let key = w.key.clone()
+    for i in 0..3u64 { key.push((n >> (i * 8) & 255).to_u8()) }
+    for c in b"\x00\x00sAlT" { key.push(c) }
+    key = hashed(.Md5, [key])
+    let start = hashed(.Md5, [key.clone(), [(b.len() & 255).to_u8()], ID.to_vec()])
+    let whole = b.to_vec()
+    let pad = 16 - b.len() % 16
+    for _ in 0..pad { whole.push(pad.to_u8()) }
+    let last = start.clone()
+    let out = start
+    for c in ciphers.Aes.new(key).chain(mut last, whole) { out.push(c) }
+    out
+}
+
+/// A number for an object that is written later.
+pub fn Writer.next_id(mut w: Writer) -> u64 {
+    w.places.push(0)
+    w.places.len()
+}
+pub fn Writer.add(mut w: Writer, v: Value) -> u64 {
+    let n = w.next_id()
+    w.put(n, v)
+    n
+}
+pub fn Writer.put(mut w: Writer, n: u64, v: Value) {
+    w.places[n - 1] = w.out.len()
+    w.say("$n 0 obj\n")
+    w.show(v, n)
+    w.say("\nendobj\n")
+}
+/// A stream; its bytes are packed unless `items` say how they are already.
+pub fn Writer.stream(mut w: Writer, n: u64, move items: Vec<(str, Value)>, b: [u8]) {
+    let data = b.to_vec()
+    if !items.any({ one => one.0 == "Filter" }) && b.len() > 40 {
+        data = std.compress.deflate.deflate_zlib(b)
+        items.push(("Filter", word("FlateDecode")))
+    }
+    if !w.key.is_empty() { data = w.locked(data, n) }
+    items = [(one.0.clone(), one.1.clone()) for one in items if one.0 != "Length"]
+    items.push(("Length", amount(data.len().to_f64())))
+    w.places[n - 1] = w.out.len()
+    w.say("$n 0 obj\n")
+    w.show(.Dict { items }, n)
+    w.say("stream\n")
+    for c in data { w.out.push(c) }
+    w.say("\nendstream\nendobj\n")
+}
+priv fn Writer.say(mut w: Writer, s: str) {
+    let b: [u8] = s
+    for c in b { w.out.push(c) }
+}
+priv fn Writer.show(mut w: Writer, v: Value, n: u64) {
+    match v {
+        .Nil => w.say("null")
+        .Flag { v } => w.say(if v { "true" } else { "false" })
+        .Number { v } => w.say(brief(v, 5))
+        .Ref { n } => w.say("$n 0 R")
+        .Word { s } => w.say(s)
+        .Name { s } => {
+            w.out.push('/')
+            let b: [u8] = s
+            for c in b {
+                if c > 32 && c < 127 && c != '#' && !is_mark(c) { w.out.push(c) } else {
+                    w.out.push('#')
+                    for d in two_digits(c) { w.out.push(d) }
+                }
+            }
+        }
+        .Text { b } => {
+            let shown = if w.key.is_empty() || n == 0 { b.clone() } else { w.locked(b, n) }
+            w.out.push('<')
+            for c in shown { for d in two_digits(c) { w.out.push(d) } }
+            w.out.push('>')
+        }
+        .List { items } => {
+            w.out.push('[')
+            for i in 0..items.len() {
+                if i > 0 { w.out.push(32) }
+                w.show(items[i], n)
+            }
+            w.out.push(']')
+        }
+        .Dict { items } | .Stream { items, .. } => {
+            w.say("<<")
+            for (name, one) in items {
+                w.show(word(name), n)
+                w.out.push(32)
+                w.show(one, n)
+            }
+            w.say(">>")
+        }
+    }
+}
+priv fn two_digits(c: u8) -> [u8; 2] {
+    let digits = b"0123456789abcdef"
+    [digits[(c >> 4).to_u64()], digits[(c & 15).to_u64()]]
+}
+/// A number with at most so many places, without zeros at the end.
+fn brief(v: f64, places: u32) -> str {
+    if !(v.abs() < 1.0e12) { return "0" }
+    let by: i64 = 1
+    for _ in 0..places { by *= 10 }
+    let n = (v * by.to_f64()).round().to_i64()
+    let sign = if n < 0 { "-" } else { "" }
+    n = n.abs()
+    let (whole, part) = (n / by, n % by)
+    if part == 0 { return if whole == 0 { "0" } else { "$sign$whole" } }
+    let digits = "${by + part}"
+    let end = digits.len()
+    while digits[end - 1..end] == "0" { end -= 1 }
+    "$sign$whole.${digits[1..end]}"
+}
+
+/// The end of the file: where everything is.
+pub fn Writer.finish(mut w: Writer, root: u64, info: u64) -> Vec<u8> {
+    if w.font != 0 { w.finish_font() }
+    let lock: u64 = 0
+    if !w.key.is_empty() {
+        lock = w.next_id()
+        w.places[lock - 1] = w.out.len()
+        w.say("$lock 0 obj\n")
+        w.show(w.lock.clone(), 0)
+        w.say("\nendobj\n")
+    }
+    let at = w.out.len()
+    w.say("xref\n0 ${w.places.len() + 1}\n0000000000 65535 f \n")
+    for i in 0..w.places.len() {
+        let digits = "${10_000_000_000 + w.places[i]}"
+        w.say(if w.places[i] == 0 { "0000000000 00000 f \n" } else { "${digits[1..]} 00000 n \n" })
+    }
+    let id = Value.Text { b: ID.to_vec() }
+    let items: Vec<(str, Value)> = [("Size", amount((w.places.len() + 1).to_f64())), ("Root", ref_to(root)), ("ID", .List { items: [id.clone(), id] })]
+    if info != 0 { items.push(("Info", ref_to(info))) }
+    if lock != 0 { items.push(("Encrypt", ref_to(lock))) }
+    w.say("trailer\n")
+    w.show(.Dict { items }, 0)
+    w.say("\nstartxref\n$at\n%%EOF\n")
+    std.mem.take(mut w.out)
+}
+
+// ---- things of other files ----
+
+/// The following objects come from another file.
+pub fn Writer.from_other(mut w: Writer) { w.taken = Map.new() }
+/// `v` with everything it names, written here. Pages and what leads up to them are not followed: they are
+/// taken one by one, and `none` stands for one that is not.
+pub fn Writer.take_over(mut w: Writer, mut f: File, v: Value, deep: u64) -> Value {
+    if deep > 60 { return .Nil }
+    match v {
+        .Ref { n } => {
+            if w.taken.contains(n) { return ref_to(w.taken.get(n) ?? 0) }
+            let one = f.object(n)
+            let kind = one.raw("Type").word()
+            if kind == "Page" || kind == "Pages" || kind == "Catalog" { return .Nil }
+            let m = w.next_id()
+            let _ = w.taken.insert(n, m)
+            if one.is_stream() {
+                let items: Vec<(str, Value)> = []
+                for (name, part) in one.entries() { if name != "Length" { items.push((name.clone(), w.take_over(mut f, part, deep + 1))) } }
+                w.stream(m, items, f.packed_bytes(one))
+            } else {
+                let mine = w.take_over(mut f, one, deep + 1)
+                w.put(m, mine)
+            }
+            ref_to(m)
+        }
+        .List { items } => {
+            let out: Vec<Value> = []
+            for one in items { out.push(w.take_over(mut f, one, deep + 1)) }
+            .List { items: out }
+        }
+        .Dict { items } => {
+            let out: Vec<(str, Value)> = []
+            for (name, one) in items { if name != "Parent" || deep > 1 { out.push((name.clone(), w.take_over(mut f, one, deep + 1))) } }
+            .Dict { items: out }
+        }
+        _ => v.clone()
+    }
+}
+/// The bytes of a stream as they are in the file, but without their lock.
+fn File.packed_bytes(f: File, v: Value) -> Vec<u8> {
+    match v {
+        .Stream { from, to, n, .. } => {
+            let b = f.b[from..to].to_vec()
+            if f.locks == Lock.None { b } else { f.lock_off(b, n) }
+        }
+        _ => []
+    }
+}
+
+// ---- our own drawings ----
+
+priv struct Sheet {
+    text: Vec<u8>
+    things: Vec<(str, Value)>
+    states: Vec<(str, Value)>
+    patterns: Vec<(str, Value)>
+    writes: bool
+}
+priv fn Sheet.say(mut s: Sheet, t: str) {
+    let b: [u8] = t
+    for c in b { s.text.push(c) }
+    s.text.push(10)
+}
+priv fn Sheet.resources(s: Sheet, w: Writer) -> Value {
+    let out: Vec<(str, Value)> = []
+    if !s.things.is_empty() { out.push(("XObject", .Dict { items: s.things.clone() })) }
+    if !s.states.is_empty() { out.push(("ExtGState", .Dict { items: s.states.clone() })) }
+    if !s.patterns.is_empty() { out.push(("Pattern", .Dict { items: s.patterns.clone() })) }
+    if s.writes { out.push(("Font", .Dict { items: [("T", ref_to(w.font))] })) }
+    .Dict { items: out }
+}
+
+/// What operations draw, as a program and what it needs. `t` leads from their coordinates to those of
+/// the page or part that the program is for.
+pub fn Writer.program(mut w: Writer, ops: [draw.Op], t: geo.Affine) -> (Vec<u8>, Value) needs { std.Unsafe, k.Sys } {
+    let s = Sheet { text: [], things: [], states: [], patterns: [], writes: false }
+    if !(t.a == 1.0 && t.b == 0.0 && t.c == 0.0 && t.d == 1.0 && t.tx == 0.0 && t.ty == 0.0) { s.say(numbers_of_matrix(t)) }
+    w.inks(mut s, ops, t, 0)
+    let res = s.resources(w)
+    (s.text, res)
+}
+/// A page of `w` by `h` points. Its parent is filled in by [[Writer.book]].
+pub fn Writer.page(mut w: Writer, ops: [draw.Op], width: f64, height: f64, parent: u64, more: [(str, Value)]) -> u64 needs { std.Unsafe, k.Sys } {
+    let (text, res) = w.program(ops, geo.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: height })
+    let c = w.next_id()
+    w.stream(c, [], text)
+    let items: Vec<(str, Value)> = [("Type", word("Page")), ("Parent", ref_to(parent)), ("MediaBox", row([0.0, 0.0, width, height])), ("Resources", res), ("Contents", ref_to(c))]
+    for one in more { items.push((one.0.clone(), one.1.clone())) }
+    w.add(.Dict { items })
+}
+/// The tree of pages, whose number was given out before, and the root over it.
+pub fn Writer.book(mut w: Writer, tree: u64, pages: [u64], more: [(str, Value)]) -> u64 {
+    w.put(tree, .Dict { items: [("Type", word("Pages")), ("Kids", .List { items: [ref_to(n) for n in pages] }), ("Count", amount(pages.len().to_f64()))] })
+    let items: Vec<(str, Value)> = [("Type", word("Catalog")), ("Pages", ref_to(tree))]
+    for one in more { items.push((one.0.clone(), one.1.clone())) }
+    w.add(.Dict { items })
+}
+
+priv fn numbers_of_matrix(t: geo.Affine) -> str { "${brief(t.a, 6)} ${brief(t.b, 6)} ${brief(t.c, 6)} ${brief(t.d, 6)} ${brief(t.tx, 4)} ${brief(t.ty, 4)} cm" }
+priv fn color_words(c: u32, op: str) -> str { "${brief((c >> 24).to_f64() / 255.0, 4)} ${brief((c >> 16 & 255).to_f64() / 255.0, 4)} ${brief((c >> 8 & 255).to_f64() / 255.0, 4)} $op" }
+priv fn affine_of(m: draw.Matrix) -> geo.Affine { geo.Affine { a: m.a.to_f64(), b: m.b.to_f64(), c: m.c.to_f64(), d: m.d.to_f64(), tx: m.x.to_f64(), ty: m.y.to_f64() } }
+
+priv fn Sheet.path(mut s: Sheet, path: [f32]) {
+    let at: u64 = 0
+    while at < path.len() {
+        let n = draw.piece_length(path, at) ?? return
+        let v = path[at]
+        let line = ""
+        for i in at + 1..at + n { line = "$line${brief(path[i].to_f64(), 3)} " }
+        if v == draw.CLOSE { s.say("h") } else if v == draw.MOVE { s.say("${line}m") } else if v == draw.LINE { s.say("${line}l") } else if v == draw.CURVE { s.say("${line}c") }
+        at += n
+    }
+}
+priv fn Sheet.opacity(mut s: Sheet, a: f64) {
+    let n = (std.num.clamp(a, 0.0, 1.0) * 1000.0).round().to_u64()
+    let name = "a$n"
+    if !s.states.any({ one => one.0 == name }) { s.states.push((name.clone(), .Dict { items: [("ca", amount(n.to_f64() / 1000.0)), ("CA", amount(n.to_f64() / 1000.0))] })) }
+    s.say("/$name gs")
+}
+/// Sets the color and says whether anything will show.
+priv fn Sheet.color(mut s: Sheet, c: u32, alpha: f64, op: str) -> bool {
+    if (c & 255) == 0 || alpha <= 0.0 { return false }
+    s.opacity((c & 255).to_f64() / 255.0 * alpha)
+    s.say(color_words(c, op))
+    true
+}
+priv fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<f32> {
+    if r <= 0.0 { return boxed(geo.IDENTITY, geo.rect(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())) }
+    let out: Vec<f32> = []
+    draw.add_rounded(mut out, x, y, w, h, r, false)
+    out
+}
+
+priv fn Writer.inks(mut w: Writer, mut s: Sheet, ops: [draw.Op], start: geo.Affine, deep: u64) needs { std.Unsafe, k.Sys } {
+    if deep > 12 { return }
+    let held: Vec<(f64, geo.Affine)> = []
+    let (alpha, t) = (1.0f64, start)
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i].clone()
+        i += 1
+        if draw.opens(op) { held.push((alpha, t)) }
+        match op {
+            .Push { x, y, w: pw, h: ph, a, b, c, d, opacity, clip, radius, .. } => {
+                s.say("q")
+                let (mx, my) = (pw.to_f64() / 2.0, ph.to_f64() / 2.0)
+                let own = geo.Affine { a: a.to_f64(), b: b.to_f64(), c: c.to_f64(), d: d.to_f64(), tx: 0.0, ty: 0.0 }
+                own.tx = x.to_f64() + mx - own.a * mx - own.c * my
+                own.ty = y.to_f64() + my - own.b * mx - own.d * my
+                s.say(numbers_of_matrix(own))
+                t = own.then(t)
+                alpha *= opacity.to_f64()
+                if clip {
+                    s.path(rounded(0.0, 0.0, pw, ph, radius))
+                    s.say("W n")
+                }
+            }
+            .Pop => {
+                s.say("Q")
+                if (try held.pop()).ok() is .Some(old) {
+                    alpha = old.0
+                    t = old.1
+                }
+            }
+            .Clip { path, even_odd } => {
+                s.say("q")
+                if path.is_empty() { s.say("0 0 m") } else { s.path(path) }
+                s.say(if even_odd { "W* n" } else { "W n" })
+            }
+            .Group { opacity, blend, .. } => {
+                if blend == draw.DESTINATION_IN {
+                    // What is left of a picture: the file shows all of it.
+                    let open: u64 = 1
+                    while i < ops.len() && open > 0 {
+                        if draw.opens(ops[i]) { open += 1 }
+                        if ops[i] is .Pop { open -= 1 }
+                        i += 1
+                    }
+                    let _ = (try held.pop()).ok()
+                    continue
+                }
+                s.say("q")
+                alpha *= opacity.to_f64()
+                for one in BLENDS { if one.1 == blend {
+                    let name = one.0.clone()
+                    if !s.states.any({ q => q.0 == name }) { s.states.push((name.clone(), .Dict { items: [("BM", word(name))] })) }
+                    s.say("/$name gs")
+                } }
+            }
+            .Warp { by } => {
+                s.say("q")
+                if by.len() >= 9 && by[8] != 0.0 {
+                    let own = geo.Affine { a: by[0].to_f64(), b: by[1].to_f64(), c: by[3].to_f64(), d: by[4].to_f64(), tx: by[6].to_f64(), ty: by[7].to_f64() }
+                    s.say(numbers_of_matrix(own))
+                    t = own.then(t)
+                }
+            }
+            .Rect { x, y, w: pw, h: ph, radius, color } => { if s.color(color, alpha, "rg") {
+                s.path(rounded(x, y, pw, ph, radius))
+                s.say("f")
+            } }
+            .Border { x, y, w: pw, h: ph, radius, width, color } => { if s.color(color, alpha, "RG") {
+                let half = width / 2.0
+                s.say("${brief(width.to_f64(), 3)} w")
+                s.path(rounded(x + half, y + half, pw - width, ph - width, std.num.max(radius - half, 0.0)))
+                s.say("S")
+            } }
+            .Path { points, stroke, color } => {
+                if s.color(color, alpha, if stroke > 0.0 { "RG" } else { "rg" }) {
+                    let round = !points.is_empty() && points[0] == draw.ROUND
+                    if stroke > 0.0 { s.say("${brief(stroke.to_f64(), 3)} w ${if round { "1 J 1 j" } else { "0 J 0 j" }}") }
+                    s.path(points)
+                    s.say(if stroke > 0.0 { "S" } else { "f" })
+                }
+            }
+            .Text { x, y, size, weight, color, text } => {
+                if s.color(color, alpha, "rg") {
+                    s.path(typeset.outline_of(op).points(false))
+                    s.say("f")
+                }
+                let letters: Vec<(u32, f64)> = []
+                let before = ""
+                for c in text.chars() {
+                    let code: u32 = c
+                    letters.push((code, if before.is_empty() { 0.0 } else { draw.text_width(before, size.to_f64(), weight) }))
+                    before.push_char(c)
+                }
+                w.beneath(mut s, x.to_f64(), y.to_f64(), size.to_f64(), letters)
+            }
+            .Glyphs { x, y, size, font, color, letters, .. } => {
+                if s.color(color, alpha, "rg") {
+                    s.path(typeset.outline_of(op).points(false))
+                    s.say("f")
+                }
+                w.learn(font)
+                let known = w.meant.get(font) ?? Map.new()
+                let row: Vec<(u32, f64)> = []
+                for one in letters { if known.contains(one.glyph) && one.y == 0.0 { row.push((known.get(one.glyph) ?? 32, one.x.to_f64())) } }
+                w.beneath(mut s, x.to_f64(), y.to_f64(), size.to_f64(), row)
+            }
+            .Gradient { x, y, w: pw, h: ph, radius, x0, y0, x1, y1, from, to } => {
+                let (dx, dy) = ((x1 - x0) * pw, (y1 - y0) * ph)
+                let paint = draw.Paint.Gradient { kind: draw.LINEAR, spread: draw.PAD, mixing: 0, place: draw.Matrix { a: dx, b: dy, c: -dy, d: dx, x: x + x0 * pw, y: y + y0 * ph }, from: 0.0, to: 1.0, stops: [draw.Stop { at: 0.0, color: from }, draw.Stop { at: 1.0, color: to }] }
+                w.painted(mut s, rounded(x, y, pw, ph, radius), false, .None, paint, alpha, t, deep)
+            }
+            .Fill { path, even_odd, paint } => w.painted(mut s, path, even_odd, .None, paint, alpha, t, deep)
+            .Stroke { path, line, paint } => w.painted(mut s, path, false, .Some(line.clone()), paint, alpha, t, deep)
+            .Image { x, y, w: pw, h: ph, hash } => w.laid(mut s, hash, geo.Affine { a: pw.to_f64(), b: 0.0, c: 0.0, d: ph.to_f64(), tx: x.to_f64(), ty: y.to_f64() }, alpha, deep)
+            // Light and glass are for screens.
+            .Shadow { .. } | .Blur { .. } => {}
+        }
+    }
+}
+
+/// Letters that nobody sees, for searching: where each is from the left end of the line.
+priv fn Writer.beneath(mut w: Writer, mut s: Sheet, x: f64, y: f64, size: f64, letters: [(u32, f64)]) {
+    if letters.is_empty() || size <= 0.0 { return }
+    if w.font == 0 { w.font = w.next_id() }
+    s.writes = true
+    let line = "BT /T ${brief(size, 3)} Tf 3 Tr 1 0 0 -1 ${brief(x + letters[0].1, 3)} ${brief(y, 3)} Tm ["
+    for i in 0..letters.len() {
+        let c = letters[i].0
+        if !w.chars.contains(c) {
+            w.list.push(c)
+            let _ = w.chars.insert(c, w.list.len().to_u32())
+        }
+        line = "$line<${four(w.chars.get(c) ?? 0)}>"
+        // All are said to be half as wide as high; the rest is a step.
+        if i + 1 < letters.len() { line = "$line${brief(500.0 - (letters[i + 1].1 - letters[i].1) * 1000.0 / size, 0)}" }
+    }
+    s.say("$line] TJ ET")
+}
+/// Finds out which letters the glyphs of a font are.
+priv fn Writer.learn(mut w: Writer, font: u64) needs { std.Unsafe, k.Sys } {
+    if w.meant.contains(font) { return }
+    let known: Map<u32, u32> = Map.new()
+    if images.find(font) is .Some(file) { provide { draw.sfnt.File.Of(file.view_of()) } {
+        if draw.sfnt.open(0) is .Some(x) && x.cmap != 0 {
+            for c in 32..0x3000u32 {
+                let g = x.glyph(c).to_u32()
+                if g != 0 && !known.contains(g) { let _ = known.insert(g, c) }
+            }
+        }
+    } }
+    let _ = w.meant.insert(font, known)
+}
+priv fn Writer.finish_font(mut w: Writer) {
+    let map = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Text def\n/CMapType 2 def\n1 begincodespacerange\n<0000><ffff>\nendcodespacerange\n"
+    let at: u64 = 0
+    while at < w.list.len() {
+        let end = std.num.min(at + 100, w.list.len())
+        map = "$map${end - at} beginbfchar\n"
+        for i in at..end {
+            let to = ""
+            for c in units(w.list[i]) { to = "$to${latin(two_digits(c))}" }
+            map = "$map<${four((i + 1).to_u32())}><$to>\n"
+        }
+        map = "${map}endbfchar\n"
+        at = end
+    }
+    map = "${map}endcmap\nend\nend\n"
+    let said = w.next_id()
+    w.stream(said, [], map)
+    let about = w.add(.Dict { items: [("Type", word("FontDescriptor")), ("FontName", word("Helvetica")), ("Flags", amount(4.0)), ("FontBBox", row([0.0, -250.0, 1000.0, 1000.0])), ("ItalicAngle", amount(0.0)), ("Ascent", amount(770.0)), ("Descent", amount(-230.0)), ("CapHeight", amount(717.0)), ("StemV", amount(80.0))] })
+    let system = Value.Dict { items: [("Registry", .Text { b: b"Adobe".to_vec() }), ("Ordering", .Text { b: b"Identity".to_vec() }), ("Supplement", amount(0.0))] }
+    let one = w.add(.Dict { items: [("Type", word("Font")), ("Subtype", word("CIDFontType2")), ("BaseFont", word("Helvetica")), ("CIDSystemInfo", system), ("FontDescriptor", ref_to(about)), ("DW", amount(500.0))] })
+    w.put(w.font, .Dict { items: [("Type", word("Font")), ("Subtype", word("Type0")), ("BaseFont", word("Helvetica")), ("Encoding", word("Identity-H")), ("DescendantFonts", .List { items: [ref_to(one)] }), ("ToUnicode", ref_to(said))] })
+}
+
+priv fn Writer.painted(mut w: Writer, mut s: Sheet, path: [f32], even_odd: bool, line: Option<draw.Line>, paint: draw.Paint, alpha: f64, t: geo.Affine, deep: u64) needs { std.Unsafe, k.Sys } {
+    if path.is_empty() { return }
+    if line is .Some(l) {
+        s.say("${brief(l.width.to_f64(), 3)} w ${l.cap} J ${l.join} j ${brief(std.num.max(l.miter.to_f64(), 1.0), 2)} M")
+        let dashes = ""
+        for d in l.dashes { dashes = "$dashes${brief(d.to_f64(), 3)} " }
+        s.say("[$dashes] ${brief(l.phase.to_f64(), 3)} d")
+    }
+    let does = if line is .Some(_) { "S" } else if even_odd { "f*" } else { "f" }
+    let op = if line is .Some(_) { "RG" } else { "rg" }
+    match paint {
+        .Color { color } => { if s.color(color, alpha, op) {
+            s.path(path)
+            s.say(does)
+        } }
+        .Gradient { kind, place, from, to, stops, .. } => {
+            if stops.is_empty() { return }
+            if kind == draw.ANGULAR || stops.len() == 1 {
+                if s.color(stops[0].color, alpha, op) {
+                    s.path(path)
+                    s.say(does)
+                }
+                return
+            }
+            let shading: Vec<(str, Value)> = [("ColorSpace", word("DeviceRGB")), ("Extend", .List { items: [.Flag { v: true }, .Flag { v: true }] }), ("Function", ramp_of(stops))]
+            if kind == draw.LINEAR {
+                shading.push(("ShadingType", amount(2.0)))
+                shading.push(("Coords", row([from.to_f64(), 0.0, to.to_f64(), 0.0])))
+            } else {
+                shading.push(("ShadingType", amount(3.0)))
+                shading.push(("Coords", row([0.0, 0.0, from.to_f64(), 0.0, 0.0, to.to_f64()])))
+            }
+            let m = affine_of(place).then(t)
+            let n = w.add(.Dict { items: [("Type", word("Pattern")), ("PatternType", amount(2.0)), ("Matrix", row([m.a, m.b, m.c, m.d, m.tx, m.ty])), ("Shading", .Dict { items: shading })] })
+            s.patterns.push(("p$n", ref_to(n)))
+            let least = 255.0f64
+            for one in stops { least = std.num.min(least, (one.color & 255).to_f64()) }
+            s.opacity(alpha * least / 255.0)
+            s.say(if line is .Some(_) { "/Pattern CS /p$n SCN" } else { "/Pattern cs /p$n scn" })
+            s.path(path)
+            s.say(does)
+        }
+        .Picture { hash, place, tile, .. } => {
+            s.say("q")
+            s.path(path)
+            s.say(if even_odd { "W* n" } else { "W n" })
+            let own = affine_of(place)
+            if tile {
+                // As often as it takes to cover the path.
+                let (x0, y0, x1, y1) = extent(path)
+                let r = own.inverse().apply_rect(geo.rect(x0, y0, x1 - x0, y1 - y0))
+                if r.w * r.h < 2500.0 { for j in 0..(r.y + r.h).ceil().to_i64() - r.y.floor().to_i64() { for i in 0..(r.x + r.w).ceil().to_i64() - r.x.floor().to_i64() {
+                    w.laid(mut s, hash, geo.translation(r.x.floor() + i.to_f64(), r.y.floor() + j.to_f64()).then(own), alpha, deep)
+                } } }
+            } else { w.laid(mut s, hash, own, alpha, deep) }
+            s.say("Q")
+        }
+        .Mesh { colors, .. } => { if !colors.is_empty() && s.color(colors[0], alpha, op) {
+            s.path(path)
+            s.say(does)
+        } }
+        .Glass { .. } => {}
+    }
+}
+priv fn extent(path: [f32]) -> (f64, f64, f64, f64) {
+    let (x0, y0, x1, y1) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    let at: u64 = 0
+    while at < path.len() {
+        let n = draw.piece_length(path, at) ?? break
+        for i in 0..(n - 1) / 2 {
+            let (x, y) = (path[at + 1 + i * 2].to_f64(), path[at + 2 + i * 2].to_f64())
+            x0 = std.num.min(x0, x)
+            y0 = std.num.min(y0, y)
+            x1 = std.num.max(x1, x)
+            y1 = std.num.max(y1, y)
+        }
+        at += n
+    }
+    if x1 < x0 { (0.0, 0.0, 0.0, 0.0) } else { (x0, y0, x1, y1) }
+}
+priv fn ramp_of(stops: [draw.Stop]) -> Value {
+    let parts: Vec<Value> = []
+    let bounds: Vec<f64> = []
+    let encode: Vec<f64> = []
+    for i in 0..stops.len() - 1 {
+        let (a, b) = (stops[i].color, stops[i + 1].color)
+        parts.push(.Dict { items: [("FunctionType", amount(2.0)), ("Domain", row([0.0, 1.0])), ("N", amount(1.0)), ("C0", three(a)), ("C1", three(b))] })
+        if i > 0 { bounds.push(std.num.clamp(stops[i].at.to_f64(), if bounds.is_empty() { 0.0 } else { bounds[bounds.len() - 1] }, 1.0)) }
+        encode.push(0.0)
+        encode.push(1.0)
+    }
+    if parts.len() == 1 { return parts[0].clone() }
+    .Dict { items: [("FunctionType", amount(3.0)), ("Domain", row([0.0, 1.0])), ("Functions", .List { items: parts }), ("Bounds", row(bounds)), ("Encode", row(encode))] }
+}
+priv fn three(c: u32) -> Value { row([(c >> 24).to_f64() / 255.0, (c >> 16 & 255).to_f64() / 255.0, (c >> 8 & 255).to_f64() / 255.0]) }
+
+/// A picture in the square that `t` makes of the unit square.
+priv fn Writer.laid(mut w: Writer, mut s: Sheet, hash: u64, t: geo.Affine, alpha: f64, deep: u64) needs { std.Unsafe, k.Sys } {
+    let n = w.pictures.get(hash) ?? 0
+    if n == 0 {
+        n = w.picture_object(images.find(hash) ?? return, deep)
+        if n == 0 { return }
+        let _ = w.pictures.insert(hash, n)
+    }
+    let name = "i$n"
+    if !s.things.any({ one => one.0 == name }) { s.things.push((name.clone(), ref_to(n))) }
+    s.say("q")
+    s.opacity(alpha)
+    s.say(numbers_of_matrix((geo.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 1.0 }).then(t)))
+    s.say("/$name Do Q")
+}
+priv fn Writer.picture_object(mut w: Writer, file: [u8], deep: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if draw.is_list(file) {
+        // A drawing stays one; it fills the unit square.
+        let list = draw.decode(file) catch { _ => return 0 }
+        if list.width <= 0.0 || list.height <= 0.0 { return 0 }
+        let own = Sheet { text: [], things: [], states: [], patterns: [], writes: false }
+        let t = geo.Affine { a: 1.0 / list.width.to_f64(), b: 0.0, c: 0.0, d: -1.0 / list.height.to_f64(), tx: 0.0, ty: 1.0 }
+        own.say(numbers_of_matrix(t))
+        w.inks(mut own, list.ops, t, deep + 1)
+        let n = w.next_id()
+        let res = own.resources(w)
+        w.stream(n, [("Type", word("XObject")), ("Subtype", word("Form")), ("BBox", row([0.0, 0.0, 1.0, 1.0])), ("Resources", res)], own.text)
+        return n
+    }
+    let head: Vec<(str, Value)> = [("Type", word("XObject")), ("Subtype", word("Image")), ("BitsPerComponent", amount(8.0))]
+    if jpeg_head(file) is .Some(p) && draw.jpeg.size(file) is .Some(seen) && seen.0 == p.0 && seen.1 == p.1 && place_of(file[..std.num.min(file.len(), 64)], b"Exif", 0) is .None {
+        head.push(("Width", amount(p.0.to_f64())))
+        head.push(("Height", amount(p.1.to_f64())))
+        head.push(("ColorSpace", word(if p.2 == 1 { "DeviceGray" } else { "DeviceRGB" })))
+        head.push(("Filter", word("DCTDecode")))
+        let n = w.next_id()
+        w.stream(n, head, file)
+        return n
+    }
+    let m = draw.read_picture(file) catch { _ => return 0 }
+    head.push(("Width", amount(m.w.to_f64())))
+    head.push(("Height", amount(m.h.to_f64())))
+    head.push(("ColorSpace", word("DeviceRGB")))
+    let clear = false
+    for i in 0..m.w * m.h { if m.pixels[i * 4 + 3] != 255 { clear = true } }
+    if !clear && draw.jpeg.is_one(file) {
+        head.push(("Filter", word("DCTDecode")))
+        let n = w.next_id()
+        w.stream(n, head, draw.jpeg.write(m, 0.9))
+        return n
+    }
+    let colors: Vec<u8> = Vec.with_capacity(m.w * m.h * 3)
+    let cover: Vec<u8> = []
+    for i in 0..m.w * m.h {
+        let a = m.pixels[i * 4 + 3].to_u32()
+        // The file wants colors as if nothing were transparent.
+        for j in 0..3u64 { colors.push(if a == 0 { 0 } else { std.num.min((m.pixels[i * 4 + j].to_u32() * 255 + a / 2) / a, 255).to_u8() }) }
+        if clear { cover.push(a.to_u8()) }
+    }
+    if clear {
+        let c = w.next_id()
+        w.stream(c, [("Type", word("XObject")), ("Subtype", word("Image")), ("BitsPerComponent", amount(8.0)), ("Width", amount(m.w.to_f64())), ("Height", amount(m.h.to_f64())), ("ColorSpace", word("DeviceGray"))], cover)
+        head.push(("SMask", ref_to(c)))
+    }
+    let n = w.next_id()
+    w.stream(n, head, colors)
+    n
+}
+/// Width, height and how many colors a JPEG file has.
+priv fn jpeg_head(b: [u8]) -> Option<(u64, u64, u64)> {
+    if !draw.jpeg.is_one(b) { return .None }
+    let at: u64 = 2
+    while at + 9 < b.len() && b[at] == 255 {
+        let kind = b[at + 1]
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+            let n = b[at + 9].to_u64()
+            return if n == 1 || n == 3 { .Some((big(b, at + 7, 2), big(b, at + 5, 2), n)) } else { .None }
+        }
+        at += 2 + big(b, at + 2, 2)
+    }
+    .None
+}
