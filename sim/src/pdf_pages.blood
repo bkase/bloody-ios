@@ -1,0 +1,793 @@
+/// Pages: a tree of them, and for each a program that says what is drawn. It is played here into the same
+/// operations that everything else on the screen is drawn with, in points from the upper left corner of
+/// the page as a reader sees it; the letters are noted with their places, for whoever searches them.
+namespace pdf
+
+pub struct Page {
+    pub n: u64
+    pub about: Value
+    pub res: Value
+    pub media: geo.Rect
+    pub crop: geo.Rect
+    /// Quarters of a turn, clockwise.
+    pub turns: u64
+}
+
+/// A letter, or several that are drawn as one, and its box in the page's own coordinates.
+pub struct Mark {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub size: f64
+    pub lettering: u32
+    pub color: u32
+    /// The box turns with its line: how far up the line leads for a step to the right.
+    pub turned: bool
+}
+
+pub struct Drawn {
+    pub ops: Vec<draw.Op>
+    /// Pictures and fonts that the operations name.
+    pub files: Vec<(u64, Vec<u8>)>
+    pub marks: Vec<Mark>
+    pub w: f64
+    pub h: f64
+}
+
+const MOST_PAGES: u64 = 50_000
+
+pub fn File.pages(mut f: File) -> Vec<Page> {
+    let out: Vec<Page> = []
+    let root = root_of(mut f)
+    let seen: Map<u64, bool> = Map.new()
+    f.branch(root.raw("Pages"), Page { n: 0, about: .Nil, res: .Nil, media: geo.rect(0.0, 0.0, 612.0, 792.0), crop: geo.null_rect(), turns: 0 }, mut out, mut seen, 0)
+    if out.is_empty() {
+        // Without a tree everything that calls itself a page is one.
+        let all = f.numbers()
+        for n in all { if f.get(f.object(n), "Type").word() == "Page" { f.branch(.Ref { n }, Page { n: 0, about: .Nil, res: .Nil, media: geo.rect(0.0, 0.0, 612.0, 792.0), crop: geo.null_rect(), turns: 0 }, mut out, mut seen, 0) } }
+    }
+    out
+}
+fn File.box(mut f: File, v: Value) -> Option<geo.Rect> {
+    let r = f.reals(v)
+    if r.len() < 4 { return .None }
+    .Some(geo.rect(std.num.min(r[0], r[2]), std.num.min(r[1], r[3]), (r[2] - r[0]).abs(), (r[3] - r[1]).abs()))
+}
+priv fn File.branch(mut f: File, raw: Value, above: Page, mut out: Vec<Page>, mut seen: Map<u64, bool>, deep: u64) {
+    if deep > 60 || out.len() >= MOST_PAGES { return }
+    let n: u64 = match raw { .Ref { n } => n, _ => 0 }
+    if n != 0 {
+        if seen.contains(n) { return }
+        let _ = seen.insert(n, true)
+    }
+    let v = f.seen(raw)
+    if v.entries().is_empty() { return }
+    let res = f.get(v, "Resources")
+    let page = Page { n, about: v.clone(), res: if res.is_nil() { above.res.clone() } else { res }, media: above.media, crop: above.crop, turns: above.turns }
+    if f.box(v.raw("MediaBox")) is .Some(r) && r.w > 0.0 && r.h > 0.0 { page.media = r }
+    if f.box(v.raw("CropBox")) is .Some(r) && r.w > 0.0 && r.h > 0.0 { page.crop = r }
+    if v.has("Rotate") { page.turns = ((f.real(v, "Rotate", 0.0) / 90.0).round().to_i64() & 3).to_u64() }
+    let kids = f.list(v.raw("Kids"))
+    if !kids.is_empty() || f.get(v, "Type").word() == "Pages" {
+        for one in kids { f.branch(one, page, mut out, mut seen, deep + 1) }
+        return
+    }
+    page.crop = if page.crop.is_null() { page.media } else {
+        let both = page.crop.intersect(page.media)
+        if both.is_null() || both.is_empty() { page.media } else { both }
+    }
+    out.push(page)
+}
+
+/// Takes the page's own coordinates to points from the corner of `box`, turned as the page is.
+pub fn Page.place(page: Page, box: geo.Rect) -> geo.Affine {
+    let t = geo.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: -box.x, ty: box.y + box.h }
+    match page.turns {
+        1 => t.then(geo.Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, tx: box.h, ty: 0.0 })
+        2 => t.then(geo.Affine { a: -1.0, b: 0.0, c: 0.0, d: -1.0, tx: box.w, ty: box.h })
+        3 => t.then(geo.Affine { a: 0.0, b: -1.0, c: 1.0, d: 0.0, tx: 0.0, ty: box.w })
+        _ => t
+    }
+}
+
+// ---- drawing ----
+
+enum Ink { Color { rgb: u32 }, Shape { name: str, base: u32 } }
+
+struct Look {
+    ctm: geo.Affine
+    fill: Ink
+    stroke: Ink
+    fill_in: u64
+    stroke_in: u64
+    fill_alpha: f64
+    stroke_alpha: f64
+    line: draw.Line
+    blend: u32
+    /// What has to be drawn after something, so that only its part is left.
+    mask: Vec<draw.Op>
+    face: Option<u64>
+    size: f64
+    gap: f64
+    word_gap: f64
+    wide: f64
+    lead: f64
+    rise: f64
+    mode: u64
+}
+
+struct Painter {
+    ops: Vec<draw.Op>
+    files: Vec<(u64, Vec<u8>)>
+    marks: Vec<Mark>
+    faces: Vec<Face>
+    keys: Vec<str>
+    spaces: Vec<Space>
+    /// From the page to its own coordinates, for notes about letters.
+    back: geo.Affine
+    base: geo.Affine
+    w: f64
+    h: f64
+    hidden: Vec<u64>
+    /// How many hidden things we are in.
+    dark: u64
+    /// In a letter or a pattern that has no colors of its own.
+    pale: bool
+    steps: u64
+    quiet: u64
+}
+
+/// Draws a page. With `notes`, what readers have written on it too.
+pub fn File.draw_page(mut f: File, page: Page, box: geo.Rect, notes: bool) -> Drawn needs { std.Unsafe, k.Sys } {
+    let t = page.place(box)
+    let (w, h) = if page.turns % 2 == 1 { (box.h, box.w) } else { (box.w, box.h) }
+    let p = Painter { ops: [], files: [], marks: [], faces: [], keys: [], spaces: [.Gray, .Rgb, .Inks], back: t.inverse(), base: t, w, h, hidden: [], dark: 0, pale: false, steps: 0, quiet: 0 }
+    let layers = f.get(f.get(root_of(mut f), "OCProperties"), "D")
+    for one in f.list(layers.raw("OFF")) { if one is .Ref { n } { p.hidden.push(n) } }
+    let look = first_look(t)
+    let program: Vec<u8> = []
+    let raw = page.about.raw("Contents")
+    if f.seen(raw).is_stream() { program = f.data(f.seen(raw)).0 } else {
+        for one in f.list(raw) {
+            let part = f.seen(one)
+            for c in f.data(part).0 { program.push(c) }
+            program.push(10)
+        }
+    }
+    f.play(mut p, program, page.res, "p", look, 0)
+    if notes { for one in f.list(page.about.raw("Annots")) {
+        let v = f.seen(one)
+        f.note(mut p, v, look)
+    } }
+    Drawn { ops: p.ops, files: p.files, marks: p.marks, w, h }
+}
+fn first_look(t: geo.Affine) -> Look {
+    Look {
+        ctm: t, fill: .Color { rgb: 0 }, stroke: .Color { rgb: 0 }, fill_in: 0, stroke_in: 0, fill_alpha: 1.0, stroke_alpha: 1.0, line: draw.Line.of(1.0), blend: draw.NORMAL, mask: []
+        face: .None, size: 0.0, gap: 0.0, word_gap: 0.0, wide: 1.0, lead: 0.0, rise: 0.0, mode: 0
+    }
+}
+/// How a note looks is a little page of its own that is fitted into its rectangle.
+fn File.note(mut f: File, mut p: Painter, v: Value, look: Look) needs { std.Unsafe, k.Sys } {
+    let flags = f.real(v, "F", 0.0).to_u64()
+    if (flags & 0x22) != 0 || f.get(v, "Subtype").word() == "Popup" { return }
+    let shown = f.get(f.get(v, "AP"), "N")
+    if !shown.is_stream() {
+        let state = f.get(v, "AS").word()
+        shown = f.get(shown, state)
+    }
+    if !shown.is_stream() { return }
+    let rect = f.box(v.raw("Rect")) ?? return
+    let box = f.box(shown.raw("BBox")) ?? return
+    let m = f.affine(shown.raw("Matrix")).apply_rect(box)
+    if m.w <= 0.0 || m.h <= 0.0 { return }
+    let (sx, sy) = (rect.w / m.w, rect.h / m.h)
+    let one = look.clone()
+    one.ctm = (geo.Affine { a: sx, b: 0.0, c: 0.0, d: sy, tx: rect.x - m.x * sx, ty: rect.y - m.y * sy }).then(look.ctm)
+    f.form(mut p, shown, .Nil, one, 1)
+}
+fn File.affine(mut f: File, v: Value) -> geo.Affine {
+    let m = f.reals(v)
+    if m.len() < 6 { geo.IDENTITY } else { geo.Affine { a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5] } }
+}
+
+fn matrix(t: geo.Affine) -> draw.Matrix { draw.Matrix { a: t.a.to_f32(), b: t.b.to_f32(), c: t.c.to_f32(), d: t.d.to_f32(), x: t.tx.to_f32(), y: t.ty.to_f32() } }
+priv fn put(mut path: Vec<f32>, verb: f32, t: geo.Affine, x: f64, y: f64) {
+    let q = t.apply(geo.point(x, y))
+    path.push(verb)
+    path.push(q.x.to_f32())
+    path.push(q.y.to_f32())
+}
+priv fn put_box(mut path: Vec<f32>, t: geo.Affine, r: geo.Rect) {
+    put(mut path, draw.MOVE, t, r.x, r.y)
+    put(mut path, draw.LINE, t, r.x + r.w, r.y)
+    put(mut path, draw.LINE, t, r.x + r.w, r.y + r.h)
+    put(mut path, draw.LINE, t, r.x, r.y + r.h)
+    path.push(draw.CLOSE)
+}
+fn boxed(t: geo.Affine, r: geo.Rect) -> Vec<f32> {
+    let out: Vec<f32> = []
+    put_box(mut out, t, r)
+    out
+}
+priv fn alpha_of(a: f64) -> u32 { (std.num.clamp(a, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Lays something down by the rules that are in force.
+fn Painter.lay(mut p: Painter, look: Look, move ops: Vec<draw.Op>) {
+    if p.dark > 0 || ops.is_empty() { return }
+    let plain = look.blend == draw.NORMAL && look.mask.is_empty()
+    if !plain { p.ops.push(.Group { opacity: 1.0, blend: look.blend, filters: [] }) }
+    for op in ops { p.ops.push(op.clone()) }
+    if plain { return }
+    for op in look.mask { p.ops.push(op.clone()) }
+    p.ops.push(.Pop)
+}
+
+priv struct Pen { tm: geo.Affine, line: geo.Affine, clip: Vec<f32> }
+
+/// Plays a page's program, or that of a part.
+fn File.play(mut f: File, mut p: Painter, b: [u8], res: Value, key: str, first: Look, deep: u64) needs { std.Unsafe, k.Sys } {
+    if deep > 24 { return }
+    let look = first.clone()
+    let held: Vec<(Look, u64)> = []
+    let clips: u64 = 0
+    let path: Vec<f32> = []
+    let (cx, cy, sx, sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let clip: u64 = 0
+    let pen = Pen { tm: geo.IDENTITY, line: geo.IDENTITY, clip: [] }
+    let a: Vec<Value> = []
+    let spot = Spot { at: 0 }
+    let layers: Vec<bool> = []
+    loop {
+        let v = next(b, mut spot, false, 0) ?? break
+        if !(v is .Word { .. }) {
+            if a.len() < 64 || v.number() is .Some(_) && a.len() < 4096 { a.push(v) }
+            continue
+        }
+        p.steps += 1
+        if p.steps > 5_000_000 { break }
+        let n: Vec<f64> = [x.number() ?? 0.0 for x in a]
+        let word = v.word()
+        while n.len() < 6 { n.push(0.0) }
+        match word {
+            "q" => { if held.len() < 1000 { held.push((look.clone(), clips)) } }
+            "Q" => { if (try held.pop()).ok() is .Some(old) {
+                look = old.0
+                while clips > old.1 {
+                    p.ops.push(.Pop)
+                    clips -= 1
+                }
+            } }
+            "cm" => { look.ctm = (geo.Affine { a: n[0], b: n[1], c: n[2], d: n[3], tx: n[4], ty: n[5] }).then(look.ctm) }
+            "w" => { look.line.width = n[0].to_f32() }
+            "J" => { look.line.cap = std.num.clamp(n[0], 0.0, 2.0).to_u32() }
+            "j" => { look.line.join = std.num.clamp(n[0], 0.0, 2.0).to_u32() }
+            "M" => { look.line.miter = std.num.max(n[0], 1.0).to_f32() }
+            "d" => { if a.len() >= 2 { set_dashes(mut look, f.reals(a[0]), n[1]) } }
+            "gs" => {
+                let about = f.get(f.get(res, "ExtGState"), last_word(a))
+                f.state(mut p, mut look, about, res, key, deep)
+            }
+            // Paths.
+            "m" | "l" => {
+                put(mut path, if word == "m" || path.is_empty() { draw.MOVE } else { draw.LINE }, look.ctm, n[0], n[1])
+                cx = n[0]
+                cy = n[1]
+                if word == "m" {
+                    sx = cx
+                    sy = cy
+                }
+            }
+            "c" | "v" | "y" => {
+                if path.is_empty() { put(mut path, draw.MOVE, look.ctm, cx, cy) }
+                let q: [f64; 6] = if word == "c" { [n[0], n[1], n[2], n[3], n[4], n[5]] } else if word == "v" { [cx, cy, n[0], n[1], n[2], n[3]] } else { [n[0], n[1], n[2], n[3], n[2], n[3]] }
+                path.push(draw.CURVE)
+                for i in 0..3u64 {
+                    let to = look.ctm.apply(geo.point(q[i * 2], q[i * 2 + 1]))
+                    path.push(to.x.to_f32())
+                    path.push(to.y.to_f32())
+                }
+                cx = q[4]
+                cy = q[5]
+            }
+            "h" => {
+                if !path.is_empty() { path.push(draw.CLOSE) }
+                cx = sx
+                cy = sy
+            }
+            "re" => {
+                put_box(mut path, look.ctm, geo.rect(n[0], n[1], n[2], n[3]))
+                cx = n[0]
+                cy = n[1]
+                sx = cx
+                sy = cy
+            }
+            "W" => { clip = 1 }
+            "W*" => { clip = 2 }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                if (word == "s" || word == "b" || word == "b*") && !path.is_empty() { path.push(draw.CLOSE) }
+                let even = word == "f*" || word == "B*" || word == "b*"
+                if word != "n" && word != "S" && word != "s" { f.paint(mut p, look, res, key, path, even, false, deep) }
+                if word != "n" && word != "f" && word != "F" && word != "f*" { f.paint(mut p, look, res, key, path, false, true, deep) }
+                if clip != 0 {
+                    p.ops.push(.Clip { path: path.clone(), even_odd: clip == 2 })
+                    clips += 1
+                    clip = 0
+                }
+                path = []
+            }
+            // Colors.
+            "g" | "G" | "rg" | "RG" | "k" | "K" => { if !p.pale {
+                let space: u64 = match word { "g" | "G" => 0, "rg" | "RG" => 1, _ => 2 }
+                let c = color(p.spaces, space, n)
+                if word == "g" || word == "rg" || word == "k" {
+                    look.fill = .Color { rgb: c }
+                    look.fill_in = space
+                } else {
+                    look.stroke = .Color { rgb: c }
+                    look.stroke_in = space
+                }
+            } }
+            "cs" | "CS" => { if !p.pale && !a.is_empty() {
+                let space = f.space(mut p.spaces, res, a[0], 0)
+                let c = color(p.spaces, space, first_color(p.spaces, space))
+                if word == "cs" {
+                    look.fill_in = space
+                    look.fill = .Color { rgb: c }
+                } else {
+                    look.stroke_in = space
+                    look.stroke = .Color { rgb: c }
+                }
+            } }
+            "sc" | "scn" | "SC" | "SCN" => { if !p.pale {
+                let low = word == "sc" || word == "scn"
+                let space = if low { look.fill_in } else { look.stroke_in }
+                let ink: Ink = if p.spaces[space] is .Pattern { base } {
+                    .Shape { name: last_word(a), base: if base is .Some(i) { color(p.spaces, i, n) } else { 0 } }
+                } else { .Color { rgb: color(p.spaces, space, n) } }
+                if low { look.fill = ink } else { look.stroke = ink }
+            } }
+            "sh" => {
+                let about = f.get(f.get(res, "Shading"), last_word(a))
+                let ops = f.shaded(mut p, about, res, look.ctm, boxed(geo.IDENTITY, geo.rect(0.0, 0.0, p.w, p.h)), false, look.fill_alpha)
+                p.lay(look, ops)
+            }
+            "Do" => {
+                let name = last_word(a)
+                let thing = f.get(f.get(res, "XObject"), name)
+                if !f.is_hidden(p, thing.raw("OC")) { match f.get(thing, "Subtype").word() {
+                    "Form" => f.form(mut p, thing, res, look, deep + 1)
+                    "Image" => f.picture(mut p, thing, .None, res, look)
+                    _ => {}
+                } }
+            }
+            "BI" => {
+                let items: Vec<(str, Value)> = []
+                loop {
+                    let k = next(b, mut spot, false, 0) ?? break
+                    if k is .Name { .. } {
+                        let what = next(b, mut spot, false, 0) ?? break
+                        items.push((k.word(), what))
+                    } else { break }
+                }
+                spot.at += 1
+                let about = Value.Dict { items }
+                let from = std.num.min(spot.at, b.len())
+                let to = f.end_of(b, from, about, mut p, res)
+                spot.at = to
+                f.picture(mut p, about, .Some(b[from..std.num.max(from, to)].to_vec()), res, look)
+                // `EI`
+                let _ = next(b, mut spot, false, 0)
+            }
+            // Text.
+            "BT" => {
+                pen.tm = geo.IDENTITY
+                pen.line = geo.IDENTITY
+                pen.clip = []
+            }
+            "ET" => { if !pen.clip.is_empty() {
+                p.ops.push(.Clip { path: pen.clip.clone(), even_odd: false })
+                clips += 1
+                pen.clip = []
+            } }
+            "Tc" => { look.gap = n[0] }
+            "Tw" => { look.word_gap = n[0] }
+            "Tz" => { look.wide = n[0] / 100.0 }
+            "TL" => { look.lead = n[0] }
+            "Ts" => { look.rise = n[0] }
+            "Tr" => { look.mode = std.num.clamp(n[0], 0.0, 7.0).to_u64() }
+            "Tf" => { if a.len() >= 2 {
+                look.face = f.face_named(mut p, res, key, a[a.len() - 2].word())
+                look.size = n[a.len() - 1]
+            } }
+            "Td" | "TD" => {
+                if word == "TD" { look.lead = -n[1] }
+                pen.move_line(n[0], n[1])
+            }
+            "Tm" => {
+                pen.line = geo.Affine { a: n[0], b: n[1], c: n[2], d: n[3], tx: n[4], ty: n[5] }
+                pen.tm = pen.line
+            }
+            "T*" => pen.move_line(0.0, -look.lead)
+            "Tj" | "'" | "\"" => {
+                if word == "\"" && a.len() >= 3 {
+                    look.word_gap = n[0]
+                    look.gap = n[1]
+                }
+                if word != "Tj" { pen.move_line(0.0, -look.lead) }
+                if !a.is_empty() { f.letters(mut p, mut pen, look, res, key, [a[a.len() - 1].clone()], deep) }
+            }
+            "TJ" => { if !a.is_empty() { f.letters(mut p, mut pen, look, res, key, f.list(a[0]), deep) } }
+            // A letter that takes the color of the text.
+            "d1" => { p.pale = true }
+            "BDC" | "BMC" => {
+                let what = if a.len() >= 2 && a[0].word() == "OC" { f.get(res, "Properties").raw(a[1].word()) } else { Value.Nil }
+                let dark = f.is_hidden(p, what)
+                layers.push(dark)
+                if dark { p.dark += 1 }
+            }
+            "EMC" => { if (try layers.pop()).ok() ?? false { p.dark -= 1 } }
+            _ => {}
+        }
+        a.clear()
+    }
+    for one in layers { if one { p.dark -= 1 } }
+    while clips > 0 {
+        p.ops.push(.Pop)
+        clips -= 1
+    }
+}
+priv fn last_word(a: [Value]) -> str { if a.is_empty() { "" } else { a[a.len() - 1].word() } }
+priv fn set_dashes(mut look: Look, all: [f64], phase: f64) {
+    let sum = 0.0f64
+    for d in all { sum += d }
+    look.line.dashes = if sum <= 0.0 { [] } else { [std.num.max(d, 0.0).to_f32() for d in all] }
+    look.line.phase = phase.to_f32()
+}
+priv fn Pen.move_line(mut pen: Pen, x: f64, y: f64) {
+    pen.line = geo.translation(x, y).then(pen.line)
+    pen.tm = pen.line
+}
+
+fn File.is_hidden(mut f: File, p: Painter, raw: Value) -> bool {
+    if p.hidden.is_empty() || raw.is_nil() { return false }
+    if raw is .Ref { n } && p.hidden.contains(n) { return true }
+    let v = f.seen(raw)
+    if f.get(v, "Type").word() != "OCMD" { return false }
+    let groups = f.list(v.raw("OCGs"))
+    if groups.is_empty() { groups = [v.raw("OCGs")] }
+    groups.all({ one => match one { .Ref { n } => p.hidden.contains(n), _ => false } })
+}
+
+/// Where the bytes of a picture in the page end.
+priv fn File.end_of(mut f: File, b: [u8], from: u64, about: Value, mut p: Painter, res: Value) -> u64 {
+    if f.either(about, "Filter", "F").is_nil() {
+        let (w, h) = (std.num.max(f.either(about, "Width", "W").number() ?? 0.0, 0.0).to_u64(), std.num.max(f.either(about, "Height", "H").number() ?? 0.0, 0.0).to_u64())
+        let space = f.either(about, "ColorSpace", "CS")
+        let mask = f.either(about, "ImageMask", "IM") is .Flag { v: true }
+        let bits: u64 = if mask { 1 } else { std.num.clamp(f.either(about, "BitsPerComponent", "BPC").number() ?? 8.0, 1.0, 16.0).to_u64() }
+        let s = if space.is_nil() { 0 } else { f.space(mut p.spaces, res, space, 0) }
+        let n = if mask { 1 } else { numbers_of(p.spaces, s) }
+        if w < 100_000 && h < 100_000 { return std.num.min(from + (w * n * bits + 7) / 8 * h, b.len()) }
+    }
+    let i = from
+    while i + 2 < b.len() {
+        if b[i] == 'E' && b[i + 1] == 'I' && (i == from || is_space(b[i - 1])) && is_space(b[i + 2]) {
+            // Not in the middle of a picture: what follows is text.
+            let good = true
+            for c in b[i + 2..std.num.min(i + 12, b.len())] { if c > 126 || c < 32 && !is_space(c) { good = false } }
+            if good { return i }
+        }
+        i += 1
+    }
+    b.len()
+}
+
+const BLENDS: [(str, u32); 15] = [
+    ("Multiply", draw.MULTIPLY), ("Screen", draw.SCREEN), ("Overlay", draw.OVERLAY), ("Darken", draw.DARKEN), ("Lighten", draw.LIGHTEN), ("ColorDodge", draw.COLOR_DODGE), ("ColorBurn", draw.COLOR_BURN)
+    ("SoftLight", draw.SOFT_LIGHT), ("HardLight", draw.HARD_LIGHT), ("Difference", draw.DIFFERENCE), ("Exclusion", draw.EXCLUSION), ("Hue", draw.HUE), ("Saturation", draw.SATURATION), ("Color", draw.COLOR), ("Luminosity", draw.LUMINOSITY)
+]
+
+/// A set of settings under one name.
+priv fn File.state(mut f: File, mut p: Painter, mut look: Look, about: Value, res: Value, key: str, deep: u64) needs { std.Unsafe, k.Sys } {
+    for (name, raw) in about.entries() {
+        let v = f.seen(raw)
+        let x = v.number() ?? 0.0
+        match name {
+            "LW" => { look.line.width = x.to_f32() }
+            "LC" => { look.line.cap = std.num.clamp(x, 0.0, 2.0).to_u32() }
+            "LJ" => { look.line.join = std.num.clamp(x, 0.0, 2.0).to_u32() }
+            "ML" => { look.line.miter = std.num.max(x, 1.0).to_f32() }
+            "D" => {
+                let all = f.list(v)
+                if all.len() == 2 { set_dashes(mut look, f.reals(all[0]), all[1].number() ?? 0.0) }
+            }
+            "ca" => { look.fill_alpha = x }
+            "CA" => { look.stroke_alpha = x }
+            "BM" => {
+                let all = f.list(v)
+                let word = if all.is_empty() { v.word() } else { f.seen(all[0]).word() }
+                look.blend = draw.NORMAL
+                for one in BLENDS { if one.0 == word { look.blend = one.1 } }
+            }
+            "Font" => {
+                let all = f.list(v)
+                if all.len() == 2 {
+                    let n = p.faces.len()
+                    p.faces.push(f.face(f.seen(all[0])))
+                    p.keys.push("$key gs $n")
+                    look.face = .Some(n)
+                    look.size = all[1].number() ?? 0.0
+                }
+            }
+            "SMask" => {
+                look.mask = []
+                let g = f.get(v, "G")
+                if !g.is_stream() { continue }
+                let light = f.get(v, "S").word() == "Luminosity"
+                let own = first_look(look.ctm)
+                let before = std.mem.take(mut p.ops)
+                f.form(mut p, g, res, own, deep + 1)
+                let ops = std.mem.take(mut p.ops)
+                p.ops = before
+                let all: Vec<draw.Op> = [.Group { opacity: 1.0, blend: draw.DESTINATION_IN, filters: if light { [.Colors { by: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.59, 0.11, 0.0, 0.0] }] } else { [] } }]
+                if light {
+                    let behind = f.reals(v.raw("BC"))
+                    let c: u32 = if behind.is_empty() { 0 } else {
+                        let space = f.space(mut p.spaces, res, f.get(g, "Group").raw("CS"), 0)
+                        color(p.spaces, space, behind)
+                    }
+                    all.push(.Rect { x: 0.0, y: 0.0, w: p.w.to_f32(), h: p.h.to_f32(), radius: 0.0, color: c | 255 })
+                }
+                for op in ops { all.push(op.clone()) }
+                all.push(.Pop)
+                look.mask = all
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A part of the page with a program of its own.
+fn File.form(mut f: File, mut p: Painter, v: Value, above: Value, look: Look, deep: u64) needs { std.Unsafe, k.Sys } {
+    if deep > 24 || p.dark > 0 { return }
+    let one = look.clone()
+    one.ctm = f.affine(v.raw("Matrix")).then(look.ctm)
+    let own = f.get(v, "Resources")
+    let b = f.data(v).0
+    let n = match v { .Stream { n, .. } => n, _ => 0 }
+    // Everything in it is laid down at once.
+    let whole = f.get(f.get(v, "Group"), "S").word() == "Transparency" && (look.fill_alpha < 1.0 || look.blend != draw.NORMAL || !look.mask.is_empty())
+    let before = std.mem.take(mut p.ops)
+    if whole {
+        one.fill_alpha = 1.0
+        one.stroke_alpha = 1.0
+        one.blend = draw.NORMAL
+        one.mask = []
+    }
+    let box = f.box(v.raw("BBox"))
+    if box is .Some(r) { p.ops.push(.Clip { path: boxed(one.ctm, r), even_odd: false }) }
+    f.play(mut p, b, if own.is_nil() { above } else { own }, "$n", one, deep)
+    if box is .Some(_) { p.ops.push(.Pop) }
+    let made = std.mem.take(mut p.ops)
+    p.ops = before
+    if whole {
+        let all: Vec<draw.Op> = [.Group { opacity: look.fill_alpha.to_f32(), blend: draw.NORMAL, filters: [] }]
+        for op in made { all.push(op.clone()) }
+        all.push(.Pop)
+        p.lay(look, all)
+    } else { for op in made { p.ops.push(op.clone()) } }
+}
+
+/// Fills or strokes a path that lies on the page.
+priv fn File.paint(mut f: File, mut p: Painter, look: Look, res: Value, key: str, path: [f32], even_odd: bool, strokes: bool, deep: u64) needs { std.Unsafe, k.Sys } {
+    if path.is_empty() || p.dark > 0 { return }
+    let alpha = if strokes { look.stroke_alpha } else { look.fill_alpha }
+    let line = look.line.clone()
+    if strokes {
+        let by = look.ctm.scale().to_f32()
+        // A line of no width is as thin as can be seen.
+        line.width = std.num.max(line.width * by, 0.35)
+        line.dashes = [d * by for d in line.dashes]
+        line.phase *= by
+    }
+    match if strokes { look.stroke } else { look.fill } {
+        .Color { rgb } => {
+            let paint = draw.Paint.Color { color: rgb | alpha_of(alpha) }
+            p.lay(look, [if strokes { draw.Op.Stroke { path: path.to_vec(), line, paint } } else { draw.Op.Fill { path: path.to_vec(), even_odd, paint } }])
+        }
+        .Shape { name, base } => {
+            let v = f.get(f.get(res, "Pattern"), name)
+            let m = f.affine(v.raw("Matrix")).then(p.base)
+            if f.real(v, "PatternType", 0.0) == 2.0 {
+                let about = f.get(v, "Shading")
+                let ops = f.shaded(mut p, about, res, m, if strokes { boxed(geo.IDENTITY, geo.rect(0.0, 0.0, p.w, p.h)) } else { path.to_vec() }, even_odd, alpha)
+                if !strokes { return p.lay(look, ops) }
+                // Only what lies under the line is left of it.
+                let all: Vec<draw.Op> = [.Group { opacity: 1.0, blend: draw.NORMAL, filters: [] }]
+                for op in ops { all.push(op.clone()) }
+                all.push(.Group { opacity: 1.0, blend: draw.DESTINATION_IN, filters: [] })
+                all.push(.Stroke { path: path.to_vec(), line, paint: .Color { color: 255 } })
+                all.push(.Pop)
+                all.push(.Pop)
+                return p.lay(look, all)
+            }
+            let paint = f.tiles(mut p, v, res, m, base, alpha, deep) ?? return
+            p.lay(look, [if strokes { draw.Op.Stroke { path: path.to_vec(), line, paint } } else { draw.Op.Fill { path: path.to_vec(), even_odd, paint } }])
+        }
+    }
+}
+
+/// A pattern: a little page that is laid out again and again.
+priv fn File.tiles(mut f: File, mut p: Painter, v: Value, res: Value, m: geo.Affine, base: u32, alpha: f64, deep: u64) -> Option<draw.Paint> needs { std.Unsafe, k.Sys } {
+    let box = f.box(v.raw("BBox")) ?? return .None
+    let (dx, dy) = (f.real(v, "XStep", box.w).abs(), f.real(v, "YStep", box.h).abs())
+    if !v.is_stream() || deep > 8 || dx < 0.01 || dy < 0.01 || !(dx < 1.0e5 && dy < 1.0e5) { return .None }
+    // As large as it is on the page, so that it is as sharp.
+    let sx = std.num.clamp((m.a * m.a + m.b * m.b).sqrt(), 0.01, 100.0)
+    let sy = std.num.clamp((m.c * m.c + m.d * m.d).sqrt(), 0.01, 100.0)
+    let (w, h) = (dx * sx, dy * sy)
+    if w * h > 4.0e6 || w < 0.2 || h < 0.2 { return .None }
+    let t = geo.Affine { a: sx, b: 0.0, c: 0.0, d: -sy, tx: -box.x * sx, ty: (box.y + dy) * sy }
+    let look = first_look(t)
+    let own = f.get(v, "Resources")
+    let bare = f.real(v, "PaintType", 1.0) == 2.0
+    if bare {
+        look.fill = .Color { rgb: base }
+        look.stroke = .Color { rgb: base }
+    }
+    look.fill_alpha = alpha
+    look.stroke_alpha = alpha
+    let before = std.mem.take(mut p.ops)
+    let (pale, old, pw, ph) = (p.pale, p.base, p.w, p.h)
+    p.ops = [.Clip { path: boxed(t, box), even_odd: false }]
+    p.pale = bare
+    p.base = t
+    p.w = w
+    p.h = h
+    p.quiet += 1
+    let n = match v { .Stream { n, .. } => n, _ => 0 }
+    let program = f.data(v).0
+    f.play(mut p, program, if own.is_nil() { res } else { own }, "$n", look, deep + 1)
+    p.ops.push(.Pop)
+    let ops = std.mem.take(mut p.ops)
+    p.ops = before
+    p.pale = pale
+    p.base = old
+    p.w = pw
+    p.h = ph
+    p.quiet -= 1
+    let hash = p.keep((draw.List { width: w.to_f32(), height: h.to_f32(), ops }).encode().into_vec())
+    let place = (geo.Affine { a: dx, b: 0.0, c: 0.0, d: -dy, tx: box.x, ty: box.y + dy }).then(m)
+    .Some(.Picture { hash, place: matrix(place), tile: true, smooth: true, tint: 0, part: WHOLE })
+}
+const WHOLE: draw.Bounds = draw.Bounds { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }
+
+fn Painter.keep(mut p: Painter, move file: Vec<u8>) -> u64 {
+    let hash = images.name_of(file)
+    if !p.files.any({ one => one.0 == hash }) { p.files.push((hash, file)) }
+    hash
+}
+
+// ---- letters ----
+
+priv fn File.face_named(mut f: File, mut p: Painter, res: Value, key: str, name: str) -> Option<u64> {
+    let raw = f.get(res, "Font").raw(name)
+    let own = match raw { .Ref { n } => "$n", _ => "$key $name" }
+    for i in 0..p.keys.len() { if p.keys[i] == own { return .Some(i) } }
+    let v = f.seen(raw)
+    if v.is_nil() { return .None }
+    p.faces.push(f.face(v))
+    p.keys.push(own)
+    .Some(p.faces.len() - 1)
+}
+
+/// Shows texts, with numbers between them that move the pen back.
+priv fn File.letters(mut f: File, mut p: Painter, mut pen: Pen, look: Look, res: Value, key: str, parts: [Value], deep: u64) needs { std.Unsafe, k.Sys } {
+    let i = look.face ?? return
+    let ink = match look.fill { .Color { rgb } => rgb, _ => 0 }
+    let word = ink | alpha_of(look.fill_alpha)
+    let plain = look.fill is .Color { .. } && look.mode == 0
+    let shows = look.mode != 3 && look.mode != 7
+    let run: Vec<draw.Letter> = []
+    let (rx, ry, rs, rl) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let outline: Vec<f32> = []
+    let ops: Vec<draw.Op> = []
+    let two = p.faces[i].two
+    let make = p.faces[i].make
+    for part in parts {
+        if part.number() is .Some(back) {
+            pen.tm = geo.translation(-back / 1000.0 * look.size * look.wide, 0.0).then(pen.tm)
+            continue
+        }
+        let codes = p.faces[i].codes(part.bytes())
+        for c in codes {
+            let t = (geo.Affine { a: look.size * look.wide, b: 0.0, c: 0.0, d: look.size, tx: 0.0, ty: look.rise }).then(pen.tm).then(look.ctm)
+            let width = p.faces[i].width(c)
+            let text = p.faces[i].text(c)
+            if p.quiet == 0 && p.dark == 0 { p.note(i, text.clone(), t, width, word) }
+            if make == Make.Drawn { if shows {
+                let own = look.clone()
+                own.ctm = p.faces[i].matrix.then(t)
+                own.blend = draw.NORMAL
+                own.mask = []
+                let letters = p.faces[i].letters.clone()
+                let name = if c < p.faces[i].names.len() { p.faces[i].names[c].clone() } else { "" }
+                let program = f.get(letters, name)
+                let inner = f.get(p.faces[i].about, "Resources")
+                if program.is_stream() {
+                    let pale = p.pale
+                    f.play(mut p, f.data(program).0, if inner.is_nil() { res } else { inner }, p.keys[i].clone(), own, deep + 4)
+                    p.pale = pale
+                }
+            } } else if make == Make.Ours { if !text.is_empty() && text != " " && !plain && look.mode != 3 {
+                for v in own_outline(p.faces[i].lettering, text, t, width) { outline.push(v) }
+            } else if shows && !text.is_empty() && text != " " {
+                let q = own_letter(p.faces[i].lettering, text, t, width, word)
+                for op in q { ops.push(op.clone()) }
+            } } else {
+                let up = -t.d
+                let upright = plain && make == Make.Whole && t.b == 0.0 && up > 0.0 && (t.a - up).abs() <= up * 0.002
+                if upright {
+                    let glyph = p.faces[i].glyph(c)
+                    if run.is_empty() || (rs - up).abs() > 0.001 || (rl - t.c / up).abs() > 0.001 {
+                        if !run.is_empty() { ops.push(.Glyphs { x: rx.to_f32(), y: ry.to_f32(), size: rs.to_f32(), font: p.faces[i].hash, member: 0, place: [], lean: rl.to_f32(), color: word, letters: run.clone() }) }
+                        run = []
+                        rx = t.tx
+                        ry = t.ty
+                        rs = up
+                        rl = t.c / up
+                    }
+                    run.push(draw.Letter { glyph, x: (t.tx - rx).to_f32(), y: (t.ty - ry).to_f32() })
+                } else if shows || look.mode >= 4 { p.faces[i].outline(c, matrix(t), mut outline) }
+            }
+            let gap = look.gap + (if c == 32 && !two { look.word_gap } else { 0.0 })
+            pen.tm = geo.translation((width * look.size + gap) * look.wide, 0.0).then(pen.tm)
+        }
+    }
+    if !run.is_empty() {
+        let hash = p.keep(p.faces[i].file.clone())
+        ops.push(.Glyphs { x: rx.to_f32(), y: ry.to_f32(), size: rs.to_f32(), font: hash, member: 0, place: [], lean: rl.to_f32(), color: word, letters: run })
+    }
+    p.lay(look, ops)
+    if outline.is_empty() { return }
+    let how = look.mode % 4
+    if how == 0 || how == 2 { f.paint(mut p, look, res, key, outline, false, false, deep) }
+    if how == 1 || how == 2 { f.paint(mut p, look, res, key, outline, false, true, deep) }
+    if look.mode >= 4 { for v in outline { pen.clip.push(v) } }
+}
+
+/// How much wider the file wants a letter of the phone's own.
+priv fn squeezed(lettering: u32, text: str, width: f64) -> f64 {
+    let natural = draw.text_width(text, 1000.0, lettering) / 1000.0
+    if natural > 0.0 && width > 0.0 && ((natural - width) / natural).abs() > 0.02 { std.num.clamp(width / natural, 0.3, 3.0) } else { 1.0 }
+}
+priv fn own_outline(lettering: u32, text: str, t: geo.Affine, width: f64) -> Vec<f32> needs { std.Unsafe, k.Sys } {
+    let by = squeezed(lettering, text, width) / 100.0
+    typeset.outline(text, 100.0, lettering).transformed((geo.Affine { a: by, b: 0.0, c: 0.0, d: -0.01, tx: 0.0, ty: 0.0 }).then(t)).points(false)
+}
+/// A letter of the phone's own, as wide as the file says.
+priv fn own_letter(lettering: u32, text: str, t: geo.Affine, width: f64, word: u32) -> Vec<draw.Op> {
+    let by = squeezed(lettering, text, width)
+    let size = (t.c * t.c + t.d * t.d).sqrt()
+    if size < 0.01 || size > 1.0e4 { return [] }
+    let one = draw.Op.Text { x: t.tx.to_f32(), y: t.ty.to_f32(), size: size.to_f32(), weight: lettering, color: word, text: text.clone() }
+    if t.b == 0.0 && t.c == 0.0 && t.d < 0.0 && (t.a * by - size).abs() < size * 0.002 { return [one] }
+    [
+        .Push { id: 0, x: t.tx.to_f32(), y: t.ty.to_f32(), w: 0.0, h: 0.0, a: (t.a * by / size).to_f32(), b: (t.b * by / size).to_f32(), c: (-t.c / size).to_f32(), d: (-t.d / size).to_f32(), opacity: 1.0, clip: false, radius: 0.0 }
+        .Text { x: 0.0, y: 0.0, size: size.to_f32(), weight: lettering, color: word, text: text.clone() }
+        .Pop
+    ]
+}
+
+/// Notes a letter for whoever looks for it.
+priv fn Painter.note(mut p: Painter, i: u64, text: str, t: geo.Affine, width: f64, color: u32) {
+    if text.is_empty() || p.marks.len() > 2_000_000 { return }
+    let own = t.then(p.back)
+    let face = p.faces[i].clone_size()
+    let r = own.apply_rect(geo.rect(0.0, -face.1, width, face.0 + face.1))
+    p.marks.push(Mark { text: text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, size: (own.c * own.c + own.d * own.d).sqrt(), lettering: p.faces[i].lettering, color, turned: own.b.abs() > own.a.abs() })
+}
+fn Face.clone_size(face: Face) -> (f64, f64) { (face.up, face.down) }

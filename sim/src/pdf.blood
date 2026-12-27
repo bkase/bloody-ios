@@ -1,0 +1,816 @@
+/// Files in Adobe's portable document format (ISO 32000), as they are read: objects, where they lie, the
+/// streams that hold everything large, and keys for files that anybody may open.
+///
+/// Files come from strangers. Nothing here trusts a number in one: what lies outside of the file is not
+/// there, everything that could go around in circles is counted, and a file whose list of objects makes
+/// no sense is searched for them instead.
+namespace pdf
+
+pub enum Value {
+    Nil
+    Flag { v: bool }
+    Number { v: f64 }
+    Name { s: str }
+    Text { b: Vec<u8> }
+    List { items: Vec<Value> }
+    Dict { items: Vec<(str, Value)> }
+    Ref { n: u64 }
+    /// A dictionary and the bytes after it, still packed; `n` is the object, for its key.
+    Stream { items: Vec<(str, Value)>, from: u64, to: u64, n: u64 }
+    /// A word outside of any of these: `obj`, or an instruction of a page.
+    Word { s: str }
+}
+
+/// Where an object is: at a place of the file, or number `index` in the stream `n`.
+@derive(Copy)
+enum Place { At { at: u64 }, In { n: u64, index: u64 } }
+
+pub struct File {
+    pub b: Vec<u8>
+    places: Map<u64, Place>
+    pub trailer: Value
+    key: Vec<u8>
+    locks: Lock
+    /// The last stream of objects that was unpacked.
+    packed: u64
+    unpacked: Vec<u8>
+}
+@derive(Copy, Eq)
+enum Lock { None, Old, Aes, Aes256 }
+
+const DEEP: u64 = 64
+const MOST_OBJECTS: u64 = 4_000_000
+
+// ---- words ----
+
+/// Where one is in some bytes.
+@derive(Copy)
+pub struct Spot { pub at: u64 }
+
+@inline
+fn is_space(c: u8) -> bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
+@inline
+fn is_mark(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+fn hex(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+
+pub fn skip(b: [u8], mut p: Spot) {
+    while p.at < b.len() {
+        if b[p.at] == '%' { while p.at < b.len() && b[p.at] != 10 && b[p.at] != 13 { p.at += 1 } } else if is_space(b[p.at]) { p.at += 1 } else { return }
+    }
+}
+
+/// The next thing that is written; `.None` at the end. With `refs`, `7 0 R` is one thing.
+pub fn next(b: [u8], mut p: Spot, refs: bool, deep: u64) -> Option<Value> {
+    skip(b, mut p)
+    if p.at >= b.len() || deep > DEEP { return .None }
+    let c = b[p.at]
+    if c >= '0' && c <= '9' || c == '-' || c == '+' || c == '.' {
+        let v = number(b, mut p)
+        if refs && c >= '0' && c <= '9' && v == v.floor() {
+            // `n g R`: a look ahead.
+            let q = p
+            skip(b, mut q)
+            if q.at < b.len() && b[q.at] >= '0' && b[q.at] <= '9' {
+                let _ = number(b, mut q)
+                skip(b, mut q)
+                if q.at < b.len() && b[q.at] == 'R' && (q.at + 1 >= b.len() || is_space(b[q.at + 1]) || is_mark(b[q.at + 1])) {
+                    p.at = q.at + 1
+                    return .Some(.Ref { n: v.to_u64() })
+                }
+            }
+        }
+        return .Some(.Number { v })
+    }
+    if c == '/' {
+        p.at += 1
+        return .Some(.Name { s: name(b, mut p) })
+    }
+    if c == '(' { return .Some(.Text { b: quoted(b, mut p) }) }
+    if c == '<' {
+        if p.at + 1 < b.len() && b[p.at + 1] == '<' {
+            p.at += 2
+            let items: Vec<(str, Value)> = []
+            loop {
+                skip(b, mut p)
+                if p.at >= b.len() { break }
+                if b[p.at] == '>' {
+                    p.at = std.num.min(p.at + 2, b.len())
+                    break
+                }
+                let key = next(b, mut p, refs, deep + 1) ?? { break }
+                match key {
+                    .Name { s } => {
+                        skip(b, mut p)
+                        if p.at < b.len() && b[p.at] == '>' { continue }
+                        items.push((s, next(b, mut p, refs, deep + 1) ?? { break }))
+                    }
+                    // Something is missing: the end of the object is the end of this.
+                    .Word { s } => if s == "endobj" || s == "stream" { break }
+                    _ => {}
+                }
+            }
+            return .Some(.Dict { items })
+        }
+        p.at += 1
+        let out: Vec<u8> = []
+        let half: u8 = 255
+        while p.at < b.len() && b[p.at] != '>' {
+            let h = hex(b[p.at])
+            p.at += 1
+            if h == 255 { continue }
+            if half == 255 { half = h } else {
+                out.push(half * 16 + h)
+                half = 255
+            }
+        }
+        if half != 255 { out.push(half * 16) }
+        p.at = std.num.min(p.at + 1, b.len())
+        return .Some(.Text { b: out })
+    }
+    if c == '[' {
+        p.at += 1
+        let items: Vec<Value> = []
+        loop {
+            skip(b, mut p)
+            if p.at >= b.len() { break }
+            if b[p.at] == ']' {
+                p.at += 1
+                break
+            }
+            items.push(next(b, mut p, refs, deep + 1) ?? { break })
+        }
+        return .Some(.List { items })
+    }
+    if is_mark(c) {
+        // One that nothing has opened. Braces are words of the little programs.
+        p.at += 1
+        return .Some(.Word { s: if c == '{' { "{" } else if c == '}' { "}" } else { "?" } })
+    }
+    let from = p.at
+    while p.at < b.len() && !is_space(b[p.at]) && !is_mark(b[p.at]) { p.at += 1 }
+    let s = std.text.from_utf8(b[from..p.at].to_vec()) ?? "?"
+    .Some(match s { "true" => .Flag { v: true }, "false" => .Flag { v: false }, "null" => .Nil, _ => .Word { s: s.clone() } })
+}
+
+priv fn number(b: [u8], mut p: Spot) -> f64 {
+    let below = false
+    let v = 0.0f64
+    let part = 0.0f64
+    while p.at < b.len() && (b[p.at] == '-' || b[p.at] == '+') {
+        below = b[p.at] == '-'
+        p.at += 1
+    }
+    while p.at < b.len() {
+        let c = b[p.at]
+        if c >= '0' && c <= '9' {
+            if part == 0.0 { v = v * 10.0 + (c - '0').to_f64() } else {
+                v += (c - '0').to_f64() * part
+                part /= 10.0
+            }
+        } else if c == '.' && part == 0.0 { part = 0.1 } else if c != '-' { break }
+        p.at += 1
+    }
+    if v > 1.0e15 { v = 1.0e15 }
+    if below { -v } else { v }
+}
+
+priv fn name(b: [u8], mut p: Spot) -> str {
+    let out: Vec<u8> = []
+    while p.at < b.len() && !is_space(b[p.at]) && !is_mark(b[p.at]) {
+        if b[p.at] == '#' && p.at + 2 < b.len() && hex(b[p.at + 1]) != 255 && hex(b[p.at + 2]) != 255 {
+            out.push(hex(b[p.at + 1]) * 16 + hex(b[p.at + 2]))
+            p.at += 3
+        } else {
+            out.push(b[p.at])
+            p.at += 1
+        }
+    }
+    latin(out)
+}
+/// Bytes as text; those that are not UTF-8 as Latin letters.
+pub fn latin(b: [u8]) -> str {
+    if (try std.text.from_utf8(b.to_vec())).ok() is .Some(s) { return s }
+    let out = ""
+    for c in b { out.push_char(std.text.Char(c.to_u32())) }
+    out
+}
+
+priv fn quoted(b: [u8], mut p: Spot) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let open: u64 = 1
+    p.at += 1
+    while p.at < b.len() {
+        let c = b[p.at]
+        p.at += 1
+        if c == '(' { open += 1 } else if c == ')' {
+            open -= 1
+            if open == 0 { break }
+        } else if c == 92 {
+            if p.at >= b.len() { break }
+            let e = b[p.at]
+            p.at += 1
+            if e >= '0' && e <= '7' {
+                let v = (e - '0').to_u64()
+                for _ in 0..2u64 {
+                    if p.at >= b.len() || b[p.at] < '0' || b[p.at] > '7' { break }
+                    v = v * 8 + (b[p.at] - '0').to_u64()
+                    p.at += 1
+                }
+                out.push((v & 255).to_u8())
+            } else if e == 13 { if p.at < b.len() && b[p.at] == 10 { p.at += 1 } } else if e != 10 {
+                out.push(match e { 'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12, _ => e })
+            }
+            continue
+        }
+        out.push(c)
+    }
+    out
+}
+
+// ---- values ----
+
+pub fn Value.number(v: Value) -> Option<f64> { match v { .Number { v } => .Some(v), _ => .None } }
+pub fn Value.is_nil(v: Value) -> bool { match v { .Nil => true, _ => false } }
+pub fn Value.word(v: Value) -> str { match v { .Name { s } => s.clone(), .Word { s } => s.clone(), _ => "" } }
+pub fn Value.bytes(v: Value) -> Vec<u8> { match v { .Text { b } => b.clone(), _ => [] } }
+pub fn Value.is_stream(v: Value) -> bool { match v { .Stream { .. } => true, _ => false } }
+pub fn Value.entries(v: Value) -> Vec<(str, Value)> { match v { .Dict { items } => items.clone(), .Stream { items, .. } => items.clone(), _ => [] } }
+pub fn Value.has(v: Value, key: str) -> bool { match v { .Dict { items } => items.any({ one => one.0 == key }), .Stream { items, .. } => items.any({ one => one.0 == key }), _ => false } }
+/// What a dictionary says under a key, as it is written there.
+pub fn Value.raw(v: Value, key: str) -> Value {
+    match v {
+        .Dict { items } => pick(items, key)
+        .Stream { items, .. } => pick(items, key)
+        _ => .Nil
+    }
+}
+priv fn pick(items: [(str, Value)], key: str) -> Value {
+    for one in items { if one.0 == key { return one.1.clone() } }
+    .Nil
+}
+
+/// What a reference stands for.
+pub fn File.seen(mut f: File, v: Value) -> Value {
+    let now = v.clone()
+    for _ in 0..16u64 {
+        match now {
+            .Ref { n } => { now = f.object(n) }
+            _ => return now
+        }
+    }
+    .Nil
+}
+pub fn File.get(mut f: File, v: Value, key: str) -> Value { f.seen(v.raw(key)) }
+/// The first of two names, of which images inside of pages have short ones.
+pub fn File.either(mut f: File, v: Value, key: str, short: str) -> Value {
+    let one = f.get(v, key)
+    if one.is_nil() { f.get(v, short) } else { one }
+}
+pub fn File.real(mut f: File, v: Value, key: str, or: f64) -> f64 { f.get(v, key).number() ?? or }
+pub fn File.list(mut f: File, v: Value) -> Vec<Value> {
+    match f.seen(v) { .List { items } => items, _ => [] }
+}
+pub fn File.reals(mut f: File, v: Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for one in f.list(v) { out.push(f.seen(one).number() ?? 0.0) }
+    out
+}
+
+// ---- objects ----
+
+/// Reads where everything is. `.None` for what is no such file, or one with a key that `password` is not
+/// (and nothing is needed for those that anybody may read).
+pub fn open(move b: Vec<u8>, password: [u8]) -> Result<File, Fault> {
+    if head(b) is .None { return .Err(.NoFile) }
+    let f = File { b, places: Map.new(), trailer: .Nil, key: [], locks: .None, packed: 0, unpacked: [] }
+    follow(mut f)
+    let root = f.trailer.raw("Root")
+    if f.get(root_of(mut f), "Pages").is_nil() {
+        search(mut f)
+        if f.get(root_of(mut f), "Pages").is_nil() { return .Err(.NoFile) }
+    }
+    let _ = root
+    if f.trailer.has("Encrypt") && !unlock(mut f, password) { return .Err(.Locked) }
+    .Ok(f)
+}
+@derive(Copy, Eq)
+pub enum Fault { NoFile, Locked }
+
+/// Some files have something before their beginning.
+priv fn head(b: [u8]) -> Option<u64> {
+    for i in 0..std.num.min(b.len(), 1024) { if b[i] == '%' && b[i..].starts_with(b"%PDF-") { return .Some(i) } }
+    .None
+}
+pub fn is_one(b: [u8]) -> bool { head(b) is .Some(_) }
+
+pub fn root_of(mut f: File) -> Value {
+    let r = f.trailer.raw("Root")
+    f.seen(r)
+}
+
+priv fn last_of(b: [u8], what: [u8]) -> Option<u64> {
+    if b.len() < what.len() { return .None }
+    let i = b.len() - what.len() + 1
+    let end = if i > 4096 { i - 4096 } else { 0 }
+    while i > end {
+        i -= 1
+        if b[i] == what[0] && b[i..].starts_with(what) { return .Some(i) }
+    }
+    .None
+}
+
+/// Follows the lists of places from the last to the first.
+priv fn follow(mut f: File) {
+    let p = Spot { at: (last_of(f.b, b"startxref") ?? { return }) + 9 }
+    let base = head(f.b) ?? 0
+    let at = (next(f.b, mut p, false, 0) ?? { return }).number() ?? { return }
+    let seen: Vec<u64> = []
+    let todo: Vec<u64> = [at.to_u64() + base]
+    while !todo.is_empty() && seen.len() < 512 {
+        let here = (try todo.remove(0)).ok() ?? { break }
+        if seen.contains(here) || here >= f.b.len() { continue }
+        seen.push(here)
+        let t = section(mut f, here, base)
+        if f.trailer.is_nil() { f.trailer = t.clone() }
+        for key in ["XRefStm", "Prev"] { if t.raw(key).number() is .Some(v) && v > 0.0 { todo.push(v.to_u64() + base) } }
+    }
+}
+
+/// One list of places, a table or a stream; answers what stands with it.
+priv fn section(mut f: File, at: u64, base: u64) -> Value {
+    let p = Spot { at }
+    skip(f.b, mut p)
+    if !f.b[p.at..].starts_with(b"xref") {
+        let v = object_at(mut f, at, 0)
+        if v.is_stream() { stream_section(mut f, v, base) }
+        return v
+    }
+    p.at += 4
+    loop {
+        let first = next(f.b, mut p, false, 0) ?? { return .Nil }
+        let from = first.number() ?? {
+            // The word `trailer`.
+            return next(f.b, mut p, true, 0) ?? .Nil
+        }
+        let count = (next(f.b, mut p, false, 0) ?? { return .Nil }).number() ?? { return .Nil }
+        for i in 0..std.num.min(count.to_u64(), MOST_OBJECTS) {
+            let where_ = (next(f.b, mut p, false, 0) ?? { return .Nil }).number() ?? { return .Nil }
+            let _ = next(f.b, mut p, false, 0)
+            let kind = (next(f.b, mut p, false, 0) ?? { return .Nil }).word()
+            let n = from.to_u64() + i
+            if kind == "n" && where_ > 0.0 && !f.places.contains(n) { let _ = f.places.insert(n, .At { at: where_.to_u64() + base }) }
+        }
+    }
+}
+priv fn stream_section(mut f: File, v: Value, base: u64) {
+    let widths = [w.to_u64() for w in f.reals(v.raw("W"))]
+    if widths.len() < 3 || widths[0] > 8 || widths[1] > 8 || widths[2] > 8 { return }
+    let index = [i.to_u64() for i in f.reals(v.raw("Index"))]
+    if index.is_empty() { index = [0, f.real(v, "Size", 0.0).to_u64()] }
+    let b = f.data(v).0
+    let row = widths[0] + widths[1] + widths[2]
+    if row == 0 { return }
+    let at: u64 = 0
+    for r in 0..index.len() / 2 {
+        for i in 0..index[r * 2 + 1] {
+            if at + row > b.len() { return }
+            let kind = if widths[0] == 0 { 1 } else { big(b, at, widths[0]) }
+            let one = big(b, at + widths[0], widths[1])
+            let two = big(b, at + widths[0] + widths[1], widths[2])
+            at += row
+            let n = index[r * 2] + i
+            if f.places.contains(n) { continue }
+            if kind == 1 { let _ = f.places.insert(n, .At { at: one + base }) } else if kind == 2 { let _ = f.places.insert(n, .In { n: one, index: two }) }
+        }
+    }
+}
+fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+
+/// Looks through the whole file for objects.
+priv fn search(mut f: File) {
+    f.places = Map.new()
+    f.trailer = .Nil
+    let i: u64 = 0
+    let found: Vec<(u64, u64)> = []
+    let trailers: Vec<u64> = []
+    while i + 3 < f.b.len() {
+        if f.b[i] == 'o' && f.b[i..].starts_with(b"obj") && i > 3 && is_space(f.b[i - 1]) {
+            // Back over the two numbers.
+            let j = i - 1
+            for _ in 0..2u64 {
+                while j > 0 && is_space(f.b[j]) { j -= 1 }
+                while j > 0 && f.b[j] >= '0' && f.b[j] <= '9' { j -= 1 }
+            }
+            let p = Spot { at: j }
+            if !(f.b[j] >= '0' && f.b[j] <= '9') { p.at = j + 1 }
+            let start = p.at
+            let n = number(f.b, mut p)
+            if n >= 1.0 && n < 1.0e9 { found.push((n.to_u64(), start)) }
+        } else if f.b[i] == 't' && f.b[i..].starts_with(b"trailer") { trailers.push(i + 7) }
+        i += 1
+    }
+    for one in found { let _ = f.places.insert(one.0, .At { at: one.1 }) }
+    for at in trailers {
+        let p = Spot { at }
+        if next(f.b, mut p, true, 0) is .Some(t) && t.has("Root") { f.trailer = t }
+    }
+    // What lies in streams, and the root if no trailer names it.
+    for one in found {
+        let v = f.object(one.0)
+        let kind = v.raw("Type").word()
+        if kind == "ObjStm" {
+            let b = f.data(v).0
+            let p = Spot { at: 0 }
+            for index in 0..std.num.min(f.real(v, "N", 0.0).to_u64(), MOST_OBJECTS) {
+                let n = (next(b, mut p, false, 0) ?? { break }).number() ?? { break }
+                let _ = next(b, mut p, false, 0)
+                if !f.places.contains(n.to_u64()) { let _ = f.places.insert(n.to_u64(), .In { n: one.0, index }) }
+            }
+        }
+        if f.trailer.is_nil() && (kind == "Catalog" || v.has("Root")) {
+            f.trailer = if kind == "Catalog" { .Dict { items: [("Root", .Ref { n: one.0 })] } } else { v }
+        }
+    }
+}
+
+/// The numbers of all objects.
+pub fn File.numbers(f: File) -> Vec<u64> {
+    let out = f.places.keys()
+    out.sort()
+    out
+}
+
+/// Object number `n`, or nothing.
+pub fn File.object(mut f: File, n: u64) -> Value {
+    match f.places.get(n) ?? { return .Nil } {
+        .At { at } => object_at(mut f, at, n)
+        .In { n: s, index } => {
+            if s == n { return .Nil }
+            if f.packed != s || s == 0 {
+                let v = match f.places.get(s) ?? { return .Nil } { .At { at } => object_at(mut f, at, s), _ => return .Nil }
+                // The places of the things in it stand first, counted from `First`.
+                let b = f.data(v).0
+                f.packed = s
+                f.unpacked = b
+                f.unpacked.push(32)
+                let first = f.real(v, "First", 0.0).to_u64()
+                for i in 0..8u64 { f.unpacked.push((first >> (i * 8) & 255).to_u8()) }
+            }
+            let end = f.unpacked.len() - 8
+            let first: u64 = 0
+            for i in 0..8u64 { first |= f.unpacked[end + i].to_u64() << (i * 8) }
+            let p = Spot { at: 0 }
+            for _ in 0..index * 2 + 1 { let _ = next(f.unpacked[..end], mut p, false, 0) }
+            let at = (next(f.unpacked[..end], mut p, false, 0) ?? { return .Nil }).number() ?? { return .Nil }
+            let q = Spot { at: std.num.min(first + at.to_u64(), end) }
+            next(f.unpacked[..end], mut q, true, 0) ?? .Nil
+        }
+    }
+}
+
+/// The object whose number stands at `at`.
+priv fn object_at(mut f: File, at: u64, wanted: u64) -> Value {
+    if at >= f.b.len() { return .Nil }
+    let p = Spot { at }
+    let n = ((next(f.b, mut p, false, 0) ?? { return .Nil }).number() ?? { return .Nil }).to_u64()
+    if wanted != 0 && n != wanted { return .Nil }
+    let _ = next(f.b, mut p, false, 0)
+    if (next(f.b, mut p, false, 0) ?? { return .Nil }).word() != "obj" { return .Nil }
+    let v = next(f.b, mut p, true, 0) ?? { return .Nil }
+    skip(f.b, mut p)
+    if !(v is .Dict { .. }) { return if f.locks == Lock.None { v } else { opened(f, v, n) } }
+    let items = v.entries()
+    if !f.b[p.at..].starts_with(b"stream") { return if f.locks == Lock.None { .Dict { items } } else { opened(f, .Dict { items }, n) } }
+    p.at += 6
+    if p.at < f.b.len() && f.b[p.at] == 13 { p.at += 1 }
+    if p.at < f.b.len() && f.b[p.at] == 10 { p.at += 1 }
+    let from = p.at
+    let to = from + std.num.max((match pick(items, "Length") {
+        .Ref { n: other } => if other == n { Value.Nil } else { f.object(other) }
+        v => v
+    }).number() ?? 0.0, 0.0).to_u64()
+    // Is it as long as it says?
+    let q = Spot { at: to }
+    if to <= f.b.len() { skip_spaces(f.b, mut q) }
+    if to > f.b.len() || !f.b[q.at..].starts_with(b"endstream") {
+        to = from
+        while to < f.b.len() && !(f.b[to] == 'e' && (f.b[to..].starts_with(b"endstream") || f.b[to..].starts_with(b"endobj"))) { to += 1 }
+        if to > from && f.b[to - 1] == 10 { to -= 1 }
+        if to > from && f.b[to - 1] == 13 { to -= 1 }
+    }
+    .Stream { items, from, to, n }
+}
+priv fn skip_spaces(b: [u8], mut p: Spot) { while p.at < b.len() && is_space(b[p.at]) { p.at += 1 } }
+
+// ---- streams ----
+
+/// What is in a stream, and the name of the packing that is left: that of a picture.
+pub fn File.data(mut f: File, v: Value) -> (Vec<u8>, str) {
+    let .Stream { from, to, n, .. } = v else { return ([], "") }
+    let b = f.b[from..to].to_vec()
+    if f.locks != Lock.None && v.raw("Type").word() != "XRef" { b = f.lock_off(b, n) }
+    f.unpack(b, v)
+}
+/// The same for bytes that stand in a page.
+pub fn File.unpack(mut f: File, move b: Vec<u8>, about: Value) -> (Vec<u8>, str) {
+    let how = f.either(about, "Filter", "F")
+    let more = f.either(about, "DecodeParms", "DP")
+    let names: Vec<Value> = match how { .List { items } => items, .Nil => [], one => [one] }
+    let parts: Vec<Value> = match more { .List { items } => items, one => [one] }
+    for i in 0..std.num.min(names.len(), 8) {
+        let name = f.seen(names[i]).word()
+        let part = if i < parts.len() { f.seen(parts[i]) } else { Value.Nil }
+        b = match name {
+            "FlateDecode" | "Fl" => f.predicted(inflated(b), part)
+            "LZWDecode" | "LZW" => f.predicted(unlzw(b, f.real(part, "EarlyChange", 1.0) != 0.0), part)
+            "ASCIIHexDecode" | "AHx" => {
+                let text: Vec<u8> = ['<']
+                for c in b { text.push(c) }
+                text.push('>')
+                let p = Spot { at: 0 }
+                (next(text, mut p, false, 0) ?? .Nil).bytes()
+            }
+            "ASCII85Decode" | "A85" => un85(b)
+            "RunLengthDecode" | "RL" => unrun(b)
+            "Crypt" => b
+            _ => return (b, name)
+        }
+    }
+    (b, "")
+}
+
+/// Unpacks as much as makes sense.
+priv fn inflated(b: [u8]) -> Vec<u8> {
+    let skip: u64 = if b.len() > 2 && (b[0] & 15) == 8 && (b[0].to_u64() * 256 + b[1].to_u64()) % 31 == 0 { 2 } else { 0 }
+    zlib.inflate_all(b[skip..]) ?? []
+}
+
+/// Undoes what makes rows of numbers easier to pack.
+priv fn File.predicted(mut f: File, move b: Vec<u8>, part: Value) -> Vec<u8> {
+    let kind = f.real(part, "Predictor", 1.0)
+    if kind < 2.0 { return b }
+    let (colors, bits, columns) = (std.num.clamp(f.real(part, "Colors", 1.0), 1.0, 64.0).to_u64(), std.num.clamp(f.real(part, "BitsPerComponent", 8.0), 1.0, 16.0).to_u64(), std.num.clamp(f.real(part, "Columns", 1.0), 1.0, 1.0e6).to_u64())
+    let row = (colors * bits * columns + 7) / 8
+    let step = std.num.max(colors * bits / 8, 1)
+    if kind < 10.0 {
+        if bits != 8 { return b }
+        for y in 0..b.len() / row { for x in step..row { b[y * row + x] = b[y * row + x].wrapping_add(b[y * row + x - step]) } }
+        return b
+    }
+    let out: Vec<u8> = []
+    let last: Vec<u8> = Vec.filled(row, 0)
+    let at: u64 = 0
+    while at + 1 < b.len() {
+        let how = b[at]
+        let now: Vec<u8> = Vec.filled(row, 0)
+        for x in 0..row {
+            let raw = if at + 1 + x < b.len() { b[at + 1 + x] } else { 0 }
+            let left = if x >= step { now[x - step] } else { 0 }
+            let up = last[x]
+            let corner = if x >= step { last[x - step] } else { 0 }
+            now[x] = raw.wrapping_add(match how {
+                1 => left
+                2 => up
+                3 => ((left.to_u64() + up.to_u64()) / 2).to_u8()
+                4 => {
+                    let (a, c, e) = (left.to_i64(), up.to_i64(), corner.to_i64())
+                    let p = a + c - e
+                    let (pa, pc, pe) = ((p - a).abs(), (p - c).abs(), (p - e).abs())
+                    if pa <= pc && pa <= pe { left } else if pc <= pe { up } else { corner }
+                }
+                _ => 0
+            })
+        }
+        for v in now { out.push(v) }
+        last = now
+        at += row + 1
+    }
+    out
+}
+
+priv fn unlzw(b: [u8], early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Each word: where its bytes are in what is already there, and how many.
+    let table: Vec<(u64, u64)> = []
+    let before: Option<(u64, u64)> = .None
+    let width: u64 = 9
+    let (bits, have) = (0u64, 0u64)
+    let less: u64 = if early { 1 } else { 0 }
+    for c in b {
+        bits = ((bits << 8) | c.to_u64()) & 0xffff_ffff
+        have += 8
+        if have < width { continue }
+        let code = bits >> (have - width) & ((1u64 << width) - 1)
+        have -= width
+        if code == 257 || out.len() > 0x2000_0000 { break }
+        if code == 256 {
+            table.clear()
+            width = 9
+            before = .None
+            continue
+        }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else if code - 258 < table.len() {
+            let (from, n) = table[code - 258]
+            for i in 0..n { out.push(out[from + i]) }
+        } else {
+            // The word that is just being made: the last one and its own first letter.
+            let (from, n) = before ?? { break }
+            for i in 0..n { out.push(out[from + i]) }
+            out.push(out[from])
+        }
+        if before is .Some(last) && table.len() < 3838 { table.push((last.0, last.1 + 1)) }
+        before = .Some((start, out.len() - start))
+        let used = table.len() + 258 + less
+        width = if used >= 2048 { 12 } else if used >= 1024 { 11 } else if used >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+priv fn un85(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (v, n) = (0u64, 0u64)
+    for c in b {
+        if c == '~' { break }
+        if c == 'z' && n == 0 {
+            for _ in 0..4u64 { out.push(0) }
+            continue
+        }
+        if c < '!' || c > 'u' { continue }
+        v = v * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 {
+            for i in 0..4u64 { out.push((v >> (24 - i * 8) & 255).to_u8()) }
+            v = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { v = v * 85 + 84 }
+        for i in 0..n - 1 { out.push((v >> (24 - i * 8) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn unrun(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() && b[i] != 128 {
+        let n = b[i].to_u64()
+        if n < 128 {
+            for j in 0..n + 1 { if i + 1 + j < b.len() { out.push(b[i + 1 + j]) } }
+            i += n + 2
+        } else {
+            if i + 1 < b.len() { for _ in 0..257 - n { out.push(b[i + 1]) } }
+            i += 2
+        }
+    }
+    out
+}
+
+// ---- keys ----
+
+const PADDING: [u8; 32] = [0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a]
+
+priv fn rc4(key: [u8], text: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = [i.to_u8() for i in 0..256u64]
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let (i, h) = (0u64, 0u64)
+    let out: Vec<u8> = []
+    for c in text {
+        i = (i + 1) & 255
+        h = (h + s[i].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[h]
+        s[h] = t
+        out.push(c ^ s[(s[i].to_u64() + s[h].to_u64()) & 255])
+    }
+    out
+}
+
+/// Finds the key of the file with a password, of its owner or of its readers.
+priv fn unlock(mut f: File, password: [u8]) -> bool {
+    let e = f.get(f.trailer.clone(), "Encrypt")
+    let (v, r) = (f.real(e, "V", 0.0).to_u64(), f.real(e, "R", 0.0).to_u64())
+    if f.get(e, "Filter").word() != "Standard" { return false }
+    let (owner, user) = (f.get(e, "O").bytes(), f.get(e, "U").bytes())
+    let size = if v == 1 { 5 } else { std.num.clamp(f.real(e, "Length", 40.0).to_u64() / 8, 5, 32) }
+    let lock: Lock = .Old
+    if v >= 4 {
+        let all = f.get(e, "CF")
+        let one = f.get(all, f.get(e, "StmF").word())
+        lock = match f.get(one, "CFM").word() { "AESV2" => .Aes, "AESV3" => .Aes256, "V2" => .Old, _ => .None }
+        size = if lock == Lock.Aes256 { 32 } else { 16 }
+    }
+    if v >= 5 {
+        if owner.len() < 48 || user.len() < 48 { return false }
+        let word = password[..std.num.min(password.len(), 127)].to_vec()
+        for of_owner in [false, true] {
+            let mine: [u8] = if of_owner { owner } else { user }
+            let other: [u8] = if of_owner { user[..48] } else { b"" }
+            if digest_of(word, mine[32..40], other, r)[..32] != mine[..32] { continue }
+            let locked = f.get(e, if of_owner { "OE" } else { "UE" }).bytes()
+            if locked.len() < 32 { return false }
+            let last: Vec<u8> = Vec.filled(16, 0)
+            f.key = ciphers.Aes.new(digest_of(word, mine[40..48], other, r)[..32]).unchain(mut last, locked[..32])
+            f.locks = lock
+            return true
+        }
+        return false
+    }
+    let first = match f.get(f.trailer.clone(), "ID") { .List { items } => if items.is_empty() { [] } else { f.seen(items[0]).bytes() }, _ => [] }
+    let rights = f.real(e, "P", 0.0).to_i64().to_u64()
+    let open_words = match f.get(e, "EncryptMetadata") { .Flag { v } => v, _ => true }
+    let readers: Vec<Vec<u8>> = [password.to_vec()]
+    if owner.len() >= 32 {
+        // The owner's password hides that of the readers.
+        let h = hashed(.Md5, [padded(password)])
+        if r >= 3 { for _ in 0..50u64 { h = hashed(.Md5, [h]) } }
+        let word = owner[..32].to_vec()
+        if r < 3 { word = rc4(h[..size], word) } else { for i in 0..20u64 { word = rc4([c ^ (19 - i).to_u8() for c in h[..std.num.min(size, 16)]], word) } }
+        readers.push(word)
+    }
+    for reader in readers {
+        let parts: Vec<Vec<u8>> = [padded(reader), owner[..std.num.min(owner.len(), 32)].to_vec(), [(rights >> (i * 8) & 255).to_u8() for i in 0..4u64], first.clone()]
+        if r >= 4 && !open_words { parts.push([255, 255, 255, 255]) }
+        let h = hashed(.Md5, parts)
+        if r >= 3 { for _ in 0..50u64 { h = hashed(.Md5, [h[..std.num.min(size, 16)].to_vec()]) } }
+        let key = h[..std.num.min(size, 16)].to_vec()
+        let sign = if r < 3 { rc4(key, PADDING) } else {
+            let s = rc4(key, hashed(.Md5, [PADDING.to_vec(), first.clone()]))
+            for i in 1..20u64 { s = rc4([c ^ i.to_u8() for c in key], s) }
+            s
+        }
+        let n: u64 = if r < 3 { 32 } else { 16 }
+        if user.len() >= n && sign[..n] == user[..n] {
+            f.key = key
+            f.locks = lock
+            return true
+        }
+    }
+    false
+}
+priv fn padded(word: [u8]) -> Vec<u8> { [if i < word.len() { word[i] } else { PADDING[i - word.len()] } for i in 0..32u64] }
+priv fn hashed(kind: digests.Kind, parts: [Vec<u8>]) -> Vec<u8> {
+    let d = digests.Running.new(kind)
+    for p in parts { d.feed(p) }
+    d.finish()
+}
+/// The digest of revision 5, and that of revision 6, which goes around at least 64 times.
+priv fn digest_of(word: [u8], salt: [u8], other: [u8], r: u64) -> Vec<u8> {
+    let h = hashed(.Sha256, [word.to_vec(), salt.to_vec(), other.to_vec()])
+    if r < 6 { return h }
+    let i: u64 = 0
+    loop {
+        let one: Vec<u8> = []
+        for c in word { one.push(c) }
+        for c in h { one.push(c) }
+        for c in other { one.push(c) }
+        let text: Vec<u8> = []
+        for _ in 0..64u64 { for c in one { text.push(c) } }
+        let last = h[16..32].to_vec()
+        let e = ciphers.Aes.new(h[..16]).chain(mut last, text)
+        let sum: u64 = 0
+        for c in e[..16] { sum += c.to_u64() }
+        h = hashed(if sum % 3 == 0 { .Sha256 } else if sum % 3 == 1 { .Sha384 } else { .Sha512 }, [e.clone()])
+        i += 1
+        if i >= 64 && e[e.len() - 1].to_u64() + 32 <= i { return h[..32].to_vec() }
+    }
+}
+
+/// Bytes of object `n` without their lock.
+priv fn File.lock_off(f: File, move b: Vec<u8>, n: u64) -> Vec<u8> {
+    let key = f.key.clone()
+    if f.locks != Lock.Aes256 {
+        for i in 0..3u64 { key.push((n >> (i * 8) & 255).to_u8()) }
+        key.push(0)
+        key.push(0)
+        if f.locks == Lock.Aes { for c in b"sAlT" { key.push(c) } }
+        key = hashed(.Md5, [key])[..std.num.min(f.key.len() + 5, 16)].to_vec()
+    }
+    if f.locks == Lock.Old { return rc4(key, b) }
+    if b.len() < 32 { return [] }
+    let last = b[..16].to_vec()
+    let out = ciphers.Aes.new(key).unchain(mut last, b[16..16 + (b.len() - 16) / 16 * 16])
+    let pad = std.num.min(out[out.len() - 1].to_u64(), 16)
+    out[..out.len() - pad].to_vec()
+}
+/// Texts in an object have locks as well.
+priv fn opened(f: File, v: Value, n: u64) -> Value {
+    match v {
+        .Text { b } => .Text { b: f.lock_off(b.clone(), n) }
+        .List { items } => .List { items: [opened(f, one, n) for one in items] }
+        .Dict { items } => .Dict { items: [(one.0.clone(), opened(f, one.1, n)) for one in items] }
+        _ => v.clone()
+    }
+}

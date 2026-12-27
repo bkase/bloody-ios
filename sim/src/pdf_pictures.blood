@@ -1,0 +1,426 @@
+/// Pictures in a file, and colors that run into each other.
+namespace pdf
+
+/// Draws a picture into the unit square; `inside` are its bytes if they stand in the page.
+fn File.picture(mut f: File, mut p: Painter, v: Value, inside: Option<Vec<u8>>, res: Value, look: Look) {
+    if p.dark > 0 { return }
+    let pt = look.ctm
+    let place = (geo.Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 1.0 }).then(pt)
+    let (across, down) = ((pt.a * pt.a + pt.b * pt.b).sqrt(), (pt.c * pt.c + pt.d * pt.d).sqrt())
+    let mask = f.either(v, "ImageMask", "IM") is .Flag { v: true }
+    let ink = match look.fill { .Color { rgb } => rgb, .Shape { base, .. } => base }
+    let file = f.picture_file(mut p.spaces, v, inside, res, if mask { .Some(ink) } else { .None }, across, down) ?? return
+    let hash = p.keep(file)
+    let smooth = !mask && f.either(v, "Interpolate", "I") is .Flag { v: true } || true
+    let ops: Vec<draw.Op> = if place.b == 0.0 && place.c == 0.0 && place.a > 0.0 && place.d > 0.0 {
+        [.Image { x: place.tx.to_f32(), y: place.ty.to_f32(), w: place.a.to_f32(), h: place.d.to_f32(), hash }]
+    } else { [.Fill { path: boxed(place, geo.rect(0.0, 0.0, 1.0, 1.0)), even_odd: false, paint: .Picture { hash, place: matrix(place), tile: false, smooth, tint: 0, part: WHOLE } }] }
+    if look.fill_alpha < 1.0 {
+        let all: Vec<draw.Op> = [.Group { opacity: look.fill_alpha.to_f32(), blend: draw.NORMAL, filters: [] }]
+        for op in ops { all.push(op.clone()) }
+        all.push(.Pop)
+        ops = all
+    }
+    p.lay(look, ops)
+}
+
+/// A picture as a file that our renderer reads. It gets no more pixels than can be seen when `across`
+/// by `down` points are looked at from close by.
+fn File.picture_file(mut f: File, mut spaces: Vec<Space>, v: Value, inside: Option<Vec<u8>>, res: Value, ink: Option<u32>, across: f64, down: f64) -> Option<Vec<u8>> {
+    let w = std.num.clamp(f.either(v, "Width", "W").number() ?? 0.0, 0.0, 65535.0).to_u64()
+    let h = std.num.clamp(f.either(v, "Height", "H").number() ?? 0.0, 0.0, 65535.0).to_u64()
+    let (b, left) = match inside { .Some(raw) => f.unpack(raw.clone(), v), _ => f.data(v) }
+    let decode = f.reals(f.either(v, "Decode", "D"))
+    let raw_space = f.either(v, "ColorSpace", "CS")
+    let soft = f.get(v, "SMask")
+    let hard = f.get(v, "Mask")
+    let masked = soft.is_stream() || hard.is_stream()
+    let m = if left == "DCTDecode" || left == "DCT" {
+        let turns = decode.len() == 2 && decode[0] == 1.0 || decode.len() == 6 && decode[0] == 1.0
+        if !masked && !turns && raw_space.word() != "Indexed" { return .Some(b) }
+        let m = draw.jpeg.read(b) catch { _ => return .None }
+        if turns { for i in 0..m.w * m.h { for j in 0..3u64 { m.pixels[i * 4 + j] = 255 - m.pixels[i * 4 + j] } } }
+        m
+    } else {
+        if w == 0 || h == 0 || w * h > draw.MOST_PIXELS { return .None }
+        let bits: u64 = if ink is .Some(_) { 1 } else { std.num.clamp(f.either(v, "BitsPerComponent", "BPC").number() ?? 8.0, 1.0, 16.0).to_u64() }
+        if left == "CCITTFaxDecode" || left == "CCF" {
+            let part = f.either(v, "DecodeParms", "DP")
+            let parts = f.list(part)
+            if !parts.is_empty() { part = f.seen(parts[parts.len() - 1]) }
+            b = unfaxed(b, std.num.clamp(f.real(part, "Columns", 1728.0), 1.0, 65535.0).to_u64(), h, f.real(part, "K", 0.0), f.get(part, "BlackIs1") is .Flag { v: true }, f.get(part, "EncodedByteAlign") is .Flag { v: true })
+        } else if !left.is_empty() { return .None }
+        if ink is .Some(rgb) {
+            let shows: u8 = if !decode.is_empty() && decode[0] == 1.0 { 1 } else { 0 }
+            stencil(b, w, h, shows, rgb)
+        } else {
+            let space = f.space(mut spaces, res, raw_space, 0)
+            let keyed = f.reals(hard)
+            colored(spaces, space, b, w, h, bits, decode, keyed)
+        }
+    }
+    if masked {
+        // Its own picture of what shows.
+        let cover = if soft.is_stream() { soft } else { hard }
+        let sheet = f.picture_file(mut spaces, cover, .None, res, if soft.is_stream() { .None } else { .Some(0) }, 1.0e6, 1.0e6) ?? return .Some(draw.write_plain(m))
+        let c = draw.read_picture(sheet) catch { _ => return .Some(draw.write_plain(m)) }
+        let (tw, th) = (std.num.max(m.w, c.w), std.num.max(m.h, c.h))
+        if tw * th <= draw.MOST_PIXELS && (tw != m.w || th != m.h) { m = m.resized(tw, th) }
+        if m.w == tw && m.h == th && (c.w != tw || c.h != th) { c = c.resized(tw, th) }
+        if c.w == m.w && c.h == m.h { for i in 0..m.w * m.h {
+            let a = if soft.is_stream() { c.pixels[i * 4] } else { c.pixels[i * 4 + 3] }
+            for j in 0..3u64 { m.pixels[i * 4 + j] = ((m.pixels[i * 4 + j].to_u32() * a.to_u32() + 127) / 255).to_u8() }
+            m.pixels[i * 4 + 3] = a
+        } }
+    }
+    let by = std.num.min(m.w.to_f64() / std.num.max(across * 6.0, 1.0), m.h.to_f64() / std.num.max(down * 6.0, 1.0))
+    if by >= 2.0 && m.w > 512 && m.h > 512 { m = m.resized((m.w.to_f64() / by).to_u64(), (m.h.to_f64() / by).to_u64()) }
+    .Some(draw.write_plain(m))
+}
+
+priv fn stencil(b: [u8], w: u64, h: u64, shows: u8, rgb: u32) -> draw.Image {
+    let row = (w + 7) / 8
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let (r, g, l) = ((rgb >> 24).to_u8(), (rgb >> 16).to_u8(), (rgb >> 8).to_u8())
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * row + x / 8
+            let bit = if at < b.len() { b[at] >> (7 - x % 8).to_u8() & 1 } else { 1 - shows }
+            let to = (y * w + x) * 4
+            // Where nothing shows there is no color either.
+            if bit != shows { continue }
+            pixels[to] = r
+            pixels[to + 1] = g
+            pixels[to + 2] = l
+            pixels[to + 3] = 255
+
+        }
+    }
+    draw.Image { w, h, pixels }
+}
+
+priv fn seen_color(spaces: [Space], space: u64, c: [u64], most: f64, decode: [f64], listed: bool) -> u32 {
+    let v: Vec<f64> = []
+    for j in 0..c.len() {
+        let x = c[j].to_f64()
+        v.push(if j * 2 + 1 < decode.len() { decode[j * 2] + x * (decode[j * 2 + 1] - decode[j * 2]) / most } else if listed { x } else { x / most })
+    }
+    color(spaces, space, if decode.is_empty() { spread(spaces, space, v) } else { v })
+}
+
+priv fn colored(spaces: [Space], space: u64, b: [u8], w: u64, h: u64, bits: u64, decode: [f64], keyed: [f64]) -> draw.Image {
+    let n = numbers_of(spaces, space)
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 255)
+    if n == 0 { return draw.Image { w, h, pixels } }
+    let row = (w * n * bits + 7) / 8
+    let simple = bits == 8 && decode.is_empty() && keyed.is_empty()
+    if simple && (spaces[space] is .Rgb) {
+        for i in 0..std.num.min(w * h, b.len() / 3) { for j in 0..3u64 { pixels[i * 4 + j] = b[i * 3 + j] } }
+        return draw.Image { w, h, pixels }
+    }
+    let most = ((1u64 << bits) - 1).to_f64()
+    let listed = spaces[space] is .Listed { .. }
+    // One number has few colors.
+    let table: Vec<u32> = if n == 1 && bits <= 8 { [seen_color(spaces, space, [i], most, decode, listed) for i in 0..1u64 << bits] } else { [] }
+    let last: Vec<u64> = []
+    let word: u32 = 0
+    let c: Vec<u64> = Vec.filled(n, 0)
+    for y in 0..h {
+        let from = y * row
+        if from >= b.len() { break }
+        for x in 0..w {
+            for j in 0..n {
+                let i = x * n + j
+                c[j] = if bits == 8 { if from + i < b.len() { b[from + i].to_u64() } else { 0 } } else { bits_at(b, from * 8 + i * bits, bits) }
+            }
+            if n == 1 && bits <= 8 { word = table[c[0]] } else if last != c {
+                word = seen_color(spaces, space, c, most, decode, listed)
+                last = c.clone()
+            }
+            let to = (y * w + x) * 4
+            pixels[to] = (word >> 24).to_u8()
+            pixels[to + 1] = (word >> 16).to_u8()
+            pixels[to + 2] = (word >> 8).to_u8()
+            if keyed.len() >= n * 2 {
+                let out = true
+                for j in 0..n { if c[j].to_f64() < keyed[j * 2] || c[j].to_f64() > keyed[j * 2 + 1] { out = false } }
+                if out { for s in 0..4u64 { pixels[to + s] = 0 } }
+            }
+        }
+    }
+    draw.Image { w, h, pixels }
+}
+
+// ---- colors that run into each other ----
+
+priv struct Ramp { space: u64, funs: Vec<Fun>, alpha: u32 }
+priv fn Ramp.at(r: Ramp, spaces: [Space], x: [f64]) -> u32 {
+    if r.funs.is_empty() { return color(spaces, r.space, x) | r.alpha }
+    let c: Vec<f64> = []
+    for one in r.funs { for v in one.of(x) { c.push(v) } }
+    color(spaces, r.space, c) | r.alpha
+}
+
+/// Fills a path with a shading; `m` leads from its coordinates to the page.
+fn File.shaded(mut f: File, mut p: Painter, v: Value, res: Value, m: geo.Affine, path: [f32], even_odd: bool, alpha: f64) -> Vec<draw.Op> {
+    let kind = f.real(v, "ShadingType", 0.0).to_u64()
+    let space = f.space(mut p.spaces, res, v.raw("ColorSpace"), 0)
+    let ramp = Ramp { space, funs: if v.has("Function") { f.functions(v.raw("Function")) } else { [] }, alpha: (std.num.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+    let out: Vec<draw.Op> = [.Clip { path: path.to_vec(), even_odd }]
+    let box = f.box(v.raw("BBox"))
+    if box is .Some(r) { out.push(.Clip { path: boxed(m, r), even_odd: false }) }
+    let behind = f.reals(v.raw("Background"))
+    if !behind.is_empty() { out.push(.Rect { x: 0.0, y: 0.0, w: p.w.to_f32(), h: p.h.to_f32(), radius: 0.0, color: color(p.spaces, space, behind) | ramp.alpha }) }
+    let all = boxed(geo.IDENTITY, geo.rect(0.0, 0.0, p.w, p.h))
+    let coords = f.reals(v.raw("Coords"))
+    if kind == 2 && coords.len() >= 4 || kind == 3 && coords.len() >= 6 {
+        let domain = f.reals(v.raw("Domain"))
+        let (t0, t1): (f64, f64) = if domain.len() >= 2 { (domain[0], domain[1]) } else { (0.0, 1.0) }
+        let ends = [one is .Flag { v: true } for one in f.list(v.raw("Extend"))]
+        let (before, after) = if ends.len() >= 2 { (ends[0], ends[1]) } else { (false, false) }
+        let steps: u64 = if ramp.funs.len() == 1 && ramp.funs[0].is_even() { 1 } else { 48 }
+        let stops = [draw.Stop { at: (i.to_f64() / steps.to_f64()).to_f32(), color: ramp.at(p.spaces, [t0 + (t1 - t0) * i.to_f64() / steps.to_f64()]) } for i in 0..steps + 1]
+        if kind == 2 {
+            let (x0, y0, dx, dy) = (coords[0], coords[1], coords[2] - coords[0], coords[3] - coords[1])
+            let own = (geo.Affine { a: dx, b: dy, c: -dy, d: dx, tx: x0, ty: y0 }).then(m)
+            if dx != 0.0 || dy != 0.0 {
+                let far = 1000.0
+                let area = if before && after { all } else {
+                    let from = if before { -far } else { 0.0 }
+                    boxed(own, geo.rect(from, -far, (if after { far } else { 1.0 }) - from, far * 2.0))
+                }
+                out.push(.Fill { path: area, even_odd: false, paint: .Gradient { kind: draw.LINEAR, spread: draw.PAD, mixing: 0, place: matrix(own), from: 0.0, to: 1.0, stops } })
+            }
+        } else {
+            let (x0, y0, r0, x1, y1, r1) = (coords[0], coords[1], coords[2], coords[3], coords[4], coords[5])
+            let near = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt() < 0.001 * std.num.max(r0, r1)
+            if near && r1 > r0 {
+                if after { out.push(.Fill { path: all, even_odd: false, paint: .Color { color: stops[steps].color } }) }
+                let path = circle(m, x1, y1, r1)
+                if !before && r0 > 0.0 { for one in circle(m, x0, y0, r0) { path.push(one) } }
+                out.push(.Fill { path, even_odd: true, paint: .Gradient { kind: draw.RADIAL, spread: draw.PAD, mixing: 0, place: matrix(geo.translation(x1, y1).then(m)), from: r0.to_f32(), to: r1.to_f32(), stops } })
+            } else {
+                let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0)
+                if dx * dx + dy * dy <= dr * dr {
+                    // One lies in the other: all of them over each other, the smallest last.
+                    let back = r0 > r1
+                    if (if back { before } else { after }) { out.push(.Fill { path: all, even_odd: false, paint: .Color { color: stops[if back { 0 } else { steps }].color } }) }
+                    for i in 0..129u64 {
+                        let t = (if back { i } else { 128 - i }).to_f64() / 128.0
+                        let c = ramp.at(p.spaces, [t0 + (t1 - t0) * t])
+                        out.push(.Fill { path: circle(m, x0 + dx * t, y0 + dy * t, r0 + dr * t), even_odd: false, paint: .Color { color: c } })
+                    }
+                } else if m.a * m.d - m.b * m.c != 0.0 {
+                    // Of the circles that go through a point the last one counts.
+                    let n: u64 = 400
+                    let back = m.inverse()
+                    let pixels: Vec<u8> = Vec.filled(n * n * 4, 0)
+                    for y in 0..n { for x in 0..n {
+                        let q = back.apply(geo.point((x.to_f64() + 0.5) / n.to_f64() * p.w, (y.to_f64() + 0.5) / n.to_f64() * p.h))
+                        let (px, py) = (q.x - x0, q.y - y0)
+                        let (a, b, c) = (dx * dx + dy * dy - dr * dr, px * dx + py * dy + r0 * dr, px * px + py * py - r0 * r0)
+                        let under = b * b - a * c
+                        if under < 0.0 { continue }
+                        let root = under.sqrt()
+                        for t in [(b + root) / a, (b - root) / a] {
+                            if r0 + t * dr < 0.0 || t < 0.0 && !before || t > 1.0 && !after { continue }
+                            let word = stops[(std.num.clamp(t, 0.0, 1.0) * steps.to_f64() + 0.5).to_u64()].color
+                            let to = (y * n + x) * 4
+                            for j in 0..3u64 { pixels[to + j] = (((word >> (24 - j.to_u32() * 8)) & 255) * (word & 255) / 255).to_u8() }
+                            pixels[to + 3] = (word & 255).to_u8()
+                            break
+                        }
+                    } }
+                    let hash = p.keep(draw.write_plain(draw.Image { w: n, h: n, pixels }))
+                    out.push(.Image { x: 0.0, y: 0.0, w: p.w.to_f32(), h: p.h.to_f32(), hash })
+                }
+            }
+        }
+    } else if kind == 1 {
+        let domain = f.reals(v.raw("Domain"))
+        if domain.len() < 4 { domain = [0.0, 1.0, 0.0, 1.0] }
+        let own = f.affine(v.raw("Matrix")).then(m)
+        let n: u64 = 128
+        let pixels: Vec<u8> = []
+        for y in 0..n { for x in 0..n {
+            let c = ramp.at(p.spaces, [domain[0] + (domain[1] - domain[0]) * (x.to_f64() + 0.5) / n.to_f64(), domain[2] + (domain[3] - domain[2]) * (y.to_f64() + 0.5) / n.to_f64()])
+            for s in [24u32, 16, 8, 0] { pixels.push((c >> s).to_u8()) }
+        } }
+        let hash = p.keep(draw.write_plain(draw.Image { w: n, h: n, pixels }))
+        let place = (geo.Affine { a: domain[1] - domain[0], b: 0.0, c: 0.0, d: domain[3] - domain[2], tx: domain[0], ty: domain[2] }).then(own)
+        out.push(.Fill { path: boxed(place, geo.rect(0.0, 0.0, 1.0, 1.0)), even_odd: false, paint: .Picture { hash, place: matrix(place), tile: false, smooth: true, tint: 0, part: WHOLE } })
+    } else if kind >= 4 && kind <= 7 { for op in f.meshed(p.spaces, v, kind, ramp, m) { out.push(op.clone()) } }
+    if box is .Some(_) { out.push(.Pop) }
+    out.push(.Pop)
+    out
+}
+
+/// Without a verb if that is less than 0.
+priv fn put_point(mut out: Vec<f32>, m: geo.Affine, verb: f32, u: f64, v: f64) {
+    let q = m.apply(geo.point(u, v))
+    if verb >= 0.0 { out.push(verb) }
+    out.push(q.x.to_f32())
+    out.push(q.y.to_f32())
+}
+fn circle(m: geo.Affine, x: f64, y: f64, r: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let bend = r * 0.5522847498
+    put_point(mut out, m, draw.MOVE, x + r, y)
+    let (cx, cy, sx, sy) = (1.0f64, 0.0f64, 0.0f64, 1.0f64)
+    for _ in 0..4u64 {
+        put_point(mut out, m, draw.CURVE, x + cx * r + sx * bend, y + cy * r + sy * bend)
+        put_point(mut out, m, -1.0, x + sx * r + cx * bend, y + sy * r + cy * bend)
+        put_point(mut out, m, -1.0, x + sx * r, y + sy * r)
+        let (nx, ny) = (sx, sy)
+        sx = -cx
+        sy = -cy
+        cx = nx
+        cy = ny
+    }
+    out.push(draw.CLOSE)
+    out
+}
+
+priv struct Reader { at: u64 }
+priv fn Reader.take(mut r: Reader, b: [u8], bits: u64) -> f64 {
+    let v = if bits <= 32 { bits_at(b, r.at, bits) } else { 0 }
+    r.at += bits
+    v.to_f64() / ((1u64 << std.num.min(bits, 32)) - 1).to_f64()
+}
+priv fn Reader.place(mut r: Reader, b: [u8], bits: u64, decode: [f64], m: geo.Affine) -> (f64, f64) {
+    let x = decode[0] + r.take(b, bits) * (decode[1] - decode[0])
+    let y = decode[2] + r.take(b, bits) * (decode[3] - decode[2])
+    let q = m.apply(geo.point(x, y))
+    (q.x, q.y)
+}
+priv fn Reader.shade(mut r: Reader, b: [u8], bits: u64, n: u64, decode: [f64], ramp: Ramp, spaces: [Space]) -> u32 {
+    let c: Vec<f64> = []
+    for i in 0..n { c.push(decode[4 + i * 2] + r.take(b, bits) * (decode[5 + i * 2] - decode[4 + i * 2])) }
+    ramp.at(spaces, c)
+}
+@derive(Copy)
+priv struct Corner { x: f64, y: f64, c: u32 }
+
+/// Triangles and patches with a color at each corner.
+priv fn File.meshed(mut f: File, spaces: [Space], v: Value, kind: u64, ramp: Ramp, m: geo.Affine) -> Vec<draw.Op> {
+    let out: Vec<draw.Op> = []
+    let b = f.data(v).0
+    let decode = f.reals(v.raw("Decode"))
+    let (bc, bp, bf) = (f.real(v, "BitsPerCoordinate", 16.0).to_u64(), f.real(v, "BitsPerComponent", 8.0).to_u64(), f.real(v, "BitsPerFlag", 8.0).to_u64())
+    if decode.len() < 6 || bc == 0 || bc > 32 || bp == 0 || bp > 16 || bf > 8 { return out }
+    let n = if ramp.funs.is_empty() { numbers_of(spaces, ramp.space) } else { 1 }
+    if decode.len() < 4 + n * 2 { return out }
+    let r = Reader { at: 0 }
+    let end = b.len() * 8
+    if kind <= 5 {
+        let per = if kind == 5 { std.num.max(f.real(v, "VerticesPerRow", 2.0), 2.0).to_u64() } else { 0 }
+        let one = bc * 2 + bp * n + (if kind == 4 { bf } else { 0 })
+        let all: Vec<Corner> = []
+        let (ka, kb, kc) = (Corner { x: 0.0, y: 0.0, c: 0 }, Corner { x: 0.0, y: 0.0, c: 0 }, Corner { x: 0.0, y: 0.0, c: 0 })
+        let fresh: u64 = 0
+        while r.at + one <= end && out.len() < 100_000 {
+            let flag = if kind == 4 { (r.take(b, bf) * ((1u64 << bf) - 1).to_f64()).round().to_u64() } else { 0 }
+            let q = r.place(b, bc, decode, m)
+            let c = Corner { x: q.0, y: q.1, c: r.shade(b, bp, n, decode, ramp, spaces) }
+            r.at = (r.at + 7) / 8 * 8
+            if kind == 5 {
+                all.push(c)
+                continue
+            }
+            if fresh > 0 {
+                fresh -= 1
+                if fresh == 1 { kb = c } else { kc = c }
+                if fresh == 0 { out.push(net([ka, kb, kc, kc], 2)) }
+            } else if flag == 0 {
+                ka = c
+                fresh = 2
+            } else {
+                if flag == 1 { ka = kb }
+                kb = kc
+                kc = c
+                out.push(net([ka, kb, kc, kc], 2))
+            }
+        }
+        if per >= 2 && all.len() >= per * 2 {
+            let rows = all.len() / per
+            for i in 0..rows - 1 { out.push(net([all[i * per + j] for j in 0..per * 2], per)) }
+        }
+        return out
+    }
+    // Patches with bent sides: twelve points around, and four inside or not.
+    let count: u64 = if kind == 6 { 12 } else { 16 }
+    let q: Vec<(f64, f64)> = [(0.0, 0.0) for _ in 0..16u64]
+    let c: [u32; 4] = [0, 0, 0, 0]
+    while r.at + bf + (count - 4) * bc * 2 + bp * n * 2 <= end && out.len() < 20_000 {
+        let flag = ((r.take(b, bf) * ((1u64 << bf) - 1).to_f64()).round().to_u64()) & 3
+        let first: u64 = 0
+        if flag != 0 {
+            let old = q.clone()
+            for i in 0..4u64 { q[i] = old[(flag * 3 + i) % 12] }
+            c = [c[flag], c[(flag + 1) % 4], 0, 0]
+            first = 4
+        }
+        for i in first..count { q[i] = r.place(b, bc, decode, m) }
+        for i in first / 2..4 { c[i] = r.shade(b, bp, n, decode, ramp, spaces) }
+        r.at = (r.at + 7) / 8 * 8
+        out.push(patch(q, c, kind == 7))
+    }
+    out
+}
+priv fn net(all: [Corner], columns: u64) -> draw.Op {
+    let at: Vec<f32> = []
+    let (x0, y0, x1, y1) = (all[0].x, all[0].y, all[0].x, all[0].y)
+    for k in all {
+        at.push(k.x.to_f32())
+        at.push(k.y.to_f32())
+        x0 = std.num.min(x0, k.x)
+        y0 = std.num.min(y0, k.y)
+        x1 = std.num.max(x1, k.x)
+        y1 = std.num.max(y1, k.y)
+    }
+    .Fill { path: boxed(geo.IDENTITY, geo.rect(x0, y0, x1 - x0, y1 - y0)), even_odd: false, paint: .Mesh { columns: columns.to_u32(), rows: (all.len() / columns).to_u32(), at, colors: [k.c for k in all] } }
+}
+/// A point inside of a patch that has only its sides.
+priv fn inner(g: [(f64, f64)], k: [u64; 8]) -> (f64, f64) {
+    let x = (-4.0 * g[k[0]].0 + 6.0 * (g[k[1]].0 + g[k[2]].0) - 2.0 * (g[k[3]].0 + g[k[4]].0) + 3.0 * (g[k[5]].0 + g[k[6]].0) - g[k[7]].0) / 9.0
+    let y = (-4.0 * g[k[0]].1 + 6.0 * (g[k[1]].1 + g[k[2]].1) - 2.0 * (g[k[3]].1 + g[k[4]].1) + 3.0 * (g[k[5]].1 + g[k[6]].1) - g[k[7]].1) / 9.0
+    (x, y)
+}
+priv fn patch(q: [(f64, f64)], c: [u32; 4], full: bool) -> draw.Op {
+    // The points as a square of four by four; their order runs around it.
+    let g: Vec<(f64, f64)> = [(0.0, 0.0) for _ in 0..16u64]
+    let order: [u64; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9]
+    for i in 0..16u64 { g[order[i]] = q[i] }
+    if !full {
+        let i5 = inner(g, [0, 1, 4, 3, 12, 13, 7, 15])
+        let i6 = inner(g, [3, 2, 7, 0, 15, 14, 4, 12])
+        let i9 = inner(g, [12, 13, 8, 15, 0, 1, 11, 3])
+        let i10 = inner(g, [15, 14, 11, 12, 3, 2, 8, 0])
+        g[5] = i5
+        g[6] = i6
+        g[9] = i9
+        g[10] = i10
+    }
+    let all: Vec<Corner> = []
+    let n: u64 = 24
+    for i in 0..n + 1 { for j in 0..n + 1 {
+        let (u, v) = (i.to_f64() / n.to_f64(), j.to_f64() / n.to_f64())
+        let (x, y) = (0.0f64, 0.0f64)
+        for a in 0..4u64 { for b in 0..4u64 {
+            let by = bernstein(a, u) * bernstein(b, v)
+            x += g[a * 4 + b].0 * by
+            y += g[a * 4 + b].1 * by
+        } }
+        let word: u32 = 0
+        for s in [24u32, 16, 8, 0] {
+            let k: Vec<f64> = [(one >> s & 255).to_f64() for one in c]
+            word |= std.num.clamp((1.0 - u) * ((1.0 - v) * k[0] + v * k[1]) + u * ((1.0 - v) * k[3] + v * k[2]) + 0.5, 0.0, 255.0).to_u32() << s
+        }
+        all.push(Corner { x, y, c: word })
+    } }
+    net(all, n + 1)
+}
+priv fn bernstein(i: u64, t: f64) -> f64 {
+    let s = 1.0 - t
+    match i { 0 => s * s * s, 1 => 3.0 * t * s * s, 2 => 3.0 * t * t * s, _ => t * t * t }
+}
