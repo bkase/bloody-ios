@@ -18,6 +18,8 @@ pub enum Fn {
     StrideAfter, StrideBefore, AlignScalar, IsOnScalar, IsOnCharacter, CopyBytes, GutsFlag, Grow, ScalarAt, ByteCount, Units,
     CharacterIs, CharacterNumber, CharacterAscii, CharacterScalar,
     ScalarIs, ScalarHas, ScalarEscaped, ScalarText, ScalarQuoted, ScalarEqual, ScalarLess, ScalarHash, ScalarHashValue, ScalarOf, ScalarUnits, ScalarCase, ScalarChanges, ScalarCategory, ScalarProperties, ScalarNumericType, ScalarNumericValue, ScalarClass, ScalarName, ScalarWithBytes, ScalarTo16, ScalarFromText, ScalarAge, ScalarAlias,
+    /// Where one character ends and the next begins, told scalar by scalar.
+    Recognize, ComposedUnits, IndexLength,
     /// Combining classes, a byte that is passed by address.
     ClassKnown, ClassFromNumber, ClassNumber, ClassEqual, ClassLess, ClassHash, ClassHashValue,
     StaticText, StaticFlag, StaticBytes, StaticScalar, StaticFromScalar, StaticLiteral,
@@ -764,7 +766,7 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
             .None => 0x100
         })
         .CharacterScalar => f.ret(character(f)[0].to_u64())
-        .IndexUtf16 | .IndexFromUtf16 | .IndexWithin | .IndexWithinAny | .IndexSame | .IndexLess | .IndexEqual | .IndexAt | .IndexByte | .IndexHash | .IndexHashValue | .IndexOrder | .IndexStep | .IndexTranscoded | .IndexZero | .RoundDown | .Utf16Offset | .Utf16Index | .Utf16OffsetAny | .Utf16IndexAny | .Utf16Offsets | .Utf16Indices => places(run, f, n)
+        .IndexUtf16 | .IndexFromUtf16 | .IndexWithin | .IndexWithinAny | .IndexSame | .IndexLess | .IndexEqual | .IndexAt | .IndexByte | .IndexHash | .IndexHashValue | .IndexOrder | .IndexStep | .IndexTranscoded | .IndexZero | .IndexLength | .RoundDown | .Utf16Offset | .Utf16Index | .Utf16OffsetAny | .Utf16IndexAny | .Utf16Offsets | .Utf16Indices => places(run, f, n)
         .StrideAfter | .StrideBefore | .AlignScalar | .IsOnScalar | .IsOnCharacter | .CopyBytes | .GutsFlag | .Grow | .ScalarAt | .ByteCount | .Units | .Whole | .WholeAny | .Offsets | .CopyUtf16 | .WordAfter => inside(run, f, n)
         .StaticText | .StaticFlag | .StaticBytes | .StaticScalar | .StaticFromScalar | .StaticLiteral => constants(run, f, n)
         .Nothing => {}
@@ -781,6 +783,13 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         .ClassHash => swift.hasher.add(f.x(0), k.r8(f.x20()).to_u64(), 1)
         .ClassHashValue => f.ret(swift.hasher.of_bytes(0, k.r8(f.x20()).to_u64(), 1))
         .Foreign => k.die("a string that is not stored as UTF-8")
+        .Recognize => recognize(f, n)
+        .ComposedUnits => {
+            let c = swift.args.Closure.of(f.x(0), f.x(1))
+            let done = try { for b in swift.unicode.composed(text(f, 2)) { c.tell(b.to_u64(), 0)? } } catch { t => swift.args.leave(f, t) }
+            done
+            c.done()
+        }
         _ => scalars(run, f, n)
     }
 }
@@ -1040,6 +1049,12 @@ priv fn places(run: Fn, f: frame.Frame, n: u64) needs { guest.App } {
             _ => (f.x(1) >> 14).wrapping_add(f.x(0)) * half
         })
         .IndexTranscoded => f.ret(f.x(0) >> 14 & 3)
+        .IndexLength => {
+            // How many bytes its character has, if the index knows.
+            let n = f.x(0) >> 8 & 63
+            f.ret(n)
+            f.set(1, if n == 0 { 1 } else { 0 })
+        }
         .IndexZero => f.ret_bool(f.x(0) >> 14 == 0)
         .RoundDown => {
             let t = swift.views.text(f.address_of(1), n)
@@ -1189,6 +1204,66 @@ priv fn constants(run: Fn, f: frame.Frame, n: u64) needs { guest.App } {
             } catch { t => swift.args.leave(f, t) }
             done
             c.done()
+        }
+    }
+}
+
+/// A `Unicode._CharacterRecognizer` is the scalars it saw last, eight of them; 0 is what it starts
+/// with, and what every character ends after.
+const SEEN: u64 = 8
+
+/// Does a character end before `next`, after what the recognizer at `me` has seen? From now on it has
+/// seen `next` as well.
+priv fn ends_before(me: u64, next: u32) -> bool needs { std.Unsafe } {
+    let last = k.r32(me + (SEEN - 1) * 4)
+    let ends = if last == 0 { true } else if last < 0x80 && next < 0x80 { !(last == 13 && next == 10) } else {
+        let b: Vec<u8> = []
+        for i in 0..SEEN { if k.r32(me + i * 4) != 0 { swift.unicode.encode(mut b, k.r32(me + i * 4)) } }
+        let before = b.len()
+        swift.unicode.encode(mut b, next)
+        let s = std.text.from_utf8_lossy(b)
+        std.text.prev_grapheme_bytes(s, s.len()) == before
+    }
+    for i in 1..SEEN { k.w32(me + (i - 1) * 4, k.r32(me + i * 4)) }
+    k.w32(me + (SEEN - 1) * 4, next)
+    ends
+}
+
+const NEW_RECOGNIZER: u64 = 0
+const HAS_BREAK: u64 = 1
+const FIRST_BREAK: u64 = 2
+const QUICK_BREAK: u64 = 3
+
+priv fn recognize(f: frame.Frame, what: u64) needs { guest.App } {
+    match what {
+        NEW_RECOGNIZER => for i in 0..SEEN { k.w32(f.x(8) + i * 4, 0) }
+        HAS_BREAK => f.ret_bool(ends_before(f.x20(), (f.x(0) & 0x1f_ffff).to_u32()))
+        // The place of the first scalar that begins a character, in UTF-8 that is known to be right.
+        FIRST_BREAK => {
+            let b = if f.x(0) == 0 { [] } else { k.bytes(f.x(0), f.x(1)) }
+            let i = f.x(2)
+            while i < b.len() {
+                let (c, n) = swift.unicode.decode(b, i)
+                if ends_before(f.x20(), c) {
+                    f.ret(i)
+                    f.set(1, i + n)
+                    return f.set(2, 0)
+                }
+                i += n
+            }
+            f.ret(0)
+            f.set(1, 0)
+            f.set(2, 1)
+        }
+        // Without what came before, for the easy cases: 2 is "who knows".
+        QUICK_BREAK => {
+            let (a, b) = ((f.x(0) & 0x1f_ffff), (f.x(1) & 0x1f_ffff))
+            f.ret(if a == 13 && b == 10 { 0 } else if a < 0x20 || b < 0x20 || a < 0x300 && b < 0x300 && a != 0xad && b != 0xad { 1 } else { 2 })
+        }
+        _ => {
+            let same = true
+            for i in 0..SEEN { if k.r32(f.x(0) + i * 4) != k.r32(f.x(1) + i * 4) { same = false } }
+            f.ret_bool(same)
         }
     }
 }

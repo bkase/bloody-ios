@@ -22,6 +22,61 @@ pub fn rare_call(name: str, f: frame.Frame) needs { guest.App } {
             }
             f.ret(p)
         }
+        "SecAccessControlCreateWithFlags" => {
+            let c = kits.objects.new("__SecAccessControl")
+            kits.objects.put(c, "protection", f.x(1))
+            kits.objects.put(c, "flags", f.x(2))
+            f.ret(c)
+        }
+        // Keys are kept as they are; there is nobody here who could sign or encrypt with one.
+        "SecKeyCreateWithData" => {
+            let key = kits.objects.new("__SecKey")
+            kits.objects.put(key, "data", o)
+            kits.objects.put(key, "attributes", f.x(1))
+            f.ret(key)
+        }
+        "SecKeyCopyExternalRepresentation" => f.ret(objc.retain(kits.objects.get(o, "data")))
+        "SecKeyCopyPublicKey" => f.ret(objc.retain(o))
+        "SecKeyCreateEncryptedData" | "SecKeyCreateDecryptedData" | "SecKeyCreateSignature" => {
+            api.report("$name: keys of the keychain do no work here")
+            if f.x(3) != 0 { k.w64(f.x(3), objc.retain(kits.objects.error("NSOSStatusErrorDomain", -4, "The operation is not supported."))) }
+            f.ret(0)
+        }
+        // The block gets what the function would have answered.
+        "SecTrustEvaluateAsync" | "SecTrustEvaluateAsyncWithError" => {
+            let room = heap.zalloc(8)
+            let answer = rare.ask(if name == "SecTrustEvaluateAsync" { "SecTrustEvaluate" } else { "SecTrustEvaluateWithError" }, [o, room])
+            let rest = k.r64(room)
+            heap.free(room)
+            if name == "SecTrustEvaluateAsync" { kits.objects.run_elsewhere(f.x(1), f.x(2), [o, rest]) } else { kits.objects.run_elsewhere(f.x(1), f.x(2), [o, answer & 1, rest]) }
+            f.ret(0)
+        }
+        "vImageBoxConvolve_ARGB8888" | "vImageTentConvolve_ARGB8888" => f.ret(box_convolve(f))
+        "vImageOverwriteChannelsWithScalar_ARGB8888" => {
+            // The mask says which bytes: 8 is the first.
+            let (from, to) = (f.x(1), f.x(2))
+            for y in 0..k.r64(to + 8) {
+                for x in 0..k.r64(to + 16) {
+                    for c in 0..4u64 {
+                        let v = if (f.x(3) >> (3 - c) & 1) != 0 { (o & 0xff).to_u8() } else { k.r8(k.r64(from) + y * k.r64(from + 24) + x * 4 + c) }
+                        k.w8(k.r64(to) + y * k.r64(to + 24) + x * 4 + c, v)
+                    }
+                }
+            }
+            f.ret(0)
+        }
+        "vImageConvert_RGB565toBGRA8888" => {
+            let (from, to) = (f.x(1), f.x(2))
+            for y in 0..k.r64(to + 8) {
+                for x in 0..k.r64(to + 16) {
+                    let v = k.r16(k.r64(from) + y * k.r64(from + 24) + x * 2).to_u32()
+                    let at = k.r64(to) + y * k.r64(to + 24) + x * 4
+                    let (r, g, b) = (v >> 11, v >> 5 & 63, v & 31)
+                    k.w32(at, (b << 3 | b >> 2) | (g << 2 | g >> 4) << 8 | (r << 3 | r >> 2) << 16 | (o & 0xff).to_u32() << 24)
+                }
+            }
+            f.ret(0)
+        }
         "SecTrustCreateWithCertificates" => {
             let t = kits.objects.new("__SecTrust")
             kits.objects.put(t, "certificates", if part.is(o, "NSArray") { o } else { foundation.array([o]) })
@@ -58,4 +113,46 @@ pub fn rare_call(name: str, f: frame.Frame) needs { guest.App } {
         "NSTextAlignmentFromCTTextAlignment" | "NSTextAlignmentToCTTextAlignment" => f.ret(match o & 0xff { 1 => 2, 2 => 1, v => v })
         _ => k.die("the app called $name, which has no code (${o})")
     }
+}
+
+/// Each pixel becomes the mean of those around it, in a frame of `height` by `width` that is given in
+/// x5 and x6. vImage's buffers are where, height, width and bytes to a row. The flags say what lies
+/// beyond the edge; here that is always what lies at it.
+priv fn box_convolve(f: frame.Frame) -> u64 needs { guest.App } {
+    let (from, to) = (f.x(0), f.x(1))
+    let flags = k.r32(f.stack() + 0).to_u64()
+    // Asked only how much room it wants, it wants none.
+    if (flags & 128) != 0 { return 0 }
+    let (h, w) = (k.r64(to + 8), k.r64(to + 16))
+    let (tall, wide) = (f.x(5) & 0xffff_ffff, f.x(6) & 0xffff_ffff)
+    if tall % 2 == 0 || wide % 2 == 0 { return 0xffff_ffff_ffff_ab36 }
+    if h == 0 || w == 0 { return 0 }
+    let between: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let (left, top) = (f.x(3), f.x(4))
+    let start = k.r64(from) + top * k.r64(from + 24) + left * 4
+    // Along the rows, and then down the columns, each with a sum that moves on.
+    let half = wide / 2
+    for y in 0..h {
+        let row = k.bytes(start + y * k.r64(from + 24), w * 4)
+        for c in 0..4u64 {
+            let sum = row[c].to_u64() * (half + 1)
+            for i in 1..(half + 1) { sum += row[std.num.min(i, w - 1) * 4 + c].to_u64() }
+            for x in 0..w {
+                between[(y * w + x) * 4 + c] = ((sum + wide / 2) / wide).to_u8()
+                sum += row[std.num.min(x + half + 1, w - 1) * 4 + c].to_u64()
+                sum -= row[x.saturating_sub(half) * 4 + c].to_u64()
+            }
+        }
+    }
+    let half = tall / 2
+    for x in 0..(w * 4) {
+        let sum = between[x].to_u64() * (half + 1)
+        for i in 1..(half + 1) { sum += between[std.num.min(i, h - 1) * w * 4 + x].to_u64() }
+        for y in 0..h {
+            k.w8(k.r64(to) + y * k.r64(to + 24) + x, ((sum + tall / 2) / tall).to_u8())
+            sum += between[std.num.min(y + half + 1, h - 1) * w * 4 + x].to_u64()
+            sum -= between[y.saturating_sub(half) * w * 4 + x].to_u64()
+        }
+    }
+    0
 }
