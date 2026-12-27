@@ -92,7 +92,7 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
 - `new_…` answers an object the caller owns, the plain name (`string`, `array`) an autoreleased one.
 - CoreFoundation's functions work on the same objects.
 - The app reads its own folder from the host; everything it writes stays in its memory, so a fork
-  has its own files. There is no network.
+  has its own files. There is no network but the one between an app and itself.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
 
@@ -231,6 +231,24 @@ the previews such a build carries are declared in `swiftui_previews.blood`, and 
 `fixtures/swift/check.sh` runs small Swift programs and compares what they print with what they
 printed on Apple's simulator.
 
+### Released apps
+
+An `.ipa` is a build for the device: its imports are the same, only its chained fixups and its nibs
+differ now and then. What apps of the world need that small tests do not:
+
+- **Rare functions.** `rare_names.blood` has sorted lists of `name=what`: what a call answers when that is
+  a constant, or `.` when `rare_*.blood` does something. `props.blood` and `late.blood` do the same for
+  properties. Start there before writing a new file.
+- **Missing functions** get a stand-in that answers zero and says so once (`api.missing`), because
+  most of what an app imports it never calls. `bloody missing` lists them, `BLOODY_STRICT=1` stops.
+- **What the app overrides.** UIKit asks an object by message for what an app may have changed: `loadView`
+  asks for `nibName`. Reading our own field instead works in every test and fails in the next app.
+- **Finding out.** `bloody explore APP --screens 300 --out FOLDER` walks through an app and names what
+  crashed, with the way there. That is the quickest way to learn what an unknown app lacks.
+
+Files that the user picks lie in `phone.files`; the sheets for photos and files are ours, in the app's
+own process, so a script can press everything in them.
+
 ## Trying things
 
 ```sh
@@ -244,6 +262,8 @@ BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
+BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
+BLOODY_SHOTS=dir …  # where a script's `shot NAME` puts its pictures
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 

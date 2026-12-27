@@ -9,19 +9,51 @@ UIKit, the Swift runtime, SwiftUI) is written here, in [Blood](https://github.co
 A running app can be frozen and forked in well under a millisecond, so one box holds thousands of
 live copies.
 
+It needs Linux on arm64: the code of the apps is not translated.
+
+## What it runs
+
+- Simulator builds: `xcodebuild -sdk iphonesimulator`, or any toolchain for
+  `arm64-apple-ios-simulator`. Release and debug builds of Swift, Objective-C, C, C++, Rust and
+  React Native.
+- Released apps: unpack the `.ipa` and give it the `.app` in `Payload`. Apps from the App Store are
+  encrypted, and those do not run; what open-source projects publish does.
+
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build bloody.main -o build/bloody --lto thin
-sh fixtures/guests/build.sh
-./build/bloody stress build/guests/workers 3000
+sh web/build.sh                                      # the canvas, once
+./build/bloody serve MyApp.app                       # prints the address to open
 ```
 
-To see an app on the canvas, build the page once with `sh web/build.sh` and open the address this prints. Every phone on it follows along when you
-edit the app's source:
+On the canvas every phone is a live process. Fork one as often as you like, and tap in each. A
+running app can also be explored by itself: every copy tries one thing there is to do on a screen,
+and new screens stay on the canvas.
 
 ```sh
+./build/bloody explore MyApp.app --screens 200 --out screens      # pictures, and a script for each way there
+./build/bloody script MyApp.app test.script                       # plays a test: see sim/src/script.blood
+./build/bloody stress MyApp.app 3000 play test.script             # the same test in 3000 copies at once
+```
+
+Hot reload: with a build command and a folder to watch, every phone on the canvas follows when you
+edit the source, each on the screen it was on.
+
+```sh
+sh fixtures/guests/build.sh
 ./build/bloody serve build/guests/tap --build "sh fixtures/guests/build.sh tap" --watch fixtures/guests
 ```
 
-The input is a simulator build (`xcodebuild -sdk iphonesimulator`, or any toolchain that targets
-`arm64-apple-ios-simulator`). How it works: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+`BLOODY_FILES=notes.txt:pictures/` puts files of yours into the phone's own folder, where apps can
+open them. More such switches are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), with how it all works.
+
+## What to know
+
+- **An app runs with your rights.** The simulator is no sandbox: its code runs natively in a process
+  of yours. Run apps you do not trust in one, such as `bwrap --unshare-all`.
+- The phone has no network: requests fail as they do offline. An app can still talk to a server of
+  its own.
+- `bloody missing MyApp.app` lists what an app imports that is not written yet. Such a function
+  answers zero and is reported when it is called; `BLOODY_STRICT=1` stops there.
+- There is one phone, 402 by 874 points, with iOS 18's looks. Its letters are Inter, not Apple's San
+  Francisco, and its symbols are drawn here.
