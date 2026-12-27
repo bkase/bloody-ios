@@ -7,9 +7,12 @@
 
 Apple's side is build/apple/NAME/SHOT.{json,png}: what accessibility says is where, and a picture.
 For each labelled thing there, the nearest one here with the same label must be in the same place.
+Where Apple's simulator was asked several times (build/apple/NAME/runs/N/SHOT.json), its own answers
+may differ: a flick coasts to another place each time. There a thing of ours is in place if it is
+between the outermost of Apple's; how far those are apart is printed.
 Pictures are compared by blocks of 6 points; the number is how many blocks differ visibly.
 """
-import json, os, re, subprocess, sys, tempfile
+import glob, json, os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Containers whose label repeats what is inside them, and what only the simulator has.
@@ -21,7 +24,7 @@ def apple(path):
     for e in json.load(open(path)):
         label = e["label"] or ""
         x, y, w, h = e["frame"]
-        if label and e["type"] not in SKIP and w > 0 and h > 0 and y < 874 and x < 402:
+        if label and e["type"] not in SKIP and w > 0 and h > 0 and -h < y < 874 and -w < x < 402:
             out.append((label.replace("\n", " "), x, y, w, h, e["type"]))
     return out
 
@@ -43,6 +46,29 @@ def places(name, a, b):
         mid = [abs(X + W / 2 - x - w / 2) + abs(Y + H / 2 - y - h / 2) for L, X, Y, W, H in b if L == label]
         found.append((label, kind, (x, y, w, h), min(near) if near else None, min(mid) if mid else None))
     return found
+
+
+def middles(rows):
+    """The middle of each labelled thing, for labels that are there once."""
+    out = {}
+    for label, x, y, w, h, _ in rows:
+        out.setdefault(label, []).append((x + w / 2, y + h / 2))
+    return {k: v[0] for k, v in out.items() if len(v) == 1}
+
+
+def between(label, runs, b):
+    """Is ours between the outermost of Apple's own runs? And how far apart are those?"""
+    seen = [r[label] for r in runs if label in r]
+    mine = [(X + W / 2, Y + H / 2) for L, X, Y, W, H in b if L == label]
+    if len(seen) < 2 or len(mine) != 1:
+        return False, 0
+    spread = 0
+    for i in (0, 1):
+        low, high = min(p[i] for p in seen), max(p[i] for p in seen)
+        if not low - 1.5 <= mine[0][i] <= high + 1.5:
+            return False, 0
+        spread = max(spread, high - low)
+    return True, spread
 
 
 def picture(a, b):
@@ -87,8 +113,17 @@ def main():
             print(f"{s}: no picture of ours")
             ok = False
             continue
-        rows = places(s, apple(ref + ".json"), ours(f"{shots}/{s}.frames"))
+        a, b = apple(ref + ".json"), ours(f"{shots}/{s}.frames")
+        rows = places(s, a, b)
         bad = [r for r in rows if r[4] is None or r[4] > 1.5]
+        again = [apple(p) for p in sorted(glob.glob(f"{ROOT}/build/apple/{name}/runs/*/{s}.json"))]
+        if again and bad:
+            runs = [middles(r) for r in [a] + again]
+            kept = [(r, between(r[0], runs, b)) for r in bad]
+            spread = max((n for _, (yes, n) in kept if yes), default=0)
+            bad = [r for r, (yes, _) in kept if not yes]
+            if spread:
+                print(f"{s}: {len(kept) - len(bad)} are where Apple's own {len(runs)} runs have them, which are up to {spread:.1f} apart")
         total += len(rows)
         close += len(rows) - len(bad)
         print(f"{s}: {len(rows) - len(bad)} of {len(rows)} in place; {picture(ref + '.png', f'{shots}/{s}.png')}")
