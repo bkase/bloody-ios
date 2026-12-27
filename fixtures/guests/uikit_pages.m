@@ -1,66 +1,87 @@
-// flags: -fobjc-arc -fno-objc-exceptions
-// Pages turned by a finger, by the dots and by the app, and what everyone hears of it.
+// links: WebKit
+// Pages with scripts: what they change is seen, what they say the app hears.
 #import <UIKit/UIKit.h>
-
-@interface Leaf : UIViewController
-@property (nonatomic) NSInteger number;
+@interface WKUserScript : NSObject
+- (id)initWithSource:(NSString *)s injectionTime:(NSInteger)t forMainFrameOnly:(BOOL)m;
 @end
-@implementation Leaf
+@interface WKUserContentController : NSObject
+- (void)addUserScript:(id)s;
+- (void)addScriptMessageHandler:(id)h name:(NSString *)n;
+- (void)addScriptMessageHandlerWithReply:(id)h contentWorld:(id)w name:(NSString *)n;
+@end
+@interface WKContentWorld : NSObject
++ (id)pageWorld;
+@end
+@interface WKWebViewConfiguration : NSObject
+- (WKUserContentController *)userContentController;
+@end
+@interface WKScriptMessage : NSObject
+- (id)body;
+- (NSString *)name;
+@end
+@interface WKWebView : UIView
+- (id)initWithFrame:(CGRect)f configuration:(id)c;
+- (void)setNavigationDelegate:(id)d;
+- (id)loadHTMLString:(NSString *)s baseURL:(id)u;
+- (NSString *)title;
+- (void)evaluateJavaScript:(NSString *)s completionHandler:(void (^)(id, NSError *))d;
+@end
+extern int printf(const char *, ...);
+static NSString *const page = @"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width'><title>Shop</title><style>.big{font-size:30px}</style></head><body onload=\"tell('onload')\">"
+"<h1 id=head class='big a'>Hello &amp; welcome</h1><p>One<p class=x>Two <b>bold</b><ul><li>a<li>b<li data-key-one=k>c</ul><button id=more onclick='more()'>More</button> <a href='#x' id=l>Link</a><div id=out></div><form><input name=q value='v &quot;1&quot;'><textarea>t &lt; u</textarea><select><option value=1>A<option value=2 selected>B</select></form>"
+"<script>function tell(x) { window.webkit.messageHandlers.app.postMessage(x) }\n"
+"const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];\n"
+"tell([document.readyState, document.title, $('#head').innerText, $$('li').length, $$('p').map(p => p.textContent)]);\n"
+"let n = 0; function more() { n++; $('#out').innerHTML = `<p class=\"big\">Tapped ${n}</p>`; tell('more ' + n) }\n"
+"document.addEventListener('DOMContentLoaded', e => tell(e.type + ' ' + document.readyState)); window.addEventListener('load', () => tell('load ' + document.readyState));\n"
+"tell({outer: $('p.x').outerHTML, key: $('li:last-child').dataset.keyOne, sel: $$('ul > li:nth-child(2n+1), h1.big.a, [name=q]').map(x => x.tagName), val: [$('input').value, $('textarea').value, $('select').value], not: $$('li:not([data-key-one])').length, closest: $('b').closest('p').className});\n"
+"const d = document.createElement('div'); d.id = 'made'; d.className = 'one two'; d.classList.add('three'); d.classList.toggle('one'); d.style.fontSize = '20px'; d.style.setProperty('color', 'red'); d.append('text ', document.createElement('i')); d.lastChild.textContent = '<it>'; document.body.insertBefore(d, $('ul')); tell(d.outerHTML);\n"
+"tell([d.parentNode === document.body, d.nextElementSibling.tagName, d.childNodes.length, d.contains(d.lastChild), getComputedStyle(d).color, d instanceof HTMLElement, String(d.previousSibling.className), document.getElementById('nope')]);\n"
+"document.body.removeChild($('ul')); $('#head').insertAdjacentHTML('afterend', '<em>after</em>'); tell(document.body.children.length);\n"
+"setTimeout((a) => { tell('timer ' + a); document.title = 'Later' }, 50, 'arg'); let k = 0; const t = setInterval(() => { if (++k == 3) { clearInterval(t); tell('ticks ' + k) } }, 20); requestAnimationFrame(t => tell(typeof t));\n"
+"window.webkit.messageHandlers.ask.postMessage({q: 1}).then(a => tell(['answer', a])); window.webkit.messageHandlers.ask.postMessage('bad').catch(e => tell('refused ' + e.message));\n"
+"$('#l').addEventListener('click', e => { e.preventDefault(); tell('link ' + e.target.id + ' ' + e.currentTarget.tagName) }); $('body').addEventListener('click', e => tell('bubbled ' + e.target.tagName));\n"
+"localStorage.setItem('a', 5); localStorage.b = 'x'; tell([localStorage.a, localStorage.getItem('b'), localStorage.length, sessionStorage.getItem('z')]); document.cookie = 'c=1; path=/'; tell(document.cookie); tell([location.href, btoa('hi'), atob('aGk='), innerWidth]);\n"
+"nope.nope()</script><script>tell('second script')</script></body></html>";
+@interface Main : UIViewController
+@end
+@implementation Main { WKWebView *web; }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = @[ UIColor.systemRedColor, UIColor.systemGreenColor, UIColor.systemBlueColor ][self.number];
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(20, 80, 200, 30)];
-    label.text = [NSString stringWithFormat:@"Leaf %ld", (long)self.number];
-    [self.view addSubview:label];
+    WKWebViewConfiguration *c = [[WKWebViewConfiguration alloc] init];
+    [[c userContentController] addScriptMessageHandler:self name:@"app"];
+    [[c userContentController] addScriptMessageHandlerWithReply:[[NSClassFromString(@"Answers") alloc] init] contentWorld:[WKContentWorld pageWorld] name:@"ask"];
+    [[c userContentController] addUserScript:[[WKUserScript alloc] initWithSource:@"window.early = 1" injectionTime:0 forMainFrameOnly:YES]];
+    [[c userContentController] addUserScript:[[WKUserScript alloc] initWithSource:@"tell('user script ' + typeof early)" injectionTime:1 forMainFrameOnly:YES]];
+    web = [[WKWebView alloc] initWithFrame:[[self view] bounds] configuration:c];
+    [web setNavigationDelegate:self];
+    [[self view] addSubview:web];
+    [web loadHTMLString:page baseURL:nil];
 }
-- (void)viewWillAppear:(BOOL)moving { [super viewWillAppear:moving]; printf("leaf %ld will appear\n", (long)self.number); }
-- (void)viewDidAppear:(BOOL)moving { [super viewDidAppear:moving]; printf("leaf %ld appeared\n", (long)self.number); }
-- (void)viewDidDisappear:(BOOL)moving { [super viewDidDisappear:moving]; printf("leaf %ld disappeared\n", (long)self.number); }
-@end
-
-@interface Book : UIPageViewController <UIPageViewControllerDataSource, UIPageViewControllerDelegate>
-@end
-@implementation Book
-- (Leaf *)leaf:(NSInteger)number {
-    if (number < 0 || number > 2) return nil;
-    Leaf *leaf = [Leaf new];
-    leaf.number = number;
-    return leaf;
-}
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemGrayColor;
-    self.dataSource = self;
-    self.delegate = self;
-    [self setViewControllers:@[ [self leaf:0] ] direction:0 animated:NO completion:^(BOOL done) { printf("set %d\n", done); }];
-    UIButton *last = [UIButton buttonWithType:UIButtonTypeSystem];
-    [last setTitle:@"Last" forState:UIControlStateNormal];
-    last.frame = CGRectMake(300, 60, 80, 40);
-    __weak Book *book = self;
-    [last addAction:[UIAction actionWithHandler:^(UIAction *action) {
-        [book setViewControllers:@[ [book leaf:2] ] direction:0 animated:YES completion:^(BOOL done) { printf("last %d, shows %ld\n", done, (long)((Leaf *)book.viewControllers.firstObject).number); }];
-    }] forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:last];
-}
-- (UIViewController *)pageViewController:(UIPageViewController *)pages viewControllerBeforeViewController:(Leaf *)page { return [self leaf:page.number - 1]; }
-- (UIViewController *)pageViewController:(UIPageViewController *)pages viewControllerAfterViewController:(Leaf *)page { return [self leaf:page.number + 1]; }
-- (NSInteger)presentationCountForPageViewController:(UIPageViewController *)pages { return 3; }
-- (NSInteger)presentationIndexForPageViewController:(UIPageViewController *)pages { return ((Leaf *)pages.viewControllers.firstObject).number; }
-- (void)pageViewController:(UIPageViewController *)pages willTransitionToViewControllers:(NSArray<Leaf *> *)next { printf("to %ld\n", (long)next[0].number); }
-- (void)pageViewController:(UIPageViewController *)pages didFinishAnimating:(BOOL)finished previousViewControllers:(NSArray<Leaf *> *)before transitionCompleted:(BOOL)turned {
-    printf("from %ld, turned %d, shows %ld\n", (long)before[0].number, turned, (long)((Leaf *)pages.viewControllers[0]).number);
+- (NSString *)flat:(id)x { return [[[x description] componentsSeparatedByString:@"\n"] componentsJoinedByString:@""]; }
+- (void)userContentController:(id)u didReceiveScriptMessage:(WKScriptMessage *)m { printf("%s: %s\n", [[m name] UTF8String], [[self flat:[m body]] UTF8String]); }
+- (void)webView:(id)v didFinishNavigation:(id)n {
+    printf("finished %s\n", [[web title] UTF8String]);
+    for (NSString *s in @[@"document.querySelector('em').outerHTML", @"document.body", @"x.y", @"document.querySelector('[')", @"document.body.innerText"])
+        [web evaluateJavaScript:s completionHandler:^(id a, NSError *e) { printf("%s = %s, %ld %s\n", [s UTF8String], a ? [[self flat:a] UTF8String] : "nil", (long)[e code], e ? [[[[e userInfo] objectForKey:@"WKJavaScriptExceptionMessage"] description] UTF8String] : ""); }];
 }
 @end
-
-@interface AppDelegate : UIResponder <UIApplicationDelegate>
-@property (nonatomic, strong) UIWindow *window;
+@interface Answers : NSObject
 @end
-@implementation AppDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    self.window.rootViewController = [[Book alloc] initWithTransitionStyle:1 navigationOrientation:0 options:@{ UIPageViewControllerOptionInterPageSpacingKey : @20 }];
+@implementation Answers
+- (void)userContentController:(id)u didReceiveScriptMessage:(WKScriptMessage *)m replyHandler:(void (^)(id, NSString *))r {
+    if ([[m body] isKindOfClass:[NSString class]]) r(nil, @"no such thing"); else r(@{@"got": [m body]}, nil);
+}
+@end
+@interface Delegate : UIResponder
+@property (nonatomic, retain) UIWindow *window;
+@end
+@implementation Delegate
+- (BOOL)application:(id)a didFinishLaunchingWithOptions:(id)o {
+    self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    [self.window setRootViewController:[[Main alloc] init]];
     [self.window makeKeyAndVisible];
     return YES;
 }
 @end
-int main(int argc, char *argv[]) { return UIApplicationMain(argc, argv, nil, @"AppDelegate"); }
+int main(int argc, char **argv) { @autoreleasepool { return UIApplicationMain(argc, argv, nil, @"Delegate"); } }
