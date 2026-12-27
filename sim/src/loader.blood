@@ -17,6 +17,8 @@ pub struct Linker {
     image: Option<u64> = .None
     /// Whether the images being mapped are ones nothing links: their names come after all others.
     late: bool = false
+    /// Whether the app runs already, and opens another library.
+    running: bool = false
 }
 
 const BASE_AT: u64 = 0
@@ -27,9 +29,16 @@ const INITED: u64 = 32
 /// Its tables for [[unwind]], once somebody needed them.
 pub const UNWIND: u64 = 40
 pub const FRAMES: u64 = 48
-/// Not 0 while an image that nothing links waits for the app to open it.
+/// Not 0 while an image that nothing links waits for the app to open it: `NEW`, or `CLOSED` if the app
+/// did already and is done with it, so that its variables must become new first.
 const ASLEEP: u64 = 56
-const ROW: u64 = 64
+const NEW: u64 = 1
+const CLOSED: u64 = 2
+/// How often `dlopen` gave it and `dlclose` did not take it back; and whether it may go: only what was
+/// opened, not what the app was linked with.
+const OPENS: u64 = 64
+const MAY_GO: u64 = 72
+const ROW: u64 = 80
 
 /// What an iPhone runs, and what Apple's simulator does. To us they are the same: arm64 code with the
 /// same calling convention, that asks the same libraries.
@@ -112,10 +121,10 @@ priv fn name_is(at: u64, want: str) -> bool needs { std.Unsafe } {
 priv fn bad(path: str, why: str) -> LoadError { LoadError { path: path.clone(), why: why.clone() } }
 
 /// Loads the app's main binary and every library it brings along. Returns the number of images.
-pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
+pub fn load(mut l: Linker, path: str) needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
     let ours: Vec<str> = []
     map_image(mut l, path, mut ours)?
-    if (std.sys.Fs.exists("${l.bundle}/Frameworks") ?? false) { map_mentioned(mut l, mut ours) }
+    if k.there_is("${l.bundle}/Frameworks") { map_mentioned(mut l, mut ours) }
     add_ours(mut l, mut ours)
     for i in 0..k.r64(world.NIMAGES) { fix(mut l, i)? }
     k.w64(world.LINKED, k.r64(world.NIMAGES))
@@ -201,19 +210,26 @@ priv fn is_encrypted(file: [u8], off: u64) -> bool {
     false
 }
 
+/// More than the load commands of any image take.
+const HEAD: u64 = 0x10_0000
+
 /// Maps an image and those it brings along; the libraries it wants from iOS come into `ours`.
-priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } fails { LoadError } {
+priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
     if already(path) { return }
-    let map = std.os.mmap_ro(path) catch { e => fail bad(path, "cannot open: $e") }
-    defer close(move map)
-    let file: [u8] = map.view_of()
-    let (off, size) = binfmt.pick_slice(file, CPU_ARM64) ?? (0, file.len())
-    let .Some(m) = binfmt.parse_macho64_at(file, off, size) else { fail bad(path, "not a 64-bit Mach-O file") }
+    // Only the head of the file is looked at here, and what it says about the rest.
+    let .Some((whole, long)) = k.map_file(path) else { fail bad(path, "cannot open") }
+    defer { let _ = k.Sys.munmap(whole, long) }
+    let front = k.bytes(whole, std.num.min(long, HEAD))
+    let (off, size) = binfmt.pick_slice(front, CPU_ARM64) ?? (0, long)
+    if off >= long { fail bad(path, "cut off") }
+    let head = if off == 0 { move front } else { k.bytes(whole + off, std.num.min(long - off, HEAD)) }
+    let file: [u8] = head
+    let .Some(m) = binfmt.parse_macho64_at(file, 0, size) else { fail bad(path, "not a 64-bit Mach-O file") }
     if m.header.cputype != CPU_ARM64 { fail bad(path, "not an arm64 binary") }
     if m.build is .Some(b) && b.platform != PLATFORM_IOS && b.platform != PLATFORM_IOS_SIMULATOR {
         fail bad(path, "built for platform ${b.platform}, not for iOS or its simulator")
     }
-    if is_encrypted(file, off) { fail bad(path, "encrypted by the App Store: only an iPhone can read it") }
+    if is_encrypted(file, 0) { fail bad(path, "encrypted by the App Store: only an iPhone can read it") }
 
     let text: u64 = 0
     let end: u64 = 0
@@ -242,17 +258,11 @@ priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsa
         let at = base + (s.vmaddr - text)
         let from = off + s.fileoff
         k.reserve(at, s.vmsize)
-        let have = std.num.min(s.filesize, s.vmsize)
-        if have > 0 {
-            if from % k.PAGE != 0 { fail bad(path, "a segment is not aligned to a page in the file") }
-            let _ = k.Sys.mmap(at, have, k.PROT_RW, k.MAP_FILE_AT, fd, from)
-            // The rest of the last page belongs to whatever follows in the file.
-            let tail = at + have
-            let stop = std.num.min(k.round_up(tail, k.PAGE), at + k.round_up(s.vmsize, k.PAGE))
-            if stop > tail && s.vmsize > have { let _ = k.Sys.memset(tail, 0, stop - tail) }
-        }
+        if s.filesize > 0 && from % k.PAGE != 0 { fail bad(path, "a segment is not aligned to a page in the file") }
+        map_segment(fd, at, from, s.filesize, s.vmsize)
         if (s.initprot & 2) != 0 {
             let n = k.r64(world.NWRITABLE)
+            if n == world.MAX_WRITABLE { fail bad(path, "too many libraries") }
             k.w64(world.WRITABLE + n * 16, at)
             k.w64(world.WRITABLE + n * 16 + 8, at + k.round_up(s.vmsize, k.PAGE))
             k.w64(world.NWRITABLE, n + 1)
@@ -260,7 +270,7 @@ priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsa
     }
     let _ = k.Sys.close(fd)
     register.redirect(section(base, "__TEXT", "__text"), base + k.round_up(end - text, 0x1_0000))
-    if index > 0 || m.export_trie is .Some(_) { add_exports(mut l, m, base, text) }
+    if l.running { () } else if index > 0 || m.export_trie is .Some(_) { add_exports(mut l, m, base, text) }
     if index == 0 { k.w64(world.ENTRY, base + (m.entryoff ?? 0)) }
 
     for name in binfmt.linked_dylibs(m) {
@@ -271,7 +281,7 @@ priv fn map_image(mut l: Linker, path: str, mut ours: Vec<str>) needs { std.Unsa
 /// Libraries of the app's own that nothing links, and whose path some image has as a text: `dlopen`
 /// is going to ask for them. They are linked with the others, but asleep: until then none of their
 /// code runs and `dlsym` does not find them.
-priv fn map_mentioned(mut l: Linker, mut ours: Vec<str>) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs } {
+priv fn map_mentioned(mut l: Linker, mut ours: Vec<str>) needs { std.Unsafe, k.Sys, k.Call } {
     let i: u64 = 0
     while i < k.r64(world.NIMAGES) {
         let (at, bytes) = section(image_base(i), "__TEXT", "__cstring")
@@ -283,12 +293,15 @@ priv fn map_mentioned(mut l: Linker, mut ours: Vec<str>) needs { std.Unsafe, k.S
                 let from = text.rfind("Frameworks/") ?? len
                 if from < len && !text.contains("%") && !text.starts_with("/") {
                     let file = std.path.normalize("${l.bundle}/${text[from..]}")
-                    if (std.sys.Fs.exists(file) ?? false) && !already(file) {
+                    if k.there_is(file) && !already(file) {
                         let had = k.r64(world.NIMAGES)
                         l.late = true
                         map_image(mut l, file, mut ours) catch { _ => () }
                         l.late = false
-                        for n in had..k.r64(world.NIMAGES) { k.w64(image(n) + ASLEEP, 1) }
+                        for n in had..k.r64(world.NIMAGES) { {
+                            k.w64(image(n) + ASLEEP, NEW)
+                            k.w64(image(n) + MAY_GO, 1)
+                        } }
                     }
                 }
             }
@@ -313,30 +326,110 @@ priv fn ends_like_library(at: u64, len: u64) -> bool needs { std.Unsafe, k.Sys }
 pub fn is_asleep(i: u64) -> bool needs { std.Unsafe } { k.r64(image(i) + ASLEEP) != 0 }
 
 /// Opens an image for the app: it and those it links run their start-up functions, once.
-pub fn open(i: u64) needs { std.Unsafe, k.Sys, k.Call } {
+pub fn open(i: u64) needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
+    k.w64(image(i) + OPENS, k.r64(image(i) + OPENS) + 1)
     if !is_asleep(i) { return }
-    rouse(i)
+    let closed: Vec<u64> = []
+    rouse(i, mut closed)
+    // All are awake before any is linked again: they link each other.
+    if !closed.is_empty() {
+        let l = late_linker()
+        for n in closed { map_again(n)? }
+        for n in closed { fix(mut l, n)? }
+    }
     run_initializers()
 }
 
-priv fn rouse(i: u64) needs { std.Unsafe, k.Sys } {
+priv fn rouse(i: u64, mut closed: Vec<u64>) needs { std.Unsafe, k.Sys } {
+    if k.r64(image(i) + ASLEEP) == CLOSED { closed.push(i) }
     k.w64(image(i) + ASLEEP, 0)
+    for n in linked_by(i) { if is_asleep(n) { rouse(n, mut closed) } }
+}
+
+/// The app's own images that an image links.
+priv fn linked_by(i: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let out: Vec<u64> = []
     let at = image_base(i) + 32
     for _ in 0..k.r32(image_base(i) + 16) {
         // Linked, linked if there is one, and linked and passed on.
         let kind = k.r32(at)
         if kind == 0xc || kind == 0x8000_0018 || kind == 0x8000_001f {
             let name = k.cstr(at + k.r32(at + 8).to_u64())
-            if name.starts_with("@") && image_named(name) is .Some(n) && is_asleep(n) { rouse(n) }
+            if name.starts_with("@") && image_named(name) is .Some(n) { out.push(n) }
         }
         at += k.r32(at + 4).to_u64()
     }
+    out
 }
 
-priv fn close(move m: std.ReadMap) needs { std.os.Libc } { m.close() catch { _ => () } }
+/// `dlclose`: what nobody uses any more ends. Its memory stays where it is, but its variables are new
+/// when it is opened again, which programs that were made to run once in a process count on.
+pub fn close(i: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let opens = k.r64(image(i) + OPENS)
+    if opens == 0 { return }
+    k.w64(image(i) + OPENS, opens - 1)
+    if opens > 1 { return }
+    let n = k.r64(world.NIMAGES)
+    let used: Vec<bool> = Vec.filled(n, false)
+    let todo: Vec<u64> = []
+    for j in 0..n { if !is_asleep(j) && (k.r64(image(j) + MAY_GO) == 0 || k.r64(image(j) + OPENS) > 0 || stays(j)) { todo.push(j) } }
+    while (try todo.pop()).ok() is .Some(j) {
+        if used[j] { continue }
+        used[j] = true
+        for m in linked_by(j) { todo.push(m) }
+    }
+    for j in 0..n {
+        if used[j] || is_asleep(j) { continue }
+        libsystem.run_endings(j)
+        k.w64(image(j) + ASLEEP, CLOSED)
+        k.w64(image(j) + INITED, 0)
+    }
+}
+
+/// Classes and thread-local variables cannot be taken back, so an image that has any is never closed.
+priv fn stays(i: u64) -> bool needs { std.Unsafe, k.Sys } {
+    ["__objc_imageinfo", "__objc_classlist", "__thread_vars", "__swift5_types"].any({ name => section(image_base(i), "", name).1 > 0 })
+}
+
+/// Gives a closed image the variables that its file has.
+priv fn map_again(i: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+    let path = k.cstr(image_path(i))
+    let .Some((whole, long)) = k.map_file(path) else { fail bad(path, "cannot open") }
+    defer { let _ = k.Sys.munmap(whole, long) }
+    let (off, _) = binfmt.pick_slice(k.bytes(whole, std.num.min(long, k.PAGE)), CPU_ARM64) ?? (0, long)
+    let fd = k.Sys.open(image_path(i), 0, 0)
+    if fd < 0 { fail bad(path, "cannot open") }
+    let base = image_base(i)
+    let text = segment_header(base, "__TEXT")
+    let at = base + 32
+    for _ in 0..k.r32(base + 16) {
+        if k.r32(at) == 0x19 && (k.r32(at + 60) & 2) != 0 {
+            let to = k.r64(at + 24) - k.r64(text + 24) + base
+            k.reserve(to, k.r64(at + 32))
+            map_segment(fd, to, off + k.r64(at + 40), k.r64(at + 48), k.r64(at + 32))
+        }
+        at += k.r32(at + 4).to_u64()
+    }
+    let _ = k.Sys.close(fd)
+}
+
+/// The part of a segment that is in the file, and nothing behind it.
+priv fn map_segment(fd: i32, at: u64, from: u64, bytes: u64, room: u64) needs { std.Unsafe, k.Sys } {
+    let have = std.num.min(bytes, room)
+    if have == 0 { return }
+    let _ = k.Sys.mmap(at, have, k.PROT_RW, k.MAP_FILE_AT, fd, from)
+    // The rest of the last page belongs to whatever follows in the file.
+    let tail = at + have
+    let stop = std.num.min(k.round_up(tail, k.PAGE), at + k.round_up(room, k.PAGE))
+    if stop > tail && room > have { let _ = k.Sys.memset(tail, 0, stop - tail) }
+}
+
+priv fn late_linker() -> Linker needs { std.Unsafe, k.Sys } {
+    Linker { names: Map.new(), missing: [], bundle: std.path.parent(k.cstr(image_path(0))) ?? ".", running: true }
+}
 
 /// Where a library reference points inside the app, or nothing if iOS itself provides it.
-priv fn find_library(l: Linker, from: str, name: str) -> Option<str> needs { std.sys.Fs } {
+priv fn find_library(l: Linker, from: str, name: str) -> Option<str> needs { k.Sys } {
     let tail: str = ""
     for prefix in ["@rpath/", "@executable_path/", "@loader_path/"] {
         if name.starts_with(prefix) { tail = name[prefix.len()..].clone() }
@@ -345,9 +438,70 @@ priv fn find_library(l: Linker, from: str, name: str) -> Option<str> needs { std
     let here = std.path.parent(from) ?? "."
     for dir in ["${l.bundle}/Frameworks", l.bundle.clone(), here, "${l.bundle}/PlugIns"] {
         let p = std.path.normalize(std.path.join(dir, tail))
-        if (std.sys.Fs.exists(p) ?? false) { return .Some(p) }
+        if k.there_is(p) { return .Some(p) }
     }
     .None
+}
+
+/// What an image, or if it has none any other, exports under this name; 0 if nobody does.
+priv fn exported(first: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let own = find_export(image_base(first), name)
+    if own != 0 { return own }
+    for i in 0..k.r64(world.NIMAGES) {
+        if i == first || is_asleep(i) { continue }
+        let at = find_export(image_base(i), name)
+        if at != 0 { return at }
+    }
+    0
+}
+
+/// Links a library that the running app asks for by a path that no image has: one of its own, by where
+/// it is, or as `dlopen` finds it by less than that, `Name.framework/Name`, among those it was built
+/// with. Its number, or why not; its code has not run yet.
+pub fn link_late(path: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } fails { LoadError } {
+    let main = k.cstr(image_path(0))
+    let l = late_linker()
+    let file = if path.starts_with("/") { std.path.normalize(path) } else { find_library(l, main, if path.starts_with("@") { path } else { "@rpath/$path" }) ?? "" }
+    // Only what came with the app, as on a phone, where nothing else is signed.
+    if !file.starts_with("${l.bundle}/") || !k.there_is(file) { fail bad(path, "no such file") }
+    let had = k.r64(world.NIMAGES)
+    let ours: Vec<str> = []
+    map_image(mut l, file, mut ours) catch { e => {
+        k.w64(world.NIMAGES, had)
+        fail e
+    } }
+    // What was asleep and is linked by it wakes up.
+    let closed: Vec<u64> = []
+    rouse(had, mut closed)
+    for i in closed { map_again(i)? }
+    for i in closed { fix(mut l, i)? }
+    let n = k.r64(world.NIMAGES)
+    for name in ours { libsystem.wake(name[((name.rfind("/") ?? 0) + 1)..].clone()) }
+    for i in had..n { fix(mut l, i)? }
+    k.w64(world.LINKED, n)
+    more_tlv(had)?
+    for i in had..n { objc.add_image(image_base(i)) }
+    for i in had..n { k.w64(image(i) + MAY_GO, 1) }
+    had
+}
+
+/// Threads that are there already get the thread-local variables of images that came later, in what
+/// was left free for them.
+priv fn more_tlv(from: u64) needs { std.Unsafe, k.Sys } fails { LoadError } {
+    let total = k.r64(world.TLV_BYTES)
+    for i in from..k.r64(world.NIMAGES) {
+        let start = total
+        total = place_tlv(i, total)
+        if total > k.r64(k.r64(world.TLV_INIT) - 16) { fail bad(k.cstr(image_path(i)), "too many thread-local variables") }
+        let (at, bytes) = section(image_base(i), "", "__thread_data")
+        if bytes == 0 { continue }
+        let _ = k.Sys.memcpy(k.r64(world.TLV_INIT) + start, at, bytes)
+        for n in 0..k.r64(world.NTHREADS) {
+            let block = k.r64(sched.thread(n) + sched.TLV)
+            if block != 0 { let _ = k.Sys.memcpy(block + start, at, bytes) }
+        }
+    }
+    k.w64(world.TLV_BYTES, total)
 }
 
 priv struct Reader { at: u64 }
@@ -406,8 +560,7 @@ pub fn find_export(base: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
     while true {
         let r = Reader { at: node }
         let bytes = uleb(mut r)
-        if done == want.len() {
-            if bytes == 0 { return 0 }
+        if done == want.len() && bytes > 0 {
             let flags = uleb(mut r)
             if (flags & 0x8) != 0 { return 0 }
             let v = uleb(mut r)
@@ -418,7 +571,8 @@ pub fn find_export(base: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } {
         let next: u64 = 0
         for _ in 0..k.r8(kids) {
             let len = k.cstr_len(c.at)
-            let same = len > 0 && done + len <= want.len()
+            // A step may be empty: then all that follows it goes on from here.
+            let same = done + len <= want.len()
             for i in 0..(if same { len } else { 0 }) { if k.r8(c.at + i) != want[done + i] { same = false } }
             c.at += len + 1
             let child = uleb(mut c)
@@ -506,6 +660,14 @@ pub fn stranger(name: str, called: str) -> u64 needs { std.Unsafe, k.Sys } {
 /// What an import binds to. A function nobody has gets a stub that names it when called.
 priv fn resolve(mut l: Linker, name: str, weak: bool) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     if l.names.get_view_str(name) is .Some(a) { return swift.types.linked(a.to_owned()) }
+    if l.running {
+        let there = exported(l.image ?? 0, name)
+        if there == 0 { there = libsystem.ours(name[1..]) }
+        if there != 0 {
+            l.names.insert(name.clone(), there)
+            return swift.types.linked(there)
+        }
+    }
     let at = derived(name)
     if at == 0 { at = rare.find(name) }
     if at != 0 {
@@ -802,30 +964,39 @@ priv fn bind(mut l: Linker, map: Layout, from: u64, size: u64, weak_table: bool)
     }
 }
 
+/// What is left free in each thread for libraries that come later.
+const SPARE_TLV: u64 = 4096
+
 /// Gives every image's thread-local variables their place in each thread's block, and points
 /// their accessors at ours.
 priv fn layout_tlv() needs { std.Unsafe, k.Sys } {
     let total: u64 = 0
-    for i in 0..k.r64(world.NIMAGES) {
-        let base = image_base(i)
-        let (_, data) = section(base, "", "__thread_data")
-        let (_, zero) = section(base, "", "__thread_bss")
-        let (vars, bytes) = section(base, "", "__thread_vars")
-        k.w64(image(i) + TLV_START, total)
-        for v in 0..(bytes / 24) {
-            let d = vars + v * 24
-            k.w64(d, stubs.TLV_GET)
-            k.w64(d + 16, k.r64(d + 16) + total)
-        }
-        total = k.round_up(total + data + zero + 64, 64)
-    }
-    let init = world.statics(total)
+    for i in 0..k.r64(world.NIMAGES) { total = place_tlv(i, total) }
+    let room = if k.r64(world.NIMAGES) > 1 { total + SPARE_TLV } else { total }
+    // How many there are stands before them.
+    let init = world.statics(room + 16) + 16
+    k.w64(init - 16, room)
     for i in 0..k.r64(world.NIMAGES) {
         let (at, bytes) = section(image_base(i), "", "__thread_data")
         if bytes > 0 { let _ = k.Sys.memcpy(init + k.r64(image(i) + TLV_START), at, bytes) }
     }
     k.w64(world.TLV_INIT, init)
     k.w64(world.TLV_BYTES, total)
+}
+
+/// Puts the variables of one image behind the first `total` bytes; returns how many it is with them.
+priv fn place_tlv(i: u64, total: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let base = image_base(i)
+    let (_, data) = section(base, "", "__thread_data")
+    let (_, zero) = section(base, "", "__thread_bss")
+    let (vars, bytes) = section(base, "", "__thread_vars")
+    k.w64(image(i) + TLV_START, total)
+    for v in 0..(bytes / 24) {
+        let d = vars + v * 24
+        k.w64(d, stubs.TLV_GET)
+        k.w64(d + 16, k.r64(d + 16) + total)
+    }
+    if bytes == 0 { total } else { k.round_up(total + data + zero + 64, 64) }
 }
 
 /// Runs each image's start-up functions, libraries before the app. Call it on an app thread.
