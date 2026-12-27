@@ -33,7 +33,7 @@ and new screens stay on the canvas.
 ```sh
 ./build/bloody explore MyApp.app --screens 200 --out screens      # pictures, and a script for each way there
 ./build/bloody script MyApp.app test.script                       # plays a test: see sim/src/script.blood
-./build/bloody stress MyApp.app 3000 play test.script             # the same test in 3000 copies at once
+./build/bloody stress MyApp.app 3000 play test.script             # the same test in 3000 live copies
 ```
 
 Hot reload: with a build command and a folder to watch, every phone on the canvas follows when you

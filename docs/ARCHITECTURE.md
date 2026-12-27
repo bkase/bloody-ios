@@ -268,7 +268,9 @@ BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones 
 ```
 
 `bloody stress APP COPIES` forks that many copies at once and says what each costs; with `play FILE` every
-copy plays that script to its end, and answers that differ from the first copy's are counted.
+copy plays that script to its end, and answers that differ from the first copy's are counted. All are
+there from the start, but only twice as many as there are processors play at a time: a copy needs
+several times more memory while it plays than when it waits.
 `fixtures/swift/check.sh` is the large test: small programs and screens, each with what Apple's
 simulator printed or showed.
 
