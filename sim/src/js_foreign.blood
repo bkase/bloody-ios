@@ -1,9 +1,277 @@
-/// What scripts and the app have in common.
+/// What scripts and the app have in common: values go from one to the other as JavaScriptCore has them go,
+/// scripts call the app's blocks and the methods that its classes export.
 namespace js
 
+/// An object of the app's that nothing in the language stands for is in a cell that keeps it alive. The
+/// cell is remembered, as a script may compare.
+priv fn wrapped(mut r: Run, o: u64) -> u64 needs { guest.App } {
+    let c = r.c
+    if k.r64(c + C_WRAPPERS) == 0 {
+        let t = object(c, .Table, NULL)
+        set_word(t, A, list(c, []))
+        set_word(t, B, list(c, []))
+        k.w64(c + C_WRAPPERS, t)
+    }
+    let known_ = table_get(k.r64(c + C_WRAPPERS), count(o))
+    if known_ != UNDEF { return known_ }
+    let is_class = objc.is_meta(objc.isa(o))
+    let w_ = if objc.is_kind(o, objc.find("NSBlock")) {
+        let keeper = object(c, .Foreign, NULL)
+        set_word(keeper, A, objc_api.block_copy(o))
+        native_with(c, N_BLOCKCALL, keeper)
+    } else if is_class { class_object(mut r, o) } else {
+        let x = object(c, .Foreign, exported(mut r, objc.isa(o)))
+        set_word(x, A, objc.retain(o))
+        x
+    }
+    table_set(c, k.r64(c + C_WRAPPERS), count(o), w_)
+    w_
+}
+/// How a selector is called in scripts: `doThis:with:` is `doThisWith`.
+priv fn script_name(selector: str) -> str {
+    let parts = selector.split(":")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        if !p.is_empty() { out = "$out${std.text.ascii_upper_str(p[..1].clone())}${p[1..]}" }
+    }
+    out
+}
+/// The prototype that a class's objects have: what its protocols export.
+priv fn exported(mut r: Run, cls: u64) -> u64 needs { guest.App } {
+    let c = r.c
+    if cls == 0 { return proto(c, .Object) }
+    let protocols = objc.protocols_like(cls, "JSExport")
+    let above = objc.superclass(cls)
+    if protocols.is_empty() { return if above == 0 { proto(c, .Object) } else { exported(mut r, above) } }
+    // Kept with the wrappers, beside the class itself.
+    let have = table_get(k.r64(c + C_WRAPPERS), num(-(cls.to_f64())))
+    if have != UNDEF { return have }
+    let p = object(c, .Plain, exported(mut r, above))
+    table_set(c, k.r64(c + C_WRAPPERS), num(-(cls.to_f64())), p)
+    for q in protocols { add_exports(c, p, q, true, 0) }
+    p
+}
+priv fn add_exports(c: u64, to: u64, protocol: u64, instance: bool, cls: u64) needs { guest.App } {
+    let taken: Vec<str> = []
+    if instance { for (name_, about) in objc.protocol_properties(protocol) {
+        let head = std.text.ascii_upper_str(name_[..1].clone())
+        let (getter, setter) = (name_.clone(), "set$head${name_[1..].clone()}:")
+        let fixed_ = false
+        for part_ in about.split(",") {
+            if part_.starts_with("G") { getter = part_[1..].clone() } else if part_.starts_with("S") { setter = part_[1..].clone() } else if part_ == "R" { fixed_ = true }
+        }
+        taken.push(getter.clone())
+        taken.push(setter.clone())
+        let g = native_with(c, N_FOREIGNCALL, list(c, [count(objc.sel(getter)), count(cls)]))
+        let s = if fixed_ { UNDEF } else { native_with(c, N_FOREIGNCALL, list(c, [count(objc.sel(setter)), count(cls)])) }
+        put(to, named(c, name_), accessor(c, g, s), CODE | FREE)
+    } }
+    let methods = objc.methods_in_protocol(protocol, instance)
+    // `JSExportAs(name, method)` leaves a second method that nobody has.
+    let renamed: Map<str, str> = Map.new()
+    for m in methods {
+        let s = k.cstr(m)
+        let at = s.find("__JS_EXPORT_AS__") ?? continue
+        let as_ = s[at + 16..].clone()
+        renamed.insert(s[..at].clone(), as_.replace(":", ""))
+    }
+    for m in methods {
+        let s = k.cstr(m)
+        if s.contains("__JS_EXPORT_AS__") || taken.contains(s) || s.starts_with("init") && instance { continue }
+        let f = native_with(c, N_FOREIGNCALL, list(c, [count(m), count(cls)]))
+        let n = renamed.get_cloned(s) ?? script_name(s)
+        put(f, w(c, .Name), words(c, n), FREE)
+        put(to, named(c, n), f, QUIET)
+    }
+}
+/// A class of the app's as a constructor.
+priv fn class_object(mut r: Run, cls: u64) -> u64 needs { guest.App } {
+    let c = r.c
+    let f = native_with(c, N_FOREIGNNEW, count(cls))
+    set_bits(cell(f), MAKES)
+    let p = exported(mut r, cls)
+    put(f, w(c, .Name), words(c, objc.name(cls)), FREE)
+    put(f, w(c, .Prototype), p, 0)
+    if p != proto(c, .Object) { put(p, w(c, .Constructor), f, QUIET) }
+    for q in objc.protocols_like(cls, "JSExport") { add_exports(c, f, q, false, cls) }
+    f
+}
+
+/// An object of the app's as a script gets it.
+pub fn from_object(mut r: Run, o: u64) -> u64 needs { guest.App } {
+    let c = r.c
+    if o == 0 { return UNDEF }
+    if o == foundation.null() { return NULL }
+    if foundation.is_string(o) { return text(c, foundation.units_in(o)) }
+    if foundation.is_number(o) { return if foundation.is_truth(o) { bool_(foundation.as_double(o) != 0.0) } else { num(foundation.as_double(o)) } }
+    if foundation.is_date(o) { return new_date(c, std.f64.floor((foundation.seconds_of(o) + 978_307_200.0) * 1000.0 + 0.0001)) }
+    if objc.is_kind(o, objc.find("NSArray")) {
+        let out = list(c, [])
+        for x in foundation.items(o) { append(c, out, from_object(mut r, x)) }
+        return out
+    }
+    if objc.is_kind(o, objc.find("NSDictionary")) {
+        let out = plain(c)
+        for x in foundation.items(guest.tell(o, "allKeys", [])) {
+            let n = foundation.text(if foundation.is_string(x) { x } else { guest.tell(x, "description", []) })
+            put(out, named(c, n), from_object(mut r, guest.tell(o, "objectForKey:", [x])), ALL)
+        }
+        return out
+    }
+    if k.r64(c + C_OWNER) != 0 && kits.script.inside(o) is .Some(v) { return v }
+    wrapped(mut r, o)
+}
+
+/// A value of a script's as an object, autoreleased; 0 for undefined.
+pub fn to_object(mut r: Run, v: u64) -> u64 needs { guest.App } { object_from(mut r, v, 0) }
+priv fn object_from(mut r: Run, v: u64, deep: u64) -> u64 needs { guest.App } {
+    if v == UNDEF || v == GAP || is_symbol(v) { return 0 }
+    if v == NULL { return foundation.null() }
+    if is_bool(v) { return foundation.boolean(v == TRUE) }
+    if is_num(v) { return objc.autorelease(foundation.new_double(real(v))) }
+    if is_text(v) { return objc.autorelease(foundation.new_units(units_of(v))) }
+    if is(v, .Foreign) { return objc.autorelease(objc.retain(get_word(v, A))) }
+    if is(v, .Native) && get_word(v, A) == N_BLOCKCALL { return objc.autorelease(objc.retain(get_word(get_word(v, B), A))) }
+    if is(v, .Native) && get_word(v, A) == N_FOREIGNNEW { return real(get_word(v, B)).to_u64() }
+    if is(v, .Date) { return objc.autorelease(foundation.new_date(real(get_word(v, A)) / 1000.0 - 978_307_200.0)) }
+    if is(v, .Boxed) { return object_from(mut r, get_word(v, A), deep) }
+    // Something within itself has no end.
+    if deep > 60 { return foundation.null() }
+    if is(v, .List) || is(v, .Arguments) {
+        let out = objc.autorelease(foundation.new_mutable_array(count_of(v)))
+        for x in items_of(v) {
+            let o = object_from(mut r, x, deep + 1)
+            let _ = guest.tell(out, "addObject:", [if o == 0 { foundation.null() } else { o }])
+        }
+        return out
+    }
+    let out = guest.tell(objc.find("NSMutableDictionary"), "dictionary", [])
+    let names = (try own_keys(mut r, v, false, false)).ok() ?? return out
+    for n in names {
+        let x = (try get(mut r, v, n)).ok() ?? continue
+        let o = object_from(mut r, x, deep + 1)
+        let _ = guest.tell(out, "setObject:forKey:", [if o == 0 { foundation.null() } else { o }, objc.autorelease(foundation.new_units(units_of(n)))])
+    }
+    out
+}
+
+// ---- calls ----
+
+/// Puts a value where an argument (or, for what a script answers, a result) of this type lies.
+priv fn put_typed(mut r: Run, v: u64, type: str, at: u64) needs { guest.App } fails { Thrown } {
+    let t = type.clone()
+    while !t.is_empty() && "rnNoORVA".contains(t[..1]) { t = t[1..].clone() }
+    let empty = nothing(v)
+    match t[..std.num.min(t.len(), 1)] {
+        "@" => k.w64(at, if t.starts_with("@\"NSString\"") {
+            foundation.string(str_for(mut r, v)?)
+        } else if t.starts_with("@\"NSNumber\"") {
+            objc.autorelease(foundation.new_double(number(mut r, v)?))
+        } else if t.starts_with("@\"JSValue\"") {
+            objc.autorelease(kits.script.value(r.c, v))
+        } else if empty && (t.starts_with("@\"NSArray\"") || t.starts_with("@\"NSDictionary\"") || t.starts_with("@\"NSDate\"")) { 0 } else { to_object(mut r, v) })
+        "d" => k.wf64(at, number(mut r, v)?)
+        "f" => k.w32(at, number(mut r, v)?.to_f32().to_bits())
+        "B" => k.w8(at, if truth(v) { 1 } else { 0 })
+        "c" | "C" => k.w8(at, (bits32(mut r, v)? & 0xff).to_u8())
+        "s" | "S" => k.w16(at, (bits32(mut r, v)? & 0xffff).to_u16())
+        "i" | "I" => k.w32(at, bits32(mut r, v)?)
+        "q" | "l" => k.w64(at, std.num.max(std.num.min(integer(mut r, v)?, 9.2e18), -9.2e18).to_i64().to_u64())
+        "Q" | "L" => k.w64(at, std.num.max(std.num.min(integer(mut r, v)?, 1.8e19), 0.0).to_u64())
+        "{" => if is_object(v) {
+            let fields: Vec<str> = if t.starts_with("{CGPoint") { ["x", "y"] } else if t.starts_with("{CGSize") { ["width", "height"] } else if t.starts_with("{CGRect") { ["x", "y", "width", "height"] } else { [] }
+            for i in 0..fields.len() { k.wf64(at + i * 8, number(mut r, get_named(mut r, v, fields[i])?)?) }
+            if t.starts_with("{_NSRange") {
+                k.w64(at, std.num.max(integer(mut r, get_named(mut r, v, "location")?)?, 0.0).to_u64())
+                k.w64(at + 8, std.num.max(integer(mut r, get_named(mut r, v, "length")?)?, 0.0).to_u64())
+            }
+        }
+        _ => {}
+    }
+}
+priv fn typed(mut r: Run, type: str, at: u64) -> u64 needs { guest.App } {
+    let t = type.clone()
+    while !t.is_empty() && "rnNoORVA".contains(t[..1]) { t = t[1..].clone() }
+    match t[..std.num.min(t.len(), 1)] {
+        "@" | "#" => from_object(mut r, k.r64(at))
+        "d" => num(k.rf64(at))
+        "f" => num(f32.from_bits(k.r32(at)).to_f64())
+        "B" => bool_(k.r8(at) != 0)
+        "c" => int(k.r8(at).to_i8().to_i64())
+        "C" => count(k.r8(at).to_u64())
+        "s" => int(k.r16(at).to_i16().to_i64())
+        "S" => count(k.r16(at).to_u64())
+        "i" => int(k.r32(at).to_i32().to_i64())
+        "I" => count(k.r32(at).to_u64())
+        "q" | "l" => int(k.r64(at).to_i64())
+        "Q" | "L" => count(k.r64(at))
+        "{" => {
+            let c = r.c
+            let o = plain(c)
+            let fields: Vec<str> = if t.starts_with("{CGPoint") { ["x", "y"] } else if t.starts_with("{CGSize") { ["width", "height"] } else if t.starts_with("{CGRect") { ["x", "y", "width", "height"] } else { [] }
+            for i in 0..fields.len() { put(o, named(c, fields[i]), num(k.rf64(at + i * 8)), ALL) }
+            if t.starts_with("{_NSRange") {
+                put(o, named(c, "location"), count(k.r64(at)), ALL)
+                put(o, named(c, "length"), count(k.r64(at + 8)), ALL)
+            }
+            o
+        }
+        _ => UNDEF
+    }
+}
+/// Calls code of the app's with a script's arguments. `code` 0 sends the message.
+priv fn call_app(mut r: Run, signature: u64, code: u64, target: u64, selector: u64, a: Args, f: u64, this: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if signature == 0 { return UNDEF }
+    let v = foundation.new_invocation(signature)
+    defer { objc.release(v) }
+    let first: u64 = if selector == 0 { 1 } else { 2 }
+    k.w64(foundation.argument_place(v, 0), target)
+    if selector != 0 { k.w64(foundation.argument_place(v, 1), selector) }
+    for i in first..foundation.argument_count(v) { put_typed(mut r, a.get(i - first), foundation.argument_kind(v, i.to_i64()), foundation.argument_place(v, i.to_i64()))? }
+    // The app may run scripts of its own in there.
+    let before = k.r64(r.c + C_NESTED)
+    k.w64(r.c + C_NESTED, r.depth)
+    let owner = k.r64(r.c + C_OWNER)
+    let called = if owner != 0 { kits.script.called(r.c, f, this, a) } else { 0 }
+    foundation.run(v, if code != 0 { code } else { stubs.MSG_SEND })
+    k.w64(r.c + C_NESTED, before)
+    if owner != 0 { if kits.script.over(r.c, called) is .Some(e) { return throw_value(e)? } }
+    typed(mut r, foundation.argument_kind(v, -1), foundation.argument_place(v, -1))
+}
+
+priv fn foreign_native(mut r: Run, i: u64, f: u64, this: u64, a: Args, target: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let about = get_word(f, B)
+    match i {
+        N_BLOCKCALL => {
+            let b = get_word(about, A)
+            let types = objc.block_types(b)
+            if types == 0 { return UNDEF }
+            return call_app(mut r, foundation.signature_of(types), k.r64(b + 16), b, 0, a, f, this)?
+        }
+        N_FOREIGNCALL => {
+            let (selector, cls) = (real(item(about, 0)).to_u64(), real(item(about, 1)).to_u64())
+            let o = if cls != 0 { cls } else if is(this, .Foreign) { get_word(this, A) } else { return wrong(mut r, .TypeError, "self type check failed for Objective-C instance method")? }
+            return call_app(mut r, foundation.signature_for(objc.isa(o), selector), 0, o, selector, a, f, this)?
+        }
+        N_FOREIGNNEW => {
+            let cls = real(about).to_u64()
+            for p in objc.protocols_like(cls, "JSExport") { for m in objc.methods_in_protocol(p, true) {
+                if !k.cstr(m).starts_with("init") { continue }
+                let o = objc.create(cls, 0)
+                let v = call_app(mut r, foundation.signature_for(cls, m), 0, o, m, a, f, this)?
+                objc.release(o)
+                return v
+            } }
+            return wrong(mut r, .TypeError, "${objc.name(cls)} is not a constructor")?
+        }
+        _ => {}
+    }
+    UNDEF
+}
 priv fn foreign_member(mut r: Run, o: u64, key: u64) -> Option<u64> needs { guest.App } { .None }
 priv fn foreign_set(mut r: Run, o: u64, key: u64, x: u64) -> bool needs { guest.App } fails { Thrown } { false }
 priv fn foreign_keys(mut r: Run, o: u64) -> Vec<u64> needs { guest.App } { [] }
-priv fn foreign_native(mut r: Run, i: u64, f: u64, this: u64, a: Args, target: u64) -> u64 needs { guest.App } fails { Thrown } { UNDEF }
 /// What a script writes to the console.
 priv fn told(r: Run, s: str) needs { guest.App } { foundation.note(s) }
