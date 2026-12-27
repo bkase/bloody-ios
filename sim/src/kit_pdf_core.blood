@@ -1,0 +1,454 @@
+/// Core Graphics' side of PDF files: documents, pages, and the values in them.
+namespace kits.pdf
+
+/// Numbers per page in a document's table: turns, the number of its object, and its five boxes.
+const ROW: u64 = 22
+/// Numbers per character of a page's text: its box, the size and color of its letter and its font.
+const CELL: u64 = 7
+/// How many pages' drawings are kept.
+const DRAWINGS: u64 = 24
+
+// ---- documents ----
+
+/// The file, read again; none while it is locked.
+fn file_of(core: u64) -> Option<pdf.File> needs { guest.App } {
+    if core == 0 || get(core, "locked") != 0 { return .None }
+    pdf.open(foundation.data_bytes(get(core, "data")), foundation.data_bytes(get(core, "word"))).ok()
+}
+/// A document for the bytes of a file, owned by the caller; 0 if they are none.
+fn new_core(data: u64) -> u64 needs { guest.App } {
+    if data == 0 { return 0 }
+    let b = foundation.data_bytes(data)
+    if !pdf.is_one(b) { return 0 }
+    let f = pdf.outside(b) ?? { return 0 }
+    let o = kits.objects.new("CGPDFDocument")
+    put(o, "data", data)
+    let head = f.b[..std.num.min(f.b.len(), 1024)]
+    let (major, minor) = (1u64, 4u64)
+    for i in 0..head.len() { if head[i..].starts_with(b"%PDF-") && i + 7 < head.len() {
+        major = std.num.max(head[i + 5], '0').to_u64() - 48
+        minor = std.num.max(head[i + 7], '0').to_u64() - 48
+        break
+    } }
+    let newer = f.get(pdf.root_of(mut f), "Version").word()
+    if newer.len() == 3 {
+        let v = std.num.parse_f64(newer) ?? 0.0
+        if v > major.to_f64() + minor.to_f64() / 10.0 {
+            major = v.to_u64()
+            minor = ((v - major.to_f64()) * 10.0).round().to_u64()
+        }
+    }
+    put(o, "major", major)
+    put(o, "minor", minor)
+    let locked = f.trailer.has("Encrypt")
+    put(o, "guarded", if locked { 1 } else { 0 })
+    put(o, "locked", if locked { 1 } else { 0 })
+    if locked {
+        let about = f.get(f.trailer.clone(), "Encrypt")
+        put(o, "rights", f.real(about, "P", -1.0).to_i64().to_u64())
+        put(o, "count", f.pages().len())
+        let _ = open_with(o, b"")
+    } else {
+        put(o, "rights", 0xffff_ffff)
+        note_pages(o, mut f)
+    }
+    o
+}
+/// Tries a password.
+fn open_with(core: u64, word: [u8]) -> bool needs { guest.App } {
+    if get(core, "locked") == 0 { return true }
+    let f = pdf.open(foundation.data_bytes(get(core, "data")), word) catch { _ => return false }
+    give(core, "word", foundation.new_data(word))
+    put(core, "locked", 0)
+    put(core, "owner", if f.owned { 1 } else { 0 })
+    note_pages(core, mut f)
+    true
+}
+fn note_pages(core: u64, mut f: pdf.File) needs { guest.App } {
+    let all = f.pages()
+    let d = guest.tell(objc.create(part.class("NSMutableData"), 0), "initWithLength:", [all.len() * ROW * 8])
+    let at = foundation.data_at(d)
+    for page in all {
+        k.wf64(at, page.turns.to_f64())
+        k.wf64(at + 8, page.n.to_f64())
+        geo.write_rect(at + 16, page.media)
+        geo.write_rect(at + 48, page.crop)
+        for i in 0..3u64 {
+            let r = page.crop
+            let v = f.reals(page.about.raw(["BleedBox", "TrimBox", "ArtBox"][i]))
+            if v.len() == 4 { r = geo.rect(v[0], v[1], v[2] - v[0], v[3] - v[1]).standard() }
+            geo.write_rect(at + 80 + i * 32, r)
+        }
+        at += ROW * 8
+    }
+    put(core, "count", all.len())
+    give(core, "table", d)
+}
+fn row_at(core: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let t = get(core, "table")
+    if t == 0 || i >= foundation.data_length(t) / (ROW * 8) { 0 } else { foundation.data_at(t) + i * ROW * 8 }
+}
+/// Box `box` of a page as the file has it: a `CGPDFBox`.
+fn box_in(core: u64, i: u64, box: u64) -> geo.Rect needs { std.Unsafe, k.Sys, k.Call } {
+    let at = row_at(core, i)
+    if at == 0 { geo.rect(0.0, 0.0, 612.0, 792.0) } else { geo.read_rect(at + 16 + std.num.min(box, 4) * 32) }
+}
+
+// ---- what is on a page ----
+
+/// What was found out about page `i` so far.
+fn sheet_of(core: u64, i: u64) -> u64 needs { guest.App } {
+    if get(core, "sheets") == 0 { give(core, "sheets", foundation.new_mutable_dictionary()) }
+    let key = objc.autorelease(foundation.new_int(i.to_i64()))
+    let s = foundation.dictionary_get(get(core, "sheets"), key)
+    if s == 0 {
+        s = made("_PDFSheet")
+        let _ = guest.tell(get(core, "sheets"), "setObject:forKey:", [s, key])
+    }
+    s
+}
+/// Draws a page, without notes, and keeps the drawing: as large as its first box, unturned.
+fn read_page(core: u64, i: u64) -> u64 needs { guest.App } {
+    let s = sheet_of(core, i)
+    if get(s, "image") != 0 { return s }
+    let f = file_of(core) ?? { return s }
+    let all = f.pages()
+    if i >= all.len() { return s }
+    let page = all[i].clone()
+    page.turns = 0
+    let made = f.draw_page(page, page.media, false)
+    if get(s, "said") == 0 { note_text(s, made, page.crop) }
+    give(s, "image", kept_drawing(move made))
+    // Only the last few drawings stay.
+    let recent = list(core, "recent")
+    foundation.push(recent, s)
+    let kept = foundation.items(recent)
+    if kept.len() > DRAWINGS {
+        if kept[0] != s { put(kept[0], "image", 0) }
+        let _ = guest.tell(recent, "removeObjectAtIndex:", [0])
+    }
+    s
+}
+/// A drawing with everything it needs, as an image. The caller owns it.
+fn kept_drawing(move d: pdf.Drawn) -> u64 needs { std.Unsafe, k.Sys } {
+    let held: Vec<u64> = []
+    for (_, b) in d.files { held.push(images.add_made(b)) }
+    let o = graphics.drawn_image(d.ops, geo.size(d.w, d.h), 1.0)
+    for hash in held { images.let_go(hash) }
+    o
+}
+/// Takes the first box, as it is drawn, to where `box` shows it when the page is turned `turns` times:
+/// points from the top left corner.
+fn shift(media: geo.Rect, box: geo.Rect, turns: u64) -> geo.Affine {
+    let page = pdf.Page { n: 0, about: .Nil, res: .Nil, media, crop: box, turns: 0 }
+    let first = page.place(media)
+    page.turns = turns
+    first.inverse().then(page.place(box))
+}
+fn placed(box: geo.Rect, turns: u64) -> geo.Affine { (pdf.Page { n: 0, about: .Nil, res: .Nil, media: box, crop: box, turns }).place(box) }
+fn turned_size(box: geo.Rect, turns: u64) -> geo.Size { if turns % 2 == 1 { geo.size(box.h, box.w) } else { geo.size(box.w, box.h) } }
+/// Lays page `i` of a file into a context whose coordinates `t` leads to from points of the turned box.
+fn lay_page(c: u64, core: u64, i: u64, box: geo.Rect, turns: u64, t: geo.Affine) needs { guest.App } {
+    let image = get(read_page(core, i), "image")
+    if image == 0 { return }
+    let media = box_in(core, i, 0)
+    graphics.save(c)
+    let size = turned_size(box, turns)
+    graphics.clip_moved(c, t, geo.rect(0.0, 0.0, size.w, size.h))
+    graphics.lay_moved(c, shift(media, box, turns).then(t), graphics.image_ops(image, geo.rect(0.0, 0.0, media.w, media.h)))
+    graphics.restore(c)
+}
+
+/// The text of a page: its letters in lines, with spaces where there is room between words.
+priv fn note_text(s: u64, d: pdf.Drawn, crop: geo.Rect) needs { guest.App } {
+    let units: Vec<u16> = []
+    let cells: Vec<f64> = []
+    let last: Option<(f64, f64, f64, bool)> = .None
+    let open_space = false
+    for m in d.marks {
+        let mid = geo.point(m.x + m.w / 2.0, m.y + m.h / 2.0)
+        if mid.x < crop.x || mid.x > crop.right() || mid.y < crop.y || mid.y > crop.bottom() || m.text.is_empty() { continue }
+        let (start, end, across) = if m.turned { (m.y, m.y + m.h, m.x) } else { (m.x, m.x + m.w, m.y) }
+        let size = std.num.max(m.size, 0.1)
+        let blank = m.text == " " || m.text == "\u{a0}"
+        if last is .Some(before) {
+            let same = before.3 == m.turned && (across - before.1).abs() < std.num.max(before.2, size) * 0.4 && start > before.0 - size * 1.5
+            if !same {
+                units.push(10)
+                for v in [before.0, before.1, 0.0, 0.0, before.2, 0.0, 0.0] { cells.push(v) }
+                open_space = false
+            } else if start - before.0 > size * 0.17 && !open_space && !blank {
+                units.push(32)
+                if m.turned { for v in [m.x, before.0, m.w, start - before.0, size, m.color.to_f64(), m.font.to_f64()] { cells.push(v) } } else { for v in [before.0, m.y, start - before.0, m.h, size, m.color.to_f64(), m.font.to_f64()] { cells.push(v) } }
+            }
+        }
+        let letters = std.utf16.utf8_to_utf16(m.text)
+        let part = 1.0 / letters.len().to_f64()
+        for i in 0..letters.len() {
+            units.push(letters[i])
+            let n = i.to_f64() * part
+            if m.turned { for v in [m.x, m.y + m.h * n, m.w, m.h * part, size, m.color.to_f64(), m.font.to_f64()] { cells.push(v) } } else { for v in [m.x + m.w * n, m.y, m.w * part, m.h, size, m.color.to_f64(), m.font.to_f64()] { cells.push(v) } }
+        }
+        open_space = blank
+        last = .Some((end, across, size, m.turned))
+    }
+    give(s, "said", foundation.new_string(std.utf16.utf16_to_utf8_lossy(units)))
+    let data = guest.tell(objc.create(part.class("NSMutableData"), 0), "initWithLength:", [cells.len() * 8])
+    let at = foundation.data_at(data)
+    for i in 0..cells.len() { k.wf64(at + i * 8, cells[i]) }
+    give(s, "cells", data)
+    put(s, "fonts", foundation.array([foundation.string(plain_font(name)) for name in d.fonts]))
+}
+/// `ABCDEF+Name` is a part of the font `Name`.
+priv fn plain_font(name: str) -> str {
+    let b: [u8] = name
+    if b.len() > 7 && b[6] == '+' { pdf.latin(b[7..]) } else { name.clone() }
+}
+
+// ---- values ----
+
+/// A value for the app: it lives as long as its document.
+fn thing(core: u64, v: pdf.Value) -> u64 needs { guest.App } {
+    let o = kits.objects.new("_PDFThing")
+    put(o, "core", core)
+    let shown = match v { .Stream { n, .. } => pdf.shown(pdf.ref_to(n)), _ => pdf.shown(v) }
+    give(o, "value", foundation.new_data(shown))
+    foundation.push(list(core, "things"), o)
+    objc.release(o)
+    o
+}
+fn value_of(o: u64) -> pdf.Value needs { guest.App } { if o == 0 { .Nil } else { pdf.value_in(foundation.data_bytes(get(o, "value"))) } }
+/// The value itself, where a file only says where it is.
+priv fn whole(core: u64, v: pdf.Value) -> pdf.Value needs { guest.App } {
+    if v is .Ref { .. } {
+        let f = file_of(core) ?? { return .Nil }
+        return f.seen(v)
+    }
+    v.clone()
+}
+// Core Graphics' numbers for kinds of values.
+const KIND_NIL: u64 = 1
+const KIND_FLAG: u64 = 2
+const KIND_WHOLE: u64 = 3
+const KIND_REAL: u64 = 4
+const KIND_NAME: u64 = 5
+const KIND_TEXT: u64 = 6
+const KIND_LIST: u64 = 7
+const KIND_DICT: u64 = 8
+const KIND_STREAM: u64 = 9
+priv fn kind_of(v: pdf.Value) -> u64 {
+    match v {
+        .Flag { .. } => KIND_FLAG
+        .Number { v } => if v == v.round() && v.abs() < 9.0e15 { KIND_WHOLE } else { KIND_REAL }
+        .Name { .. } => KIND_NAME
+        .Text { .. } => KIND_TEXT
+        .List { .. } => KIND_LIST
+        .Dict { .. } => KIND_DICT
+        .Stream { .. } => KIND_STREAM
+        _ => KIND_NIL
+    }
+}
+/// Puts a value where the app wants it, if it is of the kind it wants. No kind stands for any.
+priv fn hand_over(core: u64, v: pdf.Value, kind: u64, to: u64) -> bool needs { guest.App } {
+    let v = whole(core, v)
+    let is = kind_of(v)
+    if kind == 0 {
+        if is == KIND_NIL { return false }
+        if to != 0 { k.w64(to, thing(core, v)) }
+        return true
+    }
+    if is != kind && !(kind == KIND_REAL && is == KIND_WHOLE) { return false }
+    if to == 0 { return true }
+    match v {
+        .Flag { v } => k.w8(to, if v { 1 } else { 0 })
+        .Number { v } => if kind == KIND_WHOLE { k.w64(to, v.to_i64().to_u64()) } else { k.wf64(to, v) }
+        .Name { s } => k.w64(to, chars(core, s))
+        _ => k.w64(to, thing(core, v))
+    }
+    true
+}
+/// C text that lives as long as the document.
+priv fn chars(core: u64, s: str) -> u64 needs { guest.App } {
+    let b: [u8] = s
+    let whole = b.to_vec()
+    whole.push(0)
+    let d = foundation.new_data(whole)
+    foundation.push(list(core, "things"), d)
+    objc.release(d)
+    foundation.data_at(d)
+}
+/// The end of a function's name says what it wants.
+priv fn kind_wanted(row: str) -> u64 {
+    for (word, kind) in WANTED { if row.ends_with(word) { return kind } }
+    0
+}
+const WANTED: [(str, u64); 8] = [("Boolean", KIND_FLAG), ("Integer", KIND_WHOLE), ("Number", KIND_REAL), ("GetName", KIND_NAME), ("GetString", KIND_TEXT), ("GetArray", KIND_LIST), ("GetDictionary", KIND_DICT), ("GetStream", KIND_STREAM)]
+
+/// Seconds since 2001 for `D:20240102030405+01'00'`.
+fn date_in(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let at: u64 = if b.starts_with(b"D:") { 2 } else { 0 }
+    let v: [i64; 6] = [0, 1, 1, 0, 0, 0]
+    for i in 0..6u64 {
+        let n: u64 = if i == 0 { 4 } else { 2 }
+        if at + n > b.len() || !b[at..at + n].all({ c => c >= '0' && c <= '9' }) {
+            if i == 0 { return .None }
+            break
+        }
+        let sum: i64 = 0
+        for c in b[at..at + n] { sum = sum * 10 + (c - '0').to_i64() }
+        v[i] = sum
+        at += n
+    }
+    let zone = 0.0f64
+    if at < b.len() && (b[at] == '+' || b[at] == '-') {
+        let sum: f64 = 0.0
+        let digits: Vec<f64> = []
+        for c in b[at + 1..] { if c >= '0' && c <= '9' { digits.push((c - '0').to_f64()) } }
+        if digits.len() >= 2 { sum = (digits[0] * 10.0 + digits[1]) * 3600.0 }
+        if digits.len() >= 4 { sum += (digits[2] * 10.0 + digits[3]) * 60.0 }
+        zone = if b[at] == '-' { -sum } else { sum }
+    }
+    let two = ["${if n < 10 { "0" } else { "" }}$n" for n in v]
+    let year = "${10000 + v[0]}"
+    let at_zero = foundation.iso_seconds("${year[1..]}-${two[1]}-${two[2]}T${two[3]}:${two[4]}:${two[5]}Z") ?? { return .None }
+    .Some(at_zero - zone)
+}
+
+/// Where a page is drawn so that it lies in the middle of `r`, not larger than it is.
+priv fn fitted(box: geo.Rect, turns: u64, r: geo.Rect, keeps: bool) -> geo.Affine {
+    let s = turned_size(box, turns)
+    let (sx, sy) = (std.num.min(r.w / s.w, 1.0), std.num.min(r.h / s.h, 1.0))
+    if keeps {
+        sx = std.num.min(sx, sy)
+        sy = sx
+    }
+    placed(box, turns).then(geo.Affine { a: sx, b: 0.0, c: 0.0, d: -sy, tx: r.x + (r.w - s.w * sx) / 2.0, ty: r.y + (r.h - s.h * sy) / 2.0 + s.h * sy })
+}
+/// A page of a document, for whoever keeps it.
+fn new_page(core: u64, i: u64) -> u64 needs { guest.App } {
+    let p = made("CGPDFPage")
+    put(p, "core", core)
+    put(p, "index", i)
+    p
+}
+/// The bytes a url leads to, as data the caller owns, or 0.
+fn data_at_url(url: u64) -> u64 needs { guest.App } {
+    if url == 0 { return 0 }
+    let path = foundation.path_of(url)
+    let b = foundation.read_file(path) ?? { return 0 }
+    foundation.new_data(b)
+}
+
+fn core_call(run: Fn, row: str, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    if o == 0 && run != Fn.Drop { return }
+    match run {
+        .DocProvider => f.ret(new_core(graphics.provided(o)))
+        .DocUrl => {
+            let d = data_at_url(o)
+            f.ret(new_core(d))
+            objc.release(d)
+        }
+        .Keep => f.ret(objc.retain(o))
+        .Drop => objc.release(o)
+        .PageCount => f.ret(get(o, "count"))
+        .PageAt => f.ret(if get(o, "locked") != 0 || f.x(1) == 0 || f.x(1) > get(o, "count") { 0 } else { new_page(o, f.x(1) - 1) })
+        .DocLocked => f.ret_bool(get(o, "guarded") != 0)
+        .DocOpen => f.ret_bool(get(o, "locked") == 0)
+        .DocUnlock => {
+            let word: [u8] = k.cstr(f.x(1))
+            f.ret_bool(open_with(o, word))
+        }
+        .DocVersion => {
+            if f.x(1) != 0 { k.w32(f.x(1), get(o, "major").to_u32()) }
+            if f.x(2) != 0 { k.w32(f.x(2), get(o, "minor").to_u32()) }
+        }
+        .DocInfo | .DocCatalog | .DocId => {
+            let v = match file_of(o) {
+                .Some(g) => if run == Fn.DocCatalog { pdf.root_of(mut g) } else {
+                    let t = g.trailer.clone()
+                    g.get(t, if run == Fn.DocInfo { "Info" } else { "ID" })
+                }
+                .None => pdf.Value.Nil
+            }
+            f.ret(if v.is_nil() { 0 } else { thing(o, v) })
+        }
+        .DocPrints => f.ret_bool(get(o, "owner") != 0 || get(o, "rights") & 4 != 0)
+        .DocCopies => f.ret_bool(get(o, "owner") != 0 || get(o, "rights") & 16 != 0)
+        .DocRights => f.ret(rights_of(o))
+        .PageDoc => f.ret(get(o, "core"))
+        .PageNumber => f.ret(get(o, "index") + 1)
+        .PageBox => geo.ret_rect(f, box_in(get(o, "core"), get(o, "index"), f.x(1) & 0xffff_ffff))
+        .PageTurns => f.ret(turns_in(get(o, "core"), get(o, "index")) * 90)
+        .PageFit => {
+            let turns = ((turns_in(get(o, "core"), get(o, "index")).to_i64() + (f.w(2).to_f64() / 90.0).round().to_i64()) & 3).to_u64()
+            geo.ret_affine(f, fitted(box_in(get(o, "core"), get(o, "index"), f.x(1) & 0xffff_ffff), turns, geo.arg_rect(f, 0), f.x(3) & 1 != 0))
+        }
+        .PageAbout => {
+            let core = get(o, "core")
+            let g = file_of(core) ?? { return f.ret(0) }
+            let all = g.pages()
+            f.ret(if get(o, "index") < all.len() { thing(core, all[get(o, "index")].about) } else { 0 })
+        }
+        .DrawPage => {
+            let p = f.x(1)
+            if p == 0 { return }
+            // In a context with y up, a page lies as it says itself: its own coordinates are the context's.
+            let core = get(p, "core")
+            let media = box_in(core, get(p, "index"), 0)
+            lay_page(o, core, get(p, "index"), media, 0, placed(media, 0).inverse())
+        }
+        .DictCount => f.ret(value_of(o).entries().len())
+        .DictGet => {
+            let v = value_of(o).raw(k.cstr(f.x(1)))
+            f.ret_bool(hand_over(get(o, "core"), v, kind_wanted(row), f.x(2)))
+        }
+        .DictApply | .DictApplyBlock => {
+            let core = get(o, "core")
+            for (key, v) in value_of(o).entries() {
+                let (name, one) = (chars(core, key), thing(core, whole(core, v)))
+                if run == Fn.DictApply { let _ = guest.call(f.x(1), name, one, f.x(2), 0) } else if guest.run_block(f.x(1), name, one, f.x(2)) & 1 == 0 { return }
+            }
+        }
+        .ListCount => f.ret(items_of(o).len())
+        .ListGet => {
+            let all = items_of(o)
+            f.ret_bool(f.x(1) < all.len() && hand_over(get(o, "core"), all[f.x(1)], kind_wanted(row), f.x(2)))
+        }
+        .ThingKind => f.ret(kind_of(whole(get(o, "core"), value_of(o))))
+        .ThingValue => f.ret_bool(hand_over(get(o, "core"), value_of(o), std.num.max(f.x(1) & 0xff, 1), f.x(2)))
+        .StreamAbout => f.ret(thing(get(o, "core"), pdf.Value.Dict { items: whole(get(o, "core"), value_of(o)).entries() }))
+        .StreamData => {
+            let g = file_of(get(o, "core")) ?? { return f.ret(0) }
+            let v = g.seen(value_of(o))
+            let (b, left) = g.data(v)
+            // What is still packed is a picture: 1 for JPEG, 2 for JPEG 2000.
+            if f.x(1) != 0 { k.w32(f.x(1), if left == "DCTDecode" || left == "DCT" { 1 } else if left == "JPXDecode" { 2 } else { 0 }) }
+            f.ret(foundation.new_data(b))
+        }
+        .TextLength => f.ret(value_of(o).bytes().len())
+        .TextBytes => {
+            let d = foundation.new_data(value_of(o).bytes())
+            foundation.push(list(get(o, "core"), "things"), d)
+            objc.release(d)
+            f.ret(foundation.data_at(d))
+        }
+        .TextString => f.ret(foundation.new_string(pdf.said_by(value_of(o).bytes())))
+        .TextDate => f.ret(if date_in(pdf.said_by(value_of(o).bytes())) is .Some(t) { foundation.new_date(t) } else { 0 })
+        _ => {}
+    }
+}
+priv fn items_of(o: u64) -> Vec<pdf.Value> needs { guest.App } { match whole(get(o, "core"), value_of(o)) { .List { items } => items, _ => [] } }
+fn turns_in(core: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let at = row_at(core, i)
+    if at == 0 { 0 } else { k.rf64(at).to_u64() }
+}
+/// `CGPDFAccessPermissions`: the bits of the file, packed.
+fn rights_of(core: u64) -> u64 needs { guest.App } {
+    if get(core, "guarded") == 0 || get(core, "owner") != 0 { return 0xff }
+    let (r, out) = (get(core, "rights"), 0u64)
+    // Low and full quality of printing, changes, assembly, copying, reading aloud, notes, forms.
+    for (i, bit) in [(0u64, 4u64), (1, 2048), (2, 8), (3, 1024), (4, 16), (5, 512), (6, 32), (7, 256)] { if r & bit != 0 { out |= 1 << i } }
+    out
+}
