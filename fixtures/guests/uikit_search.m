@@ -1,6 +1,6 @@
 // flags: -fobjc-arc -fno-objc-exceptions
 // A search under the titles of a navigation bar: the screen behind it, results of its own, tokens,
-// and suggestions, which go as soon as somebody types or takes one.
+// and suggestions, which stay while somebody types and go when one is taken.
 #import <UIKit/UIKit.h>
 
 @interface UISearchToken : NSObject
