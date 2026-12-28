@@ -179,8 +179,12 @@ nothing while nobody watches, also in a thousand copies. Anything that reads wha
 is needed for it, does the waiting work first.
 
 Core Image's kernels of an app's own (`kit_picture_kernels.blood`) run in the same way. Not there: stencils,
-several samples for each pixel, indirect draws, smaller sizes of textures. SwiftUI's shader effects leave a
-view as it is. `bloody shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
+several samples for each pixel, indirect draws, smaller sizes of textures.
+
+SwiftUI's shaders (`shaders.blood`, `swiftui_shaders.blood`) work on what a layer shows. A display list has a
+picture instead of it, whose record holds the drawings and the shader; the pixels are made when somebody
+looks. `colorEffect` goes over each drawing by itself and `distortionEffect` and `layerEffect` over all together, none
+beyond the edges of the view, as on a phone. `bloody shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
 
 ## Letters and words (`typeset.blood`, `faces.blood`, `uikit_rich.blood`, `draw/src/measures.blood`)
 

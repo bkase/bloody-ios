@@ -700,6 +700,9 @@ Mistakes that cost time:
   edge there, and over the lower one here; rows that go far away start or end up to one row from
   Apple's, which are not the same twice. `navigationTransition(.zoom)` and the sheets' own movements
   are described with their parts.
+- Shaders: a view with more than 48 drawings goes through a `colorEffect` as one; a `visualEffect` takes one
+  shader, which gets its colors as in light mode and works before the effect's other filters; a pattern in letters
+  starts up to 3 points from where Apple's does; `Shader.compile(as:)` is missing.
 - Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
