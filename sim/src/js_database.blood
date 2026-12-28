@@ -1,0 +1,955 @@
+/// `indexedDB`. The records are in the vault: [[js_vault]]. A store there is an object with `path`, `auto`, `next`,
+/// `indexes` and `rows`, a list of keys and values by turns in the order of the keys; so is an index, with the key
+/// in the index and the key of the record by turns.
+///
+/// Requests wait in the list of their transaction. With each round the first transaction that nothing holds up does its
+/// next one and tells of it; one that has nothing to do any more is over.
+namespace js
+
+const IDB_READS: u64 = 0
+const IDB_WRITES: u64 = 1
+const IDB_CHANGES: u64 = 2
+
+// ---- keys ----
+
+/// Numbers come before dates, those before texts, bytes and lists.
+priv fn key_rank(v: u64) -> u64 needs { std.Unsafe } { if is_num(v) { 0 } else if is(v, .Date) { 1 } else if is_text(v) { 2 } else if is(v, .Bytes) { 3 } else { 4 } }
+/// -1, 0 or 1. The keys may be of different contexts.
+priv fn key_order(a: u64, b: u64) -> i64 needs { std.Unsafe, k.Sys } {
+    let (i, j) = (key_rank(a), key_rank(b))
+    if i != j { return if i < j { -1 } else { 1 } }
+    if i < 2 {
+        let (x, y) = if i == 0 { (real(a), real(b)) } else { (real(get_word(a, A)), real(get_word(b, A))) }
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if i == 2 { return if same_text(a, b) { 0 } else if text_less(a, b) { -1 } else { 1 } }
+    if i == 3 {
+        let (m, n) = (get_word(a, B), get_word(b, B))
+        for q in 0..std.num.min(m, n) { let (x, y) = (k.r8(get_word(a, A) + q), k.r8(get_word(b, A) + q)); if x != y { return if x < y { -1 } else { 1 } } }
+        return if m < n { -1 } else if m > n { 1 } else { 0 }
+    }
+    let (m, n) = (count_of(a), count_of(b))
+    for q in 0..std.num.min(m, n) { let o = key_order(item(a, q), item(b, q)); if o != 0 { return o } }
+    if m < n { -1 } else if m > n { 1 } else { 0 }
+}
+/// A value as a key, of the context `c`, or `.None` if it is none.
+priv fn as_key(c: u64, v: u64, deep: u64) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    if deep > 100 { return .None }
+    if is_num(v) { return if real(v) != real(v) { .None } else if real(v) == 0.0 { .Some(count(0)) } else { .Some(v) } }
+    if is_text(v) { return .Some(v) }
+    if is(v, .Date) { return if real(get_word(v, A)) != real(get_word(v, A)) { .None } else { .Some(new_date(c, real(get_word(v, A)))) } }
+    if is(v, .Bytes) || is(v, .View) || is(v, .DataView) { return .Some(new_bytes_of(c, raw_bytes(c, v) ?? [])) }
+    if is(v, .List) {
+        let o = list(c, [])
+        for x in items_of(v) { append(c, o, as_key(c, x, deep + 1) ?? return .None) }
+        return .Some(o)
+    }
+    .None
+}
+priv fn need_key(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    match as_key(r.c, v, 0) { .Some(x) => x, .None => { let e = oops(mut r, "DataError", "The parameter is not a valid key."); throw_value(e)? } }
+}
+
+/// From where to where.
+struct Span { lo: u64, hi: u64, lo_open: bool, hi_open: bool }
+priv fn Span.holds(s: Span, key: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if s.lo != UNDEF { let o = key_order(key, s.lo); if o < 0 || o == 0 && s.lo_open { return false } }
+    if s.hi != UNDEF { let o = key_order(key, s.hi); if o > 0 || o == 0 && s.hi_open { return false } }
+    true
+}
+priv fn span_of(mut r: Run, v: u64) -> Span needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if nothing(v) { return Span { lo: UNDEF, hi: UNDEF, lo_open: false, hi_open: false } }
+    if is(v, .Plain) && place(v, named(c, "#lo")) != 0 { return Span { lo: hidden(c, v, "#lo"), hi: hidden(c, v, "#hi"), lo_open: hidden(c, v, "#loOpen") == TRUE, hi_open: hidden(c, v, "#hiOpen") == TRUE } }
+    let x = need_key(mut r, v)?
+    Span { lo: x, hi: x, lo_open: false, hi_open: false }
+}
+priv fn new_range_of(c: u64, lo: u64, hi: u64, lo_open: bool, hi_open: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = web_object(c, "IdbRange")
+    hide(c, o, "#lo", lo)
+    hide(c, o, "#hi", hi)
+    hide(c, o, "#loOpen", bool_(lo_open))
+    hide(c, o, "#hiOpen", bool_(hi_open))
+    o
+}
+
+// ---- rows ----
+
+/// The first row that is not before a key; with `second` rows with the same key count by what is beside it, too.
+priv fn row_at(rows: u64, key: u64, second: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let (from, to) = (0u64, count_of(rows) / 2)
+    while from < to {
+        let mid = (from + to) / 2
+        let o = key_order(item(rows, mid * 2), key)
+        if o == 0 && second != GAP { o = key_order(item(rows, mid * 2 + 1), second) }
+        if o < 0 { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+/// The first row after all those with a key.
+priv fn row_after(rows: u64, key: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let (from, to) = (0u64, count_of(rows) / 2)
+    while from < to { let mid = (from + to) / 2; if key_order(item(rows, mid * 2), key) <= 0 { from = mid + 1 } else { to = mid } }
+    from
+}
+/// The rows of a span: from, and up to which.
+priv fn rows_of(rows: u64, s: Span) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let from = if s.lo == UNDEF { 0 } else if s.lo_open { row_after(rows, s.lo) } else { row_at(rows, s.lo, GAP) }
+    let to = if s.hi == UNDEF { count_of(rows) / 2 } else if s.hi_open { row_at(rows, s.hi, GAP) } else { row_after(rows, s.hi) }
+    (from, std.num.max(from, to))
+}
+priv fn row_in(u: u64, rows: u64, i: u64, a: u64, b: u64) needs { std.Unsafe, k.Sys } {
+    let n = count_of(rows)
+    append(u, rows, GAP)
+    append(u, rows, GAP)
+    let at = get_word(rows, A)
+    let _ = k.Sys.memmove(at + i * 16 + 16, at + i * 16, (n - i * 2) * 8)
+    k.w64(at + i * 16, a)
+    k.w64(at + i * 16 + 8, b)
+}
+priv fn row_out(rows: u64, i: u64, many: u64) needs { std.Unsafe, k.Sys } {
+    let (at, n) = (get_word(rows, A), count_of(rows))
+    let _ = k.Sys.memmove(at + i * 16, at + (i + many) * 16, (n - (i + many) * 2) * 8)
+    set_word(rows, B, n - many * 2)
+}
+priv fn row_is(rows: u64, i: u64, key: u64) -> bool needs { std.Unsafe, k.Sys } { i * 2 < count_of(rows) && key_order(item(rows, i * 2), key) == 0 }
+
+// ---- where a value says its key ----
+
+/// What a path leads to in a value, UNDEF if to nothing.
+priv fn by_path(c: u64, v: u64, path: str) -> u64 needs { std.Unsafe, k.Sys } {
+    if path.is_empty() { return v }
+    let at = v
+    for n in path.split(".") {
+        if n == "length" && (is_text(at) || is(at, .List)) { at = count(if is_text(at) { length(at) } else { count_of(at) }); continue }
+        if !is_object(at) { return UNDEF }
+        if is_blob(c, at) { at = match n { "size" => count(get_word(hidden(c, at, "#bytes"), B)), "type" => hidden(c, at, "#type"), "name" => hidden(c, at, "#name"), _ => UNDEF }; continue }
+        let key = named(c, n)
+        if is(at, .List) { at = match index_of(key) { .Some(i) => { let x = item(at, i); if x == GAP { UNDEF } else { x } }, .None => UNDEF }; continue }
+        let q = place(at, key)
+        if q == 0 { return UNDEF }
+        at = k.r64(q + 8)
+    }
+    at
+}
+/// The key that a path or a list of them gives, for a value of the vault.
+priv fn key_by(u: u64, v: u64, path: u64) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    if is(path, .List) {
+        let o = list(u, [])
+        for p in items_of(path) { append(u, o, as_key(u, by_path(u, v, str_of(p)), 0) ?? return .None) }
+        return .Some(o)
+    }
+    as_key(u, by_path(u, v, str_of(path)), 0)
+}
+/// The keys under which an index finds a value.
+priv fn index_keys(u: u64, index: u64, v: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let path = hidden(u, index, "path")
+    if hidden(u, index, "multi") == TRUE && is_text(path) {
+        let x = by_path(u, v, str_of(path))
+        if is(x, .List) {
+            let out: Vec<u64> = []
+            for y in items_of(x) { if as_key(u, y, 0) is .Some(q) { if !out.any({ z => key_order(z, q) == 0 }) { out.push(q) } } }
+            return out
+        }
+    }
+    match key_by(u, v, path) { .Some(q) => [q], .None => [] }
+}
+priv fn index_drops(u: u64, s: u64, key: u64, v: u64) needs { std.Unsafe, k.Sys } {
+    let all = hidden(u, s, "indexes")
+    for n in own_names(all) {
+        let x = k.r64(place(all, n) + 8)
+        let rows = hidden(u, x, "rows")
+        for q in index_keys(u, x, v) {
+            let i = row_at(rows, q, key)
+            if row_is(rows, i, q) && key_order(item(rows, i * 2 + 1), key) == 0 { row_out(rows, i, 1) }
+        }
+    }
+}
+
+// ---- what the vault keeps of a database ----
+
+priv fn vault_base(c: u64, name: str) -> u64 needs { guest.App } { let u = vault(); hidden(u, part_in(chest(c), "bases"), name) }
+priv fn new_store(u: u64, path: u64, auto: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(u, .Plain, NULL)
+    for (n, v) in [("path", path), ("auto", bool_(auto)), ("next", count(1)), ("rows", list(u, [])), ("indexes", object(u, .Plain, NULL))] { put(o, named(u, n), v, ALL) }
+    o
+}
+/// The same store with lists of its own, so that one can go back to it.
+priv fn store_as_is(u: u64, s: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(u, .Plain, NULL)
+    for n in own_names(s) { put(o, n, k.r64(place(s, n) + 8), ALL) }
+    put(o, named(u, "rows"), list(u, items_of(hidden(u, s, "rows"))), ALL)
+    let (all, made) = (hidden(u, s, "indexes"), object(u, .Plain, NULL))
+    if is_object(all) { for n in own_names(all) {
+        let (x, y) = (k.r64(place(all, n) + 8), object(u, .Plain, NULL))
+        for m in own_names(x) { put(y, m, k.r64(place(x, m) + 8), ALL) }
+        put(y, named(u, "rows"), list(u, items_of(hidden(u, x, "rows"))), ALL)
+        put(made, n, y, ALL)
+    } }
+    put(o, named(u, "indexes"), made, ALL)
+    o
+}
+/// Where a transaction keeps what was there before it.
+priv fn undo_of(c: u64, tx: u64) -> u64 needs { guest.App } { part_in(part_in(k.r64(vault() + C_GLOBAL), "undo"), "$c ${hidden_num(c, tx, "#number")}") }
+priv fn undo_ends(c: u64, tx: u64) needs { guest.App } {
+    let u = vault()
+    let g = k.r64(u + C_GLOBAL)
+    let all = part_in(g, "undo")
+    remove(all, named(u, "$c ${hidden_num(c, tx, "#number")}"))
+    if own_names(all).is_empty() { remove(g, named(u, "undo")) }
+}
+/// Remembers a store as it is before the first change.
+priv fn before_change(c: u64, tx: u64, name: str) needs { guest.App } {
+    let u = vault()
+    hide(c, tx, "#wrote", TRUE)
+    let old = undo_of(c, tx)
+    if place(old, named(u, name)) != 0 { return }
+    let s = hidden(u, hidden(u, vault_base(c, tx_base(c, tx)), "stores"), name)
+    put(old, named(u, name), if is_object(s) { store_as_is(u, s) } else { NULL }, ALL)
+}
+priv fn tx_base(c: u64, tx: u64) -> str needs { std.Unsafe, k.Sys } { str_of(hidden(c, hidden(c, tx, "#db"), "name")) }
+
+// ---- objects that scripts see ----
+
+priv fn names_list(c: u64, all: Vec<str>) -> u64 needs { std.Unsafe, k.Sys } {
+    let l = all.clone()
+    l.sort()
+    let o = list(c, [words(c, x) for x in l])
+    set_word(o, 24, kept(c, "IdbNames"))
+    o
+}
+priv fn idb_names(u: u64, o: u64) -> Vec<str> needs { std.Unsafe, k.Sys } { if is_object(o) { [str_of(n) for n in own_names(o)] } else { [] } }
+priv fn new_request_in(c: u64, sort: str, source: u64, tx: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let q = web_object(c, sort)
+    hide(c, q, "#state", FALSE)
+    hide(c, q, "#source", source)
+    hide(c, q, "#tx", tx)
+    for n in ["onsuccess", "onerror"] { put(q, named(c, n), NULL, ALL) }
+    q
+}
+priv fn new_tx(c: u64, db: u64, mode: u64, scope: [str]) -> u64 needs { guest.App } {
+    let t = web_object(c, "IdbTx")
+    hide(c, t, "#db", db)
+    hide(c, t, "#mode", count(mode))
+    hide(c, t, "#scope", list(c, [words(c, x) for x in scope]))
+    hide(c, t, "#queue", list(c, []))
+    hide(c, t, "#over", FALSE)
+    hide(c, t, "#number", count(next_number(c)))
+    for n in ["oncomplete", "onerror", "onabort"] { put(t, named(c, n), NULL, ALL) }
+    append(c, held_list(c, "idb"), t)
+    idb_wake(c)
+    t
+}
+priv fn idb_wake(c: u64) needs { guest.App } {
+    if kept(c, "idb woken") == TRUE { return }
+    keep(c, "idb woken", TRUE)
+    web_soon(c, "idbStep", UNDEF)
+}
+priv fn new_link(c: u64, name: str, version: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let d = web_object(c, "IdbBase")
+    put(d, named(c, "name"), words(c, name), SEEN)
+    put(d, named(c, "version"), num(version), SEEN | WRITE)
+    hide(c, d, "#closed", FALSE)
+    for n in ["onversionchange", "onclose", "onabort", "onerror"] { put(d, named(c, n), NULL, ALL) }
+    append(c, held_list(c, "idb links"), d)
+    d
+}
+/// A store as a script sees it: one for each transaction.
+priv fn store_seen(c: u64, tx: u64, name: str) -> u64 needs { guest.App } {
+    let key = "#store $name"
+    let had = hidden(c, tx, key)
+    if is_object(had) { return had }
+    let o = web_object(c, "IdbStore")
+    hide(c, o, "#name", words(c, name))
+    hide(c, o, "#tx", tx)
+    hide(c, tx, key, o)
+    o
+}
+priv fn vault_store(c: u64, o: u64) -> u64 needs { guest.App } {
+    let u = vault()
+    let base = vault_base(c, tx_base(c, hidden(c, o, "#tx")))
+    if is_object(base) { hidden(u, hidden(u, base, "stores"), str_of(hidden(c, o, "#name"))) } else { UNDEF }
+}
+/// A path of the vault as the page sees it.
+priv fn path_seen(c: u64, p: u64) -> u64 needs { std.Unsafe, k.Sys } { if is_text(p) { copied_text(c, p) } else if is(p, .List) { list(c, [copied_text(c, x) for x in items_of(p)]) } else { NULL } }
+
+// ---- asking ----
+
+/// Puts something to do into the queue of a transaction: `what` with two values, which are the page's own.
+priv fn ask_store(mut r: Run, from: u64, what: str, x: u64, y: u64, again: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let tx = hidden(c, from, "#tx")
+    if hidden(c, tx, "#over") == TRUE { let e = oops(mut r, "TransactionInactiveError", "Failed to execute '$what': The transaction is inactive or finished."); return throw_value(e)? }
+    let q = if is_object(again) { again } else { new_request_in(c, "IdbRequest", from, tx) }
+    hide(c, q, "#state", FALSE)
+    append(c, hidden(c, tx, "#queue"), list(c, [q, words(c, what), from, x, y]))
+    idb_wake(c)
+    q
+}
+priv fn may_write(mut r: Run, from: u64) needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if hidden_num(c, hidden(c, from, "#tx"), "#mode") == 0.0 { let e = oops(mut r, "ReadOnlyError", "The transaction is read-only."); throw_value(e)? }
+}
+/// `keyPath` as someone wrote it: a text or a list of texts, NULL if there is none.
+priv fn path_said(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if nothing(v) { return NULL }
+    let c = r.c
+    if is(v, .List) {
+        let o = list(c, [])
+        for x in items_of(v) { append(c, o, text_for(mut r, x)?) }
+        return o
+    }
+    text_for(mut r, v)?
+}
+
+/// Every name of these kinds.
+priv fn idb_native(mut r: Run, whose: str, how: str, what: str, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (x, y) = (a.get(0), a.get(1))
+    let least: u64 = if how == "get" { 0 } else { match what { "cmp" | "createIndex" | "continuePrimaryKey" => 2, "open" | "deleteDatabase" | "contains" | "item" | "includes" | "createObjectStore" | "deleteObjectStore" | "transaction" | "objectStore" | "add" | "put" | "delete" | "get" | "getKey" | "index" | "deleteIndex" | "advance" | "update" => if whose.ends_with("Cursor") && what == "delete" { 0 } else { 1 }, _ => 0 } }
+    if a.n < least { return wrong(mut r, .TypeError, "Not enough arguments")? }
+    match whose {
+        "IdbFactory" => return idb_factory(mut r, what, x, y, a.n)?
+        "IdbNames" => {
+            if what == "contains" { let s = text_for(mut r, x)?; return bool_(items_of(this).any({ q => same_text(q, s) })) }
+            let i = number(mut r, x)?
+            let v = if i >= 0.0 { item(this, i.to_u64()) } else { GAP }
+            return if v == GAP { NULL } else { v }
+        }
+        "IdbRange" => {
+            match what {
+                "lower" => return hidden(c, this, "#lo")
+                "upper" => return hidden(c, this, "#hi")
+                "lowerOpen" => return hidden(c, this, "#loOpen")
+                "upperOpen" => return hidden(c, this, "#hiOpen")
+                "includes" => { let v = need_key(mut r, x)?; let s = span_of(mut r, this)?; return bool_(s.holds(v)) }
+                _ => {}
+            }
+        }
+        "IdbRequest" => {
+            let over = hidden(c, this, "#state") == TRUE
+            match what {
+                "readyState" => return words(c, if over { "done" } else { "pending" })
+                "source" => { let s = hidden(c, this, "#source"); return if is_object(s) { s } else { NULL } }
+                "transaction" => { let t = hidden(c, this, "#tx"); return if is_object(t) { t } else { NULL } }
+                _ => {
+                    if !over { let e = oops(mut r, "InvalidStateError", "The request has not finished."); return throw_value(e)? }
+                    let v = hidden(c, this, if what == "result" { "#result" } else { "#error" })
+                    return if v == UNDEF && what == "error" { NULL } else { v }
+                }
+            }
+        }
+        "IdbBase" => return idb_base(mut r, this, what, a)?
+        "IdbTx" => {
+            match what {
+                "db" => return hidden(c, this, "#db")
+                "mode" => return words(c, match hidden_num(c, this, "#mode").to_u64() { IDB_READS => "readonly", IDB_WRITES => "readwrite", _ => "versionchange" })
+                "durability" => return words(c, "default")
+                "error" => { let v = hidden(c, this, "#error"); return if v == UNDEF { NULL } else { v } }
+                "objectStoreNames" => {
+                    if hidden_num(c, this, "#mode") == 2.0 { let u = vault(); return names_list(c, idb_names(u, hidden(u, vault_base(c, tx_base(c, this)), "stores"))) }
+                    return names_list(c, [str_of(n) for n in items_of(hidden(c, this, "#scope"))])
+                }
+                "commit" => {}
+                "abort" => {
+                    if hidden(c, this, "#over") == TRUE { let e = oops(mut r, "InvalidStateError", "The transaction is inactive or finished."); return throw_value(e)? }
+                    tx_aborts(mut r, this, NULL)
+                }
+                _ => {
+                    if hidden(c, this, "#over") == TRUE { let e = oops(mut r, "InvalidStateError", "The transaction is inactive or finished."); return throw_value(e)? }
+                    let n = str_for(mut r, x)?
+                    let u = vault()
+                    let there = is_object(hidden(u, hidden(u, vault_base(c, tx_base(c, this)), "stores"), n))
+                    if !there || hidden_num(c, this, "#mode") != 2.0 && !items_of(hidden(c, this, "#scope")).any({ q => str_of(q) == n }) { let e = oops(mut r, "NotFoundError", "The specified object store was not found."); return throw_value(e)? }
+                    return store_seen(c, this, n)
+                }
+            }
+        }
+        "IdbStore" | "IdbIndex" => return idb_store(mut r, this, whose == "IdbIndex", how, what, a)?
+        "IdbCursor" | "IdbValueCursor" => return idb_cursor(mut r, this, what, x, y)?
+        "IdbEvent" => {}
+        _ => {}
+    }
+    UNDEF
+}
+priv fn idb_static(mut r: Run, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let x = need_key(mut r, a.get(0))?
+    match what {
+        "only" => new_range_of(c, x, x, false, false)
+        "lowerBound" => new_range_of(c, x, UNDEF, truth(a.get(1)), true)
+        "upperBound" => new_range_of(c, UNDEF, x, true, truth(a.get(1)))
+        _ => {
+            let y = need_key(mut r, a.get(1))?
+            let o = key_order(x, y)
+            if o > 0 || o == 0 && (truth(a.get(2)) || truth(a.get(3))) { let e = oops(mut r, "DataError", "The lower key is greater than the upper key."); return throw_value(e)? }
+            new_range_of(c, x, y, truth(a.get(2)), truth(a.get(3)))
+        }
+    }
+}
+priv fn idb_factory(mut r: Run, what: str, x: u64, y: u64, n: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if what == "cmp" { let (p, q) = (need_key(mut r, x)?, need_key(mut r, y)?); return int(key_order(p, q)) }
+    if what == "databases" {
+        let u = vault()
+        let all = part_in(chest(c), "bases")
+        let out = list(c, [])
+        for m in own_names(all) { let o = plain(c); put(o, named(c, "name"), copied_text(c, m), ALL); put(o, named(c, "version"), hidden(u, k.r64(place(all, m) + 8), "version"), ALL); append(c, out, o) }
+        return settled(mut r, out)
+    }
+    let name_ = text_for(mut r, x)?
+    let q = new_request_in(c, "IdbOpening", NULL, NULL)
+    for m in ["onblocked", "onupgradeneeded"] { put(q, named(c, m), NULL, ALL) }
+    let version = if what == "open" && n > 1 && y != UNDEF { number(mut r, y)? } else { 0.0 }
+    if what == "open" && n > 1 && y != UNDEF && !(version >= 1.0) { return wrong(mut r, .TypeError, "The version provided must not be 0.")? }
+    append(c, held_list(c, "idb opens"), list(c, [q, name_, num(std.f64.floor(version)), bool_(what != "open"), FALSE]))
+    idb_wake(c)
+    q
+}
+priv fn idb_base(mut r: Run, this: u64, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let u = vault()
+    let (x, y) = (a.get(0), a.get(1))
+    let base = vault_base(c, str_of(hidden(c, this, "name")))
+    let stores = if is_object(base) { hidden(u, base, "stores") } else { UNDEF }
+    match what {
+        "objectStoreNames" => return names_list(c, idb_names(u, stores))
+        "close" => { hide(c, this, "#closed", TRUE); keep(c, "idb links", list(c, [q for q in items_of(held_list(c, "idb links")) if q != this])); idb_wake(c) }
+        "transaction" => {
+            if hidden(c, this, "#closed") == TRUE { let e = oops(mut r, "InvalidStateError", "The database connection is closing."); return throw_value(e)? }
+            let names: Vec<str> = []
+            if is(x, .List) { for q in items_of(x) { names.push(str_for(mut r, q)?) } } else { names.push(str_for(mut r, x)?) }
+            for q in names { if !is_object(hidden(u, stores, q)) { let e = oops(mut r, "NotFoundError", "One of the specified object stores was not found."); return throw_value(e)? } }
+            if names.is_empty() { let e = oops(mut r, "InvalidAccessError", "The storeNames parameter was empty."); return throw_value(e)? }
+            let mode = if y == UNDEF { "readonly" } else { str_for(mut r, y)? }
+            if mode != "readonly" && mode != "readwrite" { return wrong(mut r, .TypeError, "The mode provided ('$mode') is not one of 'readonly' or 'readwrite'.")? }
+            return new_tx(c, this, if mode == "readwrite" { IDB_WRITES } else { IDB_READS }, names)
+        }
+        _ => {
+            let tx = hidden(c, this, "#change")
+            if !is_object(tx) || hidden(c, tx, "#over") == TRUE { let e = oops(mut r, "InvalidStateError", "The database is not running a version change transaction."); return throw_value(e)? }
+            let n = str_for(mut r, x)?
+            if what == "deleteObjectStore" {
+                if !is_object(hidden(u, stores, n)) { let e = oops(mut r, "NotFoundError", "The specified object store was not found."); return throw_value(e)? }
+                before_change(c, tx, n)
+                remove(stores, named(u, n))
+                hide(c, tx, "#store $n", UNDEF)
+                return UNDEF
+            }
+            if is_object(hidden(u, stores, n)) { let e = oops(mut r, "ConstraintError", "An object store with the specified name already exists."); return throw_value(e)? }
+            let said = option(mut r, y, "keyPath")?
+            let path = path_said(mut r, said)?
+            let auto = truth(option(mut r, y, "autoIncrement")?)
+            before_change(c, tx, n)
+            put(stores, named(u, n), new_store(u, path_seen(u, path), auto), ALL)
+            return store_seen(c, tx, n)
+        }
+    }
+    UNDEF
+}
+priv fn idb_store(mut r: Run, this: u64, index: bool, how: str, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let u = vault()
+    let (x, y) = (a.get(0), a.get(1))
+    let store = if index { hidden(c, this, "#store") } else { this }
+    let s = vault_store(c, store)
+    let kept_ = if index && is_object(s) { hidden(u, hidden(u, s, "indexes"), str_of(hidden(c, this, "#name"))) } else { s }
+    match what {
+        "name" => return hidden(c, this, "#name")
+        "objectStore" => return store
+        "transaction" => return hidden(c, this, "#tx")
+        _ => {}
+    }
+    if !is_object(kept_) { let e = oops(mut r, "InvalidStateError", "The object store or index has been deleted."); return throw_value(e)? }
+    match what {
+        "keyPath" => return path_seen(c, hidden(u, kept_, "path"))
+        "autoIncrement" => return hidden(u, s, "auto")
+        "multiEntry" => return hidden(u, kept_, "multi")
+        "unique" => return hidden(u, kept_, "unique")
+        "indexNames" => return names_list(c, idb_names(u, hidden(u, s, "indexes")))
+        "index" => {
+            let n = str_for(mut r, x)?
+            if !is_object(hidden(u, hidden(u, s, "indexes"), n)) { let e = oops(mut r, "NotFoundError", "The specified index was not found."); return throw_value(e)? }
+            return index_seen(c, this, n)
+        }
+        "createIndex" | "deleteIndex" => {
+            let tx = hidden(c, this, "#tx")
+            if hidden_num(c, tx, "#mode") != 2.0 || hidden(c, tx, "#over") == TRUE { let e = oops(mut r, "InvalidStateError", "The database is not running a version change transaction."); return throw_value(e)? }
+            let n = str_for(mut r, x)?
+            let all = hidden(u, s, "indexes")
+            let there = is_object(hidden(u, all, n))
+            if what == "deleteIndex" {
+                if !there { let e = oops(mut r, "NotFoundError", "The specified index was not found."); return throw_value(e)? }
+                before_change(c, tx, str_of(hidden(c, this, "#name")))
+                remove(all, named(u, n))
+                return UNDEF
+            }
+            if there { let e = oops(mut r, "ConstraintError", "An index with the specified name already exists."); return throw_value(e)? }
+            let path = path_said(mut r, y)?
+            let (unique, multi) = (truth(option(mut r, a.get(2), "unique")?), truth(option(mut r, a.get(2), "multiEntry")?))
+            before_change(c, tx, str_of(hidden(c, this, "#name")))
+            let made = object(u, .Plain, NULL)
+            let rows = list(u, [])
+            for (m, v) in [("path", path_seen(u, if path == NULL { words(c, "null") } else { path })), ("unique", bool_(unique)), ("multi", bool_(multi)), ("rows", rows)] { put(made, named(u, m), v, ALL) }
+            put(all, named(u, n), made, ALL)
+            // What is there already.
+            let have = hidden(u, s, "rows")
+            for i in 0..count_of(have) / 2 {
+                for q in index_keys(u, made, item(have, i * 2 + 1)) {
+                    if unique && row_is(rows, row_at(rows, q, GAP), q) { let e = oops(mut r, "ConstraintError", "Unable to add key to index '$n': at least one key does not satisfy the uniqueness requirements."); tx_aborts(mut r, tx, e); return index_seen(c, this, n) }
+                    row_in(u, rows, row_at(rows, q, item(have, i * 2)), q, item(have, i * 2))
+                }
+            }
+            return index_seen(c, this, n)
+        }
+        "add" | "put" => {
+            may_write(mut r, this)?
+            let v = copied_to(mut r, c, x, mut Map.new())?
+            let path = hidden(u, s, "path")
+            let key_ = if y == UNDEF { UNDEF } else { need_key(mut r, y)? }
+            if path != NULL && y != UNDEF { let e = oops(mut r, "DataError", "The object store uses in-line keys and the key parameter was provided."); return throw_value(e)? }
+            if path != NULL {
+                let at = if is(path, .List) { UNDEF } else { by_path(c, v, str_of(path)) }
+                match key_by(c, v, path) {
+                    .Some(q) => key_ = q
+                    .None => if at != UNDEF || hidden(u, s, "auto") != TRUE || !is_object(v) { let e = oops(mut r, "DataError", "Evaluating the object store's key path did not yield a value."); return throw_value(e)? }
+                }
+            } else if y == UNDEF && hidden(u, s, "auto") != TRUE { let e = oops(mut r, "DataError", "The object store uses out-of-line keys and has no key generator and the key parameter was not provided."); return throw_value(e)? }
+            return ask_store(mut r, this, what, v, key_, UNDEF)?
+        }
+        "delete" | "clear" => {
+            may_write(mut r, this)?
+            if what == "delete" && nothing(x) { let e = oops(mut r, "DataError", "The parameter is not a valid key."); return throw_value(e)? }
+            let s2 = span_of(mut r, x)?
+            return ask_store(mut r, this, what, new_range_of(c, s2.lo, s2.hi, s2.lo_open, s2.hi_open), UNDEF, UNDEF)?
+        }
+        _ => {}
+    }
+    let _ = how
+    // Everything that reads begins with a span.
+    if (what == "get" || what == "getKey") && nothing(x) { let e = oops(mut r, "DataError", "The parameter is not a valid key."); return throw_value(e)? }
+    let options = is(x, .Plain) && place(x, named(c, "#lo")) == 0 && what.starts_with("getAll")
+    let s2 = { let q = if options { option(mut r, x, "query")? } else { x }; span_of(mut r, q)? }
+    let range = new_range_of(c, s2.lo, s2.hi, s2.lo_open, s2.hi_open)
+    if what.starts_with("open") {
+        let way = if y == UNDEF { "next" } else { str_for(mut r, y)? }
+        if way != "next" && way != "prev" && way != "nextunique" && way != "prevunique" { return wrong(mut r, .TypeError, "The direction provided ('$way') is not one of 'next', 'nextunique', 'prev', or 'prevunique'.")? }
+        let cursor = web_object(c, if what == "openCursor" { "IdbValueCursor" } else { "IdbCursor" })
+        for (n, v) in [("#source", this), ("#tx", hidden(c, this, "#tx")), ("#way", words(c, way)), ("#range", range), ("#key", UNDEF), ("#primary", UNDEF), ("#values", bool_(what == "openCursor"))] { hide(c, cursor, n, v) }
+        let q = ask_store(mut r, this, "cursor", cursor, list(c, []), UNDEF)?
+        hide(c, cursor, "#request", q)
+        return q
+    }
+    let most = if options { option(mut r, x, "count")? } else { y }
+    ask_store(mut r, this, what, range, if most == UNDEF { UNDEF } else { num(number(mut r, most)?) }, UNDEF)?
+}
+priv fn index_seen(c: u64, store: u64, n: str) -> u64 needs { std.Unsafe, k.Sys } {
+    let had = hidden(c, store, "#index $n")
+    if is_object(had) { return had }
+    let o = web_object(c, "IdbIndex")
+    hide(c, o, "#name", words(c, n))
+    hide(c, o, "#store", store)
+    hide(c, o, "#tx", hidden(c, store, "#tx"))
+    hide(c, store, "#index $n", o)
+    o
+}
+priv fn idb_cursor(mut r: Run, this: u64, what: str, x: u64, y: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (source, q) = (hidden(c, this, "#source"), hidden(c, this, "#request"))
+    match what {
+        "source" => return source
+        "direction" => return hidden(c, this, "#way")
+        "key" => return hidden(c, this, "#key")
+        "primaryKey" => return hidden(c, this, "#primary")
+        "request" => return q
+        "value" => return hidden(c, this, "#value")
+        _ => {}
+    }
+    if hidden(c, this, "#got") != TRUE { let e = oops(mut r, "InvalidStateError", "The cursor is being iterated or has iterated past its end."); return throw_value(e)? }
+    match what {
+        "update" | "delete" => {
+            may_write(mut r, this)?
+            let store = if is_object(hidden(c, source, "#store")) { hidden(c, source, "#store") } else { source }
+            let key_ = hidden(c, this, "#primary")
+            if what == "delete" { return ask_store(mut r, store, "delete", new_range_of(c, key_, key_, false, false), UNDEF, UNDEF)? }
+            let v = copied_to(mut r, c, x, mut Map.new())?
+            let path = hidden(vault(), vault_store(c, store), "path")
+            if path != NULL { let same = match key_by(c, v, path) { .Some(z) => key_order(z, key_) == 0, .None => false }; if !same { let e = oops(mut r, "DataError", "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key."); return throw_value(e)? } }
+            return ask_store(mut r, store, "put", v, key_, UNDEF)?
+        }
+        "advance" => {
+            let n = number(mut r, x)?
+            if !(n >= 1.0) { return wrong(mut r, .TypeError, "A count argument with value 0 (zero) was supplied, must be greater than 0.")? }
+            hide(c, this, "#got", FALSE)
+            let _ = ask_store(mut r, source, "cursor", this, list(c, [num(n)]), q)?
+        }
+        _ => {
+            let l = list(c, [count(1)])
+            if x != UNDEF {
+                let to = need_key(mut r, x)?
+                let o = key_order(to, hidden(c, this, "#key"))
+                let back = str_of(hidden(c, this, "#way")).starts_with("prev")
+                if (if back { o > 0 } else { o < 0 }) || o == 0 && what == "continue" { let e = oops(mut r, "DataError", "The parameter is ${if back { "greater" } else { "less" }} than or equal to this cursor's position."); return throw_value(e)? }
+                append(c, l, to)
+                if what == "continuePrimaryKey" { append(c, l, need_key(mut r, y)?) }
+            }
+            hide(c, this, "#got", FALSE)
+            let _ = ask_store(mut r, source, "cursor", this, l, q)?
+        }
+    }
+    UNDEF
+}
+
+// ---- answering ----
+
+/// Does one thing of a transaction's queue. What it gives is the page's; an error is thrown.
+priv fn answer(mut r: Run, tx: u64, what: str, from: u64, x: u64, y: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let u = vault()
+    let back = Run.of(u)
+    let index = is_object(hidden(c, from, "#store"))
+    let store = if index { hidden(c, from, "#store") } else { from }
+    let s = vault_store(c, store)
+    if !is_object(s) { let e = oops(mut r, "InvalidStateError", "The object store has been deleted."); return throw_value(e)? }
+    let have = hidden(u, s, "rows")
+    match what {
+        "add" | "put" => {
+            before_change(c, tx, str_of(hidden(c, store, "#name")))
+            let path = hidden(u, s, "path")
+            let next = hidden_num(u, s, "next")
+            let key_ = y
+            let v = copied_to(mut r, u, x, mut Map.new())?
+            if y == UNDEF {
+                if next > 9007199254740992.0 { let e = oops(mut r, "ConstraintError", "The key generator has reached its end."); return throw_value(e)? }
+                key_ = num(next)
+                put(s, named(u, "next"), num(next + 1.0), ALL)
+                if is_text(path) {
+                    let (at, parts) = (v, [z.clone() for z in str_of(path).split(".")])
+                    for i in 0..parts.len() {
+                        if i + 1 == parts.len() { put(at, named(u, parts[i]), key_, ALL); break }
+                        if !is_object(hidden(u, at, parts[i])) { put(at, named(u, parts[i]), plain(u), ALL) }
+                        at = hidden(u, at, parts[i])
+                    }
+                }
+            } else {
+                key_ = copied_to(mut r, u, y, mut Map.new())?
+                if is_num(key_) && hidden(u, s, "auto") == TRUE && real(key_) >= next { put(s, named(u, "next"), num(std.f64.floor(real(key_)) + 1.0), ALL) }
+            }
+            let i = row_at(have, key_, GAP)
+            let there = row_is(have, i, key_)
+            if there && what == "add" { let e = oops(mut r, "ConstraintError", "Key already exists in the object store."); return throw_value(e)? }
+            let all = hidden(u, s, "indexes")
+            for n in own_names(all) {
+                let one = k.r64(place(all, n) + 8)
+                if hidden(u, one, "unique") != TRUE { continue }
+                let rows = hidden(u, one, "rows")
+                for q in index_keys(u, one, v) { let j = row_at(rows, q, GAP); if row_is(rows, j, q) && key_order(item(rows, j * 2 + 1), key_) != 0 { let e = oops(mut r, "ConstraintError", "Unable to add key to index '${str_of(n)}': at least one key does not satisfy the uniqueness requirements."); return throw_value(e)? } }
+            }
+            if there { index_drops(u, s, key_, item(have, i * 2 + 1)); k.w64(get_word(have, A) + i * 16 + 8, v) } else { row_in(u, have, i, key_, v) }
+            for n in own_names(all) {
+                let one = k.r64(place(all, n) + 8)
+                let rows = hidden(u, one, "rows")
+                for q in index_keys(u, one, v) { row_in(u, rows, row_at(rows, q, key_), q, key_) }
+            }
+            return copied_to(mut back, c, key_, mut Map.new())?
+        }
+        "delete" | "clear" => {
+            before_change(c, tx, str_of(hidden(c, store, "#name")))
+            let (a, b) = rows_of(have, span_of(mut r, x)?)
+            if what == "clear" || a == 0 && b == count_of(have) / 2 {
+                let all = hidden(u, s, "indexes")
+                for n in own_names(all) { set_word(hidden(u, k.r64(place(all, n) + 8), "rows"), B, 0) }
+                set_word(have, B, 0)
+                return UNDEF
+            }
+            for i in a..b { index_drops(u, s, item(have, i * 2), item(have, i * 2 + 1)) }
+            row_out(have, a, b - a)
+            return UNDEF
+        }
+        _ => {}
+    }
+    let one = if index { hidden(u, hidden(u, s, "indexes"), str_of(hidden(c, from, "#name"))) } else { s }
+    if !is_object(one) { let e = oops(mut r, "InvalidStateError", "The index has been deleted."); return throw_value(e)? }
+    let rows = hidden(u, one, "rows")
+    if what == "cursor" { return cursor_goes(mut r, x, y, rows, have, index)? }
+    let (a, b) = rows_of(rows, span_of(mut r, x)?)
+    match what {
+        "count" => count(b - a)
+        "get" => if a == b { UNDEF } else { copied_to(mut back, c, value_at_row(rows, have, a, index), mut Map.new())? }
+        "getKey" => if a == b { UNDEF } else { copied_to(mut back, c, item(rows, a * 2 + if index { 1 } else { 0 }), mut Map.new())? }
+        _ => {
+            let o = list(c, [])
+            hold(o)
+            let most = if is_num(y) && real(y) > 0.0 { real(y).to_u64() } else { b - a }
+            for i in a..std.num.min(b, a + most) { append(c, o, copied_to(mut back, c, if what == "getAll" { value_at_row(rows, have, i, index) } else { item(rows, i * 2 + if index { 1 } else { 0 }) }, mut Map.new())?) }
+            let_go(o)
+            o
+        }
+    }
+}
+/// The value of a row; that of an index only knows the key.
+priv fn value_at_row(rows: u64, have: u64, i: u64, index: bool) -> u64 needs { std.Unsafe, k.Sys } {
+    if !index { return item(rows, i * 2 + 1) }
+    let q = item(rows, i * 2 + 1)
+    let j = row_at(have, q, GAP)
+    if row_is(have, j, q) { item(have, j * 2 + 1) } else { UNDEF }
+}
+/// Moves a cursor on: `y` says how many steps, and to which key at least. Gives the cursor, or NULL at the end.
+priv fn cursor_goes(mut r: Run, x: u64, y: u64, rows: u64, have: u64, index: bool) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let way = str_of(hidden(c, x, "#way"))
+    let (back, once) = (way.starts_with("prev"), way.ends_with("unique"))
+    let (a, b) = rows_of(rows, span_of(mut r, hidden(c, x, "#range"))?)
+    let steps = if count_of(y) == 0 { 1 } else { real(item(y, 0)).to_u64() }
+    let (key_, primary) = (hidden(c, x, "#key"), hidden(c, x, "#primary"))
+    // The row that comes next, one beyond it if one goes back.
+    let i = if count_of(y) == 0 { if back { b } else { a } } else if index && !once { row_at(rows, key_, primary) + if back { 0 } else { 0 } } else { row_at(rows, key_, GAP) }
+    if count_of(y) > 0 && !back {
+        if once { i = row_after(rows, key_) } else if row_is(rows, i, key_) && (!index || key_order(item(rows, i * 2 + 1), primary) == 0) { i += 1 }
+    }
+    if count_of(y) > 1 {
+        let to = item(y, 1)
+        let j = if back { row_after(rows, to) } else { row_at(rows, to, GAP) }
+        if count_of(y) > 2 && index { j = row_at(rows, to, item(y, 2)); if back && row_is(rows, j, to) && key_order(item(rows, j * 2 + 1), item(y, 2)) == 0 { j += 1 } }
+        i = if back { std.num.min(i, j) } else { std.num.max(i, j) }
+    }
+    let left = steps - 1
+    let at = NONE_ROW
+    loop {
+        if back { if i <= a { break }; at = i - 1 } else { if i >= b { break }; at = i }
+        // Of several with the same key only the first.
+        if back && once { at = row_at(rows, item(rows, at * 2), GAP) }
+        if left == 0 { break }
+        left -= 1
+        i = if back { at } else if once { row_after(rows, item(rows, at * 2)) } else { at + 1 }
+        at = NONE_ROW
+    }
+    if at == NONE_ROW { hide(c, x, "#got", FALSE); return NULL }
+    let u = Run.of(vault())
+    hide(c, x, "#key", copied_to(mut u, c, item(rows, at * 2), mut Map.new())?)
+    hide(c, x, "#primary", if index { copied_to(mut u, c, item(rows, at * 2 + 1), mut Map.new())? } else { hidden(c, x, "#key") })
+    if hidden(c, x, "#values") == TRUE { hide(c, x, "#value", copied_to(mut u, c, value_at_row(rows, have, at, index), mut Map.new())?) }
+    hide(c, x, "#got", TRUE)
+    x
+}
+const NONE_ROW: u64 = 0xffff_ffff_ffff
+
+// ---- telling ----
+
+/// An event that goes from a request to its transaction and on to the database. Gives whether nobody said no.
+priv fn idb_tells(mut r: Run, on: u64, what: str, rises: bool) -> bool needs { guest.App } {
+    let c = r.c
+    let e = event(c, what, rises)
+    if what == "success" || what == "complete" { put(e, named(c, "cancelable"), FALSE, ALL) }
+    hold(e)
+    let way: Vec<u64> = [on]
+    if rises {
+        let tx = if is_object(hidden(c, on, "#tx")) { hidden(c, on, "#tx") } else { on }
+        if tx != on { way.push(tx) }
+        if is_object(hidden(c, tx, "#db")) { way.push(hidden(c, tx, "#db")) }
+    }
+    set_word(e, A, UNDEF)
+    set_word(e, B, UNDEF)
+    set_word(e, D, list(c, way))
+    put(e, named(c, "target"), on, ALL)
+    put(e, named(c, "srcElement"), on, ALL)
+    let good = true
+    for i in 0..way.len() {
+        if get_word(e, A) == TRUE || get_word(e, B) == TRUE { break }
+        if (try tell_one(mut r, way[i], e, what, 1)).ok() is .None { good = false }
+        if (try tell_one(mut r, way[i], e, what, if i == 0 { 2 } else { 3 })) is .Err(x) { good = false; told(r, shown_error(mut r, x.value)) }
+    }
+    put(e, named(c, "currentTarget"), NULL, ALL)
+    let kept_ = place(e, named(c, "defaultPrevented"))
+    let fine = kept_ != 0 && k.r64(kept_ + 8) != TRUE
+    let_go(e)
+    // A listener that threw ends the transaction.
+    if !good { let tx = if is_object(hidden(c, on, "#tx")) { hidden(c, on, "#tx") } else { on }; if is_object(hidden(c, tx, "#db")) && hidden(c, tx, "#over") != TRUE { let x = oops(mut r, "AbortError", "A listener of the transaction failed."); tx_aborts(mut r, tx, x) } }
+    fine
+}
+priv fn has_ears(c: u64, q: u64) -> bool needs { std.Unsafe, k.Sys } { is_object(get_word(q, H)) || callable(hidden(c, q, "onsuccess")) }
+/// Takes a transaction back: everything is as it was before it.
+priv fn tx_aborts(mut r: Run, tx: u64, why: u64) needs { guest.App } {
+    let c = r.c
+    if hidden(c, tx, "#over") == TRUE { return }
+    hide(c, tx, "#over", TRUE)
+    hide(c, tx, "#error", if why == NULL { UNDEF } else { why })
+    let u = vault()
+    let name_ = tx_base(c, tx)
+    let old = undo_of(c, tx)
+    let base = vault_base(c, name_)
+    if is_object(base) {
+        let stores = hidden(u, base, "stores")
+        for n in own_names(old) { if str_of(n) == "#version" { put(base, named(u, "version"), k.r64(place(old, n) + 8), ALL); continue }; let was = k.r64(place(old, n) + 8); if is_object(was) { put(stores, n, was, ALL) } else { remove(stores, n) } }
+        if hidden_num(u, base, "version") == 0.0 { remove(part_in(chest(c), "bases"), named(u, name_)) }
+    }
+    undo_ends(c, tx)
+    web_soon(c, "idbAborted", tx)
+}
+/// Tells of it with the next round, first all that still waited for an answer.
+priv fn tx_aborted(mut r: Run, tx: u64) needs { guest.App } {
+    let c = r.c
+    for l in items_of(hidden(c, tx, "#queue")) {
+        let q = item(l, 0)
+        hide(c, q, "#state", TRUE)
+        hide(c, q, "#result", UNDEF)
+        hide(c, q, "#error", oops(mut r, "AbortError", "The transaction was aborted."))
+        let _ = idb_tells(mut r, q, "error", true)
+    }
+    hide(c, tx, "#queue", list(c, []))
+    let _ = idb_tells(mut r, tx, "abort", true)
+    let opening = hidden(c, tx, "#opening")
+    if is_object(opening) {
+        hide(c, hidden(c, tx, "#db"), "#closed", TRUE)
+        keep(c, "idb links", list(c, [q for q in items_of(held_list(c, "idb links")) if q != hidden(c, tx, "#db")]))
+        hide(c, opening, "#result", UNDEF)
+        hide(c, opening, "#error", oops(mut r, "AbortError", "The version change transaction was aborted."))
+        hide(c, opening, "#tx", NULL)
+        let _ = idb_tells(mut r, opening, "error", false)
+    }
+    keep(c, "idb", list(c, [q for q in items_of(held_list(c, "idb")) if q != tx]))
+    idb_wake(c)
+}
+priv fn tx_ends(mut r: Run, tx: u64) needs { guest.App } {
+    let c = r.c
+    hide(c, tx, "#over", TRUE)
+    undo_ends(c, tx)
+    keep(c, "idb", list(c, [q for q in items_of(held_list(c, "idb")) if q != tx]))
+    if hidden(c, tx, "#wrote") == TRUE || hidden_num(c, tx, "#mode") == 2.0 { vault_changed(c) }
+    let _ = idb_tells(mut r, tx, "complete", false)
+    let opening = hidden(c, tx, "#opening")
+    if is_object(opening) {
+        hide(c, opening, "#tx", NULL)
+        hide(c, hidden(c, tx, "#db"), "#change", UNDEF)
+        let _ = idb_tells(mut r, opening, "success", false)
+    }
+}
+
+/// One round: the first thing that can be done. More comes with the next.
+priv fn idb_step(mut r: Run) needs { guest.App } {
+    let c = r.c
+    keep(c, "idb woken", FALSE)
+    if idb_opens(mut r) { idb_wake(c); return }
+    let all = [t for t in items_of(held_list(c, "idb")) if hidden(c, t, "#over") != TRUE]
+    for i in 0..all.len() {
+        let tx = all[i]
+        let held = false
+        for j in 0..i { if tx_meets(c, all[j], tx) { held = true; break } }
+        if held { continue }
+        // Those that nobody listens to are done at once.
+        let rounds: u64 = 0
+        while rounds < 256 {
+            rounds += 1
+            let queue = hidden(c, tx, "#queue")
+            if count_of(queue) == 0 { tx_ends(mut r, tx); break }
+            let l = item(queue, 0)
+            hold(l)
+            // The first goes; the list is moved now and then, as one may be very long.
+            let n = count_of(queue)
+            let _ = k.Sys.memmove(get_word(queue, A), get_word(queue, A) + 8, (n - 1) * 8)
+            set_word(queue, B, n - 1)
+            let q = item(l, 0)
+            hide(c, q, "#state", TRUE)
+            hide(c, q, "#error", UNDEF)
+            let quiet = false
+            match try answer(mut r, tx, str_of(item(l, 1)), item(l, 2), item(l, 3), item(l, 4)) {
+                .Ok(v) => {
+                    hide(c, q, "#result", v)
+                    quiet = !has_ears(c, q)
+                    if !quiet { let _ = idb_tells(mut r, q, "success", false) }
+                }
+                .Err(e) => {
+                    hide(c, q, "#result", UNDEF)
+                    hide(c, q, "#error", e.value)
+                    if idb_tells(mut r, q, "error", true) && hidden(c, tx, "#over") != TRUE { tx_aborts(mut r, tx, e.value) }
+                }
+            }
+            let_go(l)
+            if !quiet { break }
+        }
+        idb_wake(c)
+        return
+    }
+    vault_tidy()
+}
+/// Must the second wait for the first?
+priv fn tx_meets(c: u64, a: u64, b: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if tx_base(c, a) != tx_base(c, b) { return false }
+    let (m, n) = (hidden_num(c, a, "#mode"), hidden_num(c, b, "#mode"))
+    if m == 2.0 || n == 2.0 { return true }
+    if m == 0.0 && n == 0.0 { return false }
+    let other = items_of(hidden(c, b, "#scope"))
+    items_of(hidden(c, a, "#scope")).any({ x => other.any({ y => same_text(x, y) }) })
+}
+/// Opens or removes a database, if one waits for that. Gives whether something was done.
+priv fn idb_opens(mut r: Run) -> bool needs { guest.App } {
+    let c = r.c
+    let waiting = held_list(c, "idb opens")
+    for l in items_of(waiting) {
+        let (q, name_, removes) = (item(l, 0), str_of(item(l, 1)), item(l, 3) == TRUE)
+        // One after the other for the same database.
+        if items_of(waiting).any({ m => m != l && same_text(item(m, 1), item(l, 1)) && place_in(waiting, m) < place_in(waiting, l) }) { continue }
+        if items_of(held_list(c, "idb")).any({ t => hidden_num(c, t, "#mode") == 2.0 && tx_base(c, t) == name_ }) { continue }
+        let u = vault()
+        let base = vault_base(c, name_)
+        let had = if is_object(base) { hidden_num(u, base, "version") } else { 0.0 }
+        let wants = if removes { 0.0 } else if real(item(l, 2)) == 0.0 { std.num.max(had, 1.0) } else { real(item(l, 2)) }
+        if !removes && wants < had {
+            idb_opened(c, l)
+            hide(c, q, "#state", TRUE)
+            hide(c, q, "#error", oops(mut r, "VersionError", "An attempt was made to open a database using a lower version than the existing version."))
+            let _ = idb_tells(mut r, q, "error", false)
+            return true
+        }
+        if wants != had || removes {
+            // Everybody else has to let go of it first.
+            let open_ = [d for d in items_of(held_list(c, "idb links")) if str_of(hidden(c, d, "name")) == name_ && hidden(c, d, "#closed") != TRUE]
+            if !open_.is_empty() {
+                let told_ = item(l, 4)
+                if told_ == TRUE { continue }
+                set_item(c, l, 4, TRUE)
+                for d in open_ { idb_changes(mut r, d, "versionchange", had, if removes { NULL } else { num(wants) }) }
+                if open_.any({ d => hidden(c, d, "#closed") != TRUE }) { idb_changes(mut r, q, "blocked", had, if removes { NULL } else { num(wants) }) }
+                return true
+            }
+            if items_of(held_list(c, "idb")).any({ t => tx_base(c, t) == name_ }) { continue }
+        }
+        idb_opened(c, l)
+        hide(c, q, "#state", TRUE)
+        if removes {
+            remove(part_in(chest(c), "bases"), named(u, name_))
+            vault_changed(c)
+            hide(c, q, "#result", UNDEF)
+            idb_changes(mut r, q, "success", had, NULL)
+            return true
+        }
+        let d = new_link(c, name_, wants)
+        hide(c, q, "#result", d)
+        if wants == had { let _ = idb_tells(mut r, q, "success", false); return true }
+        if !is_object(base) {
+            base = object(u, .Plain, NULL)
+            put(base, named(u, "stores"), object(u, .Plain, NULL), ALL)
+            put(part_in(chest(c), "bases"), named(u, name_), base, ALL)
+        }
+        put(base, named(u, "version"), num(wants), ALL)
+        let tx = new_tx(c, d, IDB_CHANGES, [])
+        put(undo_of(c, tx), named(u, "#version"), num(had), ALL)
+        hide(c, tx, "#opening", q)
+        hide(c, q, "#tx", tx)
+        hide(c, d, "#change", tx)
+        idb_changes(mut r, q, "upgradeneeded", had, num(wants))
+        return true
+    }
+    false
+}
+priv fn place_in(l: u64, v: u64) -> u64 needs { std.Unsafe } { for i in 0..count_of(l) { if item(l, i) == v { return i } }; count_of(l) }
+priv fn idb_opened(c: u64, l: u64) needs { std.Unsafe, k.Sys } { keep(c, "idb opens", list(c, [m for m in items_of(held_list(c, "idb opens")) if m != l])) }
+/// An event that says from which version to which.
+priv fn idb_changes(mut r: Run, on: u64, what: str, from: f64, to: u64) needs { guest.App } {
+    let c = r.c
+    let e = event(c, what, false)
+    set_word(e, 24, kept(c, "IdbEvent"))
+    put(e, named(c, "oldVersion"), num(from), ALL)
+    put(e, named(c, "newVersion"), to, ALL)
+    if (try dispatch_event(mut r, on, e)) is .Err(x) { told(r, shown_error(mut r, x.value)) }
+}
