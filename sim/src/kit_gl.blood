@@ -45,7 +45,7 @@ const TABLE: [str; 232] = [
 ]
 const CLASSES: [kits.objects.Class; 4] = [
     kits.objects.Class { name: "EAGLSharegroup", has: "debugLabel:copied" }
-    kits.objects.Class { name: "EAGLContext", has: "API:int sharegroup:object debugLabel:copied multiThreaded:bool _state:int _frame:int _color:int _depth:int" }
+    kits.objects.Class { name: "EAGLContext", has: "API:int sharegroup:object debugLabel:copied multiThreaded:bool _state:int _frame:int _color:int _depth:int _fine:bool" }
     kits.objects.Class { name: "GLKView", parent: "UIView", has: "delegate:weak context:object drawableColorFormat:int drawableDepthFormat:int drawableStencilFormat:int drawableMultisample:int enableSetNeedsDisplay:bool=1 _frame:int _color:int _depth:int _wide:int _high:int" }
     kits.objects.Class { name: "GLKViewController", parent: "UIViewController", has: "delegate:weak preferredFramesPerSecond:int=30 paused:bool pauseOnWillResignActive:bool=1 resumeOnDidBecomeActive:bool=1 _link:object _first:double _last:double framesDisplayed:int", does: "-framesPerSecond=#30" }
 ]
@@ -99,7 +99,7 @@ fn own(kind: u64, name: u64) -> u64 needs { std.Unsafe, k.Sys } {
         k.w64(t + 8, room)
     }
     if name > k.r64(t + 16) { k.w64(t + 16, name) }
-    let r = heap.zalloc(match kind { TEXTURES => 160, BUFFERS => 48, RENDERS => 48, FRAMES => 256, PROGRAMS => 160, ARRAYS => ARRAY_BYTES, SAMPLERS => 64, _ => 32 })
+    let r = heap.zalloc(match kind { TEXTURES => 160, BUFFERS => 48, RENDERS => 64, FRAMES => 256, PROGRAMS => 160, ARRAYS => ARRAY_BYTES, SAMPLERS => 64, _ => 32 })
     k.w64(k.r64(t) + 8 * name, r)
     if kind == TEXTURES || kind == SAMPLERS { let far: u64 = if kind == TEXTURES { T_WAYS } else { 0 }; k.w32(r + far, 0x2702); k.w32(r + far + 4, 0x2601); for i in 2..5u64 { k.w32(r + far + 4 * i, 0x2901) }; k.w32(r + far + 28, 0x203); k.wf32(r + far + 32, 1000.0) }
     r
@@ -126,6 +126,10 @@ const R_WIDE: u64 = 8
 const R_HIGH: u64 = 16
 const R_FORMAT: u64 = 24
 const R_LAYER: u64 = 32
+/// With several samples for each pixel: the texture that is drawn to, and whether the other one, which everybody else looks
+/// at, is behind it.
+const R_FINE: u64 = 40
+const R_BEHIND: u64 = 48
 /// A framebuffer: for eight colors, depth and stencil what is there: 1 a texture and 2 a renderbuffer, its name, level
 /// and layer; 24 bytes each. Then which colors are drawn.
 const F_EACH: u64 = 24
@@ -357,6 +361,35 @@ fn attached(frame: u64, i: u64) -> (u64, u64, u64) needs { std.Unsafe, k.Sys } {
     let o = match k.r32(a) { 1 => { let t = look(TEXTURES, k.r32(a + 4).to_u64()); if t == 0 { 0 } else { k.r64(t) } }, 2 => { let r = look(RENDERS, k.r32(a + 4).to_u64()); if r == 0 { 0 } else { k.r64(r) } }, _ => 0 }
     (o, k.r32(a + 8).to_u64(), k.r32(a + 12).to_u64())
 }
+/// The renderbuffers of a frame, if all that is there has several samples for a pixel; else none.
+fn fine_ones(frame: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } {
+    let f = look(FRAMES, frame)
+    let out: Vec<u64> = []
+    if f == 0 { return out }
+    for i in 0..10u64 {
+        let a = f + i * F_EACH
+        if k.r32(a) == 0 { continue }
+        let r = if k.r32(a) == 2 { look(RENDERS, k.r32(a + 4).to_u64()) } else { 0 }
+        if r == 0 || k.r64(r + R_FINE) == 0 { return [] }
+        out.push(r)
+    }
+    out
+}
+/// What is seen of a renderbuffer with several samples: their middle.
+fn settle(r: u64) needs { guest.App } {
+    if r == 0 || k.r64(r + R_BEHIND) == 0 { return }
+    k.w64(r + R_BEHIND, 0)
+    gpu.texture.resolve(record(k.r64(r + R_FINE)), 0, record(k.r64(r)), 0)
+}
+fn settle_all(frame: u64) needs { guest.App } { for r in fine_ones(frame) { settle(r) } }
+/// The other way: what was put into the pixels goes to all of their samples.
+fn spread(frame: u64) needs { guest.App } {
+    for r in fine_ones(frame) {
+        let (t, o) = (record(k.r64(r + R_FINE)), record(k.r64(r)))
+        let from = gpu.texture.rows_of(o, 0, 0)
+        for i in 0..k.r64(t + gpu.texture.SAMPLES) { let to = gpu.texture.rows_of(t, i, 0); let _ = k.Sys.memcpy(to.data, from.data, from.h.to_u64() * from.row) }
+    }
+}
 const DEPTH_PLACE: u64 = 8
 const STENCIL_PLACE: u64 = 9
 fn place_of(a: u64) -> Vec<u64> { match a { 0x8d00 => [DEPTH_PLACE], 0x8d20 => [STENCIL_PLACE], 0x821a => [DEPTH_PLACE, STENCIL_PLACE], _ => if a >= 0x8ce0 && a < 0x8ce8 { [a - 0x8ce0] } else { [] } } }
@@ -371,11 +404,13 @@ fn pass(s: u64) -> u64 needs { guest.App } {
     let frame = k.r64(s + DRAW_FRAME)
     let f = look(FRAMES, frame)
     let any = false
+    let fine = !fine_ones(frame).is_empty()
     for i in 0..10u64 {
         let (o, level, layer) = attached(frame, i)
         if o == 0 { continue }
         if i < 8 && f != 0 && k.r8(f + F_DRAWN + i) == 1 { continue }
         any = true
+        if fine { let r = look(RENDERS, k.r32(f + i * F_EACH + 4).to_u64()); o = k.r64(r + R_FINE); k.w64(r + R_BEHIND, 1) }
         let a = if i < 8 { guest.tell(kits.objects.get(d, "colorAttachments"), "objectAtIndexedSubscript:", [i]) } else { kits.objects.get(d, if i == 8 { "depthAttachment" } else { "stencilAttachment" }) }
         kits.objects.put(a, "texture", o)
         kits.objects.put(a, "level", level)
@@ -401,6 +436,16 @@ fn clear_color(s: u64, i: u64, c: [f32; 4]) needs { guest.App } {
     let (o, level, layer) = attached(k.r64(s + DRAW_FRAME), i)
     if o == 0 { return }
     let r = gpu.texture.rows_of(record(o), layer, level)
+    let (f, frame) = (look(FRAMES, k.r64(s + DRAW_FRAME)), k.r64(s + DRAW_FRAME))
+    if !fine_ones(frame).is_empty() {
+        let own = look(RENDERS, k.r32(f + i * F_EACH + 4).to_u64())
+        let t = record(k.r64(own + R_FINE))
+        for n in 0..k.r64(t + gpu.texture.SAMPLES) { clear_rows(s, gpu.texture.rows_of(t, n, 0), c) }
+        if k.r64(own + R_BEHIND) != 0 { return }
+    }
+    clear_rows(s, r, c)
+}
+fn clear_rows(s: u64, r: gpu.texture.Rows, c: [f32; 4]) needs { std.Unsafe, k.Sys } {
     let (x, y, w, h) = clipped(s, r.w.to_u64(), r.h.to_u64())
     let mask = k.r32(s + MASK)
     let one = heap.zalloc(32)
@@ -422,6 +467,12 @@ fn clear_deep(s: u64, depth: Option<f32>, stencil: Option<u32>) needs { guest.Ap
         let (o, level, layer) = attached(k.r64(s + DRAW_FRAME), i)
         if o == 0 { continue }
         let r = gpu.texture.rows_of(record(o), layer, level)
+        let (f, frame) = (look(FRAMES, k.r64(s + DRAW_FRAME)), k.r64(s + DRAW_FRAME))
+        if !fine_ones(frame).is_empty() { let t = record(k.r64(look(RENDERS, k.r32(f + i * F_EACH + 4).to_u64()) + R_FINE)); for n in 0..k.r64(t + gpu.texture.SAMPLES) { clear_deep_rows(s, i, gpu.texture.rows_of(t, n, 0), depth, stencil) } }
+        clear_deep_rows(s, i, r, depth, stencil)
+    }
+}
+fn clear_deep_rows(s: u64, i: u64, r: gpu.texture.Rows, depth: Option<f32>, stencil: Option<u32>) needs { std.Unsafe, k.Sys } {
         let (x, y, w, h) = clipped(s, r.w.to_u64(), r.h.to_u64())
         let far = gpu.texture.stencil_at(r.format)
         for j in y..(y + h) { for p in x..(x + w) {
@@ -429,12 +480,12 @@ fn clear_deep(s: u64, depth: Option<f32>, stencil: Option<u32>) needs { guest.Ap
             if i == 8 && depth is .Some(v) { if r.format == 250 { k.w16(at, (v * 65535.0).round().to_u16()) } else if r.format != 253 { k.wf32(at, v) } }
             if i == 9 && stencil is .Some(v) && far is .Some(n) { let m = k.r32(s + STENCIL + 12); k.w8(at + n, (k.r8(at + n).to_u32() & ~m | v & m).to_u8()) }
         } }
-    }
 }
 /// The picture a layer shows: the rows of a renderbuffer, the highest first.
 fn present(r: u64) needs { guest.App } {
     let l = k.r64(r + R_LAYER)
     if l == 0 || k.r64(r) == 0 { return }
+    settle(r)
     let t = record(k.r64(r))
     let (w, h, format) = (k.r64(t + gpu.texture.WIDTH), k.r64(t + gpu.texture.HEIGHT), k.r64(t + gpu.texture.FORMAT))
     let turned = gpu.work.finer_texture(w, h, format, 1, 1, 1)
@@ -448,13 +499,23 @@ fn present(r: u64) needs { guest.App } {
     objc.release(image)
     objc.release(o)
 }
-fn storage(r: u64, format: u64, w: u64, h: u64) needs { guest.App } {
+fn storage(r: u64, format: u64, w: u64, h: u64) needs { guest.App } { storage_of(r, 0, format, w, h) }
+fn storage_of(r: u64, samples: u64, format: u64, w: u64, h: u64) needs { guest.App } {
     objc.release(k.r64(r))
+    objc.release(k.r64(r + R_FINE))
+    k.w64(r + R_FINE, 0)
+    k.w64(r + R_BEHIND, 0)
     let how = metal_format(format, 0x1908, 0x1401)
     k.w64(r, if w == 0 || h == 0 { 0 } else { new_texture(2, w, h, 1, how, 1) })
     k.w64(r + R_WIDE, w)
     k.w64(r + R_HIGH, h)
     k.w64(r + R_FORMAT, format)
+    // More than four are never needed: it is what these devices do.
+    if samples > 1 && w > 0 && h > 0 {
+        let d = objc.autorelease(kits.objects.new("MTLTextureDescriptor"))
+        for (n, v) in [("textureType", 4u64), ("pixelFormat", how), ("width", w), ("height", h), ("sampleCount", 4), ("usage", 5)] { kits.objects.put(d, n, v) }
+        k.w64(r + R_FINE, guest.tell(kits.metal.device(), "newTextureWithDescriptor:", [d]))
+    }
 }
 
 // ---- programs ----
@@ -494,8 +555,8 @@ fn link(p: u64) needs { guest.App } {
     let f_size = b.leaves([x.clone() for x in b.vars if x.role == .Uniform]).1
     for (at, n) in [(P_V_BYTES, v_size), (P_F_BYTES, f_size)] { if k.r64(p + at) != 0 { heap.free(k.r64(p + at)) }; k.w64(p + at, heap.zalloc(n + 16)); k.w64(p + at + 8, n) }
     let names: Vec<str> = []
-    let looks: Vec<(str, str, u64, u64)> = []
-    for (x, stage) in [(a.vars.clone(), 0u64), (b.vars.clone(), 1)] { let n: u64 = 0; for t in x { if t.role == .Texture { looks.push((t.name.clone(), t.type_.clone(), stage, n)); n += 1 } } }
+    let looks: Vec<(str, str, u64, u64, u64)> = []
+    for (x, stage) in [(a.vars.clone(), 0u64), (b.vars.clone(), 1)] { let n: u64 = 0; for t in x { if t.role == .Texture { looks.push((t.name.clone(), t.type_.clone(), stage, n, std.num.min(t.many, 40))); n += std.num.max(t.many, 1) } } }
     let rows = heap.zalloc((l.len() + m.len() + looks.len() + 1) * U_BYTES)
     let (count, place): (u64, u64) = (0, 0)
     for (x, stage) in [(l.clone(), 0u64), (m.clone(), 1)] { for u in x {
@@ -518,8 +579,8 @@ fn link(p: u64) needs { guest.App } {
             at = rows + count * U_BYTES
             names.push(t.0.clone())
             count += 1
-            for (w, value) in [(U_NAME, text_at(t.0)), (U_TYPE, type_number(t.1)), (U_PLACE, place), (U_V, NOT_THERE), (U_F, NOT_THERE)] { k.w64(at + w, value) }
-            place += 1
+            for (w, value) in [(U_NAME, text_at(t.0)), (U_TYPE, type_number(t.1)), (U_MANY, t.4), (U_PLACE, place), (U_V, NOT_THERE), (U_F, NOT_THERE)] { k.w64(at + w, value) }
+            place += std.num.max(t.4, 1)
         }
         k.w64(at + if t.2 == 0 { U_V } else { U_F }, t.3)
     }
@@ -561,7 +622,7 @@ fn set_uniform(s: u64, p: u64, place: u64, count: u64, columns: u64, rows: u64, 
     let (u, first) = uniform(p, place)
     if u == 0 { if place & 0xffff_ffff != 0xffff_ffff { wrong(s, BAD_TIME) }; return }
     let type_ = k.r64(u + U_TYPE)
-    if k.r64(u + U_COLUMNS) == 0 { k.w64(u + U_UNIT, k.r32(at).to_u64()); return }
+    if k.r64(u + U_COLUMNS) == 0 { for i in 0..std.num.min(count, std.num.max(k.r64(u + U_MANY), 1) - first) { k.w8(u + U_UNIT + first + i, (k.r32(at + 4 * i) & 31).to_u8()) }; return }
     let whole = type_ == 0x1404 || type_ == 0x1405 || type_ >= 0x8b53 && type_ <= 0x8b59 || type_ >= 0x8dc6 && type_ <= 0x8dc8
     for i in 0..std.num.min(count, std.num.max(k.r64(u + U_MANY), 1) - first) { for (stage, to) in [(U_V, P_V_BYTES), (U_F, P_F_BYTES)] {
         if k.r64(u + stage) == NOT_THERE { continue }
@@ -652,13 +713,15 @@ fn factor(v: u32) -> u64 { match v { 0 => 0, 1 => 1, 0x300 => 2, 0x301 => 3, 0x3
 fn blending(v: u32) -> u64 { match v { 0x800a => 1, 0x800b => 2, 0x8007 => 3, 0x8008 => 4, _ => 0 } }
 fn pipeline(s: u64, p: u64, d: u64, vertices: u64) -> u64 needs { guest.App } {
     let on = enabled(s, 0xbe2)
-    let key: str = "${k.r32(s + MASK)}"
+    let fine = !fine_ones(k.r64(s + DRAW_FRAME)).is_empty()
+    let key: str = "${k.r32(s + MASK)}${if fine { "f" } else { "" }}"
     if on { for i in 0..6u64 { key = "$key ${k.r32(s + BLEND + 4 * i)}" } }
     for i in 0..10u64 { let (o, _, _) = attached(k.r64(s + DRAW_FRAME), i); key = "$key/${if o == 0 { 0 } else { guest.tell(o, "pixelFormat", []) }}" }
     for i in 0..k.r64(p + P_PLACE_COUNT) { let a = guest.tell(kits.objects.get(vertices, "attributes"), "objectAtIndexedSubscript:", [k.r64(k.r64(p + P_PLACES) + i * PLACE_BYTES + 8)]); key = "$key,${kits.objects.get(a, "format")}.${kits.objects.get(a, "offset")}.${kits.objects.get(a, "bufferIndex")}" }
     let have = foundation.dictionary_get(k.r64(p + P_PIPES), foundation.string(key))
     if have != 0 { return have }
     let n = objc.autorelease(kits.objects.new("MTLRenderPipelineDescriptor"))
+    if fine { kits.objects.put(n, "rasterSampleCount", 4); kits.objects.put(n, "sampleCount", 4) }
     kits.objects.put(n, "vertexFunction", k.r64(p + P_V))
     kits.objects.put(n, "fragmentFunction", k.r64(p + P_F))
     if k.r64(p + P_PLACE_COUNT) > 0 { kits.objects.put(n, "vertexDescriptor", vertices) }
@@ -772,14 +835,16 @@ fn drawn(s: u64, how: u64, first: u64, count: u64, indices: Option<(u64, u64)>, 
     for i in 0..k.r64(p + P_COUNT) {
         let u = k.r64(p + P_ROWS) + i * U_BYTES
         if k.r64(u + U_COLUMNS) != 0 { continue }
-        let unit = k.r64(u + U_UNIT) & 31
-        let kind: u64 = match k.r64(u + U_TYPE) { 0x8b60 => 1, 0x8dc1 => 2, 0x8b5f => 3, _ => 0 }
-        let t = look(TEXTURES, k.r64(s + BOUND + (unit * 4 + kind) * 8))
-        if t == 0 || k.r64(t) == 0 { continue }
-        let own_sampler = look(SAMPLERS, k.r64(s + BOUND_SAMPLERS + 8 * unit))
-        let sampler = sampler_of(if own_sampler != 0 { own_sampler } else { t + T_WAYS }, k.r64(t + T_LEVELS))
-        if k.r64(u + U_V) != NOT_THERE { let _ = guest.tell(e, "setVertexTexture:atIndex:", [k.r64(t), k.r64(u + U_V)]); let _ = guest.tell(e, "setVertexSamplerState:atIndex:", [sampler, k.r64(u + U_V)]) }
-        if k.r64(u + U_F) != NOT_THERE { let _ = guest.tell(e, "setFragmentTexture:atIndex:", [k.r64(t), k.r64(u + U_F)]); let _ = guest.tell(e, "setFragmentSamplerState:atIndex:", [sampler, k.r64(u + U_F)]) }
+        for j in 0..std.num.max(k.r64(u + U_MANY), 1) {
+            let unit = k.r8(u + U_UNIT + j).to_u64()
+            let kind: u64 = match k.r64(u + U_TYPE) { 0x8b60 => 1, 0x8dc1 => 2, 0x8b5f => 3, _ => 0 }
+            let t = look(TEXTURES, k.r64(s + BOUND + (unit * 4 + kind) * 8))
+            if t == 0 || k.r64(t) == 0 { continue }
+            let own_sampler = look(SAMPLERS, k.r64(s + BOUND_SAMPLERS + 8 * unit))
+            let sampler = sampler_of(if own_sampler != 0 { own_sampler } else { t + T_WAYS }, k.r64(t + T_LEVELS))
+            if k.r64(u + U_V) != NOT_THERE { let _ = guest.tell(e, "setVertexTexture:atIndex:", [k.r64(t), k.r64(u + U_V) + j]); let _ = guest.tell(e, "setVertexSamplerState:atIndex:", [sampler, k.r64(u + U_V) + j]) }
+            if k.r64(u + U_F) != NOT_THERE { let _ = guest.tell(e, "setFragmentTexture:atIndex:", [k.r64(t), k.r64(u + U_F) + j]); let _ = guest.tell(e, "setFragmentSamplerState:atIndex:", [sampler, k.r64(u + U_F) + j]) }
+        }
     }
     if l.is_empty() { let _ = guest.tell(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:", [shape, 0, count, instances]) } else {
         let b = guest.tell(kits.metal.device(), "newBufferWithLength:options:", [l.len() * 4, 0])
@@ -834,6 +899,7 @@ fn give_blocks(s: u64, p: u64, e: u64) needs { guest.App } {
 }
 /// Pixels of what one reads from, for the app.
 fn read_pixels(s: u64, x: i64, y: i64, w: u64, h: u64, format: u64, type_: u64, at: u64) needs { guest.App } {
+    settle_all(k.r64(s + READ_FRAME))
     let f = look(FRAMES, k.r64(s + READ_FRAME))
     let (o, level, layer) = attached(k.r64(s + READ_FRAME), if f == 0 { 0 } else { k.r32(f + 240).to_u64() })
     if o == 0 { return wrong(s, 0x506) }
@@ -860,6 +926,12 @@ fn read_pixels(s: u64, x: i64, y: i64, w: u64, h: u64, format: u64, type_: u64, 
 }
 /// Pixels from what one reads from into what one draws to.
 fn blit(s: u64, x: [i64; 8], mask: u64, smooth: bool) needs { guest.App } {
+    settle_all(k.r64(s + READ_FRAME))
+    settle_all(k.r64(s + DRAW_FRAME))
+    blit_plain(s, x, mask, smooth)
+    spread(k.r64(s + DRAW_FRAME))
+}
+fn blit_plain(s: u64, x: [i64; 8], mask: u64, smooth: bool) needs { guest.App } {
     for i in 0..10u64 {
         if mask & match i { 8 => 0x100, 9 => 0x400, _ => 0x4000 } == 0 { continue }
         let (a, la, za) = attached(k.r64(s + READ_FRAME), if i < 8 { 0 } else { i })
@@ -1025,7 +1097,7 @@ fn run(name: str, f: frame.Frame, s: u64, x: [u64], e: [u64]) needs { guest.App 
         "glBindFramebuffer" => { let _ = own(FRAMES, e[1]); if e[0] != 0x8ca8 { k.w64(s + DRAW_FRAME, e[1]) }; if e[0] != 0x8ca9 { k.w64(s + READ_FRAME, e[1]) } }
         "glBindRenderbuffer" => { let _ = own(RENDERS, e[1]); k.w64(s + RENDER, e[1]) }
         "glRenderbufferStorage" => { let r = look(RENDERS, k.r64(s + RENDER)); if r == 0 { return wrong(s, BAD_TIME) }; storage(r, e[1], e[2], e[3]) }
-        "glRenderbufferStorageMultisample" | "glRenderbufferStorageMultisampleAPPLE" => { let r = look(RENDERS, k.r64(s + RENDER)); if r == 0 { return wrong(s, BAD_TIME) }; storage(r, e[2], e[3], e[4]) }
+        "glRenderbufferStorageMultisample" | "glRenderbufferStorageMultisampleAPPLE" => { let r = look(RENDERS, k.r64(s + RENDER)); if r == 0 { return wrong(s, BAD_TIME) }; storage_of(r, e[1], e[2], e[3], e[4]) }
         "glGetRenderbufferParameteriv" => { let r = look(RENDERS, k.r64(s + RENDER)); k.w32(x[2], if r == 0 { 0 } else { match e[1] { 0x8d42 => k.r64(r + R_WIDE).to_u32(), 0x8d43 => k.r64(r + R_HIGH).to_u32(), 0x8d44 => k.r64(r + R_FORMAT).to_u32(), 0x8d50 | 0x8d51 | 0x8d52 | 0x8d53 => 8, _ => 0 } }) }
         "glFramebufferRenderbuffer" => attach(s, e[0], e[1], 2, e[3], 0, 0)
         "glFramebufferTexture2D" => attach(s, e[0], e[1], 1, e[3], e[4], if kind_of(e[2]) == 1 { e[2] - 0x8515 } else { 0 })
@@ -1100,11 +1172,12 @@ fn sized(v: u64) needs { guest.App } {
     let before = k.r64(s + DRAW_FRAME)
     k.w64(s + DRAW_FRAME, kits.objects.get(v, "_frame"))
     let r = own(RENDERS, kits.objects.get(v, "_color"))
-    storage(r, 0x8058, w, h)
+    let samples: u64 = if kits.objects.get(v, "drawableMultisample") != 0 { 4 } else { 0 }
+    storage_of(r, samples, 0x8058, w, h)
     k.w64(r + R_LAYER, layer)
     attach(s, 0x8d40, 0x8ce0, 2, kits.objects.get(v, "_color"), 0, 0)
     let (depth, stencil) = (kits.objects.get(v, "drawableDepthFormat"), kits.objects.get(v, "drawableStencilFormat"))
-    if depth != 0 || stencil != 0 { storage(own(RENDERS, kits.objects.get(v, "_depth")), if stencil != 0 { 0x88f0 } else { 0x81a6 }, w, h); attach(s, 0x8d40, if stencil != 0 { 0x821a } else { 0x8d00 }, 2, kits.objects.get(v, "_depth"), 0, 0) }
+    if depth != 0 || stencil != 0 { storage_of(own(RENDERS, kits.objects.get(v, "_depth")), samples, if stencil != 0 { 0x88f0 } else { 0x81a6 }, w, h); attach(s, 0x8d40, if stencil != 0 { 0x821a } else { 0x8d00 }, 2, kits.objects.get(v, "_depth"), 0, 0) }
     k.w64(s + DRAW_FRAME, before)
     kits.objects.change(v, "_wide", w)
     kits.objects.change(v, "_high", h)
@@ -1162,6 +1235,7 @@ fn method(name: str, f: frame.Frame) needs { guest.App } {
             display(o)
             let r = look(RENDERS, kits.objects.get(o, "_color"))
             if r == 0 || k.r64(r) == 0 { return f.ret(0) }
+            settle(r)
             let m = gpu.texture.image(record(k.r64(r)), 0, false)
             let turned: Vec<u8> = []
             for y in 0..m.h { for c in m.pixels[((m.h - 1 - y) * m.w * 4)..((m.h - y) * m.w * 4)] { turned.push(c) } }
@@ -1205,7 +1279,7 @@ fn table_of(name: str) -> u64 { if name.contains("Texture") { TEXTURES } else if
 const TRAY: u64 = NOW + 200
 
 /// A context of its own for a canvas, with a framebuffer that is what the canvas shows.
-pub fn page_context(w: u64, h: u64, three: bool) -> u64 needs { guest.App } {
+pub fn page_context(w: u64, h: u64, three: bool, smooth: bool) -> u64 needs { guest.App } {
     kits.wake_one(kits.GL)
     let o = kits.objects.new("EAGLContext")
     kits.objects.put(o, "API", if three { 3 } else { 2 })
@@ -1218,6 +1292,7 @@ pub fn page_context(w: u64, h: u64, three: bool) -> u64 needs { guest.App } {
     attach(s, 0x8d40, 0x8ce0, 2, kits.objects.get(o, "_color"), 0, 0)
     attach(s, 0x8d40, 0x821a, 2, kits.objects.get(o, "_depth"), 0, 0)
     k.w64(NOW, before)
+    kits.objects.change(o, "_fine", if smooth { 1 } else { 0 })
     page_size(o, w, h)
     for (at, v) in [(0u64, 0u64), (4, 0), (8, w), (12, h)] { k.w32(s + VIEWPORT + at, v.to_u32()); k.w32(s + SCISSOR + at, v.to_u32()) }
     o
@@ -1225,8 +1300,9 @@ pub fn page_context(w: u64, h: u64, three: bool) -> u64 needs { guest.App } {
 pub fn page_size(o: u64, w: u64, h: u64) needs { guest.App } {
     let before = k.r64(NOW)
     k.w64(NOW, o)
-    storage(own(RENDERS, kits.objects.get(o, "_color")), 0x8058, std.num.max(w, 1), std.num.max(h, 1))
-    storage(own(RENDERS, kits.objects.get(o, "_depth")), 0x88f0, std.num.max(w, 1), std.num.max(h, 1))
+    let samples: u64 = if kits.objects.get(o, "_fine") != 0 { 4 } else { 0 }
+    storage_of(own(RENDERS, kits.objects.get(o, "_color")), samples, 0x8058, std.num.max(w, 1), std.num.max(h, 1))
+    storage_of(own(RENDERS, kits.objects.get(o, "_depth")), samples, 0x88f0, std.num.max(w, 1), std.num.max(h, 1))
     k.w64(NOW, before)
 }
 pub fn page_frame(o: u64) -> u64 needs { std.Unsafe, k.Sys } { kits.objects.get(o, "_frame") }
@@ -1255,6 +1331,7 @@ pub fn page_draws_elsewhere(o: u64) -> bool needs { std.Unsafe, k.Sys } { k.r64(
 /// What the canvas shows now, as a picture whose first row is the top one.
 pub fn page_picture(o: u64, opaque: bool) -> u64 needs { guest.App } {
     let r = look(RENDERS, kits.objects.get(o, "_color"))
+    settle(r)
     let t = record(k.r64(r))
     let (w, h) = (k.r64(t + gpu.texture.WIDTH), k.r64(t + gpu.texture.HEIGHT))
     let turned = gpu.work.finer_texture(w, h, k.r64(t + gpu.texture.FORMAT), 1, 1, 1)
@@ -1282,7 +1359,7 @@ pub fn page_uniform(o: u64, program: u64, place: u64) -> (u64, Vec<f64>) needs {
     if u == 0 { return (0, []) }
     let type_ = k.r64(u + U_TYPE)
     let (columns, rows) = (k.r64(u + U_COLUMNS), k.r64(u + U_ROWS))
-    if columns == 0 { return (type_, [k.r64(u + U_UNIT).to_f64()]) }
+    if columns == 0 { return (type_, [k.r8(u + U_UNIT + first).to_f64()]) }
     let (stage, to) = if k.r64(u + U_V) != NOT_THERE { (U_V, P_V_BYTES) } else { (U_F, P_F_BYTES) }
     if k.r64(u + stage) == NOT_THERE { return (type_, [0.0 for _ in 0..columns * rows]) }
     let base = k.r64(p + to) + k.r64(u + stage) + first * k.r64(u + U_STEP)
