@@ -1,0 +1,886 @@
+/// Web Audio: contexts, what sounds go through, and [[Player]], which works out what an `OfflineAudioContext` is asked for.
+/// Nobody can hear a simulated phone, so for a context that plays only the time runs, and those who wait for the end of a sound
+/// are told. An `AnalyserNode` hears silence.
+///
+/// A node keeps `#in`, a list of [node, output, input] that lead to it; an `AudioParam` keeps `#v`, `#in` and `#says`, a list of
+/// [what, time, value, more] in the order of their times.
+namespace js
+
+/// The parameters each kind has: name, usual value, least, most.
+const AUDIO_PARAMS: [(str, str); 13] = [
+    ("GainNode", "gain=1"), ("OscillatorNode", "frequency=440 detune=0"), ("AudioBufferSourceNode", "playbackRate=1 detune=0"), ("ConstantSourceNode", "offset=1"), ("BiquadFilterNode", "frequency=350 detune=0 Q=1 gain=0")
+    ("DelayNode", "delayTime=0"), ("StereoPannerNode", "pan=0"), ("PannerNode", "positionX=0 positionY=0 positionZ=0 orientationX=1 orientationY=0 orientationZ=0"), ("DynamicsCompressorNode", "threshold=-24 knee=30 ratio=12 attack=0.003 release=0.25")
+    ("AudioListener", "positionX=0 positionY=0 positionZ=0 forwardX=0 forwardY=0 forwardZ=-1 upX=0 upY=1 upZ=0"), ("AudioDestinationNode", ""), ("AnalyserNode", ""), ("AudioWorkletNode", "")
+]
+/// What else can be set: `name:value`, a text if it is no number.
+const AUDIO_SAYS: [(str, str); 7] = [
+    ("OscillatorNode", "type:sine onended:null"), ("AudioBufferSourceNode", "buffer:null loop:false loopStart:0 loopEnd:0 onended:null"), ("ConstantSourceNode", "onended:null"), ("BiquadFilterNode", "type:lowpass")
+    ("WaveShaperNode", "curve:null oversample:none"), ("ConvolverNode", "buffer:null normalize:true"), ("PannerNode", "panningModel:equalpower distanceModel:inverse refDistance:1 maxDistance:10000 rolloffFactor:1 coneInnerAngle:360 coneOuterAngle:360 coneOuterGain:0")
+]
+const AUDIO_KINDS: str = " GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode BiquadFilterNode IIRFilterNode DelayNode StereoPannerNode PannerNode WaveShaperNode ConvolverNode DynamicsCompressorNode AnalyserNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode "
+const FAR: f64 = 3.4028234663852886e38
+
+priv fn is_audio_class(what: str) -> bool { AUDIO_KINDS.contains(" $what ") || " AudioContext webkitAudioContext OfflineAudioContext AudioBuffer PeriodicWave ".contains(" $what ") }
+priv fn audio_param(c: u64, v: f64, low: f64, high: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = web_object(c, "AudioParam")
+    hide(c, o, "#v", num(v))
+    for (n, x) in [("defaultValue", num(v)), ("minValue", num(low)), ("maxValue", num(high)), ("automationRate", words(c, "a-rate"))] { put(o, named(c, n), x, ALL) }
+    hide(c, o, "#says", list(c, []))
+    hide(c, o, "#in", list(c, []))
+    o
+}
+priv fn audio_node(c: u64, ctx: u64, sort: str, ins: u64, outs: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = web_object(c, sort)
+    hide(c, o, "#sort", words(c, sort))
+    hide(c, o, "#in", list(c, []))
+    let two = sort == "StereoPannerNode" || sort == "PannerNode" || sort == "ConvolverNode" || sort == "DynamicsCompressorNode"
+    let one = sort == "ChannelMergerNode"
+    for (n, x) in [("context", ctx), ("numberOfInputs", count(ins)), ("numberOfOutputs", count(outs)), ("channelCount", count(if one { 1 } else { 2 })), ("channelCountMode", words(c, if two { "clamped-max" } else if one || sort == "ChannelSplitterNode" || sort == "AudioDestinationNode" { "explicit" } else { "max" })), ("channelInterpretation", words(c, if sort == "ChannelSplitterNode" { "discrete" } else { "speakers" }))] { put(o, named(c, n), x, ALL) }
+    let half = audio_rate(c, ctx) / 2.0
+    for (k_, all) in AUDIO_PARAMS { if k_ == sort && !all.is_empty() { for q in all.split(" ") {
+        let at = q.find("=") ?? continue
+        let (n, v) = (q[..at].clone(), css.number(q[(at + 1)..].clone()) ?? 0.0)
+        let (low, high): (f64, f64) = match n { "frequency" => (if sort == "OscillatorNode" { -half } else { 0.0 }, half), "detune" => (-153600.0, 153600.0), "pan" => (-1.0, 1.0), "delayTime" => (0.0, 1.0), "threshold" => (-100.0, 0.0), "knee" => (0.0, 40.0), "ratio" => (1.0, 20.0), "attack" | "release" => (0.0, 1.0), _ => (-FAR, FAR) }
+        let knob_ = audio_param(c, v, low, high)
+        hide(c, knob_, "#context", ctx)
+        put(o, named(c, n), knob_, ALL)
+    } } }
+    for (k_, all) in AUDIO_SAYS { if k_ == sort { for q in all.split(" ") {
+        let at = q.find(":") ?? continue
+        let s = q[(at + 1)..].clone()
+        put(o, named(c, q[..at].clone()), match s { "null" => NULL, "true" => TRUE, "false" => FALSE, _ => match css.number(s) { .Some(n) => num(n), .None => words(c, s) } }, ALL)
+    } } }
+    o
+}
+priv fn audio_rate(c: u64, ctx: u64) -> f64 needs { std.Unsafe, k.Sys } { let n = hidden_num(c, ctx, "#rate"); if n > 0.0 { n } else { 48000.0 } }
+priv fn audio_now(c: u64, ctx: u64) -> f64 needs { guest.App } {
+    let at = hidden_num(c, ctx, "#at")
+    if is_num(hidden(c, ctx, "#since")) { at + (page_ms(c) - hidden_num(c, ctx, "#since")) / 1000.0 } else { at }
+}
+priv fn context_made(c: u64, sort: str, rate: f64, channels: u64) -> u64 needs { guest.App } {
+    let o = web_object(c, sort)
+    hide(c, o, "#rate", num(rate))
+    hide(c, o, "#sort", words(c, sort))
+    let to = audio_node(c, o, "AudioDestinationNode", 1, 0)
+    put(to, named(c, "maxChannelCount"), count(channels), ALL)
+    put(to, named(c, "channelCount"), count(channels), ALL)
+    put(o, named(c, "destination"), to, ALL)
+    put(o, named(c, "sampleRate"), num(rate), ALL)
+    let ear = web_object(c, "AudioListener")
+    for q in "positionX=0 positionY=0 positionZ=0 forwardX=0 forwardY=0 forwardZ=-1 upX=0 upY=1 upZ=0".split(" ") { put(ear, named(c, q[..(q.find("=") ?? 0)].clone()), audio_param(c, css.number(q[((q.find("=") ?? 0) + 1)..].clone()) ?? 0.0, -FAR, FAR), ALL) }
+    put(o, named(c, "listener"), ear, ALL)
+    put(o, named(c, "audioWorklet"), web_object(c, "AudioWorklet"), ALL)
+    put(o, named(c, "onstatechange"), NULL, ALL)
+    hide(c, o, "#sources", list(c, []))
+    o
+}
+priv fn audio_makes(mut r: Run, what: str, x: u64, y: u64, z_: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    match what {
+        "AudioContext" | "webkitAudioContext" => {
+            let rate = option(mut r, x, "sampleRate")?
+            let o = context_made(c, "AudioContext", if rate == UNDEF { 48000.0 } else { number(mut r, rate)? }, 2)
+            put(o, named(c, "baseLatency"), num(0.0026666666666666666), ALL)
+            put(o, named(c, "outputLatency"), count(0), ALL)
+            hide(c, o, "#state", words(c, "suspended"))
+            if may_sound(c) { context_runs(mut r, o, true) }
+            return o
+        }
+        "OfflineAudioContext" => {
+            let (n, long, rate) = if is_object(x) { (option(mut r, x, "numberOfChannels")?, option(mut r, x, "length")?, option(mut r, x, "sampleRate")?) } else { (x, y, z_) }
+            let channels = if n == UNDEF { 1.0 } else { number(mut r, n)? }
+            let (m, z) = (number(mut r, long)?, number(mut r, rate)?)
+            if !(channels >= 1.0 && channels <= 32.0) || !(m >= 1.0) || !(z >= 3000.0 && z <= 384000.0) { let e = oops(mut r, "NotSupportedError", "The operation is not supported."); return throw_value(e)? }
+            let o = context_made(c, "OfflineAudioContext", z, channels.to_u64())
+            put(o, w(c, .Length), num(m.trunc()), ALL)
+            put(o, named(c, "oncomplete"), NULL, ALL)
+            hide(c, o, "#state", words(c, "suspended"))
+            return o
+        }
+        "AudioBuffer" => {
+            let channels = option(mut r, x, "numberOfChannels")?
+            let (m, z) = (number(mut r, option(mut r, x, "length")?)?, number(mut r, option(mut r, x, "sampleRate")?)?)
+            return buffer_made(c, if channels == UNDEF { 1 } else { number(mut r, channels)?.to_u64() }, m.to_u64(), z)
+        }
+        "PeriodicWave" => { let o = web_object(c, "PeriodicWave"); hide(c, o, "#real", option(mut r, y, "real")?); hide(c, o, "#imag", option(mut r, y, "imag")?); hide(c, o, "#plain", bool_(truth(option(mut r, y, "disableNormalization")?))); return o }
+        _ => {}
+    }
+    if !is_object(x) || !is_object(hidden(c, x, "#sources")) { return wrong(mut r, .TypeError, "Argument 1 ('context') to the $what constructor must be an instance of BaseAudioContext")? }
+    let (ins, outs): (u64, u64) = match what {
+        "OscillatorNode" | "AudioBufferSourceNode" | "ConstantSourceNode" | "MediaElementAudioSourceNode" | "MediaStreamAudioSourceNode" => (0, 1)
+        "ChannelSplitterNode" => (1, { let n = option(mut r, y, "numberOfOutputs")?; if n == UNDEF { 6 } else { number(mut r, n)?.to_u64() } })
+        "ChannelMergerNode" => ({ let n = option(mut r, y, "numberOfInputs")?; if n == UNDEF { 6 } else { number(mut r, n)?.to_u64() } }, 1)
+        "MediaStreamAudioDestinationNode" => (1, 0)
+        _ => (1, 1)
+    }
+    let o = audio_node(c, x, what, ins, outs)
+    if what == "AnalyserNode" { for (n, v) in [("minDecibels", -100.0f64), ("maxDecibels", -30.0), ("smoothingTimeConstant", 0.8)] { put(o, named(c, n), num(v), ALL) }; hide(c, o, "#size", count(2048)) }
+    if what == "DynamicsCompressorNode" { put(o, named(c, "reduction"), count(0), ALL) }
+    if what == "AudioWorkletNode" { let m = kept(c, "MessagePort"); put(o, named(c, "port"), if is_object(m) { web_object(c, "MessagePort") } else { plain(c) }, ALL); put(o, named(c, "parameters"), { let maker = web_class(c, "Map"); construct(mut r, maker, [], maker)? }, ALL) }
+    if what == "ScriptProcessorNode" { put(o, named(c, "bufferSize"), option(mut r, y, "bufferSize")?, ALL); put(o, named(c, "onaudioprocess"), NULL, ALL) }
+    // What the options say goes where it belongs.
+    if is_object(y) { for n in own_names(y) {
+        let at = place(o, n)
+        let v = get(mut r, y, n)?
+        if v == UNDEF { continue }
+        if str_of(n) == "maxDelayTime" { put(k.r64(place(o, named(c, "delayTime")) + 8), named(c, "maxValue"), v, ALL); continue }
+        if str_of(n) == "feedforward" || str_of(n) == "feedback" { hide(c, o, "#${str_of(n)}", v); continue }
+        if str_of(n) == "fftSize" { hide(c, o, "#size", v); continue }
+        if str_of(n) == "mediaElement" || str_of(n) == "mediaStream" { put(o, n, v, ALL); continue }
+        if at == 0 || str_of(n).starts_with("number") { continue }
+        let had = k.r64(at + 8)
+        if is_object(had) && is_num(hidden(c, had, "#v")) { hide(c, had, "#v", num(number(mut r, v)?)) } else { put(o, n, v, ALL) }
+    } }
+    o
+}
+priv fn buffer_made(c: u64, channels: u64, n: u64, rate: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = web_object(c, "AudioBuffer")
+    for (key, x) in [("sampleRate", num(rate)), ("length", count(n)), ("duration", num(n.to_f64() / rate)), ("numberOfChannels", count(channels))] { put(o, named(c, key), x, ALL) }
+    hide(c, o, "#channels", list(c, [new_view(c, 7, new_bytes(c, n * 4), 0, n) for _ in 0..channels]))
+    o
+}
+/// The names of `create…`, and what each makes.
+priv fn audio_creates(mut r: Run, ctx: u64, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let x = a.get(0)
+    let o = plain(c)
+    let sort = match what {
+        "createBufferSource" => "AudioBufferSourceNode"
+        "createMediaElementSource" => { put(o, named(c, "mediaElement"), x, ALL); "MediaElementAudioSourceNode" }
+        "createMediaStreamSource" => { put(o, named(c, "mediaStream"), x, ALL); "MediaStreamAudioSourceNode" }
+        "createMediaStreamDestination" => "MediaStreamAudioDestinationNode"
+        "createScriptProcessor" => { put(o, named(c, "bufferSize"), if x == UNDEF || x == count(0) { count(2048) } else { x }, ALL); "ScriptProcessorNode" }
+        "createBiquadFilter" => "BiquadFilterNode"
+        "createIIRFilter" => { put(o, named(c, "feedforward"), x, ALL); put(o, named(c, "feedback"), a.get(1), ALL); "IIRFilterNode" }
+        "createDelay" => { if x != UNDEF { put(o, named(c, "maxDelayTime"), x, ALL) }; "DelayNode" }
+        "createChannelSplitter" => { if x != UNDEF { put(o, named(c, "numberOfOutputs"), x, ALL) }; "ChannelSplitterNode" }
+        "createChannelMerger" => { if x != UNDEF { put(o, named(c, "numberOfInputs"), x, ALL) }; "ChannelMergerNode" }
+        _ => "${what[6..]}Node"
+    }
+    audio_makes(mut r, sort, ctx, o, UNDEF)?
+}
+priv fn context_runs(mut r: Run, o: u64, runs: bool) needs { guest.App } {
+    let c = r.c
+    if (str_of(hidden(c, o, "#state")) == "running") == runs { return }
+    hide(c, o, "#at", num(audio_now(c, o)))
+    hide(c, o, "#since", if runs { num(page_ms(c)) } else { UNDEF })
+    hide(c, o, "#state", words(c, if runs { "running" } else { "suspended" }))
+    web_soon(c, "tellsLate", list(c, [o, event(c, "statechange", false)]))
+    if runs {
+        for s in items_of(hidden(c, o, "#sources")) { source_waits(c, s) }
+        let all = hidden(c, o, "#promises")
+        hide(c, o, "#promises", UNDEF)
+        if is_object(all) { for p in items_of(all) { resolve(mut r, p, UNDEF) } }
+    }
+}
+/// A page has been touched: contexts that waited for that begin.
+priv fn contexts_begin(mut r: Run) needs { guest.App } {
+    let all = kept(r.c, "contexts that wait")
+    if !is_object(all) || count_of(all) == 0 { return }
+    keep(r.c, "contexts that wait", UNDEF)
+    for o in items_of(all) { if str_of(hidden(r.c, o, "#state")) == "suspended" { context_runs(mut r, o, true) } }
+}
+/// When a sound is over, in the time of its context; never is -1.
+priv fn source_ends(c: u64, s: u64) -> f64 needs { std.Unsafe, k.Sys } {
+    let from = hidden_num(c, s, "#from")
+    let stop = hidden(c, s, "#stop")
+    let end = if is_num(stop) { std.num.max(real(stop), from) } else { -1.0 }
+    if str_of(hidden(c, s, "#sort")) != "AudioBufferSourceNode" { return end }
+    let b = k.r64(place(s, named(c, "buffer")) + 8)
+    if !is_object(b) { return from }
+    if k.r64(place(s, named(c, "loop")) + 8) == TRUE { return end }
+    let rate = hidden_num(c, k.r64(place(s, named(c, "playbackRate")) + 8), "#v")
+    let long = real(k.r64(place(b, named(c, "duration")) + 8)) - hidden_num(c, s, "#offset")
+    if is_num(hidden(c, s, "#long")) { long = std.num.min(long, hidden_num(c, s, "#long")) }
+    let own = from + std.num.max(long, 0.0) / std.num.max(rate.abs(), 1.0e-6)
+    if end >= 0.0 { std.num.min(end, own) } else { own }
+}
+priv fn source_waits(c: u64, s: u64) needs { guest.App } {
+    let ctx = k.r64(place(s, named(c, "context")) + 8)
+    if str_of(hidden(c, ctx, "#state")) != "running" { return }
+    let end = source_ends(c, s)
+    if end < 0.0 { return }
+    let n = hidden_num(c, s, "#round") + 1.0
+    hide(c, s, "#round", num(n))
+    web_later(c, "soundOver", list(c, [s, num(n)]), std.num.max(end - audio_now(c, ctx), 0.0) * 1000.0)
+}
+priv fn sound_over(mut r: Run, job: u64) needs { guest.App } {
+    let c = r.c
+    let s = item(job, 0)
+    if hidden(c, s, "#round") != item(job, 1) || hidden(c, s, "#over") == TRUE { return }
+    let ctx = k.r64(place(s, named(c, "context")) + 8)
+    if str_of(hidden(c, ctx, "#state")) != "running" { return }
+    hide(c, s, "#over", TRUE)
+    hide(c, ctx, "#sources", list(c, [q for q in items_of(hidden(c, ctx, "#sources")) if q != s]))
+    tell_media(mut r, s, ["ended"])
+}
+priv fn params_of(c: u64, o: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } { [x for x in [k.r64(place(o, n) + 8) for n in own_names(o)] if is_object(x) && is_num(hidden(c, x, "#v"))] }
+priv fn audio_native(mut r: Run, whose: str, what: str, setting: bool, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (x, y) = (a.get(0), a.get(1))
+    match whose {
+        "BaseAudioContext" => {
+            if what == "createBuffer" { return buffer_made(c, number(mut r, x)?.to_u64(), number(mut r, y)?.to_u64(), number(mut r, a.get(2))?) }
+            if what == "createPeriodicWave" { let o = web_object(c, "PeriodicWave"); hide(c, o, "#real", x); hide(c, o, "#imag", y); hide(c, o, "#plain", bool_(truth(option(mut r, a.get(2), "disableNormalization")?))); return o }
+            if what.starts_with("create") { return audio_creates(mut r, this, what, a)? }
+            match what {
+                "state" => return hidden(c, this, "#state")
+                "currentTime" => return num(audio_now(c, this))
+                "decodeAudioData" => {
+                    let p = new_promise(c)
+                    let b = raw_bytes(c, x) ?? return wrong(mut r, .TypeError, "Argument 1 ('audioData') to BaseAudioContext.decodeAudioData must be an instance of ArrayBuffer")?
+                    let o = sound_decoded(c, b, audio_rate(c, this))
+                    if o == UNDEF {
+                        let e = oops(mut r, "EncodingError", "Decoding failed")
+                        reject(mut r, p, e)
+                        if callable(a.get(2)) { let _ = call(mut r, a.get(2), UNDEF, [e])? }
+                    } else { resolve(mut r, p, o); if callable(y) { let _ = call(mut r, y, UNDEF, [o])? } }
+                    return p
+                }
+                _ => {}
+            }
+        }
+        "AudioContext" => {
+            if what == "getOutputTimestamp" { let o = plain(c); put(o, named(c, "contextTime"), num(audio_now(c, this)), ALL); put(o, named(c, "performanceTime"), num(page_ms(c)), ALL); return o }
+            let p = new_promise(c)
+            let state = str_of(hidden(c, this, "#state"))
+            if state == "closed" { let e = oops(mut r, "InvalidStateError", "Context is closed"); reject(mut r, p, e); return p }
+            match what {
+                "resume" => {
+                    if state == "running" { resolve(mut r, p, UNDEF); return p }
+                    if !is_object(hidden(c, this, "#promises")) { hide(c, this, "#promises", list(c, [])) }
+                    append(c, hidden(c, this, "#promises"), p)
+                    if may_sound(c) { context_runs(mut r, this, true) } else { append(c, held_list(c, "contexts that wait"), this) }
+                }
+                "suspend" => { context_runs(mut r, this, false); resolve(mut r, p, UNDEF) }
+                _ => { context_runs(mut r, this, false); hide(c, this, "#state", words(c, "closed")); resolve(mut r, p, UNDEF) }
+            }
+            return p
+        }
+        "OfflineAudioContext" => {
+            let p = new_promise(c)
+            if what == "startRendering" {
+                if hidden(c, this, "#ran") == TRUE { let e = oops(mut r, "InvalidStateError", "Rendering was already started"); reject(mut r, p, e); return p }
+                hide(c, this, "#ran", TRUE)
+                let to = k.r64(place(this, named(c, "destination")) + 8)
+                let n = real(k.r64(place(this, w(c, .Length)) + 8)).to_u64()
+                let channels = real(k.r64(place(to, named(c, "channelCount")) + 8)).to_u64()
+                let b = buffer_made(c, channels, n, audio_rate(c, this))
+                render_all(mut r, to, b, channels, n)
+                hide(c, this, "#at", num(n.to_f64() / audio_rate(c, this)))
+                hide(c, this, "#state", words(c, "closed"))
+                resolve(mut r, p, b)
+                let e = event_of(c, "Event", "complete", false)
+                put(e, named(c, "renderedBuffer"), b, ALL)
+                web_soon(c, "tellsLate", list(c, [this, e]))
+            } else { resolve(mut r, p, UNDEF) }
+            return p
+        }
+        "AudioNode" => {
+            if what == "connect" {
+                if !is_object(x) || !is_object(hidden(c, x, "#in")) { return wrong(mut r, .TypeError, "Type error")? }
+                let (from, to) = (if y == UNDEF { 0.0 } else { number(mut r, y)? }, if a.get(2) == UNDEF { 0.0 } else { number(mut r, a.get(2))? })
+                let is_param = is_num(hidden(c, x, "#v"))
+                if from < 0.0 || from >= real(get_named(mut r, this, "numberOfOutputs")?) || !is_param && (to < 0.0 || to >= real(get_named(mut r, x, "numberOfInputs")?)) { let e = oops(mut r, "IndexSizeError", "The index is not in the allowed range."); return throw_value(e)? }
+                let l = hidden(c, x, "#in")
+                if !items_of(l).any({ q => item(q, 0) == this && real(item(q, 1)) == from && real(item(q, 2)) == to }) { append(c, l, list(c, [this, num(from), num(to)])); append(c, held_list_of(c, this, "#to"), x) }
+                return if is_param { UNDEF } else { x }
+            }
+            for z in items_of(held_list_of(c, this, "#to")) {
+                if is_object(x) && z != x { continue }
+                hide(c, z, "#in", list(c, [q for q in items_of(hidden(c, z, "#in")) if item(q, 0) != this || is_num(x) && real(item(q, 1)) != real(x)]))
+            }
+            if x == UNDEF { hide(c, this, "#to", list(c, [])) }
+        }
+        "AudioParam" => return param_native(mut r, what, setting, this, a)?
+        "AudioScheduledSourceNode" => {
+            let ctx = k.r64(place(this, named(c, "context")) + 8)
+            let at = if x == UNDEF { 0.0 } else { number(mut r, x)? }
+            if at < 0.0 { return wrong(mut r, .RangeError, "when must be a non-negative number")? }
+            if what == "start" {
+                if is_num(hidden(c, this, "#from")) { let e = oops(mut r, "InvalidStateError", "Cannot call start() more than once"); return throw_value(e)? }
+                hide(c, this, "#from", num(std.num.max(at, audio_now(c, ctx))))
+                hide(c, this, "#offset", num(if y == UNDEF { 0.0 } else { number(mut r, y)? }))
+                if a.get(2) != UNDEF { hide(c, this, "#long", num(number(mut r, a.get(2))?)) }
+                append(c, hidden(c, ctx, "#sources"), this)
+            } else {
+                if !is_num(hidden(c, this, "#from")) { let e = oops(mut r, "InvalidStateError", "cannot call stop without calling start first."); return throw_value(e)? }
+                hide(c, this, "#stop", num(std.num.max(at, audio_now(c, ctx))))
+            }
+            source_waits(c, this)
+        }
+        "OscillatorNode" => { hide(c, this, "#wave", x); put(this, named(c, "type"), words(c, "custom"), ALL) }
+        "BiquadFilterNode" => {
+            let n = get_word(x, D)
+            let sort = str_for(mut r, get_named(mut r, this, "type")?)?
+            let v = [hidden_num(c, get_named(mut r, this, q)?, "#v") for q in ["frequency", "detune", "Q", "gain"]]
+            let rate = audio_rate(c, get_named(mut r, this, "context")?)
+            let q = biquad(sort, v[0] * std.f64.pow(2.0, v[1] / 1200.0) / (rate / 2.0), v[2], v[3])
+            for i in 0..n {
+                let f = k.rf32(view_at(x) + 4 * i).to_f64() * 2.0 / rate * std.f64.PI
+                if f < 0.0 || f > std.f64.PI { k.wf32(view_at(y) + 4 * i, std.f64.NAN.to_f32()); k.wf32(view_at(a.get(2)) + 4 * i, std.f64.NAN.to_f32()); continue }
+                let (c1, s1, c2, s2) = (f.cos(), -f.sin(), (2.0 * f).cos(), -(2.0 * f).sin())
+                let (ar, ai, br, bi) = (q[0] + q[1] * c1 + q[2] * c2, q[1] * s1 + q[2] * s2, 1.0 + q[3] * c1 + q[4] * c2, q[3] * s1 + q[4] * s2)
+                let m = br * br + bi * bi
+                let (re, im) = ((ar * br + ai * bi) / m, (ai * br - ar * bi) / m)
+                k.wf32(view_at(y) + 4 * i, (re * re + im * im).sqrt().to_f32())
+                k.wf32(view_at(a.get(2)) + 4 * i, std.f64.atan2(im, re).to_f32())
+            }
+        }
+        "AnalyserNode" => {
+            let size = hidden_num(c, this, "#size")
+            match what {
+                "fftSize" => {
+                    if !setting { return num(size) }
+                    let n = number(mut r, x)?
+                    if !(n >= 32.0 && n <= 32768.0) || n.to_u64() & (n.to_u64() - 1) != 0 { return no_such_place(mut r)? }
+                    hide(c, this, "#size", num(n))
+                }
+                "frequencyBinCount" => return num(size / 2.0)
+                _ => if is(x, .View) { for i in 0..get_word(x, D) { if what == "getByteTimeDomainData" { k.w8(view_at(x) + i, 128) } else if what == "getByteFrequencyData" { k.w8(view_at(x) + i, 0) } else { k.wf32(view_at(x) + 4 * i, if what == "getFloatFrequencyData" { -std.f64.INFINITY.to_f32() } else { 0.0 }) } } }
+            }
+        }
+        "PannerNode" => { let first = if what == "setPosition" { "position" } else { "orientation" }; for (i, n) in [(0u64, "X"), (1, "Y"), (2, "Z")] { hide(c, get_named(mut r, this, "$first$n")?, "#v", num(number(mut r, a.get(i))?)) } }
+        "AudioListener" => { let all: Vec<str> = if what == "setPosition" { ["positionX", "positionY", "positionZ"] } else { ["forwardX", "forwardY", "forwardZ", "upX", "upY", "upZ"] }; for i in 0..all.len() { hide(c, get_named(mut r, this, all[i])?, "#v", num(number(mut r, a.get(i))?)) } }
+        "AudioWorklet" => return settled(mut r, UNDEF)
+        "AudioBuffer" => {
+            let all = hidden(c, this, "#channels")
+            let channel = if what == "getChannelData" { x } else { y }
+            let i = number(mut r, channel)?
+            if !(i >= 0.0 && i < count_of(all).to_f64()) { return no_such_place(mut r)? }
+            let v = item(all, i.to_u64())
+            if what == "getChannelData" { return v }
+            let from = if a.get(2) == UNDEF { 0 } else { number(mut r, a.get(2))?.to_u64() }
+            if from >= get_word(v, D) { return UNDEF }
+            let n = std.num.min(get_word(v, D) - from, get_word(x, D))
+            if what == "copyToChannel" { k.Sys.memmove(view_at(v) + from * 4, view_at(x), n * 4) } else { k.Sys.memmove(view_at(x), view_at(v) + from * 4, n * 4) }
+        }
+        _ => {}
+    }
+    UNDEF
+}
+priv fn held_list_of(c: u64, o: u64, name: str) -> u64 needs { std.Unsafe, k.Sys } { if !is_object(hidden(c, o, name)) { hide(c, o, name, list(c, [])) }; hidden(c, o, name) }
+/// The samples of a file, at the rate that is wanted. Those that need a decoder are as long as they should be, and silent.
+priv fn sound_decoded(c: u64, b: [u8], rate: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    let s = media.sound(b) ?? return UNDEF
+    if s.frames == 0 || s.rate <= 0.0 { return UNDEF }
+    let n = (s.frames.to_f64() * rate / s.rate).round().to_u64()
+    let o = buffer_made(c, std.num.max(s.channels, 1), n, rate)
+    if s.format != "lpcm" { return o }
+    for j in 0..s.channels {
+        let to = view_at(item(hidden(c, o, "#channels"), j))
+        for i in 0..n {
+            let at = i.to_f64() * s.rate / rate
+            let q = at.to_u64()
+            let x = s.sample(b, std.num.min(q, s.frames - 1), j)
+            let z = if q + 1 < s.frames { s.sample(b, q + 1, j) } else { x }
+            k.wf32(to + 4 * i, (x + (z - x) * (at - at.floor())).to_f32())
+        }
+    }
+    o
+}
+
+// ---- parameters ----
+
+struct Told { what: u8, at: f64, v: f64, more: f64, curve: Vec<f64> }
+/// Its value at a time, as far as only itself is asked.
+fn told_at(base: f64, all: [Told], t: f64) -> f64 {
+    let v = base
+    let from = 0.0f64
+    for i in 0..all.len() {
+        let e: view Told = all[i]
+        if e.at > t {
+            // On the way to this one, if it is one that is reached slowly.
+            if e.what == 'l' { return if i == 0 { v } else { v + (e.v - v) * (t - from) / std.num.max(e.at - from, 1.0e-12) } }
+            if e.what == 'e' { return if i == 0 || v * e.v <= 0.0 { v } else { v * std.f64.pow(e.v / v, (t - from) / std.num.max(e.at - from, 1.0e-12)) } }
+            return v
+        }
+        match e.what {
+            't' => {
+                let end = if i + 1 < all.len() { std.num.min(all[i + 1].at, t) } else { t }
+                v = if e.more <= 0.0 { e.v } else { e.v + (v - e.v) * (-(end - e.at) / e.more).exp() }
+                from = end
+                continue
+            }
+            'c' => {
+                let n = e.curve.len()
+                let end = if i + 1 < all.len() { std.num.min(all[i + 1].at, t) } else { t }
+                if end < e.at + e.more {
+                    let q = (end - e.at) / e.more * (n - 1).to_f64()
+                    let j = std.num.min(q.to_u64(), n - 2)
+                    v = e.curve[j] + (e.curve[j + 1] - e.curve[j]) * (q - j.to_f64())
+                    from = end
+                } else { v = e.curve[n - 1]; from = e.at + e.more }
+                continue
+            }
+            _ => v = e.v
+        }
+        from = e.at
+    }
+    v
+}
+priv fn told_of(c: u64, p: u64) -> Vec<Told> needs { std.Unsafe, k.Sys } {
+    let out: Vec<Told> = []
+    for q in items_of(hidden(c, p, "#says")) {
+        let curve: Vec<f64> = if is_object(item(q, 4)) { [real(z) for z in items_of(item(q, 4))] } else { [] }
+        out.push(Told { what: str_of(item(q, 0)).byte(0), at: real(item(q, 1)), v: real(item(q, 2)), more: real(item(q, 3)), curve })
+    }
+    out
+}
+priv fn param_native(mut r: Run, what: str, setting: bool, p: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let x = a.get(0)
+    if what == "value" {
+        if !setting { return if count_of(hidden(c, p, "#says")) == 0 { hidden(c, p, "#v") } else { num(told_at(hidden_num(c, p, "#v"), told_of(c, p), if is_object(hidden(c, p, "#context")) { audio_now(c, hidden(c, p, "#context")) } else { 0.0 }).to_f32().to_f64()) } }
+        let v = number(mut r, x)?.to_f32().to_f64()
+        let (low, high) = (number(mut r, get_named(mut r, p, "minValue")?)?, number(mut r, get_named(mut r, p, "maxValue")?)?)
+        hide(c, p, "#v", num(std.num.max(std.num.min(v, high), low)))
+        return UNDEF
+    }
+    let l = hidden(c, p, "#says")
+    if what == "cancelScheduledValues" || what == "cancelAndHoldAtTime" {
+        let t = number(mut r, x)?
+        let v = told_at(hidden_num(c, p, "#v"), told_of(c, p), t)
+        let rest = [q for q in items_of(l) if real(item(q, 1)) < t]
+        if what == "cancelAndHoldAtTime" { rest.push(list(c, [words(c, "s"), num(t), num(v), count(0), UNDEF])) }
+        hide(c, p, "#says", list(c, rest))
+        return p
+    }
+    let (v, t) = (if what == "setValueCurveAtTime" { 0.0 } else { number(mut r, x)? }, number(mut r, a.get(1))?)
+    if t < 0.0 { return wrong(mut r, .RangeError, "${if what.starts_with("set") { "startTime" } else { "endTime" }} must be a non-negative number")? }
+    if what == "exponentialRampToValueAtTime" && v == 0.0 { return wrong(mut r, .RangeError, "value cannot be 0")? }
+    let more = if a.get(2) == UNDEF { 0.0 } else { number(mut r, a.get(2))? }
+    let one = list(c, [words(c, match what { "setValueAtTime" => "s", "linearRampToValueAtTime" => "l", "exponentialRampToValueAtTime" => "e", "setTargetAtTime" => "t", _ => "c" }), num(t), num(v), num(more), if what == "setValueCurveAtTime" { list(c, all_of(mut r, x)?) } else { UNDEF }])
+    let all: Vec<u64> = []
+    let done = false
+    for q in items_of(l) { if !done && real(item(q, 1)) > t { all.push(one); done = true }; all.push(q) }
+    if !done { all.push(one) }
+    hide(c, p, "#says", list(c, all))
+    p
+}
+
+// ---- what comes out ----
+
+const BLOCK: u64 = 128
+struct Knob { base: f64, says: Vec<Told>, from: Vec<(u64, u64)> }
+/// One node while it is worked out. `n` are its numbers, `held` what it remembers, `out` its outputs with their channels.
+struct Unit { sort: str, way: str, ins: Vec<(u64, u64, u64)>, inputs: u64, outputs: u64, explicit: u64, knobs: Vec<Knob>, n: Vec<f64>, held: Vec<Vec<f64>>, out: Vec<Vec<Vec<f64>>>, turn: u64, busy: bool }
+struct Player { units: Vec<Unit>, rate: f64, turn: u64 }
+
+/// `[b0 b1 b2 a1 a2]` of a filter; `f` is a share of half the rate.
+fn biquad(sort: str, f: f64, q: f64, gain: f64) -> [f64; 5] {
+    let f = std.num.max(std.num.min(f, 1.0), 0.0)
+    let w = std.f64.PI * f
+    let (cs, sn) = (w.cos(), w.sin())
+    let a = std.f64.pow(10.0, gain / 40.0)
+    match sort {
+        "lowpass" => {
+            if f >= 1.0 { return [1.0, 0.0, 0.0, 0.0, 0.0] }
+            if f <= 0.0 { return [0.0, 0.0, 0.0, 0.0, 0.0] }
+            let al = sn / (2.0 * std.f64.pow(10.0, q / 20.0))
+            over([(1.0 - cs) / 2.0, 1.0 - cs, (1.0 - cs) / 2.0], [1.0 + al, -2.0 * cs, 1.0 - al])
+        }
+        "highpass" => {
+            if f >= 1.0 { return [0.0, 0.0, 0.0, 0.0, 0.0] }
+            if f <= 0.0 { return [1.0, 0.0, 0.0, 0.0, 0.0] }
+            let al = sn / (2.0 * std.f64.pow(10.0, q / 20.0))
+            over([(1.0 + cs) / 2.0, -(1.0 + cs), (1.0 + cs) / 2.0], [1.0 + al, -2.0 * cs, 1.0 - al])
+        }
+        "lowshelf" | "highshelf" => {
+            let low = sort == "lowshelf"
+            if f >= 1.0 { return [if low { a * a } else { 1.0 }, 0.0, 0.0, 0.0, 0.0] }
+            if f <= 0.0 { return [if low { 1.0 } else { a * a }, 0.0, 0.0, 0.0, 0.0] }
+            let z = 2.0 * a.sqrt() * sn / 2.0 * 2.0f64.sqrt()
+            let s = if low { 1.0 } else { -1.0 }
+            over([a * (a + 1.0 - s * (a - 1.0) * cs + z), s * 2.0 * a * (a - 1.0 - s * (a + 1.0) * cs), a * (a + 1.0 - s * (a - 1.0) * cs - z)], [a + 1.0 + s * (a - 1.0) * cs + z, -s * 2.0 * (a - 1.0 + s * (a + 1.0) * cs), a + 1.0 + s * (a - 1.0) * cs - z])
+        }
+        "peaking" => {
+            if f >= 1.0 || f <= 0.0 { return [1.0, 0.0, 0.0, 0.0, 0.0] }
+            if q <= 0.0 { return [a * a, 0.0, 0.0, 0.0, 0.0] }
+            let al = sn / (2.0 * q)
+            over([1.0 + al * a, -2.0 * cs, 1.0 - al * a], [1.0 + al / a, -2.0 * cs, 1.0 - al / a])
+        }
+        _ => {
+            if f >= 1.0 || f <= 0.0 { return [if sort == "bandpass" { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0, 0.0] }
+            if q <= 0.0 { return [if sort == "bandpass" { 1.0 } else if sort == "notch" { 0.0 } else { -1.0 }, 0.0, 0.0, 0.0, 0.0] }
+            let al = sn / (2.0 * q)
+            over(match sort { "bandpass" => [al, 0.0, -al], "notch" => [1.0, -2.0 * cs, 1.0], _ => [1.0 - al, -2.0 * cs, 1.0 + al] }, [1.0 + al, -2.0 * cs, 1.0 - al])
+        }
+    }
+}
+fn over(b: [f64; 3], a: [f64; 3]) -> [f64; 5] { [b[0] / a[0], b[1] / a[0], b[2] / a[0], a[1] / a[0], a[2] / a[0]] }
+
+priv fn floats_in(v: u64) -> Vec<f64> needs { std.Unsafe } { if is(v, .View) { [k.rf32(view_at(v) + 4 * i).to_f64() for i in 0..get_word(v, D)] } else if is_object(v) { [real(q) for q in items_of(v)] } else { [] } }
+priv fn unit_of(c: u64, o: u64, mut p: Player, mut have: Vec<u64>) -> u64 needs { std.Unsafe, k.Sys } {
+    for i in 0..have.len() { if have[i] == o { return i } }
+    let i = have.len()
+    have.push(o)
+    let sort = str_of(hidden(c, o, "#sort"))
+    p.units.push(Unit { sort: sort.clone(), way: "", ins: [], inputs: 1, outputs: 1, explicit: 0, knobs: [], n: [], held: [], out: [], turn: 0, busy: false })
+    let u = Unit { sort: sort.clone(), way: "", ins: [], inputs: audio_num(c, o, "numberOfInputs"), outputs: audio_num(c, o, "numberOfOutputs"), explicit: 0, knobs: [], n: [], held: [], out: [], turn: 0, busy: false }
+    let t = audio_said(c, o, "type")
+    if is_text(t) { u.way = str_of(t) }
+    if str_of(audio_said(c, o, "channelCountMode")) == "explicit" && sort != "ChannelSplitterNode" { u.explicit = audio_num(c, o, "channelCount") }
+    match sort {
+        "OscillatorNode" => { u.n = [source_from(c, o), source_until(c, o), -1.0]; u.held = [wave_of(c, o, u.way)] }
+        "ConstantSourceNode" => u.n = [source_from(c, o), source_until(c, o)]
+        "AudioBufferSourceNode" => {
+            let b = audio_said(c, o, "buffer")
+            if is_object(b) { u.held = [floats_in(q) for q in items_of(hidden(c, b, "#channels"))] }
+            let rate = if is_object(b) { real(audio_said(c, b, "sampleRate")) } else { p.rate }
+            u.n = [source_from(c, o), source_until(c, o), hidden_num(c, o, "#offset") * rate, rate / p.rate, if audio_said(c, o, "loop") == TRUE { 1.0 } else { 0.0 }, real(audio_said(c, o, "loopStart")) * rate, real(audio_said(c, o, "loopEnd")) * rate, if is_num(hidden(c, o, "#long")) { hidden_num(c, o, "#long") * rate } else { 1.0e18 }, 0.0]
+        }
+        "WaveShaperNode" => u.held = [floats_in(audio_said(c, o, "curve"))]
+        "ConvolverNode" => {
+            let b = audio_said(c, o, "buffer")
+            if is_object(b) { u.held = [floats_in(q) for q in items_of(hidden(c, b, "#channels"))] }
+            let (power, n) = (0.0f64, 0u64)
+            for q in u.held { for z in q { power += z * z; n += 1 } }
+            u.n = [if audio_said(c, o, "normalize") == TRUE && n > 0 { 0.00125 / std.num.max((power / n.to_f64()).sqrt(), 0.000125) * 44100.0 / p.rate } else { 1.0 }]
+        }
+        "IIRFilterNode" => u.held = [floats_in(hidden(c, o, "#feedforward")), floats_in(hidden(c, o, "#feedback"))]
+        "PannerNode" => {
+            u.way = str_of(audio_said(c, o, "distanceModel"))
+            u.n = [real(audio_said(c, o, q)) for q in ["refDistance", "maxDistance", "rolloffFactor", "coneInnerAngle", "coneOuterAngle", "coneOuterGain"]]
+            let ear = audio_said(c, audio_said(c, o, "context"), "listener")
+            for q in ["positionX", "positionY", "positionZ", "forwardX", "forwardY", "forwardZ", "upX", "upY", "upZ"] { u.n.push(hidden_num(c, audio_said(c, ear, q), "#v")) }
+        }
+        _ => {}
+    }
+    for q in params_of(c, o) {
+        let from: Vec<(u64, u64)> = []
+        for z in items_of(hidden(c, q, "#in")) { from.push((unit_of(c, item(z, 0), mut p, mut have), real(item(z, 1)).to_u64())) }
+        u.knobs.push(Knob { base: hidden_num(c, q, "#v"), says: told_of(c, q), from })
+    }
+    for z in items_of(hidden(c, o, "#in")) { u.ins.push((unit_of(c, item(z, 0), mut p, mut have), real(item(z, 1)).to_u64(), real(item(z, 2)).to_u64())) }
+    p.units[i] = u
+    i
+}
+priv fn audio_said(c: u64, o: u64, n: str) -> u64 needs { std.Unsafe, k.Sys } { let at = place(o, named(c, n)); if at == 0 { UNDEF } else { k.r64(at + 8) } }
+priv fn audio_num(c: u64, o: u64, n: str) -> u64 needs { std.Unsafe, k.Sys } { let x = audio_said(c, o, n); if is_num(x) { real(x).to_u64() } else { 0 } }
+priv fn source_from(c: u64, o: u64) -> f64 needs { std.Unsafe, k.Sys } { let x = hidden(c, o, "#from"); if is_num(x) { real(x) } else { 1.0e18 } }
+priv fn source_until(c: u64, o: u64) -> f64 needs { std.Unsafe, k.Sys } { let x = hidden(c, o, "#stop"); if is_num(x) { real(x) } else { 1.0e18 } }
+/// The strength of each overtone, first those of cosines, then as many of sines.
+priv fn wave_of(c: u64, o: u64, way: str) -> Vec<f64> needs { std.Unsafe, k.Sys } {
+    let own = hidden(c, o, "#wave")
+    if way == "custom" && is_object(own) {
+        let (re, im) = (floats_in(hidden(c, own, "#real")), floats_in(hidden(c, own, "#imag")))
+        let n = std.num.max(re.len(), im.len())
+        let out = [if i < re.len() { re[i] } else { 0.0 } for i in 0..n]
+        for i in 0..n { out.push(if i < im.len() { im[i] } else { 0.0 }) }
+        out.push(if hidden(c, own, "#plain") == TRUE { 1.0 } else { 0.0 })
+        return out
+    }
+    []
+}
+/// One round of a wave of so many overtones.
+fn wave_table(way: str, own: [f64], size: u64, most: u64) -> Vec<f64> {
+    let all = [0.0f64 for _ in 0..size]
+    let n = if own.is_empty() { most } else { std.num.min(most, own.len() / 2 - 1) }
+    // Most of the work is the angles: once is enough.
+    let turn = [2.0 * std.f64.PI * i.to_f64() / size.to_f64() for i in 0..size]
+    let (cs, sn) = ([t.cos() for t in turn], [t.sin() for t in turn])
+    for h in 1..(n + 1) {
+        let x = h.to_f64() * std.f64.PI
+        let (re, im): (f64, f64) = if !own.is_empty() { (own[h], own[own.len() / 2 + h]) } else { (0.0, match way {
+            "square" => if h % 2 == 1 { 4.0 / x } else { 0.0 }
+            "sawtooth" => 2.0 / x * if h % 2 == 1 { 1.0 } else { -1.0 }
+            "triangle" => if h % 2 == 1 { 8.0 / (x * x) * if h % 4 == 1 { 1.0 } else { -1.0 } } else { 0.0 }
+            _ => if h == 1 { 1.0 } else { 0.0 }
+        }) }
+        if re == 0.0 && im == 0.0 { continue }
+        for i in 0..size { let j = (i * h) % size; all[i] += re * cs[j] + im * sn[j] }
+    }
+    all
+}
+fn loudest(all: [f64]) -> f64 { let m = 0.0f64; for x in all { m = std.num.max(m, x.abs()) }; m }
+/// What a parameter is for each of the next samples.
+fn Player.knob(mut p: Player, i: u64, j: u64) -> Vec<f64> {
+    let start = p.turn * BLOCK
+    let rate = p.rate
+    let k_: view Knob = p.units[i].knobs[j]
+    let out: Vec<f64> = if k_.says.is_empty() { [k_.base for _ in 0..BLOCK] } else { [told_at(k_.base, k_.says, (start + q).to_f64() / rate) for q in 0..BLOCK] }
+    for (from, output) in k_.from.clone() {
+        let more = sounds_mixed([p.pull(from, output)], 1)
+        for q in 0..BLOCK { out[q] += more[0][q] }
+    }
+    out
+}
+/// The sum of several, with as many channels as asked, or as the one with most has if that is 0.
+fn sounds_mixed(all: [Vec<Vec<f64>>], channels: u64) -> Vec<Vec<f64>> {
+    let n = channels
+    if n == 0 { n = 1; for x in all { n = std.num.max(n, x.len()) } }
+    let out = [[0.0f64 for _ in 0..BLOCK] for _ in 0..n]
+    for x in all {
+        if x.is_empty() { continue }
+        if x.len() == 1 && n == 2 { for q in 0..BLOCK { out[0][q] += x[0][q]; out[1][q] += x[0][q] }; continue }
+        if x.len() == 2 && n == 1 { for q in 0..BLOCK { out[0][q] += (x[0][q] + x[1][q]) / 2.0 }; continue }
+        for j in 0..std.num.min(n, x.len()) { for q in 0..BLOCK { out[j][q] += x[j][q] } }
+    }
+    out
+}
+fn Player.input(mut p: Player, i: u64, input: u64, channels: u64) -> Vec<Vec<f64>> {
+    let all: Vec<Vec<Vec<f64>>> = []
+    for (from, output, to) in p.units[i].ins.clone() { if to == input { all.push(p.pull(from, output)) } }
+    sounds_mixed(all, channels)
+}
+fn Player.pull(mut p: Player, i: u64, output: u64) -> Vec<Vec<f64>> {
+    // Whoever is asked while it works is in a circle: then it is what it was one block ago.
+    if p.units[i].turn != p.turn + 1 && !p.units[i].busy {
+        p.units[i].busy = true
+        let out = p.work(i)
+        p.units[i].out = out
+        p.units[i].turn = p.turn + 1
+        p.units[i].busy = false
+    } 
+    p.units[i].out.get_cloned(output) ?? []
+}
+/// What a delay has kept, as far as it is there.
+fn Player.late(mut p: Player, i: u64) -> Vec<Vec<f64>> {
+    let by = p.knob(i, 0)
+    let start = p.turn * BLOCK
+    let out: Vec<Vec<f64>> = []
+    for h in 0..p.units[i].held.len() {
+        let had: view Vec<f64> = p.units[i].held[h]
+        let line: Vec<f64> = []
+        for q in 0..BLOCK {
+            let d = by[q] * p.rate
+            let at = (start + q).to_f64() - d
+            if at < 0.0 { line.push(0.0); continue }
+            let j = at.floor().to_u64()
+            let x = if j < had.len() { had[j] } else { 0.0 }
+            let y = if j + 1 < had.len() { had[j + 1] } else { x }
+            line.push(x + (y - x) * (at - at.floor()))
+        }
+        out.push(line)
+    }
+    if out.is_empty() { [[0.0 for _ in 0..BLOCK]] } else { out }
+}
+fn Player.work(mut p: Player, i: u64) -> Vec<Vec<Vec<f64>>> {
+    let start = p.turn * BLOCK
+    let rate = p.rate
+    let explicit = p.units[i].explicit
+    match p.units[i].sort.clone() {
+        "GainNode" => { let by = p.knob(i, 0); let x = p.input(i, 0, explicit); for j in 0..x.len() { for q in 0..BLOCK { x[j][q] *= by[q] } }; [x] }
+        "ConstantSourceNode" => { let v = p.knob(i, 0); let (a, b) = (p.units[i].n[0], p.units[i].n[1]); [[[{ let t = (start + q).to_f64() / rate; if t >= a - 1.0e-9 && t < b - 1.0e-9 { v[q] } else { 0.0 } } for q in 0..BLOCK]]] }
+        "OscillatorNode" => {
+            let (f, d) = (p.knob(i, 0), p.knob(i, 1))
+            let (a, b) = (p.units[i].n[0], p.units[i].n[1])
+            // Every third of an octave has a table of its own, with fewer overtones the higher it is; two are mixed.
+            let size: u64 = if rate <= 24000.0 { 2048 } else if rate <= 88200.0 { 4096 } else { 16384 }
+            let half = (size / 2).to_f64()
+            let ranges = 0.5 + 3.0 * (std.f64.log2(size.to_f64()))
+            let first = (f[0] * std.f64.pow(2.0, d[0] / 1200.0)).abs()
+            let tall = std.num.max(std.num.min(if first > 0.0 { 1.0 + 3.0 * std.f64.log2(first * half * 2.0 / rate) } else { 0.0 }, ranges.floor() - 1.0), 0.0)
+            let range = tall.floor()
+            if p.units[i].held.len() < 2 || p.units[i].n[2] != range {
+                let own = p.units[i].held[0].clone()
+                let way = p.units[i].way.clone()
+                if p.units[i].n.len() < 4 { p.units[i].n.push(if way == "sine" || !own.is_empty() && own[own.len() - 1] == 1.0 { 1.0 } else { loudest(wave_table(way, own, size, size / 2 - 1)) }) }
+                let by = p.units[i].n[3]
+                let more = [[x / by for x in wave_table(way, own, size, std.num.min((std.f64.pow(2.0, -(range + z) / 3.0) * half).to_u64(), size / 2 - 1))] for z in [0.0f64, 1.0]]
+                p.units[i].held = [own, more[0].clone(), if p.units[i].held.len() > 2 { p.units[i].held[2].clone() } else { [0.0] }, more[1].clone()]
+                p.units[i].n[2] = range
+            }
+            let at = p.units[i].held[2][0]
+            let blend = tall - range
+            let line: Vec<f64> = []
+            for q in 0..BLOCK {
+                let t = (start + q).to_f64() / rate
+                if t < a - 1.0e-9 || t >= b - 1.0e-9 { line.push(0.0); continue }
+                let x = at * size.to_f64()
+                let j = x.floor().to_u64() % size
+                let z = x - x.floor()
+                let (l, m, l2, m2) = (p.units[i].held[1][j], p.units[i].held[1][(j + 1) % size], p.units[i].held[3][j], p.units[i].held[3][(j + 1) % size])
+                line.push((l + (m - l) * z) * (1.0 - blend) + (l2 + (m2 - l2) * z) * blend)
+                at += f[q] * std.f64.pow(2.0, d[q] / 1200.0) / rate
+                at -= at.floor()
+            }
+            p.units[i].held[2][0] = at
+            [[line]]
+        }
+        "AudioBufferSourceNode" => {
+            let (f, d) = (p.knob(i, 0), p.knob(i, 1))
+            let n = p.units[i].n.clone()
+            let have = p.units[i].held.clone()
+            if have.is_empty() { return [[[0.0 for _ in 0..BLOCK]]] }
+            let long = have[0].len().to_f64()
+            let (low, high): (f64, f64) = if n[4] == 1.0 && n[6] > n[5] { (std.num.max(n[5], 0.0), std.num.min(n[6], long)) } else { (0.0, long) }
+            let out = [[0.0f64 for _ in 0..BLOCK] for _ in 0..have.len()]
+            let gone = n[8]
+            for q in 0..BLOCK {
+                let t = (start + q).to_f64() / rate
+                if t < n[0] - 1.0e-9 || t >= n[1] - 1.0e-9 || gone >= n[7] { continue }
+                let at = n[2] + gone
+                if n[4] == 1.0 { if at >= high { at = low + (at - low) % (high - low) } } else if at >= long { break }
+                let j = at.floor().to_u64()
+                for h in 0..have.len() {
+                    let x = have[h][std.num.min(j, have[h].len() - 1)]
+                    let next = if n[4] == 1.0 && (j + 1).to_f64() >= high { low.to_u64() } else { j + 1 }
+                    let y = if next < have[h].len() { have[h][next] } else { x }
+                    out[h][q] = x + (y - x) * (at - at.floor())
+                }
+                gone += f[q] * std.f64.pow(2.0, d[q] / 1200.0) * n[3]
+            }
+            p.units[i].n[8] = gone
+            [out]
+        }
+        "BiquadFilterNode" => {
+            let x = p.input(i, 0, explicit)
+            let v = [p.knob(i, j) for j in 0..4u64]
+            while p.units[i].held.len() < x.len() { p.units[i].held.push([0.0, 0.0, 0.0, 0.0]) }
+            let way = p.units[i].way.clone()
+            let half = rate / 2.0
+            let same = v.all({ l => l[0] == l[BLOCK - 1] })
+            let q_ = biquad(way, v[0][0] * std.f64.pow(2.0, v[1][0] / 1200.0) / half, v[2][0], v[3][0])
+            for j in 0..x.len() {
+                let m = p.units[i].held[j].clone()
+                for q in 0..BLOCK {
+                    let z = if same { q_ } else { biquad(way, v[0][q] * std.f64.pow(2.0, v[1][q] / 1200.0) / half, v[2][q], v[3][q]) }
+                    let y = z[0] * x[j][q] + z[1] * m[0] + z[2] * m[1] - z[3] * m[2] - z[4] * m[3]
+                    m = [x[j][q], m[0], y, m[2]]
+                    x[j][q] = y
+                }
+                p.units[i].held[j] = m
+            }
+            [x]
+        }
+        "IIRFilterNode" => {
+            let x = p.input(i, 0, explicit)
+            let (b, a) = (p.units[i].held[0].clone(), p.units[i].held[1].clone())
+            if a.is_empty() { return [x] }
+            while p.units[i].held.len() < 2 + 2 * x.len() { p.units[i].held.push([0.0 for _ in 0..20u64]) }
+            for j in 0..x.len() { for q in 0..BLOCK {
+                let y = b[0] * x[j][q]
+                for h in 1..b.len() { y += b[h] * p.units[i].held[2 + 2 * j][h - 1] }
+                for h in 1..a.len() { y -= a[h] * p.units[i].held[3 + 2 * j][h - 1] }
+                y /= a[0]
+                let h: u64 = 19
+                while h > 0 { p.units[i].held[2 + 2 * j][h] = p.units[i].held[2 + 2 * j][h - 1]; p.units[i].held[3 + 2 * j][h] = p.units[i].held[3 + 2 * j][h - 1]; h -= 1 }
+                p.units[i].held[2 + 2 * j][0] = x[j][q]
+                p.units[i].held[3 + 2 * j][0] = y
+                x[j][q] = y
+            } }
+            [x]
+        }
+        "DelayNode" => {
+            let x = p.input(i, 0, explicit)
+            while p.units[i].held.len() < x.len() { p.units[i].held.push([0.0 for _ in 0..start]) }
+            for j in 0..p.units[i].held.len() { for q in 0..BLOCK { p.units[i].held[j].push(if j < x.len() { x[j][q] } else { 0.0 }) } }
+            [p.late(i)]
+        }
+        "StereoPannerNode" => {
+            let by = p.knob(i, 0)
+            let x = p.input(i, 0, explicit)
+            let (l, r) = ([0.0f64 for _ in 0..BLOCK], [0.0f64 for _ in 0..BLOCK])
+            for q in 0..BLOCK {
+                let v = std.num.max(std.num.min(by[q], 1.0), -1.0)
+                if x.len() == 1 { let t = (v + 1.0) / 2.0 * std.f64.PI / 2.0; l[q] = x[0][q] * t.cos(); r[q] = x[0][q] * t.sin(); continue }
+                let t = (if v <= 0.0 { v + 1.0 } else { v }) * std.f64.PI / 2.0
+                if v <= 0.0 { l[q] = x[0][q] + x[1][q] * t.cos(); r[q] = x[1][q] * t.sin() } else { l[q] = x[0][q] * t.cos(); r[q] = x[1][q] + x[0][q] * t.sin() }
+            }
+            [[l, r]]
+        }
+        "PannerNode" => {
+            let x = p.input(i, 0, explicit)
+            let at = [p.knob(i, j)[0] for j in 0..6u64]
+            let (t, by) = heard_from(p.units[i].way, p.units[i].n, at)
+            let (l, r) = ([0.0f64 for _ in 0..BLOCK], [0.0f64 for _ in 0..BLOCK])
+            for q in 0..BLOCK {
+                if x.len() == 1 { let z = (t + 90.0) / 180.0 * std.f64.PI / 2.0; l[q] = x[0][q] * z.cos() * by; r[q] = x[0][q] * z.sin() * by; continue }
+                let z = (if t <= 0.0 { t + 90.0 } else { t }) / 90.0 * std.f64.PI / 2.0
+                if t <= 0.0 { l[q] = (x[0][q] + x[1][q] * z.cos()) * by; r[q] = x[1][q] * z.sin() * by } else { l[q] = x[0][q] * z.cos() * by; r[q] = (x[1][q] + x[0][q] * z.sin()) * by }
+            }
+            [[l, r]]
+        }
+        "WaveShaperNode" => {
+            let x = p.input(i, 0, explicit)
+            let curve = p.units[i].held[0].clone()
+            if curve.is_empty() { return [x] }
+            let top = (curve.len() - 1).to_f64()
+            for j in 0..x.len() { for q in 0..BLOCK {
+                let v = std.num.max(std.num.min((x[j][q] + 1.0) / 2.0 * top, top), 0.0)
+                let h = v.floor().to_u64()
+                let (a, b) = (curve[h], if h + 1 < curve.len() { curve[h + 1] } else { curve[h] })
+                x[j][q] = a + (b - a) * (v - v.floor())
+            } }
+            [x]
+        }
+        "ConvolverNode" => {
+            let x = p.input(i, 0, explicit)
+            let n = p.units[i].held.len()
+            if n == 0 { return [x] }
+            // What came in so far lies behind the answers, one line for each channel.
+            if p.units[i].turn == 0 { p.units[i].n = [p.units[i].n[0], n.to_f64()] }
+            let answers = p.units[i].n[1].to_u64()
+            while p.units[i].held.len() < answers + x.len() { p.units[i].held.push([0.0 for _ in 0..start]) }
+            for j in 0..x.len() { for q in 0..BLOCK { p.units[i].held[answers + j].push(x[j][q]) } }
+            let wide = std.num.max(answers, x.len())
+            let out: Vec<Vec<f64>> = []
+            for j in 0..wide {
+                let h: view Vec<f64> = p.units[i].held[std.num.min(j, answers - 1)]
+                let had: view Vec<f64> = p.units[i].held[answers + std.num.min(j, x.len() - 1)]
+                let line: Vec<f64> = []
+                for q in 0..BLOCK {
+                    let (at, sum) = (start + q, 0.0f64)
+                    for z in 0..std.num.min(h.len(), at + 1) { if h[z] != 0.0 { sum += h[z] * had[at - z] } }
+                    line.push(sum * p.units[i].n[0])
+                }
+                out.push(line)
+            }
+            [out]
+        }
+        "ChannelSplitterNode" => { let x = p.input(i, 0, 0); [if j < x.len() { [x[j].clone()] } else { [[0.0 for _ in 0..BLOCK]] } for j in 0..p.units[i].outputs] }
+        "ChannelMergerNode" => { let out: Vec<Vec<f64>> = []; for j in 0..p.units[i].inputs { let x = p.input(i, j, 1); out.push(x[0].clone()) }; [out] }
+        _ => [p.input(i, 0, explicit)]
+    }
+}
+/// From which side a sound comes, -90 to 90, and how much of it is left at this distance and in this direction.
+fn heard_from(way: str, n: [f64], at: [f64]) -> (f64, f64) {
+    let to = [at[0] - n[6], at[1] - n[7], at[2] - n[8]]
+    let far = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt()
+    let (f, u) = (of_length_one([n[9], n[10], n[11]]), of_length_one([n[12], n[13], n[14]]))
+    let right = of_length_one(crossed(f, u))
+    let up = crossed(right, f)
+    let t = 0.0f64
+    if far > 0.0 {
+        let s = of_length_one(to)
+        let above = dotted(s, up)
+        let flat = of_length_one([s[0] - above * up[0], s[1] - above * up[1], s[2] - above * up[2]])
+        let angle = 180.0 * std.f64.acos(std.num.max(std.num.min(dotted(flat, right), 1.0), -1.0)) / std.f64.PI
+        if dotted(flat, f) < 0.0 { angle = 360.0 - angle }
+        t = if angle >= 0.0 && angle <= 270.0 { 90.0 - angle } else { 450.0 - angle }
+        if t < -90.0 { t = -180.0 - t } else if t > 90.0 { t = 180.0 - t }
+    }
+    let (near, most, roll) = (n[0], n[1], n[2])
+    let by = match way {
+        "linear" => { let d = std.num.max(std.num.min(far, most), near); if most <= near { 1.0 } else { 1.0 - std.num.max(std.num.min(roll, 1.0), 0.0) * (d - near) / (most - near) } }
+        "exponential" => if near <= 0.0 { 0.0 } else { std.f64.pow(std.num.max(far, near) / near, -roll) }
+        _ => if near <= 0.0 { 0.0 } else { near / (near + roll * (std.num.max(far, near) - near)) }
+    }
+    if n[3] < 360.0 || n[4] < 360.0 {
+        let angle = (180.0 * std.f64.acos(std.num.max(std.num.min(dotted(of_length_one([-to[0], -to[1], -to[2]]), of_length_one([at[3], at[4], at[5]])), 1.0), -1.0)) / std.f64.PI).abs()
+        let (inside_, outside) = (n[3].abs() / 2.0, n[4].abs() / 2.0)
+        by *= if angle <= inside_ { 1.0 } else if angle >= outside { n[5] } else { let q = (angle - inside_) / (outside - inside_); 1.0 - q + n[5] * q }
+    }
+    (t, by)
+}
+fn dotted(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn crossed(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn of_length_one(a: [f64; 3]) -> [f64; 3] { let n = dotted(a, a).sqrt(); if n == 0.0 { a } else { [a[0] / n, a[1] / n, a[2] / n] } }
+/// Works out everything that reaches the end, and writes it into a buffer.
+priv fn render_all(mut r: Run, to: u64, b: u64, channels: u64, n: u64) needs { guest.App } {
+    let c = r.c
+    let p = Player { units: [], rate: audio_rate(c, audio_said(c, to, "context")), turn: 0 }
+    let have: Vec<u64> = []
+    let last = unit_of(c, to, mut p, mut have)
+    p.units[last].explicit = channels
+    let all = items_of(hidden(c, b, "#channels"))
+    let i: u64 = 0
+    while i < n {
+        let x = p.input(last, 0, channels)
+        for j in 0..channels { let at = view_at(all[j]); for q in 0..std.num.min(BLOCK, n - i) { k.wf32(at + 4 * (i + q), x[j][q].to_f32()) } }
+        i += BLOCK
+        p.turn += 1
+    }
+}
