@@ -209,6 +209,25 @@ picture instead of it, whose record holds the drawings and the shader; the pixel
 looks. `colorEffect` goes over each drawing by itself and `distortionEffect` and `layerEffect` over all together, none
 beyond the edges of the view, as on a phone. `bloody shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
 
+## OpenGL ES (`kit_gl.blood`, `gpu_glsl.blood`)
+
+GL has no renderer of its own: textures, buffers and pipelines are Metal's. A shader in GLSL becomes a struct in Metal's
+language, word by word: uniforms, inputs and outputs are its fields, so its functions see the globals as they did. The
+first row in memory is the lowest one, as in GL; only what a layer shows is turned over. The guest `gl` draws 16 pictures,
+compared with what the driver of a Linux machine draws.
+
+## Libraries in C and their neighbours
+
+| Kit | What | Compared with |
+|---|---|---|
+| `kit_xml*.blood` | libxml2: trees, pages, XPath, writing, readers | Linux's libxml2 (`xml`, `xmlmore`) |
+| `kit_archives.blood`, `unpacking.blood` | libarchive; bzip2, xz, zstd, LZMA | Linux's libarchive (`archives`) |
+| `rsa.blood`, `rare_keys.blood` | keys of the Security framework | OpenSSL (unit tests) |
+| `kit_math*.blood`, `solving.blood` | LAPACK, BLAS, BNNS, vImage | only against itself (`maths`) |
+| `kit_samples.blood` | Core Media's buffers and samples | nothing yet (`samples`) |
+| `kit_ml*.blood`, `kit_vision.blood` | Core ML and Vision | a Mac (`fixtures/ml`) |
+| `kit_pencil.blood` | PencilKit; its data format is our own | nothing yet (`uikit_pencil`) |
+
 ## Letters and words (`typeset.blood`, `faces.blood`, `uikit_rich.blood`, `draw/src/measures.blood`)
 
 Text is as wide as on an iPhone, in letters of free fonts that are drawn into Apple's measured widths. Fonts an
