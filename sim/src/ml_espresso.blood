@@ -79,6 +79,7 @@ fn Esp.reals(e: Esp, w: Blobs, name: str) -> Vec<f32> {
 fn Esp.weights(e: Esp, w: Blobs, n: u64) -> Vec<f32> {
     let v = e.reals(w, "blob_weights")
     if v.len() > 0 { return exact(move v, n) }
+    if e.blobs.lookup("W_int8") is .Some(i) { if w.at.lookup(i) is .Some(p) { return exact([(if w.b[j] > 127 { w.b[j].to_i64() - 256 } else { w.b[j].to_i64() }).to_f32() for j in p.0..p.1], n) } }
     for bits in 1..9u64 {
         if e.blobs.lookup("W_U$bits") is .Some(i) { if w.at.lookup(i) is .Some(p) {
             return exact(unpacked(w.b[p.0..p.1], bits, false, n, e.reals(w, "lut_to_float32"), e.reals(w, "per_ch_qscale"), e.reals(w, "per_ch_qbias")), n)
@@ -99,12 +100,13 @@ fn Way.rank(w: Way, name: str) -> u64 { w.ranks.lookup(name) ?? 5 }
 
 /// A compiled network as a function.
 fn network(about: ml.proto.About, net: [u8], shape: [u8], weights: [u8]) -> ml.mil.Func fails { std.json.Bad, NoNet } {
-    let list = read_layers(net)?
+    let list = without_jumps(read_layers(net)?)
     let w = Way { ranks: read_ranks(shape)?, blobs: read_blobs(weights) }
     let n = new_net("main")
     for f in about.ins {
         let x = n.input(f.name, kind_in(f))
-        if w.ranks.contains(f.name) { if f.sort == ml.proto.IMAGE { let one = n.ints([1]); x = n.op("ahead", [("x", x), ("dims", one)]) } } else { x = n.op("five", [("x", x)]) }
+        if f.sort == ml.proto.IMAGE { x = n.colors(net, f.name, f.color == 10 || f.color == 40, x)? }
+        if !w.ranks.contains(f.name) { x = n.op("five", [("x", x)]) }
         n.call_it(x, f.name)
     }
     let at = n.pieces(list, w, 0)
@@ -120,6 +122,24 @@ fn network(about: ml.proto.About, net: [u8], shape: [u8], weights: [u8]) -> ml.m
     if n.wrong.is_empty() { f } else { fail NoNet { what: n.wrong.clone() } }
 }
 pub struct NoNet { pub what: str }
+
+/// What is done to the numbers of a picture before the first layer: times something, and more or less of each color.
+fn Net.colors(mut n: Net, net: [u8], name: str, gray: bool, x: u64) -> u64 fails { std.json.Bad } {
+    let top = std.json.Cursor.new(net)
+    let all = match top.opt_field("transform_params")? { .Some(v) => v, .None => return x }
+    let own = match all.opt_field(name)? { .Some(v) => v, .None => return x }
+    let words: Map<str, f64> = Map.new()
+    while own.next_field()? is .Some(f) { words.insert(std.text.from_utf8_lossy(f.key_raw), amount(f.value)?) }
+    let y = x
+    let scale = (words.lookup("scale") ?? 1.0).to_f32()
+    if scale != 1.0 { let by = n.num(scale); y = n.op("mul", [("x", y), ("y", by)]) }
+    // The first color is the one the compiler calls blue, whatever it is.
+    let more: Vec<f32> = [part_of_color(words, if gray { "bias_r" } else { "bias_b" })]
+    if !gray { more.push(part_of_color(words, "bias_g")); more.push(part_of_color(words, "bias_r")) }
+    if more.any({ v => v != 0.0 }) { let by = n.reals([1, more.len(), 1, 1], more); y = n.op("add", [("x", y), ("y", by)]) }
+    y
+}
+fn part_of_color(words: Map<str, f64>, k: str) -> f32 { (words.lookup(k) ?? 0.0).to_f32() }
 
 /// Layers from `from` up to the end of the part they are in; answers where that is.
 fn Net.pieces(mut n: Net, list: [Esp], w: Way, from: u64) -> u64 {
@@ -142,6 +162,59 @@ fn Net.pieces(mut n: Net, list: [Esp], w: Way, from: u64) -> u64 {
         }
     }
     i
+}
+/// The same network without jumps out of the middle of a loop: what would be jumped over becomes the other way of the
+/// branch that has the jump. One that leaves the loop first says that all rounds are done.
+fn without_jumps(list: [Esp]) -> Vec<Esp> {
+    let out: Vec<Esp> = []
+    // For each open part: what it is, and how many ends it needs besides its own.
+    let open: Vec<(bool, u64)> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let e = list[i]
+        match e.kind {
+            "cf_loop" => { open.push((true, 0)); out.push(e.clone()) }
+            "cf_if" => {
+                open.push((false, 0))
+                out.push(e.clone())
+                let last = end_of(list, i + 1)
+                let deep: u64 = 0
+                for p in 0..open.len() { deep = if open[p].0 { 0 } else { deep + 1 } }
+                let looped = open.any({ p => p.0 })
+                if looped && deep > 1 && last + 1 < list.len() && list[last].kind == "cf_jump" && list[last + 1].kind == "cf_end" {
+                    for j in i + 1..last { out.push(list[j].clone()) }
+                    if list[last].nat("cf_stack_depth", 0) < deep {
+                        let (rounds, done) = counters(list, i)
+                        out.push(Esp { kind: "copy", ins: [rounds], outs: [done], words: Map.new(), blobs: Map.new() })
+                    }
+                    out.push(Esp { kind: "cf_else", ins: [], outs: [], words: Map.new(), blobs: Map.new() })
+                    open.truncate(open.len() - 1)
+                    // The end of this branch comes where the part around it ends.
+                    if open.len() > 0 { open[open.len() - 1].1 += 1 }
+                    i = last + 2
+                    continue
+                }
+            }
+            "cf_end" | "cf_else" | "cf_jump" => {
+                if open.len() > 0 {
+                    let l = open.len() - 1
+                    for _ in 0..open[l].1 { out.push(Esp { kind: "cf_end", ins: [], outs: [], words: Map.new(), blobs: Map.new() }) }
+                    open[l].1 = 0
+                    if e.kind == "cf_end" { open.truncate(l) }
+                }
+                out.push(e.clone())
+            }
+            _ => out.push(e.clone())
+        }
+        i += 1
+    }
+    out
+}
+/// The names of how many rounds a loop makes, and of how many it has made, for the loop around `at`.
+fn counters(list: [Esp], at: u64) -> (str, str) {
+    let found = ("", "")
+    for i in 0..at { if list[i].kind == "elementwise" && list[i].int("operation", 0) == 103 && list[i].ins.len() == 2 && list[i].ins[1].contains("max_loop_iters") { found = (list[i].ins[1].clone(), list[i].ins[0].clone()) } }
+    found
 }
 /// Where the part ends that begins at `from`: at its `cf_else`, `cf_jump` or `cf_end`.
 fn end_of(list: [Esp], from: u64) -> u64 {
@@ -236,9 +309,9 @@ const ONES: [(i64, str); 21] = [
     (11, "sqrt"), (24, "abs"), (27, "exp"), (35, "exp2"), (37, "round"), (38, "sign"), (112, "logical_not"), (114, "cos"), (115, "sin"), (117, "floor"), (118, "ceil"), (121, "tan"), (122, "cosh"), (123, "sinh"), (124, "tanh"), (125, "acos")
     (126, "asin"), (127, "atan"), (128, "acosh"), (129, "asinh"), (130, "atanh")
 ]
-const TWOS: [(i64, str); 17] = [
+const TWOS: [(i64, str); 18] = [
     (0, "add"), (1, "mul"), (13, "pow"), (22, "minimum"), (23, "maximum"), (33, "sub"), (36, "mod"), (100, "equal"), (102, "real_div"), (103, "less"), (104, "less_equal"), (105, "greater"), (106, "greater_equal"), (107, "not_equal"), (111, "logical_or"), (1021, "floor_div")
-    (110, "logical_and")
+    (110, "logical_and"), (113, "logical_xor")
 ]
 const LINES: [str; 13] = ["relu", "tanh", "leaky_relu", "sigmoid", "prelu", "scaled_tanh", "linear_activation", "sigmoid_hard", "elu", "thresholded_relu", "softplus", "softplus_parametric", "softsign"]
 const FOLDS: [str; 12] = ["sum", "mean", "prod", "log_sum", "sum_square", "l2_norm", "", "", "l1_norm", "max", "min", "argmax"]
@@ -351,11 +424,12 @@ fn Net.pools(mut n: Net, e: Esp, x: u64) -> u64 {
     let z = n.op(["avg_pool", "max_pool", "l2_pool"][how], [("x", y), ("kernel_sizes", size), ("strides", step), ("pad_type", way), ("pad", pad), ("ceil_mode", up), ("exclude_padding_from_average", less)])
     if deep { z } else { n.unfolded(z, x) }
 }
-const GATES: [str; 4] = ["tanh", "", "sigmoid", "sigmoid_hard"]
+/// The fourth has two numbers of its own in the public format, which the compiler loses.
+const GATES: [str; 7] = ["tanh", "relu", "sigmoid", "sigmoid_hard", "tanh", "", "linear"]
 fn Net.gate(mut n: Net, e: Esp, name: str) -> u64 {
     let k = e.nat(name, 0)
-    if k >= GATES.len() || k == 1 { n.wrong = "a network that remembers bends numbers in a way that is not known ($k)" }
-    n.word(GATES[std.num.min(k, 3)])
+    if k >= GATES.len() || k == 5 { n.wrong = "a network that remembers bends numbers in a way that is not known ($k)" }
+    n.word(GATES[std.num.min(k, 6)])
 }
 fn Net.remembers(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
     let (wide, high) = (e.nat("input_size", 1), e.nat("hidden_size", 1))
@@ -372,6 +446,7 @@ fn Net.remembers(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
         args.push(("cell_activation", n.gate(e, "internal_nonlinearity_second_type")))
         args.push(("activation", n.gate(e, "nonlinearity_type")))
         args.push(("clip", n.num(e.real("cell_clip_threshold", 0.0))))
+        args.push(("coupled", n.flag(e.yes("coupled_input_forget"))))
         for back in (if two { ["", "_reverse"] } else { ["", ""] }) {
             let to = if back.is_empty() { "" } else { "_back" }
             if to.is_empty() && args.any({ a => a.0 == "weight_ih" }) { continue }
@@ -384,6 +459,7 @@ fn Net.remembers(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
         return [first + j for j in 0..(if two { 5u64 } else { 3 })]
     }
     args.push(("activation", n.gate(e, "nonlinearity_type")))
+    if how == 2 { args.push(("clip", n.num(e.real("cell_clip_threshold", 0.0)))) }
     let sides: u64 = if how == 2 { 3 } else { 1 }
     let (wx, wh, bias): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
     if how == 2 {
@@ -418,16 +494,29 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
             let v = e.weights(w.blobs, inner * out)
             if v.len() == 0 { n.wrong = "the numbers of ${e.kind} are packed in a way that is not known" }
             let weight = n.reals([out, inner], move v)
-            let bias = if e.yes("has_biases") { n.reals([out], exact(e.reals(w.blobs, "blob_biases"), out)) } else { n.reals([0], []) }
+            // Where bytes are multiplied, what is added comes later.
+            let own = e.yes("has_biases") && e.nat("quantization_mode", 0) == 0
+            let bias = if own { n.reals([out], exact(e.reals(w.blobs, "blob_biases"), out)) } else { n.reals([0], []) }
             let last = e.yes("nd_mode")
             if last && !e.yes("is_lookup") {
                 let (no, turned) = (n.flag(false), n.flag(true))
                 let z = n.op("matmul", [("x", x), ("y", weight), ("transpose_x", no), ("transpose_y", turned)])
-                if e.yes("has_biases") { z = n.op("add", [("x", z), ("y", bias)]) }
+                if own { z = n.op("add", [("x", z), ("y", bias)]) }
                 return [n.after(e, z)]
             }
             let z = n.op(if e.yes("is_lookup") { if last { "embed_last" } else { "embed" } } else { "inner" }, [("x", x), ("weight", weight), ("bias", bias)])
             n.after(e, z)
+        }
+        // Numbers on the way as whole ones of eight bits, as large as fits, and back.
+        "dynamic_quantize" => { let first = n.many("to_bytes", [("x", x)], 2); return [first, first + 1] }
+        "dynamic_dequantize" => {
+            let by = n.num(1.0 / e.real("w_quantization_scale", 1.0))
+            let y = n.op("mul", [("x", x), ("y", ins[1])])
+            let z = n.op("mul", [("x", y), ("y", by)])
+            let more = e.reals(w.blobs, "biases")
+            if more.len() == 0 { return [z] }
+            let bias = n.reals([more.len()], move more)
+            n.op("add", [("x", z), ("y", bias)])
         }
         "batch_matmul" => { let (f, g) = (n.flag(e.yes("transpose_x")), n.flag(e.yes("transpose_y"))); n.op("matmul", [("x", x), ("y", ins[1]), ("transpose_x", f), ("transpose_y", g)]) }
         "batchnorm" => {
@@ -483,7 +572,7 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
             let mode = n.word(["ALIGN_CORNERS", "STRICT_ALIGN_CORNERS", "DEFAULT", "OFFSET_CORNERS"][std.num.min(e.nat("grid_sampling_mode", 0), 3)])
             let (h, v) = (n.int(e.int("target_size_h", 1)), n.int(e.int("target_size_w", 1)))
             if !second { return [n.op("resize_bilinear", [("x", x), ("target_size_height", h), ("target_size_width", v), ("sampling_mode", mode)])] }
-            let (unit, how, by) = (n.flag(e.yes("normalized_coordinates") || e.yes("box_coordinates_normalized")), n.word(BOXES[std.num.min(e.nat("crop_index_mode", 0), 3)]), n.num(e.real("spatial_scale", 1.0)))
+            let (unit, how, by) = (n.flag(e.yes("normalized_crop_indices")), n.word(BOXES[std.num.min(e.nat("crop_index_mode", 0), 3)]), n.num(e.real("spatial_scale", 1.0)))
             let y = n.folded(x)
             n.op("crop_resize", [("x", y), ("roi", ins[1]), ("target_height", h), ("target_width", v), ("sampling_mode", mode), ("normalized_coordinates", unit), ("box_coordinate_mode", how), ("spatial_scale", by)])
         }
@@ -499,7 +588,7 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
             n.op("pad", [("x", x), ("pad", pad), ("mode", mode), ("constant_val", v)])
         }
         "tensor_zero_pad" => {
-            if second { return [n.op("pad", [("x", x), ("pad", ins[1])])] }
+            if second { let v = n.num(e.real("value", 0.0)); return [n.op("pad", [("x", x), ("pad", ins[1]), ("constant_val", v)])] }
             let (pad, v, all) = (n.ints(e.row("pads_", 2 * rank)), n.num(e.real("value", 0.0)), n.flag(e.yes("pad_to_given_size_mode")))
             n.op("pad", [("x", x), ("pad", pad), ("constant_val", v), ("to_size", all)])
         }
@@ -511,7 +600,8 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
         }
         "reshape" => {
             let known = e.nat("dst_nd_rank", 0)
-            if second { return [n.op("reshape", [("x", x), ("shape", ins[1])])] }
+            // Only a layer that wants the shape of the other says that it is not given one.
+            if second { let s = if e.words.contains("dynamic_shape") && !e.yes("dynamic_shape") { n.op("shape", [("x", ins[1])]) } else { ins[1] }; return [n.op("reshape", [("x", x), ("shape", s)])] }
             if known > 0 { let s = n.ints(e.shape("dst_", known)); return [n.op("reshape", [("x", x), ("shape", s)])] }
             let to: Vec<i64> = [e.int("dst_k", 1), e.int("dst_h", 1), e.int("dst_w", 1)]
             if e.int("dst_seq", 0) > 0 { to = [e.int("dst_seq", 1), to[0], to[1], to[2]] }
@@ -532,12 +622,15 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
             return [first + i for i in 0..outs]
         }
         "slice" => {
+            if second { let (m, a) = (n.int(e.int("static_size", 1)), n.int(e.int("axis", 0))); return [n.op("slice_size_old", [("x", x), ("begin", ins[1]), ("size", m), ("axis", a)])] }
             let (s, f, d, a) = (n.int(e.int("start", 0)), n.int(e.int("end", 0)), n.int(std.num.max(e.int("stride", 1), 1)), n.int(-1 - e.int("axis", 0)))
             n.op("slice_old", [("x", x), ("begin", s), ("end", f), ("stride", d), ("axis", a)])
         }
         "general_slice" => {
-            if second || e.yes("use_static_sizes") { n.wrong = "a network cuts at places that are not known before"; return [x] }
-            let (b, f, d) = (n.ints(e.ahead("begin_", rank)), n.ints(e.ahead("end_", rank)), n.ints(e.ahead("stride_", rank)))
+            if e.yes("use_static_sizes") { n.wrong = "a network cuts at places that are not known before"; return [x] }
+            let b = if second { ins[1] } else { n.ints(e.ahead("begin_", rank)) }
+            let f = if ins.len() > 2 { ins[2] } else { n.ints(e.ahead("end_", rank)) }
+            let d = if ins.len() > 3 { ins[3] } else { n.ints(e.ahead("stride_", rank)) }
             let (bm, fm, sm) = (n.ints(e.ahead("begin_mask_", rank)), n.ints(e.ahead("end_mask_", rank)), n.ints(e.ahead("squeeze_mask_", rank)))
             n.op("slice_by_index", [("x", x), ("begin", b), ("end", f), ("stride", d), ("begin_mask", bm), ("end_mask", fm), ("squeeze_mask", sm)])
         }
@@ -569,7 +662,7 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
             let first = n.many("topk", [("x", x), ("axis", a), ("k", k), ("ascending", up)], 2)
             return [first, first + 1]
         }
-        "argsort" => { let (a, up) = (n.int(e.int("axis", 0)), n.flag(e.yes("ascending"))); n.op("argsort", [("x", x), ("axis", a), ("ascending", up)]) }
+        "argsort" => { let (a, up) = (n.int(e.int("axis", 0)), n.flag(e.yes("ascending") || !e.words.contains("ascending"))); n.op("argsort", [("x", x), ("axis", a), ("ascending", up)]) }
         "cumsum" => {
             let a = if second { ins[1] } else { n.int(e.int("axis", 0)) }
             let (o, r) = (n.flag(e.yes("exclusive")), n.flag(e.yes("reverse")))
@@ -610,7 +703,7 @@ fn Net.piece(mut n: Net, e: Esp, w: Way, ins: [u64]) -> Vec<u64> {
         }
         "fill" => {
             let v = n.num(e.real("value", 0.0))
-            if ins.len() > 0 && !e.yes("dynamic_shape") { return [n.op("fill_like", [("ref_tensor", x), ("value", v)])] }
+            if ins.len() > 0 && e.words.contains("dynamic_shape") && !e.yes("dynamic_shape") { return [n.op("fill_like", [("ref_tensor", x), ("value", v)])] }
             let s = if ins.len() > 0 { x } else { n.ints(e.shape("dst_", std.num.max(e.nat("dst_nd_rank", 1), 1))) }
             n.op("fill", [("shape", s), ("value", v)])
         }
