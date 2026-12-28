@@ -1,0 +1,186 @@
+/// Kernels: functions of an app's own in Metal's language that work out the pixels of an image
+/// (`CIKernel`). They are recipes like filters are, and [[gpu.code]] runs them once somebody renders.
+///
+/// What the function takes comes in the order of the app's list. An image is a color for each pixel, or a
+/// sampler: a texture, how to read it, a matrix and where the pixel is in it. After all of them comes the
+/// place of the pixel, if the function wants it.
+namespace kits.pictures
+
+/// A kernel that is a function in a library of compiled ones, as `+1`; 0 if it has none of that name.
+priv fn new_kernel(cls: u64, name: str, library: u64) -> u64 needs { guest.App } {
+    if library == 0 { return 0 }
+    let b = foundation.data_bytes(library)
+    for e in gpu.air.functions(b) {
+        if e.name != name { continue }
+        let p = gpu.air.translate(b[e.at..e.at + e.size], [])
+        if !p.wrong.is_empty() {
+            api.report("the kernel $name: ${p.wrong}")
+            return 0
+        }
+        let o = objc.create(cls, 0)
+        kits.objects.start(o)
+        let text = foundation.string(name)
+        put(o, "name", text)
+        put(o, "_program", gpu.code.keep(p))
+        return o
+    }
+    0
+}
+
+/// The image a kernel makes. `about` is an image or 0, `given` the list, `around` the block that says
+/// which part of its images a rectangle needs, or 0.
+priv fn applied(kernel: u64, r: geo.Rect, about: u64, given: u64, around: u64) -> u64 needs { guest.App } {
+    let o = objc.autorelease(new_image(KERNEL, whole(r)))
+    put(o, "_input", about)
+    put(o, "_kernel", kernel)
+    let list = guest.tell(given, "copy", [])
+    put(o, "_given", list)
+    objc.release(list)
+    put(o, "_around", around)
+    o
+}
+
+/// Where the pixels of an image that a kernel wants lie.
+struct Given { area: pictures.Area, texture: u64, px: Vec<f32>, cell: u32 }
+
+/// Reading between pixels, and nothing outside.
+const SOFT: u64 = 0x8000_0000_0000_0a00
+
+priv fn needed_of(o: u64, j: u64, area: pictures.Area) -> pictures.Area needs { guest.App } {
+    let block = get(o, "_around")
+    if block == 0 { return area }
+    pictures.around(guest.run_block_with(block, [j], [area.x.to_f64(), area.y.to_f64(), area.w.to_f64(), area.h.to_f64()]).rect())
+}
+priv fn as_texture(p: pictures.Pixels) -> u64 needs { std.Unsafe, k.Sys } {
+    let t = gpu.work.texture(std.num.max(p.area.w, 1).to_u64(), std.num.max(p.area.h, 1).to_u64(), 125, 1, 1)
+    gpu.work.ready(t)
+    let (at, row, w) = (k.r64(t + gpu.texture.DATA), k.r64(t + gpu.texture.ROW), p.area.w.to_u64() * 4)
+    for y in 0..p.area.h.to_u64() { for x in 0..w { k.wf32(at + y * row + x * 4, p.px[y * w + x]) } }
+    t
+}
+
+priv fn worked_out(o: u64, area: pictures.Area, bare: bool) -> pictures.Pixels needs { guest.App } {
+    let out = pictures.blank(area)
+    let about = get(o, "_input")
+    let p = gpu.code.kept(get(get(o, "_kernel"), "_program"))
+    let (ports, gives) = (p.ports(false), p.ports(true))
+    if gives.is_empty() || out.px.is_empty() { return out }
+    let m = gpu.code.machine(p)
+    let soft = heap.alloc(16)
+    k.w64(soft, SOFT)
+    let images: Vec<Given> = []
+    let plain = [i for i in 0..ports.len() if ports[i].use == .Plain]
+    let next: u64 = 0
+    let args = foundation.items(get(o, "_given"))
+    let which: u64 = 0
+    for one in args {
+        if next >= plain.len() { break }
+        let port = ports[plain[next]].clone()
+        next += 1
+        if part.is(one, "CIImage") {
+            let wanted = needed_of(o, which, area)
+            which += 1
+            // A texture and what belongs to it, or the color at the place.
+            if port.n == 2 && next + 3 <= plain.len() {
+                let there = part_of(one, wanted.wider(1))
+                let inside = render(one, part_of(one, wanted), bare)
+                let t = as_texture(pictures.moved(inside, geo.IDENTITY, there.wider(1), false))
+                m.fill_wide(port.cell, t)
+                m.fill_wide(ports[plain[next]].cell, soft)
+                m.fill_wide(ports[plain[next + 1]].cell, 0)
+                images.push(Given { area: there.wider(1), texture: t, px: [], cell: ports[plain[next + 2]].cell })
+                next += 3
+            } else {
+                let inside = pictures.moved(render(one, part_of(one, area), bare), geo.IDENTITY, area, false)
+                images.push(Given { area, texture: 0, px: move inside.px, cell: port.cell })
+            }
+            continue
+        }
+        let numbers: Vec<f64> = if part.is(one, "CIColor") { [v.to_f64() for v in color_of(one)] } else if part.is(one, "CIVector") { row_of(one) } else if foundation.is_number(one) { [foundation.as_double(one)] } else { [] }
+        for j in 0..std.num.min(port.n.to_u64(), numbers.len()) {
+            m.fill(port.cell + j.to_u32(), if port.sort == .Real { numbers[j].to_f32().to_bits() } else { numbers[j].to_i64().to_u64().to_u32() })
+        }
+    }
+    // The function may want to know where it is.
+    let place: u32 = if next < plain.len() && ports[plain[next]].n == 2 { ports[plain[next]].cell } else { 0 }
+    for port in ports { if port.use == .Local { for l in 0..gpu.code.LANES {
+        let at = m.room + l * m.each + port.index
+        m.set(port.cell, l, (at & 0xffff_ffff).to_u32())
+        m.set(port.cell + 1, l, (at >> 32).to_u32())
+    } } }
+    // What a kernel gives that only moves pixels: from where.
+    let moves = part.is(get(o, "_kernel"), "CIWarpKernel")
+    let below = if moves { pictures.moved(render(about, part_of(about, needed_of(o, 0, area)), bare), geo.IDENTITY, part_of(about, needed_of(o, 0, area)).wider(1), false) } else { pictures.blank(pictures.Area { x: 0, y: 0, w: 0, h: 0 }) }
+    let gift = gives[0].clone()
+    let (all, w) = (out.px.len() / 4, area.w.to_u64())
+    let first: u64 = 0
+    while first < all {
+        let n = std.num.min(all - first, gpu.code.LANES)
+        for l in 0..n {
+            let (x, y) = (area.x.to_f64() + ((first + l) % w).to_f64() + 0.5, area.y.to_f64() + ((first + l) / w).to_f64() + 0.5)
+            if place != 0 {
+                m.set_real(place, l, x.to_f32())
+                m.set_real(place + 1, l, y.to_f32())
+            }
+            for one in images {
+                if one.texture == 0 { for j in 0..4u64 { m.set_real(one.cell + j.to_u32(), l, one.px[(first + l) * 4 + j]) } } else {
+                    m.set_real(one.cell, l, ((x - one.area.x.to_f64()) / one.area.w.to_f64()).to_f32())
+                    m.set_real(one.cell + 1, l, ((y - one.area.y.to_f64()) / one.area.h.to_f64()).to_f32())
+                }
+            }
+        }
+        let _ = gpu.code.run(p, m, if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 })
+        for l in 0..n {
+            let c: [f32; 4] = if moves { between(below, m.real(gift.cell, l), m.real(gift.cell + 1, l)) } else { [m.real(gift.cell, l), m.real(gift.cell + 1, l), m.real(gift.cell + 2, l), m.real(gift.cell + 3, l)] }
+            for j in 0..4u64 { out.px[(first + l) * 4 + j] = c[j] }
+        }
+        first += n
+    }
+    for one in images { gpu.work.drop(one.texture) }
+    heap.free(soft)
+    m.end()
+    out
+}
+/// The color at a place between pixels.
+fn between(p: pictures.Pixels, x: f32, y: f32) -> [f32; 4] {
+    let (a, b) = (x - 0.5f32, y - 0.5f32)
+    let (i, j) = (a.floor(), b.floor())
+    let (u, v) = (a - i, b - j)
+    let (c, d) = (p.at(i.to_i64(), j.to_i64()), p.at(i.to_i64() + 1, j.to_i64()))
+    let (e, g) = (p.at(i.to_i64(), j.to_i64() + 1), p.at(i.to_i64() + 1, j.to_i64() + 1))
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for n in 0..4u64 { out[n] = (c[n] * (1.0f32 - u) + d[n] * u) * (1.0f32 - v) + (e[n] * (1.0f32 - u) + g[n] * u) * v }
+    out
+}
+
+priv fn upside_down(m: draw.Image) -> draw.Image {
+    let out = draw.Image { w: m.w, h: m.h, pixels: Vec.with_capacity(m.pixels.len()) }
+    let row = m.w * 4
+    for y in 0..m.h { for v in m.pixels[(m.h - 1 - y) * row..(m.h - y) * row] { out.pixels.push(v) } }
+    out
+}
+/// The first row of a texture is the lowest of an image, so what comes from one stands on its head, as on
+/// a phone.
+priv fn from_texture(o: u64, texture: u64) needs { guest.App } {
+    let t = kits.objects.get(texture, "_record")
+    gpu.work.settle()
+    let cg = graphics.picture_image(upside_down(gpu.texture.image(t, 0, false)))
+    from_cg(o, cg)
+    objc.release(cg)
+}
+priv fn to_texture(o: u64, texture: u64, r: geo.Rect, bare: bool) needs { guest.App } {
+    let t = kits.objects.get(texture, "_record")
+    if t == 0 { return }
+    gpu.work.settle()
+    gpu.work.ready(t)
+    let m = picture_of(o, r, bare)
+    let format = k.r64(t + gpu.texture.FORMAT)
+    let bytes = gpu.texture.pixel_bytes(format)
+    for y in 0..std.num.min(m.h, k.r64(t + gpu.texture.HEIGHT)) { for x in 0..std.num.min(m.w, k.r64(t + gpu.texture.WIDTH)) {
+        let i = ((m.h - 1 - y) * m.w + x) * 4
+        let c: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for j in 0..4u64 { c[j] = m.pixels[i + j].to_f32() / 255.0f32 }
+        if gpu.texture.is_srgb(format) { for j in 0..3u64 { c[j] = gpu.texture.to_light(c[j]) } }
+        gpu.texture.put_pixel(k.r64(t + gpu.texture.DATA) + y * k.r64(t + gpu.texture.ROW) + x * bytes, format, c)
+    } }
+}
