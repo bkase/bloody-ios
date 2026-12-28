@@ -54,14 +54,24 @@ pub fn dispatch(d: u64) needs { std.Unsafe, k.Sys } {
     if pipe == 0 { return }
     let p = gpu.code.kept(k.r64(pipe + gpu.work.P_VERTEX))
     let ports = p.ports(false)
-    let all: [u64; 3] = [k.r64(d + gpu.work.D_GRID), k.r64(d + gpu.work.D_GRID + 8), k.r64(d + gpu.work.D_GRID + 16)]
     let each: [u64; 3] = [std.num.max(k.r64(d + gpu.work.D_GROUP), 1), std.num.max(k.r64(d + gpu.work.D_GROUP + 8), 1), std.num.max(k.r64(d + gpu.work.D_GROUP + 16), 1)]
-    let m = gpu.code.machine(p)
-    // Threads that share memory run together; others in rows, whatever their group.
+    let told = k.r64(d + gpu.work.D_TOLD)
+    if told != 0 { for j in 0..3u64 { k.w64(d + gpu.work.D_GRID + j * 8, k.r32(k.r64(told + gpu.work.B_DATA) + k.r64(d + gpu.work.D_TOLD_FAR) + j * 4).to_u64() * each[j]) } }
+    let all: [u64; 3] = [k.r64(d + gpu.work.D_GRID), k.r64(d + gpu.work.D_GRID + 8), k.r64(d + gpu.work.D_GRID + 16)]
+    // Threads that share memory or wait for each other run together; others in rows, whatever their group.
     let shares = shared_at(d, 16)
-    let step: [u64; 3] = if shares > 0 { each } else { all }
+    let social = shares > 0 || p.is_social()
+    let step: [u64; 3] = if social { each } else { all }
     let shared = if shares > 0 { heap.zalloc(shares + 16) } else { 0 }
-    if shares > 0 && each[0] * each[1] * each[2] > gpu.code.LANES { api.report("groups of more than 64 threads with memory of their own") }
+    // For more threads than run at once there are more machines, which stop where all wait.
+    let machines: Vec<gpu.code.Machine> = []
+    let count = if social { (each[0] * each[1] * each[2] + gpu.code.LANES - 1) / gpu.code.LANES } else { 1 }
+    let rests = if count > 1 { heap.zalloc(count * gpu.code.REST_BYTES) } else { 0 }
+    for i in 0..count {
+        let m = gpu.code.machine(p)
+        if rests != 0 { m.rest = rests + i * gpu.code.REST_BYTES }
+        machines.push(m)
+    }
     let from: [u64; 3] = [0, 0, 0]
     while from[2] < all[2] {
         from[1] = 0
@@ -69,7 +79,7 @@ pub fn dispatch(d: u64) needs { std.Unsafe, k.Sys } {
             from[0] = 0
             while from[0] < all[0] {
                 let end: [u64; 3] = [std.num.min(from[0] + step[0], all[0]), std.num.min(from[1] + step[1], all[1]), std.num.min(from[2] + step[2], all[2])]
-                threads(p, m, ports, d, shared, from, end, all, each)
+                threads(p, machines, ports, d, shared, from, end, all, each)
                 from[0] += step[0]
             }
             from[1] += step[1]
@@ -77,35 +87,59 @@ pub fn dispatch(d: u64) needs { std.Unsafe, k.Sys } {
         from[2] += step[2]
     }
     heap.free(shared)
-    m.end()
+    heap.free(rests)
+    for m in machines { m.end() }
 }
 /// The threads of a box, by rows.
-fn threads(p: gpu.code.Kept, m: gpu.code.Machine, ports: [gpu.code.Port], d: u64, shared: u64, from: [u64; 3], end: [u64; 3], all: [u64; 3], each: [u64; 3]) needs { std.Unsafe, k.Sys } {
-    let n: u64 = 0
+fn threads(p: gpu.code.Kept, machines: [gpu.code.Machine], ports: [gpu.code.Port], d: u64, shared: u64, from: [u64; 3], end: [u64; 3], all: [u64; 3], each: [u64; 3]) needs { std.Unsafe, k.Sys } {
+    let (n, which): (u64, u64) = (0, 0)
     let at: [[u64; 3]; 64] = [[0u64; 3]; 64]
     for z in from[2]..end[2] { for y in from[1]..end[1] { for x in from[0]..end[0] {
         at[n] = [x, y, z]
         n += 1
         if n == gpu.code.LANES {
-            some_threads(p, m, ports, d, shared, at, n, all, each)
+            some_threads(p, machines[which], ports, d, shared, at, n, all, each)
             n = 0
+            if machines.len() > 1 { which += 1 }
         }
     } } }
-    if n > 0 { some_threads(p, m, ports, d, shared, at, n, all, each) }
+    if n > 0 { some_threads(p, machines[which], ports, d, shared, at, n, all, each) }
+    if machines.len() < 2 { return }
+    let more = true
+    while more {
+        more = false
+        for m in machines { if k.r64(m.rest) != 0 {
+            more = true
+            let _ = gpu.code.run(p, m, 0)
+        } }
+    }
 }
 fn some_threads(p: gpu.code.Kept, m: gpu.code.Machine, ports: [gpu.code.Port], d: u64, shared: u64, at: [[u64; 3]; 64], n: u64, all: [u64; 3], each: [u64; 3]) needs { std.Unsafe, k.Sys } {
     give(m, ports, d, 0, shared)
     for port in ports {
         let which = port.use
         match which {
-            .Grid | .InGroup | .Group => for j in 0..std.num.min(port.n, 3).to_u64() { for l in 0..n {
+            .Grid | .InGroup | .Group | .GroupSize => for j in 0..std.num.min(port.n, 3).to_u64() { for l in 0..n {
                 let v = at[l][j]
-                m.set(port.cell + j.to_u32(), l, (if which == .Grid { v } else if which == .Group { v / each[j] } else { v % each[j] }).to_u32())
+                // The last group may be smaller.
+                m.set(port.cell + j.to_u32(), l, (match which { .Grid => v, .Group => v / each[j], .InGroup => v % each[j], _ => std.num.min(each[j], all[j] - v / each[j] * each[j]) }).to_u32())
             } }
-            .GridSize | .GroupSize | .Groups => for j in 0..std.num.min(port.n, 3).to_u64() {
-                m.fill(port.cell + j.to_u32(), (if which == .GridSize { all[j] } else if which == .GroupSize { each[j] } else { (all[j] + each[j] - 1) / each[j] }).to_u32())
+            .GridSize | .Groups => for j in 0..std.num.min(port.n, 3).to_u64() { m.fill(port.cell + j.to_u32(), (if which == .GridSize { all[j] } else { (all[j] + each[j] - 1) / each[j] }).to_u32()) }
+            .InGroupIndex | .Beside | .Besides | .Row | .RowsOf | .InFour | .Four => for l in 0..n {
+                let size: [u64; 3] = [0, 0, 0]
+                for j in 0..3u64 { size[j] = std.num.min(each[j], all[j] - at[l][j] / each[j] * each[j]) }
+                let i = at[l][0] % each[0] + (at[l][1] % each[1] + at[l][2] % each[2] * size[1]) * size[0]
+                let count = size[0] * size[1] * size[2]
+                m.set(port.cell, l, (match which {
+                    .Beside => i % gpu.code.BESIDES
+                    .Besides => std.num.min(gpu.code.BESIDES, count - i / gpu.code.BESIDES * gpu.code.BESIDES)
+                    .Row => i / gpu.code.BESIDES
+                    .RowsOf => (count + gpu.code.BESIDES - 1) / gpu.code.BESIDES
+                    .InFour => i % 4
+                    .Four => i / 4
+                    _ => i
+                }).to_u32())
             }
-            .InGroupIndex => for l in 0..n { m.set(port.cell, l, (at[l][0] % each[0] + (at[l][1] % each[1] + at[l][2] % each[2] * each[1]) * each[0]).to_u32()) }
             _ => {}
         }
     }
@@ -171,7 +205,7 @@ fn vertices(p: gpu.code.Kept, m: gpu.code.Machine, ports: [gpu.code.Port], gives
             match port.use {
                 .VertexId => for l in 0..n { m.set(port.cell, l, list[first + l]) }
                 .InstanceId => m.fill(port.cell, instance.to_u32())
-                .BaseVertex => m.fill(port.cell, k.r64(d + gpu.work.D_FIRST_VERTEX).to_u32())
+                .BaseVertex => m.fill(port.cell, (k.r64(d + gpu.work.D_FIRST_VERTEX) & 0xffff_ffff).to_u32())
                 .BaseInstance => m.fill(port.cell, k.r64(d + gpu.work.D_FIRST_INSTANCE).to_u32())
                 .Attribute => if port.index < 31 {
                     let about = k.r64(pipe + gpu.work.P_ATTRIBUTES + port.index * 8)
@@ -204,6 +238,10 @@ fn vertices(p: gpu.code.Kept, m: gpu.code.Machine, ports: [gpu.code.Port], gives
             }
             for v in place { out.push(v) }
             out.push(size)
+            // Which of the pictures behind each other it is on.
+            let layer: u32 = 0
+            for g in gives { if g.use == .Layer { layer = m.get(g.cell, l) } }
+            out.push(f32.from_bits(layer))
             for g in gives { if g.use == .Varying { for j in 0..g.n { out.push(m.real(g.cell + j, l)) } } }
         }
         first += n
@@ -230,12 +268,23 @@ struct Painter {
     front: u32
     number: u32
     in_point: u32
-    /// The numbers of a vertex: four of its place, the size of its point, the rest.
+    /// The numbers of a vertex: four of its place, the size of its point, its picture's number, the rest.
     stride: u64
     /// What may be drawn on: from x and y on, up to x and y.
     box: [i64; 4]
     view: [f64; 6]
     depth: u64
+    stencil: u64
+    /// How many numbers each pixel has on what is drawn on, and which of the pictures there is meant.
+    samples: u64
+    layer: u64
+    /// How many were seen.
+    seen: u64
+    /// Of the pixels that wait: which of their numbers are covered, how the depth changes to the right and down,
+    /// and which see the front.
+    covers: [u32; 64]
+    slopes: [[f32; 2]; 64]
+    fronts: u64
     /// The squares that wait: which of their pixels are covered, where they are, how deep.
     squares: u64
     covered: u64
@@ -246,12 +295,15 @@ struct Painter {
 
 pub fn draw(pass: u64, d: u64) needs { std.Unsafe, k.Sys } {
     let pipe = k.r64(d + gpu.work.D_PIPE)
-    if pass == 0 || pipe == 0 || k.r64(pipe + gpu.work.P_VERTEX) == 0 || k.r64(d + gpu.work.D_COUNT) == 0 { return }
+    if pass == 0 || pipe == 0 || k.r64(pipe + gpu.work.P_VERTEX) == 0 { return }
+    be_told(d)
+    if k.r64(d + gpu.work.D_COUNT) == 0 || k.r64(d + gpu.work.D_INSTANCES) == 0 { return }
     let vp = gpu.code.kept(k.r64(pipe + gpu.work.P_VERTEX))
     let (takes, gives) = (vp.ports(false), vp.ports(true))
     let fragment = k.r64(pipe + gpu.work.P_FRAGMENT)
-    if fragment == 0 { return }
-    let fp = gpu.code.kept(fragment)
+    // Without one there is only a depth and a stencil.
+    let nothing = if fragment == 0 { gpu.code.keep(gpu.code.finish(gpu.code.maker())) } else { 0 }
+    let fp = gpu.code.kept(if fragment == 0 { nothing } else { fragment })
     let ports = fp.ports(false)
     let links: Vec<Link> = []
     let place: [u32; 4] = [0, 0, 0, 0]
@@ -262,7 +314,7 @@ pub fn draw(pass: u64, d: u64) needs { std.Unsafe, k.Sys } {
             .Primitive => place[2] = port.cell
             .PointCoord => place[3] = port.cell
             .Varying => {
-                let at: u64 = 5
+                let at: u64 = 6
                 for g in gives {
                     if g.use != .Varying { continue }
                     if g.name == port.name {
@@ -275,12 +327,14 @@ pub fn draw(pass: u64, d: u64) needs { std.Unsafe, k.Sys } {
             _ => {}
         }
     }
-    let stride: u64 = 5
+    let stride: u64 = 6
     for g in gives { if g.use == .Varying { stride += g.n.to_u64() } }
     // The smallest thing drawn on, and what is cut out of it.
     let box: [i64; 4] = [0, 0, 16384, 16384]
-    for i in 0..9u64 {
+    let samples: u64 = 1
+    for i in 0..gpu.work.ATTACHED {
         let t = k.r64(gpu.work.attachment(pass, i) + gpu.work.A_TEXTURE)
+        if t != 0 { samples = std.num.max(k.r64(t + gpu.texture.SAMPLES), 1) }
         if t != 0 { box = [0, 0, std.num.min(box[2], k.r64(t + gpu.texture.WIDTH).to_i64()), std.num.min(box[3], k.r64(t + gpu.texture.HEIGHT).to_i64())] }
     }
     let cut = [k.r64(d + gpu.work.D_SCISSOR).to_i64(), k.r64(d + gpu.work.D_SCISSOR + 8).to_i64(), k.r64(d + gpu.work.D_SCISSOR + 16).to_i64(), k.r64(d + gpu.work.D_SCISSOR + 24).to_i64()]
@@ -290,14 +344,15 @@ pub fn draw(pass: u64, d: u64) needs { std.Unsafe, k.Sys } {
     let vm = gpu.code.machine(vp)
     let q = Painter {
         d, pass, p: fp, m: gpu.code.machine(fp), ports: ports.clone(), gives: fp.ports(true), links: move links, place: place[0], front: place[1], number: place[2], in_point: place[3], stride, box, view
-        depth: k.r64(gpu.work.attachment(pass, 8) + gpu.work.A_TEXTURE), squares: 0, covered: 0, xs: [0i32; 64], ys: [0i32; 64], zs: [0.0f32; 64]
+        depth: k.r64(gpu.work.attachment(pass, gpu.work.DEPTH) + gpu.work.A_TEXTURE), stencil: k.r64(gpu.work.attachment(pass, gpu.work.STENCIL) + gpu.work.A_TEXTURE)
+        samples, layer: 0, seen: 0, covers: [0u32; 64], slopes: [[0.0f32; 2]; 64], fronts: 0, squares: 0, covered: 0, xs: [0i32; 64], ys: [0i32; 64], zs: [0.0f32; 64]
     }
     give(q.m, q.ports, d, 1, 0)
     // Which vertices, in order.
     let (count, start) = (k.r64(d + gpu.work.D_COUNT), k.r64(d + gpu.work.D_START))
     let index = k.r64(d + gpu.work.D_INDEX)
     let order: Vec<u32> = []
-    let base = k.r64(d + gpu.work.D_FIRST_VERTEX).to_u32()
+    let base = (k.r64(d + gpu.work.D_FIRST_VERTEX) & 0xffff_ffff).to_u32()
     if index == 0 { for i in 0..count { order.push((start + i).to_u32()) } } else {
         let at = k.r64(index + gpu.work.B_DATA) + k.r64(d + gpu.work.D_INDEX_FAR)
         for i in 0..count { order.push((if k.r64(d + gpu.work.D_INDEX_WIDE) != 0 { k.r32(at + i * 4) } else { k.r16(at + i * 2).to_u32() }).wrapping_add(base)) }
@@ -319,6 +374,30 @@ pub fn draw(pass: u64, d: u64) needs { std.Unsafe, k.Sys } {
     q.flush()
     q.m.end()
     vm.end()
+    heap.free(nothing)
+    let (counts, mode) = (k.r64(pass + gpu.work.PASS_SEEN), k.r64(d + gpu.work.D_SEEN))
+    if counts != 0 && mode != 0 {
+        let at = k.r64(counts + gpu.work.B_DATA) + k.r64(d + gpu.work.D_SEEN_AT)
+        if k.r64(d + gpu.work.D_SEEN_NEW) != 0 { k.w64(at, 0) }
+        k.w64(at, k.r64(at) + q.seen)
+    }
+}
+/// Reads from a buffer how much there is to draw.
+fn be_told(d: u64) needs { std.Unsafe } {
+    let told = k.r64(d + gpu.work.D_TOLD)
+    if told == 0 { return }
+    let at = k.r64(told + gpu.work.B_DATA) + k.r64(d + gpu.work.D_TOLD_FAR)
+    let v: Vec<u64> = [k.r32(at + i * 4).to_u64() for i in 0..5u64]
+    k.w64(d + gpu.work.D_COUNT, v[0])
+    k.w64(d + gpu.work.D_INSTANCES, v[1])
+    if k.r64(d + gpu.work.D_INDEX) == 0 {
+        k.w64(d + gpu.work.D_START, v[2])
+        k.w64(d + gpu.work.D_FIRST_INSTANCE, v[3])
+    } else {
+        k.w64(d + gpu.work.D_INDEX_FAR, k.r64(d + gpu.work.D_INDEX_FAR) + v[2] * if k.r64(d + gpu.work.D_INDEX_WIDE) != 0 { 4 } else { 2 })
+        k.w64(d + gpu.work.D_FIRST_VERTEX, k.r32(at + 12).to_i32().to_i64().to_u64())
+        k.w64(d + gpu.work.D_FIRST_INSTANCE, v[4])
+    }
 }
 /// The numbers of one of the vertices in order.
 fn vertex_at(made: [f32], s: u64, order: [u32], by_number: bool, low: u32, i: u64) -> Vec<f32> {
@@ -390,6 +469,14 @@ fn Painter.line(mut q: Painter, move v: Vec<f32>, move u: Vec<f32>, number: u64)
 }
 fn Painter.triangle(mut q: Painter, move a: Vec<f32>, move b: Vec<f32>, move c: Vec<f32>, number: u64) needs { std.Unsafe, k.Sys } {
     if is_near(a) && is_near(b) && is_near(c) {
+        if k.r64(q.d + gpu.work.D_LINES) != 0 {
+            if !q.is_culled(q.seen(a.clone()), q.seen(b.clone()), q.seen(c.clone())) {
+                q.line(a.clone(), b.clone(), number)
+                q.line(b, c.clone(), number)
+                q.line(c, a, number)
+            }
+            return
+        }
         let (x, y, z) = (q.seen(a), q.seen(b), q.seen(c))
         return q.fill(x, y, z, number, false, .None)
     }
@@ -414,6 +501,21 @@ fn Painter.triangle(mut q: Painter, move a: Vec<f32>, move b: Vec<f32>, move c: 
     }
 }
 
+fn Painter.is_culled(q: Painter, a: [f32], b: [f32], c: [f32]) -> bool needs { std.Unsafe } {
+    let turn = (fixed(b[0]) - fixed(a[0])) * (fixed(c[1]) - fixed(a[1])) - (fixed(b[1]) - fixed(a[1])) * (fixed(c[0]) - fixed(a[0]))
+    let front = (turn > 0) != (k.r64(q.d + gpu.work.D_AGAINST) != 0)
+    match k.r64(q.d + gpu.work.D_CULL) { 1 => front, 2 => !front, _ => false }
+}
+/// Where in a pixel its numbers are, in sixteenths from its middle.
+fn sample_places(n: u64) -> [(i64, i64); 8] {
+    match n {
+        2 => [(4, 4), (-4, -4), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+        4 => [(-2, -6), (6, -2), (-6, 2), (2, 6), (0, 0), (0, 0), (0, 0), (0, 0)]
+        8 => [(1, -3), (-1, 3), (5, 1), (-3, -5), (-5, 5), (-7, -1), (3, 7), (7, -7)]
+        _ => [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    }
+}
+
 /// Fills a triangle on the screen. `whole` is one that is not looked at from behind; `point` where the point
 /// begins that it is part of, and how large that is.
 fn Painter.fill(mut q: Painter, a: [f32], b_: [f32], c_: [f32], number: u64, whole: bool, point: Option<(f32, f32, f32)>) needs { std.Unsafe, k.Sys } {
@@ -424,6 +526,11 @@ fn Painter.fill(mut q: Painter, a: [f32], b_: [f32], c_: [f32], number: u64, who
     let front = whole || (turn > 0) != (k.r64(q.d + gpu.work.D_AGAINST) != 0)
     let cull = k.r64(q.d + gpu.work.D_CULL)
     if !whole && (cull == 1 && front || cull == 2 && !front) { return }
+    let layer = a[5].to_bits().to_u64()
+    if layer != q.layer {
+        q.flush()
+        q.layer = layer
+    }
     let (b, c) = if turn > 0 { (b_, c_) } else { (c_, b_) }
     let area = turn.abs()
     let (bx, by, cx, cy) = (fixed(b[0]), fixed(b[1]), fixed(c[0]), fixed(c[1]))
@@ -446,14 +553,24 @@ fn Painter.fill(mut q: Painter, a: [f32], b_: [f32], c_: [f32], number: u64, who
         share[i] = at[i].to_f64() / area.to_f64()
         if !(dy < 0 || dy == 0 && dx > 0) { at[i] -= 1 }
     }
-    let t = Triangle { a: a.to_vec(), b: b.to_vec(), c: c.to_vec(), left, top, b0: share[1], b_right: right[1].to_f64() / area.to_f64(), b_down: down[1].to_f64() / area.to_f64(), c0: share[2], c_right: right[2].to_f64() / area.to_f64(), c_down: down[2].to_f64() / area.to_f64(), front, number, point }
+    let t = Triangle { a: a.to_vec(), b: b.to_vec(), c: c.to_vec(), left, top, b0: share[1], b_right: right[1].to_f64() / area.to_f64(), b_down: down[1].to_f64() / area.to_f64(), c0: share[2], c_right: right[2].to_f64() / area.to_f64(), c_down: down[2].to_f64() / area.to_f64(), front, number, point, slope: [0.0, 0.0], bias: 0.0 }
+    t.slope = [((b[2] - a[2]).to_f64() * t.b_right + (c[2] - a[2]).to_f64() * t.c_right).to_f32(), ((b[2] - a[2]).to_f64() * t.b_down + (c[2] - a[2]).to_f64() * t.c_down).to_f32()]
+    let (steps, steep, most) = (k.rf32(q.d + gpu.work.D_BIAS), k.rf32(q.d + gpu.work.D_BIAS + 4), k.rf32(q.d + gpu.work.D_BIAS + 8))
+    if (steps != 0.0f32 || steep != 0.0f32) && q.depth != 0 {
+        // The smallest step at this depth.
+        let far = a[2].max(b[2]).max(c[2])
+        let one: f32 = if k.r64(q.depth + gpu.texture.FORMAT) == 250 { 1.0 / 65535.0 } else { f32.from_bits(std.num.max(far.to_bits() >> 23 & 255, 24) - 23 << 23) }
+        t.bias = steps * one + steep * t.slope[0].abs().max(t.slope[1].abs())
+        if most > 0.0f32 { t.bias = t.bias.min(most) } else if most < 0.0f32 { t.bias = t.bias.max(most) }
+    }
+    let places = sample_places(q.samples)
     let y = top
     while y < y1 {
         // The part of the two rows that may be inside.
         let (x, end) = (left, x1)
         for i in 0..3u64 {
             // The more generous of both rows.
-            let here = at[i] + (y - top) * down[i] + std.num.max(down[i], 0)
+            let here = at[i] + (y - top) * down[i] + std.num.max(down[i], 0) + if q.samples > 1 { (right[i].abs() + down[i].abs()) / 2 } else { 0 }
             if right[i] > 0 {
                 if here < 0 { x = std.num.max(x, left + (-here / right[i] & ~1) - 2) }
             } else if right[i] < 0 { end = if here < 0 { left } else { std.num.min(end, left + here / -right[i] + 2) } } else if here < 0 { end = left }
@@ -462,13 +579,26 @@ fn Painter.fill(mut q: Painter, a: [f32], b_: [f32], c_: [f32], number: u64, who
         for i in 0..3u64 { e[i] = at[i] + (y - top) * down[i] + (x - left) * right[i] }
         while x < end {
             let mask: u64 = 0
+            let covers: [u32; 4] = [1, 1, 1, 1]
             for j in 0..4i64 {
                 let (px, py) = (x + (j & 1), y + (j >> 1))
                 if px < x0 || px >= x1 || py < y0 || py >= y1 { continue }
                 let (r, w) = (j & 1, j >> 1)
+                if q.samples > 1 {
+                    let covered: u32 = 0
+                    for s in 0..q.samples {
+                        let (sx, sy) = places[s]
+                        let inside_ = true
+                        for i in 0..3u64 { if e[i] + r * right[i] + w * down[i] + (sx * right[i] + sy * down[i]) / 16 < 0 { inside_ = false } }
+                        if inside_ { covered |= 1u32 << s.to_u32() }
+                    }
+                    covers[j.to_u64()] = covered
+                    if covered != 0 { mask |= 1u64 << j.to_u64() }
+                    continue
+                }
                 if (e[0] + r * right[0] + w * down[0] | e[1] + r * right[1] + w * down[1] | e[2] + r * right[2] + w * down[2]) >= 0 { mask |= 1u64 << j.to_u64() }
             }
-            if mask != 0 { q.square(t, x, y, mask) }
+            if mask != 0 { q.square(t, x, y, mask, covers) }
             for i in 0..3u64 { e[i] += 2 * right[i] }
             x += 2
         }
@@ -476,10 +606,10 @@ fn Painter.fill(mut q: Painter, a: [f32], b_: [f32], c_: [f32], number: u64, who
     }
 }
 /// A triangle on the screen: the shares that b and c have at the first pixel, and how they change.
-struct Triangle { a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, left: i64, top: i64, b0: f64, b_right: f64, b_down: f64, c0: f64, c_right: f64, c_down: f64, front: bool, number: u64, point: Option<(f32, f32, f32)> }
+struct Triangle { a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, left: i64, top: i64, b0: f64, b_right: f64, b_down: f64, c0: f64, c_right: f64, c_down: f64, front: bool, number: u64, point: Option<(f32, f32, f32)>, slope: [f32; 2], bias: f32 }
 
 /// Four pixels of a triangle.
-fn Painter.square(mut q: Painter, t: Triangle, x: i64, y: i64, mask: u64) needs { std.Unsafe, k.Sys } {
+fn Painter.square(mut q: Painter, t: Triangle, x: i64, y: i64, mask: u64, covers: [u32; 4]) needs { std.Unsafe, k.Sys } {
     let base = q.squares * 4
     let m = q.m
     let bends = t.a[3] != t.b[3] || t.a[3] != t.c[3]
@@ -495,10 +625,12 @@ fn Painter.square(mut q: Painter, t: Triangle, x: i64, y: i64, mask: u64) needs 
             bs = b * t.b[3] / w
             cs = c * t.c[3] / w
         }
-        let z = t.a[2] + b * (t.b[2] - t.a[2]) + c * (t.c[2] - t.a[2])
+        let z = t.a[2] + b * (t.b[2] - t.a[2]) + c * (t.c[2] - t.a[2]) + t.bias
         q.xs[l] = px.to_i32()
         q.ys[l] = py.to_i32()
         q.zs[l] = z
+        q.covers[l] = covers[j]
+        q.slopes[l] = t.slope
         for one in q.links {
             let v = t.a[one.from]
             m.set_real(one.cell, l, if one.flat { v } else if one.straight { v + b * (t.b[one.from] - v) + c * (t.c[one.from] - v) } else { v + bs * (t.b[one.from] - v) + cs * (t.c[one.from] - v) })
@@ -517,6 +649,7 @@ fn Painter.square(mut q: Painter, t: Triangle, x: i64, y: i64, mask: u64) needs 
         } }
     }
     q.covered |= mask << base
+    if t.front { q.fronts |= 15u64 << base } else { q.fronts &= ~(15u64 << base) }
     q.squares += 1
     if q.squares == 16 { q.flush() }
 }
@@ -533,6 +666,56 @@ fn passes(how: u64, new: f32, old: f32) -> bool {
         _ => true
     }
 }
+/// What becomes of a stencil.
+fn stenciled(how: u64, old: u64, new: u64) -> u64 {
+    match how {
+        1 => 0
+        2 => new & 255
+        3 => std.num.min(old + 1, 255)
+        4 => if old == 0 { 0 } else { old - 1 }
+        5 => ~old & 255
+        6 => old + 1 & 255
+        7 => old + 255 & 255
+        _ => old
+    }
+}
+/// Writes the bits of a stencil that a state is for; `down` is where in it there stands what to do.
+fn put_stencil(at: u64, state: u64, down: u64, old: u64, ref: u64) needs { std.Unsafe } {
+    if at == 0 { return }
+    let keep = state >> 24 & 255
+    k.w8(at, (old & ~keep & 255 | stenciled(state >> down & 15, old, ref) & keep).to_u8())
+}
+fn Painter.layer_on(q: Painter, which: u64, sample_: u64) -> u64 needs { std.Unsafe } { (k.r64(gpu.work.attachment(q.pass, which) + gpu.work.A_LAYER) + q.layer) * q.samples + sample_ }
+/// Is the number of a pixel seen, by its stencil and its depth? Writes both down.
+fn Painter.is_seen(q: Painter, l: u64, sample_: u64, z: f32) -> bool needs { std.Unsafe } {
+    let front = q.fronts >> l & 1 != 0
+    let state = k.r64(q.d + if front { gpu.work.D_FRONT } else { gpu.work.D_BACK })
+    let (at, old): (u64, u64) = (0, 0)
+    let ref = k.r64(q.d + if front { gpu.work.D_FRONT_REF } else { gpu.work.D_BACK_REF }) & 255
+    let holds = q.stencil != 0 && state != 0
+    if holds {
+        let r = gpu.texture.rows_of(q.stencil, q.layer_on(gpu.work.STENCIL, sample_), 0)
+        at = r.data + q.ys[l].to_u64() * r.row + q.xs[l].to_u64() * r.bytes + (gpu.texture.stencil_at(r.format) ?? 0)
+        old = k.r8(at).to_u64()
+    }
+    let reads = state >> 16 & 255
+    if holds && !passes(state & 15, (ref & reads).to_f32(), (old & reads).to_f32()) {
+        put_stencil(at, state, 4, old, ref)
+        return false
+    }
+    let how = k.r64(q.d + gpu.work.D_DEPTH)
+    if q.depth != 0 && how != 0 {
+        let r = gpu.texture.rows_of(q.depth, q.layer_on(gpu.work.DEPTH, sample_), 0)
+        let there = r.data + q.ys[l].to_u64() * r.row + q.xs[l].to_u64() * r.bytes
+        if !passes(how & 0xff, z, gpu.texture.pixel(there, r.format)[0]) {
+            put_stencil(at, state, 8, old, ref)
+            return false
+        }
+        if how >> 8 != 0 { gpu.texture.put_pixel(there, r.format, [z, 0.0, 0.0, 0.0]) }
+    }
+    put_stencil(at, state, 12, old, ref)
+    true
+}
 /// Works out the pixels that wait and puts them into the picture.
 fn Painter.flush(mut q: Painter) needs { std.Unsafe, k.Sys } {
     if q.squares == 0 { return }
@@ -540,29 +723,40 @@ fn Painter.flush(mut q: Painter) needs { std.Unsafe, k.Sys } {
     let left = q.covered & ~dropped
     q.squares = 0
     q.covered = 0
-    let how = k.r64(q.d + gpu.work.D_DEPTH)
-    let kept: u64 = 0
+    let clamps = k.r64(q.d + gpu.work.D_CLAMPS) != 0
+    let (near, far) = (q.view[4].min(q.view[5]).to_f32(), q.view[4].max(q.view[5]).to_f32())
+    let places = sample_places(q.samples)
+    let covers = k.r64(k.r64(q.d + gpu.work.D_PIPE) + gpu.work.P_COVERS) != 0
+    // The lanes that are seen, for each number of a pixel.
+    let kept: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let any = false
     while left != 0 {
         let l = left.trailing_zeros()
         left &= left.wrapping_sub(1)
-        let z = q.zs[l]
-        for g in q.gives { if g.use == .Depth { z = q.m.real(g.cell, l) } }
-        if !(z >= -0.000001f32 && z <= 1.000001f32) { continue }
-        if q.depth != 0 && how != 0 {
-            let at = k.r64(q.depth + gpu.texture.DATA) + q.ys[l].to_u64() * k.r64(q.depth + gpu.texture.ROW) + q.xs[l].to_u64() * gpu.texture.pixel_bytes(k.r64(q.depth + gpu.texture.FORMAT))
-            let format = k.r64(q.depth + gpu.texture.FORMAT)
-            if !passes(how & 0xff, z, gpu.texture.pixel(at, format)[0]) { continue }
-            if how >> 8 != 0 { gpu.texture.put_pixel(at, format, [z, 0.0, 0.0, 0.0]) }
+        let given: Option<f32> = .None
+        let all = q.covers[l]
+        for g in q.gives {
+            if g.use == .Depth { given = .Some(q.m.real(g.cell, l)) }
+            if g.use == .Coverage { all &= q.m.get(g.cell, l) }
+            if covers && g.use == .Color && g.index == 0 && g.n > 3 { all &= (1u32 << (q.m.real(g.cell + 3, l).max(0.0f32).min(1.0f32) * q.samples.to_f32() + 0.5f32).to_u32()) - 1 }
         }
-        kept |= 1u64 << l
+        for s in 0..q.samples {
+            if all >> s.to_u32() & 1 == 0 { continue }
+            let z = given ?? if q.samples > 1 { q.zs[l] + (places[s].0.to_f32() * q.slopes[l][0] + places[s].1.to_f32() * q.slopes[l][1]) / 16.0f32 } else { q.zs[l] }
+            if clamps { z = z.max(near).min(far) } else if !(z >= near - 0.000001f32 && z <= far + 0.000001f32) { continue }
+            if !q.is_seen(l, s, z) { continue }
+            kept[s] |= 1u64 << l
+            any = true
+            q.seen += 1
+        }
     }
-    if kept == 0 { return give(q.m, q.ports, q.d, 1, 0) }
-    for g in q.gives {
+    if any { for g in q.gives {
         if g.use != .Color || g.index > 7 { continue }
         let a = gpu.work.attachment(q.pass, g.index)
         let t = k.r64(a + gpu.work.A_TEXTURE)
-        if t != 0 { colors(q.m, g, t, k.r64(a + gpu.work.A_LAYER), k.r64(k.r64(q.d + gpu.work.D_PIPE) + gpu.work.P_BLENDS + g.index * 8), q.d + gpu.work.D_COLOR, kept, q.xs, q.ys) }
-    }
+        if t == 0 { continue }
+        for s in 0..q.samples { if kept[s] != 0 { colors(q.m, g, t, (k.r64(a + gpu.work.A_LAYER) + q.layer) * q.samples + s, k.r64(k.r64(q.d + gpu.work.D_PIPE) + gpu.work.P_BLENDS + g.index * 8), q.d + gpu.work.D_COLOR, kept[s], q.xs, q.ys) } }
+    } }
     // A program may have changed what it was given.
     give(q.m, q.ports, q.d, 1, 0)
 }
@@ -571,6 +765,7 @@ fn Painter.flush(mut q: Painter) needs { std.Unsafe, k.Sys } {
 pub fn colors(m: gpu.code.Machine, g: gpu.code.Port, t: u64, layer: u64, blend: u64, constant: u64, lanes: u64, xs: [i32; 64], ys: [i32; 64]) needs { std.Unsafe } {
     let format = k.r64(t + gpu.texture.FORMAT)
     let bytes = gpu.texture.pixel_bytes(format)
+    if layer >= k.r64(t + gpu.texture.LAYERS) { return }
     let start = k.r64(t + gpu.texture.DATA) + layer * k.r64(t + gpu.texture.LAYER_BYTES)
     let row = k.r64(t + gpu.texture.ROW)
     let mixes = blend >> 4 & 1 != 0

@@ -26,9 +26,9 @@ pub enum Op {
     FromS, FromU, ToS, ToU, ToHalf, OfHalf,
     WideS, WideU, WAdd, WSub, WMul, WAnd, WOr, WXor, WShl, WShrU, WShrS, WDivU, WDivS, WRemU, WRemS, WEq, WNe, WLtU, WLtS, WLeU, WLeS, WToF, WOfF,
     Place, At, Put,
-    Load, Store, Change,
+    Load, Store, Change, Swap,
     Sample, Read, Write, SizeOf,
-    Dx, Dy, Jump, Branch, Switch, Return, Drop,
+    Dx, Dy, Together, Rare, Pack, Unpack, Jump, Branch, Switch, Return, Drop, Wait,
 }
 
 /// How numbers lie in memory: `Load` and `Store` have one of these in the low byte of `x`, and above it
@@ -57,7 +57,10 @@ pub struct Step {
 @derive(Copy, Eq, Show)
 pub enum Use {
     Buffer, Texture, Sampler, Attribute, Varying, Position, PointSize, PointCoord, VertexId, InstanceId, BaseVertex, BaseInstance, FrontFacing, Primitive,
-    Color, Depth, Coverage, Grid, GridSize, InGroup, InGroupIndex, Group, Groups, GroupSize, Lanes, Local, Plain, Layer, None,
+    Color, Depth, Stencil, Coverage, Grid, GridSize, InGroup, InGroupIndex, Group, Groups, GroupSize, Local, Plain, Layer, View, SampleId,
+    /// Of threads that run side by side: which of them one is, how many they are, which of a group's rows it is
+    /// in, and how many rows there are; the same for four.
+    Beside, Besides, Row, RowsOf, InFour, Four, None,
 }
 @derive(Copy, Eq, Show)
 pub enum Sort { Real, Signed, Unsigned }
@@ -156,6 +159,13 @@ pub fn Maker.branch(mut m: Maker, if_: u32, yes: u32, no: u32) {
     m.emit(.Branch, 0, 0, if_, yes, no, 0)
     m.over = true
 }
+/// Until all others that share memory have come here.
+pub fn Maker.wait(mut m: Maker) {
+    let after = m.label()
+    m.emit(.Wait, 0, 0, 0, after, 0, 0)
+    m.over = true
+    m.place(after)
+}
 pub fn Maker.stop(mut m: Maker, op: Op) {
     m.emit(op, 0, 0, 0, 0, 0, 0)
     m.over = true
@@ -186,7 +196,7 @@ pub fn finish(move m: Maker) -> Program {
     let blocks: Vec<u32> = Vec.filled(m.labels.to_u64(), 0u32)
     for i in 0..m.placed.len() { blocks[m.placed[i].to_u64()] = i.to_u32() }
     for s in mut m.made.steps {
-        if s.op == .Jump || s.op == .Branch || s.op == .Switch { s.b = blocks[s.b.to_u64()] }
+        if s.op == .Jump || s.op == .Branch || s.op == .Switch || s.op == .Wait { s.b = blocks[s.b.to_u64()] }
         if s.op == .Branch { s.c = blocks[s.c.to_u64()] }
     }
     for c in mut m.made.choices { for one in mut c { one.1 = blocks[one.1.to_u64()] } }
@@ -226,10 +236,19 @@ const PORT_BYTES: u64 = 48
 @inline(always)
 pub fn Kept.step(p: Kept, i: u64) -> Step needs { std.Unsafe } { std.ffi.Ptr.from_raw<Step>(p.steps_at + i * STEP_BYTES).read() }
 
+/// Has it steps that are about all threads of a group?
+pub fn Kept.is_social(p: Kept) -> bool needs { std.Unsafe } {
+    for i in 0..(p.starts_at - p.steps_at) / STEP_BYTES {
+        let op = p.step(i).op
+        if op == .Wait || op == .Together { return true }
+    }
+    false
+}
+
 /// Does the program write to what it is given here? If that cannot be told, it does.
 fn Program.writes_to(p: Program, one: Port) -> bool {
     match one.use {
-        .Buffer => one.writes && p.steps.any({ s => s.op == .Store || s.op == .Change })
+        .Buffer => one.writes && p.steps.any({ s => s.op == .Store || s.op == .Change || s.op == .Swap })
         .Texture => p.steps.any({ s => s.op == .Write && (s.a == one.cell || !p.inputs.any({ i => i.use == .Texture && i.cell == s.a })) })
         _ => false
     }
@@ -362,11 +381,16 @@ pub struct Machine {
     pub mask: u64
     pub room: u64
     pub each: u64
+    /// Where to remember lanes that wait for others in other machines, or 0 if there are no others: which
+    /// lanes, and the next block of each.
+    pub rest: u64
 }
+/// What `rest` has room for.
+pub const REST_BYTES: u64 = 8 + 64 * 4
 pub fn machine(p: Kept) -> Machine needs { std.Unsafe, k.Sys } {
     let own = k.round_up(p.room, 16)
     let at = heap.alloc_aligned(64, (p.cells + 1) * CELL + own * LANES)
-    let m = Machine { at, mask: at + p.cells * CELL, room: at + (p.cells + 1) * CELL, each: own }
+    let m = Machine { at, mask: at + p.cells * CELL, room: at + (p.cells + 1) * CELL, each: own, rest: 0 }
     let _ = k.Sys.memset(at, 0, p.cells * CELL)
     for i in 0..p.constants { m.fill(k.r32(p.constants_at + i * 8), k.r32(p.constants_at + i * 8 + 4)) }
     m
@@ -399,6 +423,19 @@ pub fn run(p: Kept, m: Machine, lanes: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let chosen: u64 = 0
     let next: [u32; 64] = [0u32; 64]
     let block: u32 = 0
+    // Those that have come to where they wait for the others.
+    let waiting: u64 = 0
+    if m.rest != 0 && k.r64(m.rest) != 0 {
+        live = k.r64(m.rest)
+        k.w64(m.rest, 0)
+        block = std.u32.MAX
+        each(live) { l =>
+            next[l] = k.r32(m.rest + 8 + l * 4)
+            if next[l] < block { block = next[l] }
+        }
+        mask = 0
+        each(live) { l => if next[l] == block { mask |= 1u64 << l } }
+    }
     while live != 0 {
         let i = k.r32(p.starts_at + block.to_u64() * 4).to_u64()
         // Until the end of the block. Lanes that have ended may be written over: nobody looks at them.
@@ -436,6 +473,11 @@ pub fn run(p: Kept, m: Machine, lanes: u64) -> u64 needs { std.Unsafe, k.Sys } {
                     if s.op == .Drop { dropped |= mask }
                     break
                 }
+                .Wait => {
+                    waiting |= mask
+                    each(mask) { l => next[l] = s.b }
+                    break
+                }
                 .CopyOut => {
                     if mask != chosen {
                         gpu.lanes.choose(m.mask, mask)
@@ -460,10 +502,18 @@ pub fn run(p: Kept, m: Machine, lanes: u64) -> u64 needs { std.Unsafe, k.Sys } {
             continue
         }
         if last == .Jump || last == .Branch { each(mask) { l => next[l] = if turn >> l & 1 != 0 { yes } else { no } } }
+        if waiting & live == live {
+            waiting = 0
+            if m.rest != 0 {
+                k.w64(m.rest, live)
+                each(live) { l => k.w32(m.rest + 8 + l * 4, next[l]) }
+                return dropped
+            }
+        }
         block = std.u32.MAX
-        each(live) { l => if next[l] < block { block = next[l] } }
+        each(live & ~waiting) { l => if next[l] < block { block = next[l] } }
         mask = 0
-        each(live) { l => if next[l] == block { mask |= 1u64 << l } }
+        each(live & ~waiting) { l => if next[l] == block { mask |= 1u64 << l } }
     }
     dropped
 }
@@ -667,7 +717,7 @@ priv fn step(s: Step, m: Machine, to: u64, mask: u64) needs { std.Unsafe, k.Sys 
         .Read => gpu.texture.read(to, wide_at(a, mask.trailing_zeros()), b, s.x, mask)
         .Write => gpu.texture.write(wide_at(a, mask.trailing_zeros()), b, c, s.x, mask)
         .SizeOf => {
-            let v = gpu.texture.size_of(wide_at(a, mask.trailing_zeros()), s.x)
+            let v = gpu.texture.size_of(wide_at(a, mask.trailing_zeros()), s.x, if s.c == 1 { wl(b, mask.trailing_zeros()).to_u64() } else { 0 })
             for i in 0..LANES { k.w32(to + i * 4, v) }
         }
         // Lanes are pixels in squares of two by two.
@@ -675,7 +725,171 @@ priv fn step(s: Step, m: Machine, to: u64, mask: u64) needs { std.Unsafe, k.Sys 
             let (low, high) = if s.op == .Dx { (i & ~1u64, i | 1) } else { (i & ~2u64, i | 2) }
             k.wf32(to + j * CELL + i * 4, fl(a + j * CELL, high) - fl(a + j * CELL, low))
         } }
+        // The number is changed if it is still `b`; the answer is what it was.
+        .Swap => each(mask) { l =>
+            let at = wide_at(a, l)
+            let was = k.r32(at)
+            if was == wl(b, l) { k.w32(at, wl(c, l)) }
+            k.w32(to + l * 4, was)
+        }
+        .Together => for j in 0..s.n.to_u64() { together(s.x, to + j * CELL, a + j * CELL, b, mask) }
+        .Rare => for j in 0..s.n.to_u64() { for i in 0..LANES {
+            let far = j * CELL
+            k.w32(to + far + i * 4, rare(s.x, wl(a + far, i), wl(b + far, i), wl(c + far, i)))
+        } }
+        .Pack => for i in 0..LANES {
+            let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for j in 0..packed_count(s.x).to_u64() { v[j] = fl(a + j * CELL, i) }
+            k.w32(to + i * 4, packed(s.x, v))
+        }
+        .Unpack => for i in 0..LANES {
+            let v = unpacked(s.x, wl(a, i))
+            for j in 0..s.n.to_u64() { k.wf32(to + j * CELL + i * 4, v[j]) }
+        }
         _ => {}
+    }
+}
+
+// ---- what is rarely asked for ----
+
+/// Functions of single numbers that no other step has, by their place here: `x` of `Rare` steps. With
+/// `.s` for numbers with a sign.
+pub const RARE: [str; 19] = ["add_sat.u", "add_sat.s", "sub_sat.u", "sub_sat.s", "abs_diff.u", "abs_diff.s", "rotate", "nextafter", "hadd.u", "hadd.s", "rhadd.u", "rhadd.s", "median3.u", "median3.s", "fraction", "power", "scaled", "fdim", "atan_of"]
+pub fn rare_of(name: str) -> Option<u64> {
+    for i in 0..RARE.len() { if RARE[i] == name { return .Some(i) } }
+    .None
+}
+fn rare(what: u64, a: u32, b: u32, c: u32) -> u32 {
+    let (x, y) = (signed(a).to_i64(), signed(b).to_i64())
+    match what {
+        0 => std.num.min(a.to_u64() + b.to_u64(), 0xffff_ffff).to_u32()
+        1 => std.num.max(std.num.min(x + y, 0x7fff_ffff), -0x8000_0000).to_i32().to_u32()
+        2 => if a > b { a - b } else { 0 }
+        3 => std.num.max(std.num.min(x - y, 0x7fff_ffff), -0x8000_0000).to_i32().to_u32()
+        4 => if a > b { a - b } else { b - a }
+        5 => ((x - y).abs().to_u64() & 0xffff_ffff).to_u32()
+        6 => {
+            let n = b & 31
+            if n == 0 { a } else { a << n | a >> (32 - n) }
+        }
+        7 => {
+            let (v, to) = (f32.from_bits(a), f32.from_bits(b))
+            if v == to { b } else if v == 0.0f32 { if to > 0.0f32 { 1 } else { 0x8000_0001 } } else if (v < to) == (v > 0.0f32) { a + 1 } else { a - 1 }
+        }
+        8 => ((a.to_u64() + b.to_u64()) >> 1).to_u32()
+        9 => (x + y >> 1).to_i32().to_u32()
+        10 => ((a.to_u64() + b.to_u64() + 1) >> 1).to_u32()
+        11 => (x + y + 1 >> 1).to_i32().to_u32()
+        12 => std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+        13 => {
+            let z = signed(c).to_i64()
+            std.num.max(std.num.min(x, y), std.num.min(std.num.max(x, y), z)).to_i32().to_u32()
+        }
+        // `frexp`: between a half and one, and two to which power.
+        14 => if a & 0x7fff_ffff == 0 || a >> 23 & 255 == 255 { a } else { a & 0x807f_ffff | 126 << 23 }
+        15 => if a & 0x7fff_ffff == 0 || a >> 23 & 255 == 255 { 0 } else { ((a >> 23 & 255).to_i32() - 126).to_u32() }
+        16 => (f32.from_bits(a).to_f64() * y.to_f64().exp2()).to_f32().to_bits()
+        17 => (f32.from_bits(a) - f32.from_bits(b)).max(0.0f32).to_bits()
+        _ => a
+    }
+}
+/// How numbers are put into one word: `x` of `Pack` and `Unpack`.
+pub const PACKED: [str; 8] = ["unorm4x8", "snorm4x8", "unorm4x8.srgb", "unorm2x16", "snorm2x16", "unorm.rgb10a2", "unorm.rgb565", "unorm4x8_srgb"]
+pub fn packed_of(name: str) -> Option<u64> {
+    for i in 0..PACKED.len() { if PACKED[i] == name { return .Some(if i == 7 { 2 } else { i }) } }
+    .None
+}
+pub fn packed_count(x: u64) -> u32 { match x { 3 | 4 => 2, 6 => 3, _ => 4 } }
+fn packed_format(x: u64) -> u64 { match x { 0 => 70, 1 => 72, 2 => 71, 3 => 60, 4 => 62, 5 => 90, _ => 40 } }
+fn in_steps(a: f32, most: f32) -> u32 { (a.max(0.0f32).min(1.0f32) * most).round_ties_even().to_u32() }
+fn in_signed_steps(a: f32, most: f32) -> u32 { (a.max(-1.0f32).min(1.0f32) * most).round_ties_even().to_i32().to_u32() }
+fn packed(x: u64, v: [f32; 4]) -> u32 {
+    match x {
+        1 => in_signed_steps(v[0], 127.0) & 255 | (in_signed_steps(v[1], 127.0) & 255) << 8 | (in_signed_steps(v[2], 127.0) & 255) << 16 | (in_signed_steps(v[3], 127.0) & 255) << 24
+        2 => in_steps(gpu.texture.of_light(v[0].max(0.0f32)), 255.0) | in_steps(gpu.texture.of_light(v[1].max(0.0f32)), 255.0) << 8 | in_steps(gpu.texture.of_light(v[2].max(0.0f32)), 255.0) << 16 | in_steps(v[3], 255.0) << 24
+        3 => in_steps(v[0], 65535.0) | in_steps(v[1], 65535.0) << 16
+        4 => in_signed_steps(v[0], 32767.0) & 0xffff | (in_signed_steps(v[1], 32767.0) & 0xffff) << 16
+        5 => in_steps(v[0], 1023.0) | in_steps(v[1], 1023.0) << 10 | in_steps(v[2], 1023.0) << 20 | in_steps(v[3], 3.0) << 30
+        6 => in_steps(v[2], 31.0) | in_steps(v[1], 63.0) << 5 | in_steps(v[0], 31.0) << 11
+        _ => in_steps(v[0], 255.0) | in_steps(v[1], 255.0) << 8 | in_steps(v[2], 255.0) << 16 | in_steps(v[3], 255.0) << 24
+    }
+}
+fn of_byte(a: u32, down: u32) -> f32 { ((a >> down & 255).to_u8().to_i8().to_f32() / 127.0f32).max(-1.0f32) }
+fn of_short(a: u32, down: u32) -> f32 { ((a >> down & 0xffff).to_u16().to_i16().to_f32() / 32767.0f32).max(-1.0f32) }
+fn of_steps(a: u32, most: f32) -> f32 { a.to_f32() / most }
+fn unpacked(x: u64, v: u32) -> [f32; 4] {
+    match x {
+        1 => [of_byte(v, 0), of_byte(v, 8), of_byte(v, 16), of_byte(v, 24)]
+        2 => [gpu.texture.to_light(of_steps(v & 255, 255.0)), gpu.texture.to_light(of_steps(v >> 8 & 255, 255.0)), gpu.texture.to_light(of_steps(v >> 16 & 255, 255.0)), of_steps(v >> 24, 255.0)]
+        3 => [of_steps(v & 0xffff, 65535.0), of_steps(v >> 16, 65535.0), 0.0, 0.0]
+        4 => [of_short(v, 0), of_short(v, 16), 0.0, 0.0]
+        5 => [of_steps(v & 1023, 1023.0), of_steps(v >> 10 & 1023, 1023.0), of_steps(v >> 20 & 1023, 1023.0), of_steps(v >> 30, 3.0)]
+        6 => [of_steps(v >> 11 & 31, 31.0), of_steps(v >> 5 & 63, 63.0), of_steps(v & 31, 31.0), 0.0]
+        _ => [of_steps(v & 255, 255.0), of_steps(v >> 8 & 255, 255.0), of_steps(v >> 16 & 255, 255.0), of_steps(v >> 24, 255.0)]
+    }
+}
+
+// ---- threads side by side ----
+
+/// So many threads tell each other things, as on Apple's.
+pub const BESIDES: u64 = 32
+/// What they tell each other: `x` of `Together`. From bit 8 on what the numbers are (0 with a point, 1 with a
+/// sign, 2 without), and 1 from bit 16 on if it is about four threads.
+pub const TOGETHER: [str; 21] = ["sum", "product", "min", "max", "and", "or", "xor", "broadcast_first", "broadcast", "any", "all", "is_first", "shuffle", "shuffle_up", "shuffle_down", "prefix_exclusive_sum", "prefix_inclusive_sum", "prefix_exclusive_product", "prefix_inclusive_product", "shuffle_xor", "is_helper_thread"]
+fn told(how: u64, sort: u64, x: u32, y: u32) -> u32 {
+    let (a, b) = (f32.from_bits(x), f32.from_bits(y))
+    match how {
+        0 => if sort == 0 { (a + b).to_bits() } else { x.wrapping_add(y) }
+        1 => if sort == 0 { (a * b).to_bits() } else { x.wrapping_mul(y) }
+        2 => if sort == 0 { a.min(b).to_bits() } else if sort == 1 { if signed(x) < signed(y) { x } else { y } } else { std.num.min(x, y) }
+        3 => if sort == 0 { a.max(b).to_bits() } else if sort == 1 { if signed(x) > signed(y) { x } else { y } } else { std.num.max(x, y) }
+        4 | 10 => x & y
+        5 | 9 => x | y
+        _ => x ^ y
+    }
+}
+fn together(x: u64, to: u64, a: u64, b: u64, mask: u64) needs { std.Unsafe } {
+    let (what, sort, n) = (x & 255, x >> 8 & 255, if x >> 16 & 1 != 0 { 4 } else { BESIDES })
+    let from: u64 = 0
+    while from < LANES {
+        let here = mask & ((1u64 << n) - 1) << from
+        if here != 0 {
+            let first = here.trailing_zeros()
+            let one: u32 = if sort == 0 { 0x3f80_0000 } else { 1 }
+            match what {
+                0 | 1 | 2 | 3 | 4 | 5 | 6 | 9 | 10 => {
+                    let v = wl(a, first)
+                    each(here & here.wrapping_sub(1)) { l => v = told(what, sort, v, wl(a, l)) }
+                    each(here) { l => k.w32(to + l * 4, v) }
+                }
+                7 => {
+                    let v = wl(a, first)
+                    each(here) { l => k.w32(to + l * 4, v) }
+                }
+                11 => each(here) { l => k.w32(to + l * 4, if l == first { 1 } else { 0 }) }
+                15 | 16 | 17 | 18 => {
+                    let how: u64 = if what <= 16 { 0 } else { 1 }
+                    let v: u32 = if how == 0 { 0 } else { one }
+                    each(here) { l =>
+                        let after = told(how, sort, v, wl(a, l))
+                        k.w32(to + l * 4, if what % 2 == 1 { v } else { after })
+                        v = after
+                    }
+                }
+                20 => each(here) { l => k.w32(to + l * 4, 0) }
+                _ => {
+                    // From another of them, whose number `b` leads to.
+                    let was: [u32; 64] = [0u32; 64]
+                    each(here) { l => was[l] = wl(a, l) }
+                    each(here) { l =>
+                        let (me, by) = (l - from, wl(b, l).to_u64())
+                        let other = match what { 13 => me.wrapping_sub(by), 14 => me.wrapping_add(by), 19 => me ^ by, _ => by }
+                        k.w32(to + l * 4, if other < n { was[from + other] } else { 0 })
+                    }
+                }
+            }
+        }
+        from += n
     }
 }
 @inline(always)

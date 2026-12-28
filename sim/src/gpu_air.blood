@@ -39,7 +39,7 @@ struct Note { text: Option<str>, value: u64, of: Vec<u64> }
 /// What the app sets when it asks for a function: by number or by name, and the bits of each part.
 pub struct Setting { pub index: u64, pub name: str, pub bits: Vec<u32> }
 
-struct Builder { m: gpu.code.Maker, wrong: str, settings: Vec<Setting>, cells: Map<u64, u32>, depth: u64, own: Vec<(u32, u64)> }
+struct Builder { m: gpu.code.Maker, wrong: str, settings: Vec<Setting>, cells: Map<u64, u32>, depth: u64, own: Vec<(u32, u64)>, pixels: bool }
 
 fn Module.cells(m: Module, t: u64) -> u32 {
     if t >= m.types.len() { return 0 }
@@ -821,6 +821,9 @@ fn Builder.known(b: Builder, m: Module, values: [Value], i: u64) -> Option<u64> 
     }
 }
 
+/// A single bit is less than nothing if it is set.
+fn Builder.is_true(b: Builder, m: Module, values: [Value], i: u64) -> bool { (b.known(m, values, i) ?? 0) != 0 }
+
 /// Whole numbers of any width: those that care about the sign get it first, and what does not fit is cut off.
 fn Builder.whole(mut b: Builder, how: u64, to: u32, n: u32, a: u32, c: u32, bits: u64) {
     if bits > 32 {
@@ -980,13 +983,24 @@ priv fn Builder.call(mut b: Builder, mut m: Module, values: [Value], s: Ins, to:
     }
     let f = values[s.args[0]].at
     let name = m.functions[f].name.clone()
-    if name.starts_with("llvm.lifetime") || name.starts_with("llvm.dbg") || name.starts_with("llvm.assume") || name.contains("barrier") || name.contains("fence") { return }
+    if name.starts_with("llvm.lifetime") || name.starts_with("llvm.dbg") || name.starts_with("llvm.assume") || name.contains("fence") { return }
+    if name.contains("barrier") {
+        // Between threads side by side there is nothing to wait for: they go step by step together.
+        if name.contains("wg.") || name.contains("threadgroup") { b.m.wait() }
+        return
+    }
     let args = [b.at(mut m, values, s.args[i]) for i in 1..s.args.len()]
     if m.functions[f].body != std.u64.MAX {
         let from = b.inline(mut m, f, args)
         return b.m.carry(to, from, n)
     }
     let parts = [p.clone() for p in name.split(".")]
+    if name.starts_with("___metal_frexp") {
+        let e = b.m.cells(n)
+        b.m.emit(.Rare, to, n, args[0], args[0], args[0], 14)
+        b.m.emit(.Rare, e, n, args[0], args[0], args[0], 15)
+        return b.m.emit(.Store, 0, 0, args[1], e, n, gpu.code.WORD)
+    }
     if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memset") {
         let size = b.known(m, values, s.args[3]) ?? 0
         let at: u64 = 0
@@ -1008,7 +1022,7 @@ priv fn Builder.call(mut b: Builder, mut m: Module, values: [Value], s: Ins, to:
         if name.contains("6sample") {
             let from = b.m.cells(4)
             b.m.emit(.Load, from, 4, args[0], 0, 0, gpu.code.WIDE)
-            return b.m.emit(.Sample, to, 4, from, args[1], 0, 0)
+            return b.m.emit(.Sample, to, 4, from, args[1], 0, gpu.texture.FIRST)
         }
     }
     if parts.len() < 2 || parts[0] != "air" && parts[0] != "llvm" {
@@ -1070,6 +1084,42 @@ priv fn Builder.call(mut b: Builder, mut m: Module, values: [Value], s: Ins, to:
             return b.m.emit(if has_sign { .MinS } else { .MinU }, to, n, x, args[2], 0, 0)
         }
         "popcount" | "ctpop" => return b.m.emit(.Pop, to, n, args[0], 0, 0, 0)
+        "add_sat" | "sub_sat" | "abs_diff" | "hadd" | "rhadd" | "median3" | "rotate" | "nextafter" | "fdim" => {
+            let what = if ["rotate", "nextafter", "fdim"].any({ w => w == base }) { base.clone() } else if has_sign { "$base.s" } else { "$base.u" }
+            if gpu.code.rare_of(what) is .Some(x) {
+                let from = [args[i] for i in 0..std.num.min(args.len(), 3)]
+                if bits < 32 && (base == "rotate" || base.contains("sat")) {
+                    b.wrong = "the function $name"
+                    return
+                }
+                if has_sign && bits < 32 { for one in mut from {
+                    let w = b.m.cells(n)
+                    b.m.emit(.SignFrom, w, n, one, 0, 0, bits)
+                    one = w
+                } }
+                b.m.emit(.Rare, to, n, from[0], from[1], from[from.len() - 1], x)
+                if bits < 32 && base != "nextafter" && base != "fdim" { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+                return
+            }
+        }
+        "insert_bits" => {
+            // A row of ones as long as what is put in, at its place.
+            let (off, many) = (b.m.spread(args[2], n), b.m.spread(args[3], n))
+            let (ones, up, there, not) = (b.m.cells(n), b.m.cells(n), b.m.cells(n), b.m.cells(n))
+            b.m.emit(.ISub, up, n, b.m.spread(b.m.word(32), n), many, 0, 0)
+            b.m.emit(.ShrU, ones, n, b.m.spread(b.m.word(std.u32.MAX), n), up, 0, 0)
+            b.m.emit(.Shl, ones, n, ones, off, 0, 0)
+            b.m.emit(.Shl, there, n, args[1], off, 0, 0)
+            b.m.emit(.And, there, n, there, ones, 0, 0)
+            b.m.emit(.Xor, not, n, ones, b.m.spread(b.m.word(std.u32.MAX), n), 0, 0)
+            b.m.emit(.And, not, n, args[0], not, 0, 0)
+            return b.m.emit(.Or, to, n, there, not, 0, 0)
+        }
+        "pack" | "unpack" => {
+            // air.pack.unorm.rgb10a2.v4f32: how, and of what.
+            let how = std.text.join(parts[2..parts.len() - 1].to_vec(), ".")
+            if gpu.code.packed_of(how) is .Some(x) { return if base == "pack" { b.m.emit(.Pack, to, 1, args[0], 0, 0, x) } else { b.m.emit(.Unpack, to, n, args[0], 0, 0, x) } }
+        }
         "clz" | "ctlz" | "ctz" | "cttz" | "reverse_bits" | "bitreverse" if bits == 32 => return b.m.emit(if base.starts_with("cl") || base == "ctlz" { .Clz } else if base.contains("rev") { .Reverse } else { .Ctz }, to, n, args[0], 0, 0, 0)
         "extract_bits" => {
             // Shifted down, then all but the lowest are cut off.
@@ -1118,47 +1168,137 @@ priv fn Builder.call(mut b: Builder, mut m: Module, values: [Value], s: Ins, to:
             if word == "store" { return b.m.emit(.Store, 0, 0, args[0], args[1], 1, 0) }
             let _ = (how, what)
             let sign = name.contains(".s.")
+            if word == "cmpxchg" {
+                let (was, want) = (b.m.cells(1), b.m.cells(1))
+                b.m.emit(.Load, want, 1, args[1], 0, 0, gpu.code.WORD)
+                b.m.emit(.Swap, was, 1, args[0], want, args[2], 0)
+                b.m.emit(.Store, 0, 0, args[1], was, 1, gpu.code.WORD)
+                return b.m.carry(to, was, 1)
+            }
             return b.m.emit(.Change, if to == 0 { b.m.cells(1) } else { to }, 1, args[0], args[1], 0, match word { "xchg" => 0, "add" => 1, "sub" => 2, "and" => 3, "or" => 5, "xor" => 6, "max" => if sign { 7 } else { 9 }, "min" => if sign { 8 } else { 10 }, _ => 99 })
         }
         _ => {}
     }
-    if base.contains("texture") && !base.contains("depth") && !base.contains("3d") && !base.contains("cube") {
-        let many = base.contains("2d_array")
-        let where_ = b.m.cells(3)
-        // Pictures behind each other have their number after the place.
-        if base.starts_with("sample_") {
-            b.m.carry(where_, args[2], 2)
-            if many { b.m.carry(where_ + 2, args[3], 1) }
-            if base.contains("1d") { b.m.carry(where_ + 1, b.m.real(0.5), 1) }
-            // Whole pixels beside it.
-            let more = if many { 4 } else { 3 }
-            if args.len() > more + 1 && b.known(m, values, s.args[more + 1]) == .Some(1) {
-                let (far, size) = (b.m.cells(2), b.m.cells(2))
-                b.m.emit(.FromS, far, 2, args[more + 1], 0, 0, 0)
-                b.m.emit(.SizeOf, size, 1, args[0], 0, 0, 0)
-                b.m.emit(.SizeOf, size + 1, 1, args[0], 0, 0, 1)
-                b.m.emit(.FromU, size, 2, size, 0, 0, 0)
-                b.m.emit(.Div, far, 2, far, size, 0, 0)
-                b.m.emit(.Add, where_, 2, where_, far, 0, 0)
-            }
-            // The texture and its sampler side by side.
-            let both = b.m.cells(4)
-            b.m.carry(both, args[0], 2)
-            b.m.carry(both + 2, args[1], 2)
-            return b.m.emit(.Sample, to, 4, both, where_, 0, if many { 1 } else { 0 })
+    if base.starts_with("simd_") || base.starts_with("quad_") {
+        let what = base[5..].clone()
+        for i in 0..gpu.code.TOGETHER.len() {
+            if gpu.code.TOGETHER[i] != what { continue }
+            let sort: u64 = if parts.len() > 2 && parts[2] == "s" { 1 } else if parts.len() > 2 && parts[2].contains("f") { 0 } else { 2 }
+            let x = i | sort << 8 | if base.starts_with("quad_") { 1u64 << 16 } else { 0 }
+            let from = if args.is_empty() { b.m.word(1) } else { args[0] }
+            return b.m.emit(.Together, to, n, from, if args.len() > 1 { args[1] } else { from }, 0, x)
         }
-        if base.starts_with("read_") || base.starts_with("write_") {
-            // Places of 16 bits come as they are.
-            b.m.carry(where_, args[1], if base.contains("1d") { 1 } else { 2 })
-            if base.contains("1d") { b.m.carry(where_ + 1, b.m.word(0), 1) }
-            if many { b.m.carry(where_ + 2, args[2], 1) }
-            if base.starts_with("read_") { return b.m.emit(.Read, to, 4, args[0], where_, 0, if many { 1 } else { 0 }) }
-            return b.m.emit(.Write, 0, 0, args[0], where_, args[if many { 3u64 } else { 2 }], if many { 1 } else { 0 })
-        }
-        if base.starts_with("get_") { return b.m.emit(.SizeOf, to, 1, args[0], 0, 0, if base.contains("width") { 0 } else if base.contains("height") { 1 } else if base.contains("array") { 2 } else { 3 }) }
     }
+    if base.contains("texture") || base.contains("_depth_") { return b.look(mut m, values, s, base, to, args) }
     if op_of(base) is .Some(op) { return b.m.emit(op, to, n, args[0], if args.len() > 1 { args[1] } else { 0 }, if args.len() > 2 { args[2] } else { 0 }, 0) }
     b.wrong = "the function $name"
+}
+
+/// What is asked of a texture, or done to it. The names say what kind it is, and what comes in which order.
+fn Builder.look(mut b: Builder, mut m: Module, values: [Value], s: Ins, base: str, to: u32, args: [u32]) needs { std.Unsafe, k.Sys } {
+    let line = base.contains("1d") || base.contains("_buffer")
+    let (cube, deep, depth) = (base.contains("cube"), base.contains("3d"), base.contains("_depth_"))
+    let (many, several) = (base.contains("array"), base.contains("_ms"))
+    let kind = (if many { gpu.texture.MANY } else { 0 }) | (if cube { gpu.texture.CUBE } else { 0 }) | if deep { gpu.texture.DEEP } else { 0 }
+    if base.starts_with("get_") {
+        let what = if base.contains("width") { gpu.texture.HOW_WIDE } else if base.contains("height") { gpu.texture.HOW_HIGH } else if base.contains("depth_texture") { gpu.texture.HOW_DEEP } else if base.contains("array_size") { if cube { gpu.texture.HOW_CUBES } else { gpu.texture.HOW_MANY } } else if base.contains("samples") { gpu.texture.HOW_SAMPLES } else { gpu.texture.HOW_LEVELS }
+        let level = args.len() > 1 && what != gpu.texture.HOW_MANY && what != gpu.texture.HOW_LEVELS
+        return b.m.emit(.SizeOf, to, 1, args[0], if level { args[1] } else { 0 }, if level { 1 } else { 0 }, what)
+    }
+    let place = b.m.cells(gpu.texture.PLACE_CELLS)
+    let wide: u32 = if line { 1 } else if deep || cube { 3 } else { 2 }
+    let from: u64 = 1
+    let give = if depth { 1 } else { 4u32 }
+    let out = if depth { b.m.cells(4) } else { to }
+    if base.starts_with("read_") || base.starts_with("write_") {
+        // Those of depths have a number that says how they are kept.
+        if depth { from += 1 }
+        b.m.carry(place, args[from], if cube { 2 } else { wide })
+        if line { b.m.carry(place + 1, b.m.word(0), 1) }
+        from += 1
+        if cube {
+            b.m.carry(place + gpu.texture.LAYER_CELL, args[from], 1)
+            from += 1
+            if many {
+                let by = b.m.new(.IMul, 1, args[from], b.m.word(6), 0)
+                b.m.emit(.IAdd, place + gpu.texture.LAYER_CELL, 1, place + gpu.texture.LAYER_CELL, by, 0, 0)
+                from += 1
+            }
+        } else if many {
+            b.m.carry(place + gpu.texture.LAYER_CELL, args[from], 1)
+            from += 1
+        }
+        let color: u32 = 0
+        if base.starts_with("write_") {
+            color = args[from]
+            from += 1
+        }
+        let x = kind
+        // Which level, or which number of a pixel's.
+        if several {
+            b.m.carry(place + gpu.texture.LEVEL_CELL, args[from], 1)
+            x |= gpu.texture.SAMPLED
+        } else if from + 1 < args.len() && !line {
+            b.m.carry(place + gpu.texture.LEVEL_CELL, args[from], 1)
+            x |= gpu.texture.LEVEL
+        }
+        if base.starts_with("write_") { return b.m.emit(.Write, 0, 0, args[0], place, color, x) }
+        b.m.emit(.Read, out, 4, args[0], place, 0, x)
+        return if depth { b.m.carry(to, out, give) } else {}
+    }
+    if !base.starts_with("sample_") && !base.starts_with("gather_") {
+        b.wrong = "the function $base"
+        return
+    }
+    let x = kind
+    from = if depth { 3 } else { 2 }
+    b.m.carry(place, args[from], wide)
+    if line { b.m.carry(place + 1, b.m.real(0.5), 1) }
+    from += 1
+    if many {
+        b.m.carry(place + gpu.texture.LAYER_CELL, args[from], 1)
+        from += 1
+    }
+    if base.contains("_compare") {
+        b.m.carry(place + gpu.texture.COMPARE_CELL, args[from], 1)
+        from += 1
+        x |= gpu.texture.COMPARED
+    }
+    if base.contains("_grad") {
+        b.m.carry(place + gpu.texture.APART_CELL, args[from], wide)
+        b.m.carry(place + gpu.texture.APART_CELL + 3, args[from + 1], wide)
+        // The smallest level to use comes after them.
+        from += 3
+        x |= gpu.texture.APART
+    }
+    if !cube {
+        // Whole pixels beside it.
+        if from + 1 < args.len() && b.is_true(m, values, s.args[from + 1]) && b.known(m, values, s.args[from + 2]) != .Some(0) {
+            let (far, size) = (b.m.cells(3), b.m.cells(3))
+            b.m.emit(.FromS, far, wide, args[from + 1], 0, 0, 0)
+            for j in 0..wide { b.m.emit(.SizeOf, size + j, 1, args[0], 0, 0, if j == 2 { gpu.texture.HOW_DEEP } else { j.to_u64() }) }
+            b.m.emit(.FromU, size, wide, size, 0, 0, 0)
+            b.m.emit(.Div, far, wide, far, size, 0, 0)
+            b.m.emit(.Add, place, wide, place, far, 0, 0)
+        }
+        from += 2
+    }
+    if base.starts_with("gather_") {
+        x |= gpu.texture.GATHER | gpu.texture.FIRST
+        if !depth && from < args.len() { x |= ((b.known(m, values, s.args[from + 1]) ?? 0) & 3) << 8 }
+    } else if x & gpu.texture.APART != gpu.texture.APART && from + 1 < args.len() {
+        // A level, or a number to add to the one that is found.
+        let level = b.is_true(m, values, s.args[from + 1])
+        let none = b.known(m, values, s.args[from + 2]) == .Some(0)
+        if level || !none { b.m.carry(place + gpu.texture.LEVEL_CELL, args[from + 1], 1) }
+        x |= if level { gpu.texture.LEVEL } else if !b.pixels { gpu.texture.FIRST } else if none { gpu.texture.BY_PIXELS } else { gpu.texture.MORE }
+    }
+    // The texture and its sampler side by side.
+    let both = b.m.cells(4)
+    b.m.carry(both, args[0], 2)
+    b.m.carry(both + 2, args[1], 2)
+    b.m.emit(.Sample, out, 4, both, place, 0, x)
+    if depth { b.m.carry(to, out, if base.starts_with("gather_") { 4 } else { 1 }) }
 }
 
 // ---- whole functions ----
@@ -1186,7 +1326,15 @@ pub fn use_of(name: str) -> gpu.code.Use {
         "air.primitive_id" => .Primitive
         "air.render_target" => .Color
         "air.depth" => .Depth
-        "air.sample_mask" => .Coverage
+        "air.sample_mask" | "air.sample_mask_in" => .Coverage
+        "air.sample_id" => .SampleId
+        "air.stencil" => .Stencil
+        "air.thread_index_in_simdgroup" => .Beside
+        "air.threads_per_simdgroup" | "air.thread_execution_width" => .Besides
+        "air.simdgroup_index_in_threadgroup" => .Row
+        "air.simdgroups_per_threadgroup" => .RowsOf
+        "air.thread_index_in_quadgroup" => .InFour
+        "air.quadgroup_index_in_threadgroup" => .Four
         "air.render_target_array_index" => .Layer
         "air.thread_position_in_grid" => .Grid
         "air.threads_per_grid" => .GridSize
@@ -1241,7 +1389,7 @@ pub fn translate(d: [u8], settings: [Setting]) -> gpu.code.Program needs { std.U
     let bad = gpu.code.nothing()
     bad.wrong = "it cannot be read"
     let m = read_module(d) ?? return bad
-    let b = Builder { m: gpu.code.maker(), wrong: "", settings: settings.to_vec(), cells: Map.new(), depth: 0, own: [] }
+    let b = Builder { m: gpu.code.maker(), wrong: "", settings: settings.to_vec(), cells: Map.new(), depth: 0, own: [], pixels: m.named.contains("air.fragment") }
     let entry: Vec<u64> = []
     for name in ["air.vertex", "air.fragment", "air.kernel", "air.visible"] {
         if m.named.contains(name) && entry.is_empty() {
@@ -1292,6 +1440,41 @@ pub fn translate(d: [u8], settings: [Setting]) -> gpu.code.Program needs { std.U
     p.outputs = move outputs
     p.wrong = wrong
     p
+}
+
+/// Where in a buffer full of other buffers and textures each of them is: its number, how many there are, and how
+/// far in; and how long it is all together.
+pub struct Bag { pub places: Vec<(u64, u64, u64)>, pub size: u64 }
+pub fn bag(d: [u8], buffer: u64) -> Bag {
+    let out = Bag { places: [], size: 0 }
+    let m = read_module(d) ?? return out
+    let entry: Vec<u64> = []
+    for name in ["air.vertex", "air.fragment", "air.kernel"] { if m.named.contains(name) && entry.is_empty() {
+        let list: Vec<u64> = m.named.get(name) ?? []
+        if !list.is_empty() { entry = m.notes[list[0]].of.clone() }
+    } }
+    if entry.len() < 3 || entry[2] == 0 { return out }
+    for note in m.notes[entry[2] - 1].of.clone() {
+        if note == 0 { continue }
+        let of = m.notes[note - 1].of.clone()
+        let (index, inner, is_buffer): (u64, u64, bool) = (0, 0, false)
+        for i in 0..of.len() { match m.text(of[i]) {
+            "air.buffer" | "air.indirect_buffer" => is_buffer = true
+            "air.location_index" => index = m.number_of(of[i + 1])
+            "air.struct_type_info" => inner = of[i + 1]
+            "air.arg_type_size" => out.size = m.number_of(of[i + 1])
+            _ => {}
+        } }
+        if !is_buffer || index != buffer || inner == 0 { continue }
+        let fields = m.notes[inner - 1].of.clone()
+        for i in 0..fields.len() {
+            if m.text(fields[i]) != "air.indirect_argument" || i < 5 || fields[i + 1] == 0 { continue }
+            let about = m.notes[fields[i + 1] - 1].of.clone()
+            for j in 0..about.len() { if m.text(about[j]) == "air.location_index" { out.places.push((m.number_of(about[j + 1]), std.num.max(m.number_of(about[j + 2]), 1), m.number_of(fields[i - 5]))) } }
+        }
+        return out
+    }
+    out
 }
 
 // ---- libraries ----
