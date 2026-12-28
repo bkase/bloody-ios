@@ -1,6 +1,11 @@
 /// Files that the app has mapped with `MAP_SHARED`: what it writes to the memory is in the file, and what
 /// anybody writes to the file is in the memory, wherever it is mapped. For that the contents of such a
 /// file lie in mapped memory themselves, and every mapping of the file is a part of that one stretch.
+///
+/// With `MAP_FIXED` the app says where the memory is to be, as databases do that map a growing file
+/// piece by piece into addresses they have reserved. Then the kernel shows the same memory at both
+/// places. It can do so only with memory that a `fork()` does not split, so a copy of the app gets
+/// its own right away ([[part_mapped]]).
 namespace foundation
 
 // A mapped file: the next one, its contents (0 when nobody has the file any more), where they lie, and how
@@ -9,7 +14,21 @@ const MF_NEXT: u64 = 0
 const MF_DATA: u64 = 8
 const MF_AT: u64 = 16
 const MF_USED: u64 = 24
-const MF_BYTES: u64 = 32
+// The first of the other places where it is seen. How long the file was when it went away. While the app
+// is being copied: what is in it, and how many bytes that are.
+const MF_SEEN: u64 = 32
+const MF_LONG: u64 = 40
+const MF_COPY: u64 = 48
+const MF_COPIED: u64 = 56
+const MF_ONE: u64 = 64
+const MF_BYTES: u64 = 72
+
+// Another place: the next one, where, what part of the file, how many bytes.
+const SEEN_NEXT: u64 = 0
+const SEEN_AT: u64 = 8
+const SEEN_FROM: u64 = 16
+const SEEN_LONG: u64 = 24
+const SEEN_BYTES: u64 = 32
 
 /// The addresses a mapped file gets; it can grow into them. They cost nothing until they are touched.
 const ROOM_MAPPED: u64 = 0x1000_0000
@@ -21,12 +40,14 @@ priv fn mapped_with(address: u64) -> u64 needs { std.Unsafe } {
     m
 }
 
-/// Maps a part of an open file; nothing if it is none that can be shared, such as one of the app's own.
-pub fn map_shared(number: u64, from: u64, bytes: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
+/// Maps a part of an open file, at `wish` if that is not 0; nothing if it is none that can be shared,
+/// such as one of the app's own.
+pub fn map_shared(number: u64, from: u64, bytes: u64, wish: u64) -> Option<u64> needs { std.Unsafe, k.Sys, k.Call } {
     let h = handle_numbered(number)
     if h == 0 || slot(h, 2) != ON_FILE || from % MAPPED_PAGE != 0 || bytes == 0 || from > ROOM_MAPPED || bytes > ROOM_MAPPED - from { return .None }
     let d = slot(h, 1)
     if k.r64(d) != cls(DATA_M) || slot(d, 1) > ROOM_MAPPED { return .None }
+    if wish != 0 && mappings.at(wish, bytes) == 0 { return .None }
     let m = mapped_with(slot(d, 2))
     if m == 0 {
         let at = mappings.near(0, ROOM_MAPPED)
@@ -38,17 +59,129 @@ pub fn map_shared(number: u64, from: u64, bytes: u64) -> Option<u64> needs { std
         k.w64(m + MF_NEXT, single(MAPPED_FILES))
         k.w64(m + MF_DATA, d)
         k.w64(m + MF_AT, at)
-        k.w64(m + MF_USED, 0)
+        for i in MF_USED / 8..MF_BYTES / 8 { k.w64(m + i * 8, 0) }
         let _ = set_single(MAPPED_FILES, m)
     }
+    if wish != 0 {
+        if k.r64(m + MF_ONE) == 0 {
+            let (copy, long) = copied(k.r64(m + MF_AT), slot(d, 1))
+            become_one(m, copy, long)
+            let _ = k.Sys.munmap(copy, long)
+        }
+        let s = heap.alloc(SEEN_BYTES)
+        k.w64(s + SEEN_NEXT, k.r64(m + MF_SEEN))
+        k.w64(s + SEEN_AT, wish)
+        k.w64(s + SEEN_FROM, from)
+        k.w64(s + SEEN_LONG, k.round_up(bytes, MAPPED_PAGE))
+        k.w64(m + MF_SEEN, s)
+        see(m, s)
+    }
     k.w64(m + MF_USED, k.r64(m + MF_USED) + k.round_up(bytes, MAPPED_PAGE))
-    .Some(k.r64(m + MF_AT) + from)
+    .Some(if wish != 0 { wish } else { k.r64(m + MF_AT) + from })
 }
 
-/// `munmap`: false if there is no file of these here.
+/// Memory of ours with the same in it, for a moment.
+priv fn copied(at: u64, bytes: u64) -> (u64, u64) needs { k.Sys } {
+    let long = k.round_up(bytes + 1, MAPPED_PAGE)
+    let to = k.Sys.mmap(0, long, k.PROT_RW, 0x4022, -1, 0)
+    if to == std.u64.MAX { k.die("no memory for the copy of a mapped file") }
+    let _ = k.Sys.memcpy(to, at, bytes)
+    (to, long)
+}
+
+/// Fresh memory for a file, of the kind that can be seen at several places, with this in it.
+priv fn become_one(m: u64, copy: u64, long: u64) needs { std.Unsafe, k.Sys } {
+    let at = k.r64(m + MF_AT)
+    // MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE
+    if k.Sys.mmap(at, ROOM_MAPPED, k.PROT_RW, 0x4031, -1, 0) != at { k.die("no memory for a mapped file") }
+    let _ = k.Sys.memcpy(at, copy, long)
+    k.w64(m + MF_ONE, 1)
+}
+
+/// Shows the memory of a file at one more place: `mremap` of nothing makes another view.
+priv fn see(m: u64, s: u64) needs { std.Unsafe, k.Sys } {
+    let at = k.r64(s + SEEN_AT)
+    let got = k.Sys.syscall6(MREMAP, k.r64(m + MF_AT) + k.r64(s + SEEN_FROM), 0, k.r64(s + SEEN_LONG), 3, at, 0)
+    if got != at.to_i64() { k.die("cannot show a mapped file at another place") }
+}
+const MREMAP: i64 = 216
+
+/// Before the app is split: what is in the files that both halves would share. The older half may go
+/// on at once, so the younger cannot look later.
+pub fn copy_mapped() needs { std.Unsafe, k.Sys } {
+    let m = single(MAPPED_FILES)
+    while m != 0 {
+        if k.r64(m + MF_ONE) != 0 {
+            let d = k.r64(m + MF_DATA)
+            let (copy, long) = copied(k.r64(m + MF_AT), if d != 0 { slot(d, 1) } else { k.r64(m + MF_LONG) })
+            k.w64(m + MF_COPY, copy)
+            k.w64(m + MF_COPIED, long)
+        }
+        m = k.r64(m + MF_NEXT)
+    }
+}
+
+/// After it, in both halves: the younger one gets files of its own.
+pub fn part_mapped(younger: bool) needs { std.Unsafe, k.Sys } {
+    let m = single(MAPPED_FILES)
+    while m != 0 {
+        if k.r64(m + MF_COPY) != 0 {
+            if younger {
+                become_one(m, k.r64(m + MF_COPY), k.r64(m + MF_COPIED))
+                let s = k.r64(m + MF_SEEN)
+                while s != 0 {
+                    see(m, s)
+                    s = k.r64(s + SEEN_NEXT)
+                }
+            }
+            let _ = k.Sys.munmap(k.r64(m + MF_COPY), k.r64(m + MF_COPIED))
+            k.w64(m + MF_COPY, 0)
+        }
+        m = k.r64(m + MF_NEXT)
+    }
+}
+
+/// Files are no longer seen at these addresses, as something else comes there or nothing.
+pub fn unsee(address: u64, bytes: u64) needs { std.Unsafe, k.Sys } {
+    let end = address + k.round_up(bytes, MAPPED_PAGE)
+    let m = single(MAPPED_FILES)
+    while m != 0 {
+        let after = k.r64(m + MF_NEXT)
+        let place = m + MF_SEEN
+        while k.r64(place) != 0 {
+            let s = k.r64(place)
+            let (a, b) = (k.r64(s + SEEN_AT), k.r64(s + SEEN_AT) + k.r64(s + SEEN_LONG))
+            if a >= end || b <= address {
+                place = s + SEEN_NEXT
+                continue
+            }
+            k.w64(m + MF_USED, k.r64(m + MF_USED) - (std.num.min(b, end) - std.num.max(a, address)))
+            k.w64(place, k.r64(s + SEEN_NEXT))
+            // What is left of it on either side.
+            for (from, to) in [(a, address), (end, b)] {
+                if from >= to { continue }
+                let part = heap.alloc(SEEN_BYTES)
+                k.w64(part + SEEN_NEXT, k.r64(place))
+                k.w64(part + SEEN_AT, from)
+                k.w64(part + SEEN_FROM, k.r64(s + SEEN_FROM) + from - a)
+                k.w64(part + SEEN_LONG, to - from)
+                k.w64(place, part)
+                place = part + SEEN_NEXT
+            }
+            heap.free(s)
+        }
+        end_mapped(m)
+        m = after
+    }
+}
+
+/// `munmap`: false if there is no file of these here, or only the view of one.
 pub fn unmap_shared(address: u64, bytes: u64) -> bool needs { std.Unsafe, k.Sys } {
     let m = mapped_with(address)
-    if m == 0 { return false }
+    if m == 0 {
+        unsee(address, bytes)
+        return false
+    }
     k.w64(m + MF_USED, k.r64(m + MF_USED).saturating_sub(k.round_up(bytes, MAPPED_PAGE)))
     end_mapped(m)
     true
@@ -59,6 +192,7 @@ priv fn free_bytes(at: u64) needs { std.Unsafe, k.Sys } {
     if at == 0 || heap.owns(at) { return heap.free(at) }
     let m = mapped_with(at)
     if m == 0 { return }
+    k.w64(m + MF_LONG, slot(k.r64(m + MF_DATA), 1))
     k.w64(m + MF_DATA, 0)
     end_mapped(m)
 }
