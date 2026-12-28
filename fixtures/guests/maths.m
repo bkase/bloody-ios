@@ -8,6 +8,7 @@
 #include <string.h>
 #define ACCELERATE_NEW_LAPACK 1
 #include <Accelerate/Accelerate.h>
+#undef I
 typedef __LAPACK_int I;
 #else
 typedef unsigned char uint8_t; typedef unsigned short uint16_t; typedef unsigned uint32_t; typedef int int32_t;
