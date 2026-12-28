@@ -58,6 +58,8 @@ open them. More such switches are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
   answers zero and is reported when it is called; `BLOODY_STRICT=1` stops there.
 - Web views show pages as text, boxes and pictures, run their scripts (in an interpreter of ours) and take
   taps and keys. They are no browser: a page that needs modules, workers, canvas or WebAssembly stays empty.
-- Only the app itself runs. Its extensions, which are processes of their own on a phone, do not start.
+- An app's extensions run as phones of their own (`bloody run App.app/PlugIns/Widgets.appex`): widgets, controls and
+  Live Activities on a page with a tile for each size, share and action extensions in a sheet above another app.
+  Those that only a part of iOS asks for something (Siri, thumbnails, Safari) start and are never asked.
 - There is one phone, 402 by 874 points, with iOS 18's looks. Its letters are Inter, not Apple's San
   Francisco, and its symbols are drawn here.

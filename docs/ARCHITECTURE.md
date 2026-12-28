@@ -164,6 +164,22 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
 `fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
 drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
 
+## Extensions (`extension.blood`, `kit_widget_home.blood`, `kit_widget_live.blood`)
+
+An `.appex` is run like an app: its program starts in `NSExtensionMain`, which is `extension.begin`. It may read all
+of the app around it and uses its libraries. Nothing connects the two phones; what is shared through an app group
+is not shared here.
+
+- Widgets: the function the compiler noted in `__swift5_entry` makes the `WidgetBundle`; every configuration leaves
+  a record, and a page shows a tile for each family it supports. Timelines run by the virtual clock, with their
+  reload policy (five minutes at least). Controls and Live Activities follow. An activity needs data that only the
+  app has: the app's phone says it as JSON when it calls `Activity.request`, and the extension is started with that
+  text (`BLOODY_ARGS='{"attributes":…,"state":…}'`).
+- Share and action extensions: the class or storyboard named in `Info.plist` is shown as a sheet above a page that
+  stands for another app. It gets one `NSExtensionItem` with what the phone was started with (an address, the path of
+  a file, or words), or else with something its activation rule takes. Once it has called
+  `completeRequest` or `cancelRequest` the page says how it ended.
+
 ## Metal (`kit_metal.blood`, `gpu_*.blood`)
 
 There is no graphics processor here, and shaders run all the same. A shader is compiled for lanes of 64
