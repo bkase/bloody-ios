@@ -1,0 +1,298 @@
+/// Workers, message ports and what goes through them. A worker is a second context beside that of its
+/// page, on the same thread: messages are copied from one to the other and come with the next round.
+///
+/// A port is one end of a wire: 32 bytes that both ends know, for each end the context (0 if it is gone)
+/// and the cell of the port there.
+namespace js
+
+/// The context of the page that a worker belongs to, however deep; that of a page is its own.
+priv fn root_of(c: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = c
+    while is_num(kept(at, "above")) { at = real(kept(at, "above")).to_u64() }
+    at
+}
+/// Is `c` the context of this page or of one of its workers?
+pub fn page_has(root: u64, c: u64) -> bool needs { std.Unsafe, k.Sys } {
+    if root == c { return true }
+    for x in items_of(held_list(root, "workers")) { if real(x).to_u64() == c { return true } }
+    false
+}
+pub fn page_workers(root: u64) -> Vec<u64> needs { std.Unsafe, k.Sys } { [real(x).to_u64() for x in items_of(held_list(root, "workers"))] }
+
+// ---- blobs with addresses ----
+
+priv fn store_blob(mut r: Run, o: u64) -> str needs { guest.App } fails { Thrown } {
+    let (c, root) = (r.c, root_of(r.c))
+    let n = next_number(root)
+    let origin = match read_address(address_of(root), .None) { .Some(a) => a.origin(), .None => "null" }
+    let digits = "$n"
+    let s = "blob:$origin/${"00000000-0000-4000-8000-000000000000"[..36 - digits.len()]}$digits"
+    let kept_ = if c == root { o } else { copied_to(mut r, root, o, mut Map.new())? }
+    keep(root, s, if is_blob(root, kept_) { kept_ } else { new_blob(root, [], "") })
+    s
+}
+priv fn stored_blob(c: u64, url: str) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let o = kept(root_of(c), url[..first_of(url, "#")].clone())
+    if is_object(o) { .Some(o) } else { .None }
+}
+
+// ---- copies ----
+
+/// A copy of a value for a context, which may be the same one. `seen` has what is copied already, so that
+/// circles stay circles, and the ports that move.
+priv fn copied_to(mut r: Run, to: u64, v: u64, mut seen: Map<u64, u64>) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if is_text(v) { return if to == c { v } else { copied_text(to, v) } }
+    if !is_object(v) {
+        if is_symbol(v) { let e = oops(mut r, "DataCloneError", "The object can not be cloned."); return throw_value(e)? }
+        return v
+    }
+    if seen.lookup(v) is .Some(o) { return o }
+    let class = class_at(v)
+    if callable(v) || is_node(v) || is_object(hidden(c, v, "#wire")) { let e = oops(mut r, "DataCloneError", "The object can not be cloned."); return throw_value(e)? }
+    if class == Class.List.to_u64() {
+        let o = list(to, [])
+        seen.insert(v, o)
+        for i in 0..count_of(v) { let x = item(v, i); append(to, o, if x == GAP { GAP } else { copied_to(mut r, to, x, mut seen)? }) }
+        return o
+    }
+    if class == Class.Bytes.to_u64() {
+        let o = new_bytes(to, get_word(v, B))
+        if get_word(v, B) > 0 { let _ = k.Sys.memcpy(get_word(o, A), get_word(v, A), get_word(v, B)) }
+        seen.insert(v, o)
+        return o
+    }
+    if class == Class.View.to_u64() || class == Class.DataView.to_u64() {
+        let b = copied_to(mut r, to, get_word(v, A), mut seen)?
+        let o = if class == Class.View.to_u64() { new_view(to, get_word(v, E), b, get_word(v, B), get_word(v, D)) } else { object(to, .DataView, proto(to, .DataView)) }
+        if class == Class.DataView.to_u64() { set_word(o, A, b); set_word(o, B, get_word(v, B)); set_word(o, D, get_word(v, D)) }
+        seen.insert(v, o)
+        return o
+    }
+    if class == Class.Date.to_u64() {
+        let o = object(to, .Date, proto(to, .Date))
+        set_word(o, A, get_word(v, A))
+        return o
+    }
+    if class == Class.Boxed.to_u64() {
+        let x = get_word(v, A)
+        let o = object(to, .Boxed, proto(to, if is_text(x) { .Text } else if is_num(x) { .Number } else { .Boolean }))
+        set_word(o, A, copied_to(mut r, to, x, mut seen)?)
+        return o
+    }
+    if class == Class.Table.to_u64() || class == Class.Keys.to_u64() {
+        let map = class == Class.Table.to_u64()
+        let o = object(to, if map { .Table } else { .Keys }, proto(to, if map { .Map } else { .Set }))
+        set_word(o, A, list(to, []))
+        if map { set_word(o, B, list(to, [])) }
+        seen.insert(v, o)
+        let keys = items_of(get_word(v, A))
+        for i in 0..keys.len() {
+            if keys[i] == GAP { continue }
+            let key_ = copied_to(mut r, to, keys[i], mut seen)?
+            let x = if map { copied_to(mut r, to, item(get_word(v, B), i), mut seen)? } else { key_ }
+            table_set(to, o, key_, x)
+        }
+        return o
+    }
+    if class == Class.Error.to_u64() {
+        let kinds: [(str, P); 6] = [("TypeError", .TypeError), ("RangeError", .RangeError), ("SyntaxError", .SyntaxError), ("ReferenceError", .ReferenceError), ("EvalError", .EvalError), ("URIError", .UriError)]
+        let name_ = str_for(mut r, get(mut r, v, w(c, .Name))?)?
+        let p: P = .Error
+        for (n, q) in kinds { if n == name_ { p = q } }
+        let o = object(to, .Error, proto(to, p))
+        seen.insert(v, o)
+        for n in [W.Message, W.Stack] { let x = get(mut r, v, w(c, n))?; if is_text(x) { put(o, w(to, n), copied_to(mut r, to, x, mut seen)?, QUIET) } }
+        return o
+    }
+    if class == Class.Pattern.to_u64() {
+        let q = Run.of(to)
+        return new_pattern(mut q, copied_to(mut r, to, get_word(v, A), mut seen)?, copied_to(mut r, to, get_word(v, B), mut seen)?)?
+    }
+    if class != Class.Plain.to_u64() && class != Class.Arguments.to_u64() { let e = oops(mut r, "DataCloneError", "The object can not be cloned."); return throw_value(e)? }
+    if is_blob(c, v) {
+        let file = is_text(hidden(c, v, "#name"))
+        let o = web_object(to, if file { "File" } else { "Blob" })
+        seen.insert(v, o)
+        for n in ["#bytes", "#type", "#name", "#when"] { let x = hidden(c, v, n); if x != UNDEF { hide(to, o, n, copied_to(mut r, to, x, mut seen)?) } }
+        return o
+    }
+    let o = plain(to)
+    seen.insert(v, o)
+    for n in own_names(v) {
+        let at = place(v, n)
+        if is_symbol(n) || at == 0 || (k.r64(at + 16) & SEEN) == 0 { continue }
+        let x = get(mut r, v, n)?
+        put(o, if to == c { n } else { name(to, copied_text(to, n)) }, copied_to(mut r, to, x, mut seen)?, ALL)
+    }
+    o
+}
+priv fn copied_text(to: u64, v: u64) -> u64 needs { std.Unsafe, k.Sys } { text(to, units_of(v)) }
+
+// ---- messages ----
+
+/// Sends a value to an object of a context: with the next round there it is a `message`.
+priv fn post(mut r: Run, to: u64, on: u64, v: u64, moves: u64) needs { guest.App } fails { Thrown } {
+    let (data, ports) = packed(mut r, to, v, moves)?
+    web_soon(to, "deliver", list(to, [on, data, ports]))
+}
+/// The copy for the other side, with the ports that move there.
+priv fn packed(mut r: Run, to: u64, v: u64, moves: u64) -> (u64, u64) needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let l = if is(moves, .Plain) { get_named(mut r, moves, "transfer")? } else { moves }
+    let all = if is(l, .List) { items_of(l) } else { [] }
+    let seen: Map<u64, u64> = Map.new()
+    let ports = list(to, [])
+    hold(ports)
+    for p in all { if is(p, .Plain) && is_num(hidden(c, p, "#wire")) {
+        let o = moved_port(c, to, p)
+        seen.insert(p, o)
+        append(to, ports, o)
+    } }
+    let data = match try copied_to(mut r, to, v, mut seen) { .Ok(x) => x, .Err(e) => { let_go(ports); return throw_value(e.value)? } }
+    let_go(ports)
+    // Bytes that move are gone here.
+    for p in all { if is(p, .Bytes) { set_word(p, B, 0) } }
+    (data, ports)
+}
+priv fn deliver(mut r: Run, l: u64) needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let e = event(c, "message", false)
+    for (n, v) in [("data", item(l, 1)), ("ports", item(l, 2)), ("origin", w(c, .Empty)), ("lastEventId", w(c, .Empty)), ("source", NULL)] { put(e, named(c, n), v, ALL) }
+    let _ = dispatch_event(mut r, item(l, 0), e)?
+}
+
+priv fn new_port(c: u64, wire: u64, end: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = web_object(c, "Port")
+    hide(c, o, "#wire", count(wire))
+    hide(c, o, "#end", count(end))
+    hide(c, o, "#queue", list(c, []))
+    k.w64(wire + end * 16, c)
+    k.w64(wire + end * 16 + 8, cell(o))
+    // The other end may be all that remembers it.
+    hold(o)
+    append(c, held_list(c, "wires"), count(wire))
+    o
+}
+priv fn new_wire(c: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let wire = heap.zalloc(32)
+    (new_port(c, wire, 0), new_port(c, wire, 1))
+}
+/// The same end of the wire in another context, with what has come and nobody has read.
+priv fn moved_port(c: u64, to: u64, p: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let (wire, end) = (real(hidden(c, p, "#wire")).to_u64(), real(hidden(c, p, "#end")).to_u64())
+    let o = new_port(to, wire, end)
+    if to == c { hide(c, o, "#queue", hidden(c, p, "#queue")) }
+    hide(c, p, "#wire", UNDEF)
+    let_go(p)
+    o
+}
+priv fn port_native(mut r: Run, this: u64, what: str, setting: bool, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if what == "onmessage" {
+        if !setting { let f = hidden(c, this, "#on"); return if f == UNDEF { NULL } else { f } }
+        hide(c, this, "#on", a.get(0))
+        port_opens(c, this)
+        return UNDEF
+    }
+    if what == "start" { port_opens(c, this); return UNDEF }
+    if !is_num(hidden(c, this, "#wire")) { return UNDEF }
+    let (wire, end) = (real(hidden(c, this, "#wire")).to_u64(), real(hidden(c, this, "#end")).to_u64())
+    if what == "close" {
+        k.w64(wire + end * 16, 0)
+        hide(c, this, "#wire", UNDEF)
+        let_go(this)
+        return UNDEF
+    }
+    let there = wire + (1 - end) * 16
+    let to = k.r64(there)
+    if to == 0 { return UNDEF }
+    let on = T_OBJECT | k.r64(there + 8)
+    let (data, ports) = packed(mut r, to, a.get(0), a.get(1))?
+    let l = list(to, [on, data, ports])
+    if hidden(to, on, "#open") == TRUE { web_soon(to, "deliver", l) } else { append(to, hidden(to, on, "#queue"), l) }
+    UNDEF
+}
+priv fn port_opens(c: u64, p: u64) needs { guest.App } {
+    if hidden(c, p, "#open") == TRUE { return }
+    hide(c, p, "#open", TRUE)
+    for l in items_of(hidden(c, p, "#queue")) { web_soon(c, "deliver", list(c, [p, item(l, 1), item(l, 2)])) }
+    hide(c, p, "#queue", list(c, []))
+}
+
+// ---- workers ----
+
+priv fn new_worker(mut r: Run, x: u64, says: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let url = whole_from(c, str_for(mut r, x)?)
+    let module = option_str(mut r, says, "type", "classic")? == "module"
+    let name_ = option_str(mut r, says, "name", "")?
+    let o = web_object(c, "Worker")
+    let to = new_context()
+    open_page(to, page_view(c), "")
+    keep(to, "above", count(c))
+    keep(to, "worker", count(cell(o)))
+    keep(to, "address", words(to, url))
+    hold(o)
+    append(root_of(c), held_list(root_of(c), "workers"), count(to))
+    hide(c, o, "#context", count(to))
+    // What only a page has is not there.
+    let g = k.r64(to + C_GLOBAL)
+    for n in ["window", "document", "parent", "top", "frames", "localStorage", "sessionStorage", "alert", "confirm", "prompt", "webkit", "screen", "history", "HTMLElement", "Element", "Node", "Window", "Document"] { remove(g, named(to, n)) }
+    let scope = kept(to, "Scope")
+    for n in own_names(scope) { put(g, n, k.r64(place(scope, n) + 8), ALL) }
+    put(g, named(to, "name"), words(to, name_), ALL)
+    let kind_ = page_native_named(to, "nothing")
+    put(kind_, w(to, .Prototype), scope, 0)
+    put(kind_, w(to, .Name), words(to, "DedicatedWorkerGlobalScope"), FREE)
+    set_word(g, 24, scope)
+    for n in ["DedicatedWorkerGlobalScope", "WorkerGlobalScope"] { put(g, named(to, n), kind_, QUIET) }
+    web_soon(to, "workerStarts", bool_(module))
+    o
+}
+priv fn worker_starts(mut r: Run, module: u64) needs { guest.App } {
+    let c = r.c
+    let url = str_of(kept(c, "address"))
+    let good = if module == TRUE { run_module(mut r, .Some(url), "") } else {
+        match address_text(c, url) { .Some(s) => { run_quietly(mut r, s); true }, .None => false }
+    }
+    if good { return }
+    let above_ = real(kept(c, "above")).to_u64()
+    let q = Run.of(above_)
+    let e = event(above_, "error", false)
+    put(e, w(above_, .Message), words(above_, "Script error."), ALL)
+    let _ = try dispatch_event(mut q, T_OBJECT | real(kept(c, "worker")).to_u64(), e)
+    finish_jobs(mut q)
+}
+/// What a worker has of its own.
+priv fn scope_native(mut r: Run, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let above_ = real(kept(c, "above")).to_u64()
+    match what {
+        "postMessage" => post(mut r, above_, T_OBJECT | real(kept(c, "worker")).to_u64(), a.get(0), a.get(1))?
+        // It is still in use now: the page ends it when it goes, and until then nothing reaches it.
+        "close" => {
+            hide(above_, T_OBJECT | real(kept(c, "worker")).to_u64(), "#context", count(0))
+            for n in own_names(dom(c)) { if str_of(n).starts_with("timer ") { remove(dom(c), n) } }
+        }
+        _ => for x in a.all() {
+            let url = whole_from(c, str_for(mut r, x)?)
+            let s = match address_text(c, url) { .Some(s) => s, .None => { let e = oops(mut r, "NetworkError", "Importing a script failed: $url"); return throw_value(e)? } }
+            let _ = evaluate(mut r, words(c, s))?
+        }
+    }
+    UNDEF
+}
+/// Ends a worker, with those it has begun.
+priv fn end_worker(from: u64, c: u64) needs { guest.App } {
+    let root = root_of(from)
+    for x in page_workers(root) { if x != c && is_num(kept(x, "above")) && real(kept(x, "above")).to_u64() == c { end_worker(from, x) } }
+    keep(root, "workers", list(root, [x for x in items_of(held_list(root, "workers")) if real(x).to_u64() != c]))
+    kits.pages.page_forgets(c)
+    page_ends(c)
+}
+/// Gives a context back; the wires that end in it end nowhere.
+pub fn page_ends(c: u64) needs { guest.App } {
+    if is_object(dom(c)) { for x in items_of(held_list(c, "wires")) { for e in 0..2u64 { let at = real(x).to_u64() + e * 16; if k.r64(at) == c { k.w64(at, 0) } } } }
+    end(c)
+}
