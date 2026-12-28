@@ -5,9 +5,11 @@ extern int printf(const char *, ...); extern int puts(const char *);
 #if !__has_include(<QuartzCore/CAEmitterLayer.h>)
 @interface UIPasteControlConfiguration : NSObject @property NSUInteger displayMode; @property NSInteger cornerStyle; @property(strong) UIColor *baseBackgroundColor, *baseForegroundColor; @end
 @interface UIPasteControl : UIControl - (instancetype)initWithConfiguration:(UIPasteControlConfiguration *)c; @property(weak) id target; @end
+@interface UIPasteConfiguration : NSObject - (instancetype)initWithAcceptableTypeIdentifiers:(NSArray *)l; @end
+@interface UIResponder (Paste) @property(copy) UIPasteConfiguration *pasteConfiguration; @end
 @interface UIPasteboard : NSObject @property(class, readonly) UIPasteboard *generalPasteboard; @property(copy) NSString *string; @end
 #endif
-extern int sys_nerr; extern const char *const sys_errlist[];
+extern const int sys_nerr; extern const char *const sys_errlist[];
 @interface Show : UIViewController @end
 @implementation Show { UILabel *says; }
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = UIColor.whiteColor;
@@ -16,6 +18,7 @@ extern int sys_nerr; extern const char *const sys_errlist[];
         UIPasteControlConfiguration *c = [UIPasteControlConfiguration new]; c.displayMode = i; c.cornerStyle = i == 2 ? 4 : 1; if (i == 1) c.baseBackgroundColor = [UIColor colorWithRed:1 green:0.5 blue:0 alpha:1];
         UIPasteControl *p = [[UIPasteControl alloc] initWithConfiguration:c]; p.frame = CGRectMake(20, 80 + 60 * i, 130, 44); p.target = self; [self.view addSubview:p];
     }
+    self.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:@[@"public.text"]];
     UIPasteboard.generalPasteboard.string = @"a word";
     printf("%d %s\n", sys_nerr, sys_errlist[2]);
 }
