@@ -246,6 +246,15 @@ differ now and then. What apps of the world need that small tests do not:
 - **Finding out.** `bloody explore APP --screens 300 --out FOLDER` walks through an app and names what
   crashed, with the way there. That is the quickest way to learn what an unknown app lacks.
 
+Libraries can come and go while the app runs. `dlopen` (`loader.blood`, `link_late`) maps a file of the
+bundle with all it needs, and gives its thread-local variables a place in what every thread has to spare;
+nobody touches that memory before. `dlclose` unloads an image, runs its endings and maps it anew the
+next time, unless it has classes, Swift types or thread-local variables: Apple's stay, too.
+
+A thread that writes to a pipe lets the reader go first, and an open pipe that is empty is not at its
+end (`fnd_handles.blood`): apps wait in a loop for what their reader has not seen yet, and virtual time
+stands still while a thread is busy.
+
 Files that the user picks lie in `phone.files`; the sheets for photos and files are ours, in the app's
 own process, so a script can press everything in them.
 

@@ -17,7 +17,8 @@ It needs Linux on arm64: the code of the apps is not translated.
   `arm64-apple-ios-simulator`. Release and debug builds of Swift, Objective-C, C, C++, Rust and
   React Native.
 - Released apps: unpack the `.ipa` and give it the `.app` in `Payload`. Apps from the App Store are
-  encrypted, and those do not run; what open-source projects publish does.
+  encrypted, and those do not run; what open-source projects publish does. An app may bring its own command line, interpreters and
+  libraries: Python with numpy runs in the terminal of one that does.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -55,5 +56,8 @@ open them. More such switches are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
   its own.
 - `bloody missing MyApp.app` lists what an app imports that is not written yet. Such a function
   answers zero and is reported when it is called; `BLOODY_STRICT=1` stops there.
+- Web views show pages as text, boxes and pictures, run their scripts (in an interpreter of ours) and take
+  taps and keys. They are no browser: a page that needs modules, workers, canvas or WebAssembly stays empty.
+- Only the app itself runs. Its extensions, which are processes of their own on a phone, do not start.
 - There is one phone, 402 by 874 points, with iOS 18's looks. Its letters are Inter, not Apple's San
   Francisco, and its symbols are drawn here.
