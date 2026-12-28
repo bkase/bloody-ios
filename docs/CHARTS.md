@@ -123,8 +123,6 @@ changed costs nothing.
 
 ## What is not there
 
-- Charts from right to left. Apple mirrors all of a chart in such an environment; SwiftUI here does not
-  mirror anything yet.
 - `Chart3D` and `SurfacePlot`, which came with iOS 26.
 - `compositingLayer(style:)` inside another layer: it is drawn without the style (and reported).
 - A label of an axis that is a view, not a text, does not take part in `chartXAxisStyle`.

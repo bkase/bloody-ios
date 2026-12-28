@@ -692,7 +692,9 @@ Mistakes that cost time:
 ## 16. What is not there
 
 - Letters and words: [LETTERS.md](LETTERS.md) has its own list.
-- Right to left: `layoutDirection` is there, but nothing is mirrored.
+- Right to left ([how it works](#23-right-to-left)): the lists of an edited page have their chevrons 8 points
+  further in than Apple's, the wheels of a `UIPickerView` keep their order, and of the 113 symbols for which
+  Apple has another drawing there we show the mirrored one, clocks and digits included.
 - Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings.
   `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
   `phaseAnimator` around an `Animatable` modifier of the app's waits two to four times as long
@@ -1338,3 +1340,25 @@ What was measured, and is easy to break:
 - Colors of their own: `heart` and all that is made of it are red (`OWN`), but some are not, and those are
   there with `tint`. A badge has its color on whatever it is.
 - UIKit's image of a symbol with something that hangs over is wider than SwiftUI's frame of it.
+
+## 23. Right to left
+
+A screen is read from the right if the environment says so, or everywhere if the app was started that way: in a
+language such as Arabic, or with `-NSForceRightToLeftWritingDirection YES`, as Apple's own tests do.
+
+Every view still arranges what is in it as if one read from the left. Only where something gets its place it is
+moved to the other side of what it is in: views in `swiftui.layout.place`, layers in `swiftui.screen`, fingers in
+`swiftui.touch`. So no stack, list or bar knows about it, and a screen read from the left pays with one look at a
+word. `Into.aside` is how far the place in the mirror is from the one the view believes in.
+
+What is drawn follows Apple's, which was measured with `RtlViews` and `RtlKit`:
+
+| turns around | stays |
+|---|---|
+| paths and the app's shapes, unless `layoutDirectionBehavior` is `.fixed` | circles, rectangles, `Canvas`, gradients |
+| angles, anchors and `transformEffect` | pictures, unless `flipsForRightToLeftLayoutDirection` |
+| 802 symbols (`symbol_turns.blood`): `.forward`, lists, speakers | `chevron.right`, `arrow.left`, `text.alignleft` |
+| charts, but not their letters | what a custom `Layout` does: it is told the direction |
+
+In UIKit each view has its own direction (`flows_left`), which `semanticContentAttribute` can force. Its parts go
+through `on_side`; collection layouts turn their finished plan around (`turn_plan`) if they say that they flip.
