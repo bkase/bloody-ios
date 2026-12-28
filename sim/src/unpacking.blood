@@ -1,0 +1,702 @@
+/// Readers of packed files that Blood's library has not: bzip2, xz (LZMA) and zstd. Each gives back everything at once,
+/// or nothing if what it gets is damaged. Checksums are compared where that is cheap; damage mostly shows before.
+///
+/// Written from the descriptions of the formats: the xz file format and LZMA specifications, RFC 8878 for zstd, and
+/// what is known of bzip2.
+namespace unpacking
+
+pub const MOST: u64 = 0x4000_0000
+
+/// Whatever it is packed with, or as it is if with nothing one knows.
+pub fn any(b: [u8]) -> Option<Vec<u8>> {
+    let l = b.to_vec()
+    for _ in 0..4 {
+        let how = kind(l)
+        if how.is_empty() { return .Some(l) }
+        l = (match how { "gzip" => (try std.compress.gzip.decompress(l, MOST)).ok(), "bzip2" => bzip2(l), "xz" => xz(l), "lzma" => lzma_alone(l), _ => zstd(l) }) ?? return .None
+    }
+    .Some(l)
+}
+pub fn kind(b: [u8]) -> str {
+    if starts(b, b"\x1f\x8b") { "gzip" } else if starts(b, b"BZh") { "bzip2" } else if starts(b, b"\xfd7zXZ\x00") { "xz" } else if starts(b, b"\x28\xb5\x2f\xfd") { "zstd" } else if starts(b, b"\x5d\x00\x00") && b.len() > 13 { "lzma" } else { "" }
+}
+fn starts(b: [u8], w: [u8]) -> bool { if b.len() < w.len() { return false }; for i in 0..w.len() { if b[i] != w[i] { return false } }; true }
+fn word(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { if at + i < b.len() { v = v | b[at + i].to_u64() << (8 * i) } }; v }
+
+// ---- bzip2 ----
+
+/// Bits with the highest first.
+struct High { b: Vec<u8>, at: u64 = 0, hold: u64 = 0, held: u64 = 0, short: bool = false }
+fn High.take(mut s: High, n: u64) -> u64 {
+    while s.held < n {
+        if s.at >= s.b.len() { s.short = true }
+        s.hold = (s.hold & 0x00ff_ffff_ffff_ffff) << 8 | if s.at < s.b.len() { s.b[s.at].to_u64() } else { 0 }
+        s.at += 1
+        s.held += 8
+    }
+    s.held -= n
+    s.hold >> s.held & ((1 << n) - 1)
+}
+
+pub fn bzip2(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let s = High { b: b.to_vec() }
+    // Files may follow each other.
+    while s.at < b.len() {
+        if s.take(24) != 0x425a68 { return if out.len() > 0 { .Some(out) } else { .None } }
+        let size = s.take(8)
+        if size < 0x31 || size > 0x39 { return .None }
+        while true {
+            let mark = s.take(48)
+            let _ = s.take(32)
+            if mark == 0x1772_4538_5090 { break }
+            if mark != 0x3141_5926_5359 || s.short || !bzip2_block(mut s, (size - 0x30) * 100_000, mut out) { return .None }
+        }
+        s.held = 0
+    }
+    .Some(out)
+}
+fn bzip2_block(mut s: High, most: u64, mut out: Vec<u8>) -> bool {
+    if s.take(1) != 0 { return false }
+    let origin = s.take(24)
+    let groups = s.take(16)
+    let used: Vec<u8> = []
+    for i in 0..16u64 { if groups >> (15 - i) & 1 != 0 { let some = s.take(16); for j in 0..16u64 { if some >> (15 - j) & 1 != 0 { used.push((i * 16 + j).to_u8()) } } } }
+    let (tables, choices) = (s.take(3), s.take(15))
+    if tables < 2 || tables > 6 || choices == 0 || used.len() == 0 { return false }
+    let front = [i for i in 0..tables]
+    let which: Vec<u64> = []
+    for _ in 0..choices {
+        let j: u64 = 0
+        while s.take(1) != 0 { j += 1; if j >= tables { return false } }
+        let v = front[j]
+        while j > 0 { front[j] = front[j - 1]; j -= 1 }
+        front[0] = v
+        which.push(v)
+    }
+    let letters = used.len() + 2
+    // For each table: how many codes have each length, and the symbols in order.
+    let codes: Vec<(Vec<u64>, Vec<u64>)> = []
+    for _ in 0..tables {
+        let lengths: Vec<u64> = []
+        let l = s.take(5)
+        for _ in 0..letters {
+            while s.take(1) != 0 { if s.take(1) == 0 { l += 1 } else { l = l.saturating_sub(1) }; if s.short { return false } }
+            if l < 1 || l > 20 { return false }
+            lengths.push(l)
+        }
+        let counts = Vec.filled(21, 0u64)
+        let symbols: Vec<u64> = []
+        for n in 1..21u64 { for i in 0..letters { if lengths[i] == n { counts[n] = counts[n] + 1; symbols.push(i) } } }
+        codes.push((counts, symbols))
+    }
+    let cells: Vec<u32> = []
+    let counts = Vec.filled(256, 0u64)
+    let (group, left): (u64, u64) = (0, 0)
+    let (run, weight): (u64, u64) = (0, 1)
+    while true {
+        if left == 0 { if group >= which.len() { return false }; left = 50; group += 1 }
+        left -= 1
+        let t = which[group - 1]
+        let (code, first, index, symbol): (u64, u64, u64, u64) = (0, 0, 0, 0xffff)
+        for n in 1..21u64 {
+            code = code << 1 | s.take(1)
+            let c = codes[t].0[n]
+            if code < first + c { symbol = codes[t].1[index + code - first]; break }
+            index += c
+            first = first + c << 1
+        }
+        if symbol == 0xffff || s.short { return false }
+        if symbol < 2 { run += weight << symbol; weight = weight << 1; if run > most { return false }; continue }
+        if run > 0 {
+            if cells.len() + run > most { return false }
+            for _ in 0..run { cells.push(used[0].to_u32()) }
+            counts[used[0].to_u64()] = counts[used[0].to_u64()] + run
+            run = 0
+            weight = 1
+        }
+        if symbol == letters - 1 { break }
+        let j = symbol - 1
+        let v = used[j]
+        while j > 0 { used[j] = used[j - 1]; j -= 1 }
+        used[0] = v
+        if cells.len() >= most { return false }
+        cells.push(v.to_u32())
+        counts[v.to_u64()] = counts[v.to_u64()] + 1
+    }
+    if origin >= cells.len() { return false }
+    // Back from the last column of all turnings: each cell gets where the next letter is.
+    let sum: u64 = 0
+    for i in 0..256u64 { let c = counts[i]; counts[i] = sum; sum += c }
+    for i in 0..cells.len() { let c = (cells[i] & 255).to_u64(); cells[counts[c]] = cells[counts[c]] | i.to_u32() << 8; counts[c] = counts[c] + 1 }
+    let at = (cells[origin] >> 8).to_u64()
+    let (same, last): (u64, u32) = (0, 256)
+    for _ in 0..cells.len() {
+        let cell = cells[at]
+        at = (cell >> 8).to_u64()
+        let c = cell & 255
+        // Behind four of a kind stands how many more there are.
+        if same == 4 { for _ in 0..c { out.push(last.to_u8()) }; same = 0; last = 256; continue }
+        same = if c == last { same + 1 } else { 1 }
+        last = c
+        out.push(c.to_u8())
+    }
+    out.len() < MOST
+}
+
+// ---- LZMA and xz ----
+
+/// The coder of ranges, and all that is learned while reading.
+struct Lzma {
+    b: Vec<u8>
+    at: u64 = 0
+    range: u32 = 0
+    code: u32 = 0
+    /// How literals and matches look at what was before and at the place: `lc`, `lp`, `pb`.
+    lc: u64 = 3
+    lp: u64 = 0
+    pb: u64 = 2
+    chances: Vec<u16> = []
+    state: u64 = 0
+    reps: Vec<u64> = [0, 0, 0, 0]
+    bad: bool = false
+}
+// Where each kind of chance begins.
+const IS_MATCH: u64 = 0
+const IS_REP: u64 = 192
+const IS_REP0: u64 = 204
+const IS_REP1: u64 = 216
+const IS_REP2: u64 = 228
+const IS_REP0_LONG: u64 = 240
+const SLOTS: u64 = 432
+const SPECIAL: u64 = 688
+const ALIGNED: u64 = 816
+const LENGTHS: u64 = 832
+const REP_LENGTHS: u64 = 1346
+const LITERALS: u64 = 1860
+
+fn Lzma.fresh(mut z: Lzma) {
+    z.chances = Vec.filled(LITERALS + (0x300 << (z.lc + z.lp)), 1024u16)
+    z.state = 0
+    z.reps = [0, 0, 0, 0]
+}
+fn Lzma.props(mut z: Lzma, v: u64) -> bool {
+    if v >= 225 { return false }
+    z.lc = v % 9
+    z.lp = v / 9 % 5
+    z.pb = v / 45
+    true
+}
+fn Lzma.start(mut z: Lzma) {
+    z.range = 0xffff_ffff
+    z.code = 0
+    if z.at + 5 > z.b.len() || z.b[z.at] != 0 { z.bad = true; return }
+    for i in 1..5u64 { z.code = z.code << 8 | z.b[z.at + i].to_u32() }
+    z.at += 5
+}
+fn Lzma.more(mut z: Lzma) {
+    if z.range < 0x100_0000 {
+        z.range = z.range << 8
+        z.code = z.code << 8 | if z.at < z.b.len() { z.b[z.at].to_u32() } else { z.bad = true; 0 }
+        z.at += 1
+    }
+}
+fn Lzma.bit(mut z: Lzma, i: u64) -> u64 {
+    z.more()
+    let c = z.chances[i].to_u32()
+    let bound = (z.range >> 11) * c
+    if z.code < bound {
+        z.range = bound
+        z.chances[i] = (c + (2048 - c >> 5)).to_u16()
+        0
+    } else {
+        z.range = z.range - bound
+        z.code = z.code - bound
+        z.chances[i] = (c - (c >> 5)).to_u16()
+        1
+    }
+}
+fn Lzma.plain(mut z: Lzma, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        z.more()
+        z.range = z.range >> 1
+        if z.code >= z.range { z.code = z.code - z.range; v = v << 1 | 1 } else { v = v << 1 }
+    }
+    v
+}
+fn Lzma.tree(mut z: Lzma, from: u64, n: u64) -> u64 { let m: u64 = 1; for _ in 0..n { m = m << 1 | z.bit(from + m) }; m - (1 << n) }
+fn Lzma.tree_back(mut z: Lzma, from: u64, n: u64) -> u64 { let (m, v): (u64, u64) = (1, 0); for i in 0..n { let b = z.bit(from + m); m = m << 1 | b; v = v | b << i }; v }
+fn Lzma.length(mut z: Lzma, from: u64, place: u64) -> u64 {
+    if z.bit(from) == 0 { return 2 + z.tree(from + 2 + place * 8, 3) }
+    if z.bit(from + 1) == 0 { return 10 + z.tree(from + 130 + place * 8, 3) }
+    18 + z.tree(from + 258, 8)
+}
+/// Goes on until so many bytes are there, or a mark says that it is the end. `from` is where the window begins.
+fn Lzma.run(mut z: Lzma, mut out: Vec<u8>, from: u64, until: u64) -> bool {
+    while out.len() < until && !z.bad {
+        let place = (out.len() - from) & ((1 << z.pb) - 1)
+        if z.bit(IS_MATCH + z.state * 16 + place) == 0 {
+            let before: u64 = if out.len() > from { out[out.len() - 1].to_u64() } else { 0 }
+            let at = LITERALS + 0x300 * ((((out.len() - from) & ((1 << z.lp) - 1)) << z.lc) + (before >> (8 - z.lc)))
+            let m: u64 = 1
+            if z.state >= 7 {
+                if z.reps[0] >= out.len() - from { return false }
+                let other = out[out.len() - 1 - z.reps[0]].to_u64()
+                while m < 0x100 {
+                    let want = other >> 7 & 1
+                    other = other << 1 & 0xff
+                    let b = z.bit(at + (1 + want << 8) + m)
+                    m = m << 1 | b
+                    if b != want { break }
+                }
+            }
+            while m < 0x100 { m = m << 1 | z.bit(at + m) }
+            out.push((m & 255).to_u8())
+            z.state = if z.state < 4 { 0 } else if z.state < 10 { z.state - 3 } else { z.state - 6 }
+            continue
+        }
+        let n: u64 = 0
+        if z.bit(IS_REP + z.state) == 0 {
+            z.reps[3] = z.reps[2]
+            z.reps[2] = z.reps[1]
+            z.reps[1] = z.reps[0]
+            n = z.length(LENGTHS, place)
+            z.state = if z.state < 7 { 7 } else { 10 }
+            let slot = z.tree(SLOTS + std.num.min(n - 2, 3) * 64, 6)
+            let far = slot
+            if slot >= 4 {
+                let bits = (slot >> 1) - 1
+                far = (2 | slot & 1) << bits
+                if slot < 14 { far += z.tree_back(SPECIAL + far - slot, bits) } else { far += z.plain(bits - 4) << 4; far += z.tree_back(ALIGNED, 4) }
+            }
+            // The mark at the end.
+            if far == 0xffff_ffff { return true }
+            z.reps[0] = far
+        } else {
+            if out.len() == from { return false }
+            if z.bit(IS_REP0 + z.state) == 0 {
+                if z.bit(IS_REP0_LONG + z.state * 16 + place) == 0 {
+                    z.state = if z.state < 7 { 9 } else { 11 }
+                    if z.reps[0] >= out.len() - from { return false }
+                    out.push(out[out.len() - 1 - z.reps[0]])
+                    continue
+                }
+            } else {
+                let far = z.reps[1]
+                if z.bit(IS_REP1 + z.state) != 0 {
+                    far = z.reps[2]
+                    if z.bit(IS_REP2 + z.state) != 0 { far = z.reps[3]; z.reps[3] = z.reps[2] }
+                    z.reps[2] = z.reps[1]
+                }
+                z.reps[1] = z.reps[0]
+                z.reps[0] = far
+            }
+            n = z.length(REP_LENGTHS, place)
+            z.state = if z.state < 7 { 8 } else { 11 }
+        }
+        if z.reps[0] >= out.len() - from { return false }
+        let start = out.len() - 1 - z.reps[0]
+        for i in 0..std.num.min(n, until - out.len()) { out.push(out[start + i]) }
+    }
+    !z.bad
+}
+
+/// The older files with a head of 13 bytes.
+pub fn lzma_alone(b: [u8]) -> Option<Vec<u8>> {
+    if b.len() < 18 { return .None }
+    let z = Lzma { b: b.to_vec(), at: 13 }
+    if !z.props(b[0].to_u64()) { return .None }
+    let size = word(b, 5, 8)
+    z.fresh()
+    z.start()
+    let out: Vec<u8> = []
+    if z.run(mut out, 0, std.num.min(size, MOST)) { .Some(out) } else { .None }
+}
+/// Pieces of LZMA2 from `at` on; where they end, or 0 if they are damaged.
+fn lzma2(b: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let z = Lzma { b: b.to_vec(), at }
+    let window = out.len()
+    let ready = false
+    while z.at < b.len() {
+        let mark = b[z.at].to_u64()
+        z.at += 1
+        if mark == 0 { return z.at }
+        if z.at + 5 > b.len() + if mark < 128 { 3 } else { 0 } { return 0 }
+        if mark == 1 { window = out.len() }
+        if mark < 128 {
+            if mark > 2 { return 0 }
+            let n = (b[z.at].to_u64() << 8 | b[z.at + 1].to_u64()) + 1
+            z.at += 2
+            if z.at + n > b.len() { return 0 }
+            for i in 0..n { out.push(b[z.at + i]) }
+            z.at += n
+            continue
+        }
+        let size = ((mark & 31) << 16 | b[z.at].to_u64() << 8 | b[z.at + 1].to_u64()) + 1
+        let packed = (b[z.at + 2].to_u64() << 8 | b[z.at + 3].to_u64()) + 1
+        z.at += 4
+        let how = mark >> 5 & 3
+        if how == 3 { window = out.len() }
+        if how >= 2 { if !z.props(b[z.at].to_u64()) { return 0 }; z.at += 1 }
+        if how >= 1 { z.fresh(); ready = true }
+        if !ready { return 0 }
+        let end = z.at + packed
+        z.start()
+        if !z.run(mut out, window, out.len() + size) || out.len() > MOST { return 0 }
+        z.at = end
+    }
+    0
+}
+/// A number in pieces of seven bits, the lowest first, and where it ends.
+fn seven(b: [u8], from: u64) -> (u64, u64) { let (v, i): (u64, u64) = (0, 0); while from + i < b.len() && i < 9 { v = v | (b[from + i] & 127).to_u64() << (7 * i); i += 1; if b[from + i - 1] < 128 { break } }; (v, from + i) }
+pub fn xz(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 32 <= b.len() {
+        if !starts(b[at..], b"\xfd7zXZ\x00") { return .None }
+        let check: u64 = match b[at + 7] & 15 { 0 => 0, 1 => 4, 4 => 8, 10 => 32, _ => return .None }
+        at += 12
+        while at < b.len() && b[at] != 0 {
+            let head = (b[at].to_u64() + 1) * 4
+            if at + head > b.len() { return .None }
+            let flags = b[at + 1]
+            let p = at + 2
+            if flags & 0x40 != 0 { p = seven(b, p).1 }
+            if flags & 0x80 != 0 { p = seven(b, p).1 }
+            let filters = (flags & 3) + 1
+            // Filters for programs, which turn addresses, are the only others; ARM64's turns back below.
+            let turned: u64 = 0
+            for i in 0..filters {
+                let (id, q) = seven(b, p)
+                let (n, r) = seven(b, q)
+                if i + 1 == filters { if id != 0x21 { return .None } } else if id == 0x0a { turned = 1 } else if id == 3 { turned = 0x100 + b[r].to_u64() } else { return .None }
+                p = r + n
+            }
+            let (start, had) = (at + head, out.len())
+            let end = lzma2(b, start, mut out)
+            if end == 0 { return .None }
+            if turned == 1 { turn_back(mut out, had) }
+            if turned >= 0x100 { let far = turned - 0x100 + 1; for i in (had + far)..out.len() { out[i] = (out[i].to_u32() + out[i - far].to_u32() & 255).to_u8() } }
+            at = end + (4 - (end - start) % 4) % 4 + check
+        }
+        // The index, whose size stands at the end of the file, 12 bytes with the last mark.
+        let (records, p) = seven(b, at + 1)
+        for _ in 0..records { p = seven(b, seven(b, p).1).1 }
+        at = p + (4 - (p - at) % 4) % 4 + 4 + 12
+        while at + 4 <= b.len() && word(b, at, 4) == 0 { at += 4 }
+    }
+    if at == 0 { .None } else { .Some(out) }
+}
+/// Jumps and page addresses of ARM64 code, which were made absolute.
+fn turn_back(mut out: Vec<u8>, from: u64) {
+    let i = from
+    while i + 4 <= out.len() {
+        let v = word(out, i, 4).to_u32()
+        let pc = (i - from).to_u32()
+        let n: u32 = v
+        if v >> 26 == 0x25 { n = 0x9400_0000 | ((v & 0x3ff_ffff).wrapping_sub(pc >> 2) & 0x3ff_ffff) } else if v & 0x9f00_0000 == 0x9000_0000 {
+            let a = v >> 29 & 3 | v >> 3 & 0x1f_fffc
+            if (a.wrapping_add(0x2_0000) & 0x1c_0000) == 0 {
+                let d = a.wrapping_sub(pc >> 12)
+                n = v & 0x9000_001f | (d & 3) << 29 | (d & 0x3_fffc) << 3 | (0u32.wrapping_sub(d & 0x2_0000) & 0xe0_0000)
+            }
+        }
+        for j in 0..4u64 { out[i + j] = (n >> (8 * j).to_u32() & 255).to_u8() }
+        i += 4
+    }
+}
+/// Bytes as an xz file, in pieces as they are: larger, but anyone can read it.
+pub fn xz_plain(b: [u8]) -> Vec<u8> {
+    let out = b"\xfd7zXZ\x00\x00\x01"[..].to_vec()
+    push(mut out, std.hash.crc32(out[6..8]).to_u64(), 4)
+    let sizes: (u64, u64) = (0, 0)
+    if b.len() > 0 {
+        let start = out.len()
+        for x in b"\x02\x00\x21\x01\x16\x00\x00\x00"[..] { out.push(x) }
+        push(mut out, std.hash.crc32(out[start..]).to_u64(), 4)
+        let at: u64 = 0
+        while at < b.len() {
+            let n = std.num.min(b.len() - at, 65536)
+            out.push(if at == 0 { 1 } else { 2 })
+            out.push((n - 1 >> 8).to_u8())
+            out.push((n - 1 & 255).to_u8())
+            for i in at..(at + n) { out.push(b[i]) }
+            at += n
+        }
+        out.push(0)
+        push(mut out, std.hash.crc32(b).to_u64(), 4)
+        sizes.0 = out.len() - start
+        // The check stands behind the padding.
+        let pad = (4 - (sizes.0 - 4) % 4) % 4
+        for i in 0..4u64 { let _ = i; let _ = out.pop() ?? 0 }
+        for _ in 0..pad { out.push(0) }
+        push(mut out, std.hash.crc32(b).to_u64(), 4)
+    }
+    let from = out.len()
+    out.push(0)
+    out.push(if b.len() > 0 { 1 } else { 0 })
+    if b.len() > 0 { push_seven(mut out, sizes.0); push_seven(mut out, b.len()) }
+    while (out.len() - from) % 4 != 0 { out.push(0) }
+    push(mut out, std.hash.crc32(out[from..]).to_u64(), 4)
+    let tail: Vec<u8> = []
+    push(mut tail, (out.len() - from) / 4 - 1, 4)
+    tail.push(0)
+    tail.push(1)
+    push(mut out, std.hash.crc32(tail).to_u64(), 4)
+    for x in tail { out.push(x) }
+    out.push('Y')
+    out.push('Z')
+    out
+}
+fn push(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push((v >> (8 * i) & 255).to_u8()) } }
+fn push_seven(mut out: Vec<u8>, v: u64) { let r = v; while r >= 128 { out.push((r & 127 | 128).to_u8()); r = r >> 7 }; out.push(r.to_u8()) }
+
+// ---- zstd ----
+
+/// Bits from the end of a piece back to its beginning.
+struct Back { b: Vec<u8>, bit: i64 }
+fn Back.new(b: [u8]) -> Back { let n = b.len(); if n == 0 || b[n - 1] == 0 { return Back { b: [], bit: -1 } }; Back { b: b.to_vec(), bit: (n * 8).to_i64() - 1 - (b[n - 1].leading_zeros()).to_i64() } }
+/// Beyond the beginning there are zeros.
+fn Back.peek(s: Back, n: u64) -> u64 {
+    let v: u64 = 0
+    let low = s.bit - n.to_i64()
+    if low >= 0 { let at = (low / 8).to_u64(); return word(s.b, at, 8) >> (low % 8).to_u64() & ((1 << n) - 1) }
+    for i in 0..n { let p = s.bit - 1 - i.to_i64(); v = v << 1 | if p < 0 { 0 } else { s.b[(p / 8).to_u64()].to_u64() >> (p % 8).to_u64() & 1 } }
+    v
+}
+fn Back.take(mut s: Back, n: u64) -> u64 { if n == 0 { return 0 }; let v = s.peek(n); s.bit = s.bit - n.to_i64(); v }
+
+/// A table of states: the symbol of each, how many bits to read then and what to add to them.
+struct States { log: u64, cells: Vec<(u64, u64, u64)> }
+fn states(counts: [i64], log: u64) -> States {
+    let size: u64 = 1 << log
+    let symbols = Vec.filled(size, 0u64)
+    let next: Vec<u64> = [if c == -1 { 1 } else { c.to_u64() } for c in counts]
+    let high = size
+    for i in 0..counts.len() { if counts[i] == -1 { high -= 1; symbols[high] = i } }
+    let (at, step) = (0u64, (size >> 1) + (size >> 3) + 3)
+    for i in 0..counts.len() { for _ in 0..std.num.max(counts[i], 0).to_u64() { symbols[at] = i; at = at + step & (size - 1); while at >= high { at = at + step & (size - 1) } } }
+    let cells: Vec<(u64, u64, u64)> = []
+    for i in 0..size {
+        let s = symbols[i]
+        let x = next[s]
+        next[s] = x + 1
+        let bits = log - (63 - x.leading_zeros())
+        cells.push((s, bits, (x << bits) - size))
+    }
+    States { log, cells }
+}
+/// Reads how often each symbol comes; where that ends, or 0.
+fn read_states(b: [u8], from: u64, most_log: u64) -> Option<(States, u64)> {
+    let at = from * 8
+    let bits: (u64, u64) = (0, 0)
+    let _ = bits
+    let log = (word(b, from, 1) & 15) + 5
+    if log > most_log { return .None }
+    at += 4
+    let counts: Vec<i64> = []
+    let left = (1i64 << log.to_i64()) + 1
+    let (threshold, n) = (1i64 << log.to_i64(), log + 1)
+    while left > 1 {
+        if at / 8 >= b.len() || counts.len() > 255 { return .None }
+        let v = (word(b, at / 8, 7) >> (at % 8)).to_i64()
+        let most = 2 * threshold - 1 - left
+        let c: i64 = 0
+        if (v & (threshold - 1)) < most { c = v & (threshold - 1); at += n - 1 } else {
+            c = v & (2 * threshold - 1)
+            if c >= threshold { c -= most }
+            at += n
+        }
+        c -= 1
+        left -= c.abs()
+        counts.push(c)
+        if c == 0 {
+            while true {
+                let r = word(b, at / 8, 2) >> (at % 8) & 3
+                at += 2
+                for _ in 0..r { counts.push(0) }
+                if r < 3 { break }
+            }
+        }
+        while left < threshold && threshold > 1 { n -= 1; threshold = threshold >> 1 }
+    }
+    if left != 1 { return .None }
+    .Some((states(counts, log), (at + 7) / 8))
+}
+
+/// For each beginning of `log` bits: the letter and how many of them it takes.
+struct Letters { log: u64, cells: Vec<(u8, u64)> }
+fn read_letters(b: [u8], from: u64) -> Option<(Letters, u64)> {
+    if from >= b.len() { return .None }
+    let head = b[from].to_u64()
+    let weights: Vec<u64> = []
+    let end = from + 1
+    if head >= 128 {
+        let n = head - 127
+        for i in 0..n { let x = word(b, end + i / 2, 1); weights.push(if i % 2 == 0 { x >> 4 } else { x & 15 }) }
+        end += (n + 1) / 2
+    } else {
+        end += head
+        if end > b.len() { return .None }
+        let (t, at) = read_states(b, from + 1, 6) ?? return .None
+        if at > end { return .None }
+        let s = Back.new(b[at..end])
+        let (x, y) = (s.take(t.log), s.take(t.log))
+        // Two states take turns until the bits are used up.
+        while weights.len() < 255 {
+            weights.push(t.cells[x].0)
+            if s.bit < t.cells[x].1.to_i64() { weights.push(t.cells[y].0); break }
+            x = t.cells[x].2 + s.take(t.cells[x].1)
+            weights.push(t.cells[y].0)
+            if s.bit < t.cells[y].1.to_i64() { weights.push(t.cells[x].0); break }
+            y = t.cells[y].2 + s.take(t.cells[y].1)
+        }
+    }
+    let sum: u64 = 0
+    for w in weights { if w > 0 { sum += 1 << (w - 1) } }
+    if sum == 0 { return .None }
+    let log = 64 - sum.leading_zeros()
+    let rest = (1 << log) - sum
+    if log > 11 || rest & (rest - 1) != 0 { return .None }
+    weights.push(64 - rest.leading_zeros())
+    let cells: Vec<(u8, u64)> = []
+    for w in 1..(log + 1) { for i in 0..weights.len() { if weights[i] == w { for _ in 0..(1u64 << (w - 1)) { cells.push((i.to_u8(), log + 1 - w)) } } } }
+    if cells.len() != 1 << log { return .None }
+    .Some((Letters { log, cells }, end))
+}
+fn letters_of(b: [u8], t: Letters, n: u64, mut out: Vec<u8>) -> bool {
+    let s = Back.new(b)
+    for _ in 0..n {
+        let (c, bits) = t.cells[s.peek(t.log)]
+        s.bit = s.bit - bits.to_i64()
+        out.push(c)
+    }
+    s.bit == 0
+}
+
+// What a code of a sequence stands for: a number to begin with and how many bits to add.
+const LITERAL_BASE: [u64; 36] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const LITERAL_BITS: [u64; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const MATCH_BASE: [u64; 21] = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+const MATCH_BITS: [u64; 21] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const LITERAL_USUAL: [i64; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const OFFSET_USUAL: [i64; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+const MATCH_USUAL: [i64; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+
+struct Zstd { letters: Option<Letters> = .None, tables: Vec<States> = [], reps: Vec<u64> = [1, 4, 8] }
+pub fn zstd(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        let mark = word(b, at, 4)
+        // Pieces for others are passed over.
+        if mark >> 4 == 0x184d2a5 { at += 8 + word(b, at + 4, 4); continue }
+        if mark != 0xfd2f_b528 || at + 6 > b.len() { return .None }
+        let flags = b[at + 4].to_u64()
+        at += 5
+        if flags & 0x20 == 0 { at += 1 }
+        at += match flags & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+        at += match flags >> 6 { 0 => if flags & 0x20 != 0 { 1 } else { 0 }, 1 => 2, 2 => 4, _ => 8 }
+        let z = Zstd {}
+        for c in [states(LITERAL_USUAL, 6), states(OFFSET_USUAL, 5), states(MATCH_USUAL, 6)] { z.tables.push(c.clone()) }
+        let start = out.len()
+        while true {
+            if at + 3 > b.len() { return .None }
+            let head = word(b, at, 3)
+            let size = head >> 3
+            at += 3
+            match head >> 1 & 3 {
+                0 => { if at + size > b.len() { return .None }; for i in 0..size { out.push(b[at + i]) }; at += size }
+                1 => { if at >= b.len() { return .None }; for _ in 0..size { out.push(b[at]) }; at += 1 }
+                2 => { if at + size > b.len() || !zstd_block(b[at..(at + size)], mut z, mut out, start) { return .None }; at += size }
+                _ => return .None
+            }
+            if out.len() > MOST { return .None }
+            if head & 1 != 0 { break }
+        }
+        if flags & 4 != 0 { at += 4 }
+    }
+    if at == 0 { .None } else { .Some(out) }
+}
+fn zstd_block(b: [u8], mut z: Zstd, mut out: Vec<u8>, start: u64) -> bool {
+    if b.len() < 2 { return false }
+    let (how, form) = (b[0] & 3, b[0] >> 2 & 3)
+    let literals: Vec<u8> = []
+    let at: u64 = 0
+    if how < 2 {
+        let (n, head): (u64, u64) = match form { 1 => (word(b, 0, 2) >> 4, 2u64), 3 => (word(b, 0, 3) >> 4, 3), _ => (b[0].to_u64() >> 3, 1) }
+        at = head
+        if how == 0 { if at + n > b.len() { return false }; for i in 0..n { literals.push(b[at + i]) }; at += n } else { for _ in 0..n { literals.push(b[at]) }; at += 1 }
+    } else {
+        let (head, bits): (u64, u64) = match form { 2 => (4, 14), 3 => (5, 18), _ => (3, 10) }
+        let v = word(b, 0, head) >> 4
+        let (n, packed) = (v & ((1 << bits) - 1), v >> bits & ((1 << bits) - 1))
+        let end = head + packed
+        at = head
+        if end > b.len() { return false }
+        if how == 2 {
+            let (t, p) = read_letters(b[0..end], at) ?? return false
+            z.letters = .Some(t)
+            at = p
+        }
+        let t: Letters = match z.letters { .Some(l) => l.clone(), .None => return false }
+        if form == 0 { if !letters_of(b[at..end], t, n, mut literals) { return false } } else {
+            // Four streams of about the same length, three of whose sizes stand in front.
+            let each = (n + 3) / 4
+            let p = at + 6
+            for i in 0..4u64 {
+                let q = if i == 3 { end } else { p + word(b, at + 2 * i, 2) }
+                if q > end || p > q || !letters_of(b[p..q], t, if i == 3 { n - 3 * each } else { each }, mut literals) { return false }
+                p = q
+            }
+        }
+        at = end
+    }
+    if at >= b.len() { return false }
+    let count = b[at].to_u64()
+    at += 1
+    if count >= 128 { if count == 255 { count = word(b, at, 2) + 0x7f00; at += 2 } else { count = (count - 128 << 8) + word(b, at, 1); at += 1 } }
+    if count == 0 { for c in literals { out.push(c) }; return true }
+    let modes = word(b, at, 1)
+    at += 1
+    for i in 0..3u64 {
+        match modes >> (6 - 2 * i) & 3 {
+            0 => z.tables[i] = match i { 0 => states(LITERAL_USUAL, 6), 1 => states(OFFSET_USUAL, 5), _ => states(MATCH_USUAL, 6) }
+            1 => { z.tables[i] = States { log: 0, cells: [(word(b, at, 1), 0, 0)] }; at += 1 }
+            2 => { let (t, p) = read_states(b, at, 9) ?? return false; z.tables[i] = t; at = p }
+            _ => {}
+        }
+    }
+    if at > b.len() { return false }
+    let s = Back.new(b[at..])
+    let x: Vec<u64> = [s.take(z.tables[i].log) for i in 0..3u64]
+    let taken: u64 = 0
+    for i in 0..count {
+        let (l, o, m) = (z.tables[0].cells[x[0]], z.tables[1].cells[x[1]], z.tables[2].cells[x[2]])
+        if o.0 > 31 || l.0 > 35 || m.0 > 52 { return false }
+        let offset = (1 << o.0) + s.take(o.0)
+        let length = if m.0 < 32 { m.0 + 3 } else { MATCH_BASE[m.0 - 32] + s.take(MATCH_BITS[m.0 - 32]) }
+        let run = LITERAL_BASE[l.0] + s.take(LITERAL_BITS[l.0])
+        if offset > 3 { offset -= 3; z.reps = [offset, z.reps[0], z.reps[1]] } else {
+            // One of the last three, or of those moved on by one if no literals stand between.
+            let which = offset - 1 + if run == 0 { 1 } else { 0 }
+            offset = if which == 3 { z.reps[0] - 1 } else { z.reps[which] }
+            if which == 1 { z.reps = [offset, z.reps[0], z.reps[2]] } else if which > 1 { z.reps = [offset, z.reps[0], z.reps[1]] }
+        }
+        if taken + run > literals.len() { return false }
+        for j in 0..run { out.push(literals[taken + j]) }
+        taken += run
+        if offset == 0 || offset > out.len() - start { return false }
+        let from = out.len() - offset
+        for j in 0..length { out.push(out[from + j]) }
+        if i + 1 < count {
+            x[0] = l.2 + s.take(l.1)
+            x[2] = m.2 + s.take(m.1)
+            x[1] = o.2 + s.take(o.1)
+        }
+        if s.bit < 0 { return false }
+    }
+    for j in taken..literals.len() { out.push(literals[j]) }
+    true
+}
