@@ -9,7 +9,7 @@ double CGColorGetAlpha(CGColorRef);
 @interface UIGraphicsImageRendererContext : NSObject @end
 @interface UIGraphicsImageRenderer : NSObject - (id)initWithSize:(CGSize)s; - (UIImage *)imageWithActions:(void (^)(UIGraphicsImageRendererContext *))b; @end
 @interface CAEmitterCell : NSObject <NSCopying>
-+ (instancetype)emitterCell; @property(copy) NSString *name; @property float birthRate, lifetime, lifetimeRange; @property CGFloat emissionLatitude, emissionLongitude, emissionRange, velocity, velocityRange, xAcceleration, yAcceleration, scale, scaleRange, scaleSpeed, spin, spinRange; @property CGColorRef color; @property float redRange, greenRange, blueRange, alphaRange, redSpeed, greenSpeed, blueSpeed, alphaSpeed; @property(strong) id contents; @property CGFloat contentsScale; @property(copy) NSArray *emitterCells; @property CFTimeInterval beginTime, duration;
++ (instancetype)emitterCell; @property(copy) NSString *name; @property(getter=isEnabled) BOOL enabled; @property float birthRate, lifetime, lifetimeRange; @property CGFloat emissionLatitude, emissionLongitude, emissionRange, velocity, velocityRange, xAcceleration, yAcceleration, scale, scaleRange, scaleSpeed, spin, spinRange; @property CGColorRef color; @property float redRange, greenRange, blueRange, alphaRange, redSpeed, greenSpeed, blueSpeed, alphaSpeed; @property(strong) id contents; @property CGFloat contentsScale; @property(copy) NSArray *emitterCells; @property CFTimeInterval beginTime, duration;
 @end
 @interface CAEmitterLayer : CALayer
 @property(copy) NSArray *emitterCells; @property float birthRate, lifetime, velocity, scale, spin; @property CGPoint emitterPosition; @property CGSize emitterSize; @property(copy) NSString *emitterShape, *emitterMode, *renderMode; @property unsigned seed;
@@ -53,7 +53,7 @@ static CAEmitterCell *cell(UIImage *i, float rate, float life) { CAEmitterCell *
     CAEmitterCell *o = cell(small, 1500, 1); o.velocity = 45; o.emissionRange = 2 * M_PI; [self box:11 cell:o];
     UIButton *stop = [UIButton buttonWithType:UIButtonTypeSystem]; stop.frame = CGRectMake(12, 790, 120, 40); [stop setTitle:@"Stop trail" forState:UIControlStateNormal]; [stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:stop];
     CAEmitterCell *z = [CAEmitterCell emitterCell]; CAEmitterLayer *y = [CAEmitterLayer layer];
-    NSLog(@"cell %g %g %g %g %d %@ %g", z.scale, z.birthRate, z.lifetime, z.contentsScale, [[z valueForKey:@"enabled"] intValue], z.name, CGColorGetAlpha(z.color));
+    NSLog(@"cell %g %g %g %g %d %@ %g", z.scale, z.birthRate, z.lifetime, z.contentsScale, (int)z.enabled, z.name, CGColorGetAlpha(z.color));
     NSLog(@"layer %g %g %g %g %g %@ %@ %@ %u %@", y.birthRate, y.lifetime, y.velocity, y.scale, y.spin, y.emitterShape, y.emitterMode, y.renderMode, y.seed, y.emitterCells);
 }
 - (void)stop { [last setValue:@0 forKeyPath:@"emitterCells.up.emitterCells.trail.birthRate"]; NSNumber *n = [last valueForKeyPath:@"emitterCells.up.velocity"]; says.text = [NSString stringWithFormat:@"%@ %@", n, [last valueForKeyPath:@"emitterCells.up.emitterCells.trail.birthRate"]]; }
