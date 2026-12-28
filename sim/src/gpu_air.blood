@@ -1,0 +1,1334 @@
+/// Compiled shaders: from the code in a `metallib` to steps for `gpu.code`.
+///
+/// A library has a file of LLVM's for each function. The functions that one calls are written into it at
+/// each call, so there are no calls left; every value gets cells of its own.
+namespace gpu.air
+
+@derive(Copy, Eq, Show)
+enum Kind { Void, Real, Half, Double, Whole, Pointer, Vector, Array, Struct, Function, Other }
+struct Type { kind: Kind, n: u64, of: Vec<u64>, packed: bool }
+
+/// A value: a constant of the pool (0), cells (1), something with an address (2) or a function (3).
+@derive(Copy)
+struct Value { type_: u64, what: u64, at: u64 }
+const CONSTANT: u64 = 0
+const CELLS: u64 = 1
+const GLOBAL: u64 = 2
+const FUNCTION: u64 = 3
+
+@derive(Copy, Eq, Show)
+enum Made { Zero, Number, List, Data, Place, Cast }
+struct Constant { how: Made, type_: u64, n: u64, of: Vec<u64> }
+
+struct Global { name: str, type_: u64, first: u64, address: u64 }
+struct Function { name: str, type_: u64, body: u64 }
+
+struct Module {
+    types: Vec<Type>
+    values: Vec<Value>
+    pool: Vec<Constant>
+    globals: Vec<Global>
+    functions: Vec<Function>
+    bodies: Vec<gpu.bits.Block>
+    notes: Vec<Note>
+    named: Map<str, Vec<u64>>
+}
+/// A note: a text, a value, or a list of others (each one more than its number, 0 for none).
+struct Note { text: Option<str>, value: u64, of: Vec<u64> }
+
+/// What the app sets when it asks for a function: by number or by name, and the bits of each part.
+pub struct Setting { pub index: u64, pub name: str, pub bits: Vec<u32> }
+
+struct Builder { m: gpu.code.Maker, wrong: str, settings: Vec<Setting>, cells: Map<u64, u32>, depth: u64, own: Vec<(u32, u64)> }
+
+fn Module.cells(m: Module, t: u64) -> u32 {
+    if t >= m.types.len() { return 0 }
+    let ty = m.types[t].clone()
+    match ty.kind {
+        .Real | .Half => 1
+        .Whole => if ty.n > 32 { 2 } else { 1 }
+        .Pointer | .Double => 2
+        .Vector | .Array => ty.n.to_u32() * m.cells(ty.of[0])
+        .Struct => {
+            let sum: u32 = 0
+            for one in ty.of { sum += m.cells(one) }
+            sum
+        }
+        _ => 0
+    }
+}
+/// Size and alignment in memory.
+fn Module.size(m: Module, t: u64) -> (u64, u64) {
+    if t >= m.types.len() { return (0, 1) }
+    let ty = m.types[t].clone()
+    match ty.kind {
+        .Real => (4, 4)
+        .Half => (2, 2)
+        .Whole => {
+            let b = std.num.max((ty.n + 7) / 8, 1)
+            let w = if b > 4 { 8 } else if b > 2 { 4 } else { b }
+            (w, w)
+        }
+        .Pointer | .Double => (8, 8)
+        .Vector => {
+            let one = m.size(ty.of[0]).0
+            let n = if ty.n == 3 { 4 } else { ty.n }
+            (one * n, one * n)
+        }
+        .Array => {
+            let (size, line) = m.size(ty.of[0])
+            (k.round_up(size, line) * ty.n, line)
+        }
+        .Struct => {
+            let (at, most): (u64, u64) = (0, 1)
+            for one in ty.of {
+                let (size, line) = m.size(one)
+                if !ty.packed { at = k.round_up(at, line) }
+                at += size
+                if !ty.packed { most = std.num.max(most, line) }
+            }
+            (k.round_up(at, most), most)
+        }
+        _ => (0, 1)
+    }
+}
+fn Module.stride(m: Module, t: u64) -> u64 {
+    let (size, line) = m.size(t)
+    k.round_up(size, line)
+}
+/// Where a part of a struct, or the element of an array or vector, is: bytes and cells before it, and its type.
+fn Module.part(m: Module, t: u64, i: u64) -> (u64, u32, u64) {
+    if t >= m.types.len() { return (0, 0, 0) }
+    let ty = m.types[t].clone()
+    if ty.kind != .Struct {
+        let one = ty.of[0]
+        return (m.stride(one) * i, m.cells(one) * i.to_u32(), one)
+    }
+    let (at, cell): (u64, u32) = (0, 0)
+    for j in 0..ty.of.len() {
+        let (size, line) = m.size(ty.of[j])
+        if !ty.packed { at = k.round_up(at, line) }
+        if j == i { return (at, cell, ty.of[j]) }
+        at += size
+        cell += m.cells(ty.of[j])
+    }
+    (0, 0, 0)
+}
+/// How a value of a type lies in memory: for each run of numbers how, where, and how many cells.
+fn Module.runs(m: Module, t: u64, at: u64, mut out: Vec<(u64, u64, u32)>) {
+    if t >= m.types.len() { return }
+    let ty = m.types[t].clone()
+    match ty.kind {
+        .Real => out.push((gpu.code.WORD, at, 1))
+        .Half => out.push((gpu.code.HALF, at, 1))
+        .Whole => out.push((if ty.n > 32 { gpu.code.WIDE } else if ty.n > 16 { gpu.code.WORD } else if ty.n > 8 { gpu.code.SHORT } else { gpu.code.BYTE }, at, if ty.n > 32 { 2 } else { 1 }))
+        .Pointer | .Double => out.push((gpu.code.WIDE, at, 2))
+        .Vector => {
+            let one: Vec<(u64, u64, u32)> = []
+            m.runs(ty.of[0], at, mut one)
+            if !one.is_empty() { out.push((one[0].0, at, one[0].2 * ty.n.to_u32())) }
+        }
+        .Array | .Struct => for i in 0..if ty.kind == .Array { ty.n } else { ty.of.len() } {
+            let (far, _, inner) = m.part(t, i)
+            m.runs(inner, at + far, mut out)
+        }
+        _ => {}
+    }
+}
+fn Module.find(m: Module, kind: Kind, n: u64, of: u64) -> u64 {
+    for i in 0..m.types.len() { if m.types[i].kind == kind && m.types[i].n == n && (kind == .Whole || kind == .Pointer || !m.types[i].of.is_empty() && m.types[i].of[0] == of) { return i } }
+    std.u64.MAX
+}
+
+// ---- reading ----
+
+fn read_types(b: gpu.bits.Block) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for r in b.records {
+        let first = if r.ops.is_empty() { 0 } else { r.ops[0] }
+        let rest = if r.ops.len() > 1 { r.ops[1..].to_vec() } else { [] }
+        match r.code {
+            1 | 19 => {}
+            2 => out.push(Type { kind: .Void, n: 0, of: [], packed: false })
+            3 => out.push(Type { kind: .Real, n: 32, of: [], packed: false })
+            4 => out.push(Type { kind: .Double, n: 64, of: [], packed: false })
+            7 => out.push(Type { kind: .Whole, n: first, of: [], packed: false })
+            8 | 25 => out.push(Type { kind: .Pointer, n: 0, of: [], packed: false })
+            10 => out.push(Type { kind: .Half, n: 16, of: [], packed: false })
+            11 => out.push(Type { kind: .Array, n: first, of: move rest, packed: false })
+            12 => out.push(Type { kind: .Vector, n: first, of: move rest, packed: false })
+            18 | 20 => out.push(Type { kind: .Struct, n: rest.len(), of: move rest, packed: first != 0 })
+            21 => out.push(Type { kind: .Function, n: first, of: move rest, packed: false })
+            _ => out.push(Type { kind: .Other, n: 0, of: [], packed: false })
+        }
+    }
+    out
+}
+
+/// Adds the constants of a block to the values. What they are made of may come later.
+fn read_constants(b: gpu.bits.Block, mut pool: Vec<Constant>, mut values: Vec<Value>, types: [Type]) {
+    let t: u64 = 0
+    for r in b.records {
+        let c = Constant { how: .Zero, type_: t, n: 0, of: [] }
+        match r.code {
+            1 => {
+                t = r.ops[0]
+                continue
+            }
+            4 => {
+                c.how = .Number
+                c.n = gpu.bits.signed(r.ops[0]).to_u64()
+            }
+            6 => {
+                c.how = .Number
+                c.n = r.ops[0]
+            }
+            7 => {
+                c.how = .List
+                c.of = r.ops.clone()
+            }
+            8 | 9 | 22 => {
+                c.how = .Data
+                c.of = r.ops.clone()
+                if r.code == 9 { c.of.push(0) }
+            }
+            11 => {
+                c.how = .Cast
+                c.of = [r.ops[2]]
+            }
+            12 | 20 | 24 => {
+                // The type that is stepped through comes first if the count is odd; then pairs of type and value.
+                c.how = .Place
+                c.of = r.ops.clone()
+                if r.ops.len() % 2 == 1 { c.n = 1 }
+                let _ = types
+            }
+            _ => {}
+        }
+        values.push(Value { type_: t, what: CONSTANT, at: pool.len() })
+        pool.push(move c)
+    }
+}
+
+fn read_notes(b: gpu.bits.Block, mut notes: Vec<Note>, mut named: Map<str, Vec<u64>>) {
+    let name = ""
+    for r in b.records {
+        match r.code {
+            35 => {
+                // Lengths in groups of six bits, then all the letters.
+                let (n, from) = (r.ops[0], r.ops[1])
+                let bit: u64 = 0
+                let at = from
+                for i in 0..n {
+                    let (len, by): (u64, u64) = (0, 0)
+                    loop {
+                        let v: u64 = 0
+                        for j in 0..6u64 { v |= (r.blob[(bit + j) >> 3].to_u64() >> (bit + j & 7) & 1) << j }
+                        bit += 6
+                        len |= (v & 31) << by
+                        by += 5
+                        if v & 32 == 0 { break }
+                    }
+                    notes.push(Note { text: .Some(std.text.from_utf8_lossy(r.blob[at..at + len])), value: std.u64.MAX, of: [] })
+                    at += len
+                }
+            }
+            1 => notes.push(Note { text: .Some(std.text.from_utf8_lossy([v.to_u8() for v in r.ops])), value: std.u64.MAX, of: [] })
+            2 => notes.push(Note { text: .None, value: r.ops[1], of: [] })
+            3 => notes.push(Note { text: .None, value: std.u64.MAX, of: r.ops.clone() })
+            4 => name = std.text.from_utf8_lossy([v.to_u8() for v in r.ops])
+            10 => named.insert(name.clone(), r.ops.clone())
+            6 | 11 | 36 | 38 | 39 | 46 => {}
+            5 => notes.push(Note { text: .None, value: std.u64.MAX, of: r.ops.clone() })
+            _ => notes.push(Note { text: .None, value: std.u64.MAX, of: [] })
+        }
+    }
+}
+
+fn piece(strings: [u8], at: u64, n: u64) -> str { if at + n <= strings.len() { std.text.from_utf8_lossy(strings[at..at + n]) } else { "" } }
+fn read_module(d: [u8]) -> Option<Module> {
+    let all = gpu.bits.read(d) ?? return .None
+    let strings: Vec<u8> = []
+    if all.child(23) is .Some(i) { for r in all.blocks[i].records { if r.code == 1 { strings = r.blob.clone() } } }
+    let main = all.blocks[all.child(8) ?? return .None].clone()
+    let m = Module { types: [], values: [], pool: [], globals: [], functions: [], bodies: [], notes: [], named: Map.new() }
+    if main.child(17) is .Some(i) { m.types = read_types(main.blocks[i]) }
+    let waiting: Vec<u64> = []
+    for r in main.records {
+        if r.code == 7 && r.ops.len() > 4 {
+            m.values.push(Value { type_: r.ops[2], what: GLOBAL, at: m.globals.len() })
+            m.globals.push(Global { name: piece(strings, r.ops[0], r.ops[1]), type_: r.ops[2], first: r.ops[4], address: 0 })
+        }
+        if r.code == 8 && r.ops.len() > 4 {
+            m.values.push(Value { type_: r.ops[2], what: FUNCTION, at: m.functions.len() })
+            if r.ops[4] == 0 { waiting.push(m.functions.len()) }
+            m.functions.push(Function { name: piece(strings, r.ops[0], r.ops[1]), type_: r.ops[2], body: std.u64.MAX })
+        }
+        if r.code == 14 || r.code == 9 { m.values.push(Value { type_: 0, what: CONSTANT, at: std.u64.MAX }) }
+    }
+    for b in main.blocks {
+        if b.id == 11 { read_constants(b, mut m.pool, mut m.values, m.types) }
+        if b.id == 15 { read_notes(b, mut m.notes, mut m.named) }
+        if b.id == 12 && m.bodies.len() < waiting.len() {
+            m.functions[waiting[m.bodies.len()]].body = m.bodies.len()
+            m.bodies.push(b.clone())
+        }
+    }
+    .Some(m)
+}
+
+// ---- constants ----
+
+/// The cells' bits of a constant.
+priv fn Builder.words(mut b: Builder, mut m: Module, values: [Value], v: Value, mut out: Vec<u32>) needs { std.Unsafe, k.Sys } {
+    if v.what == GLOBAL {
+        let at = b.address(mut m, v.at)
+        out.push((at & 0xffff_ffff).to_u32())
+        out.push((at >> 32).to_u32())
+        return
+    }
+    let n = m.cells(v.type_).to_u64()
+    if v.what != CONSTANT || v.at >= m.pool.len() {
+        for i in 0..n { out.push(0) }
+        return
+    }
+    let c = m.pool[v.at].clone()
+    let ty = m.types[v.type_].clone()
+    match c.how {
+        .Zero => for i in 0..n { out.push(0) }
+        .Number => push_number(ty, c.n, mut out)
+        .List => for one in c.of { b.words(mut m, values, values[one], mut out) }
+        .Data => {
+            let inner = m.types[ty.of[0]].clone()
+            for one in c.of { push_number(inner, one, mut out) }
+        }
+        .Cast => b.words(mut m, values, values[c.of[0]], mut out)
+        .Place => {
+            let from = c.n
+            let base: Vec<u32> = []
+            b.words(mut m, values, values[c.of[from + 1]], mut base)
+            let at = if base.len() < 2 { 0 } else { base[0].to_u64() | base[1].to_u64() << 32 }
+            let t = if from == 1 { c.of[0] } else if values[c.of[1]].what == GLOBAL { m.globals[values[c.of[1]].at].type_ } else { 0 }
+            for i in 1..(c.of.len() - from) / 2 {
+                let index: Vec<u32> = []
+                b.words(mut m, values, values[c.of[from + i * 2 + 1]], mut index)
+                let j = if index.is_empty() { 0 } else { index[0].to_u64() }
+                if i == 1 { at += j * m.stride(t) } else {
+                    let (far, _, inner) = m.part(t, j)
+                    at += far
+                    t = inner
+                }
+            }
+            out.push((at & 0xffff_ffff).to_u32())
+            out.push((at >> 32).to_u32())
+        }
+    }
+}
+fn push_number(ty: Type, n: u64, mut out: Vec<u32>) {
+    match ty.kind {
+        .Half => out.push(f16.from_bits((n & 0xffff).to_u16()).to_f32().to_bits())
+        .Whole => {
+            out.push(if ty.n >= 32 { (n & 0xffff_ffff).to_u32() } else { (n & ((1u64 << ty.n) - 1)).to_u32() })
+            if ty.n > 32 { out.push((n >> 32).to_u32()) }
+        }
+        .Double | .Pointer => {
+            out.push((n & 0xffff_ffff).to_u32())
+            out.push((n >> 32).to_u32())
+        }
+        _ => out.push((n & 0xffff_ffff).to_u32())
+    }
+}
+/// Where something with a name lies: its memory is made when it is first asked for.
+priv fn Builder.address(mut b: Builder, mut m: Module, i: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if m.globals[i].address != 0 { return m.globals[i].address }
+    let g = m.globals[i].clone()
+    let at = heap.zalloc(std.num.max(m.size(g.type_).0, 16))
+    m.globals[i].address = at
+    let bits: Vec<u32> = []
+    // What the app sets has its number in its name.
+    let mark = std.text.find(g.name, "MTL_FC_INIT_") ?? std.u64.MAX
+    if mark != std.u64.MAX {
+        let index: u64 = 0
+        let j = mark + 12
+        while j < g.name.len() && g.name.byte(j) >= '0' && g.name.byte(j) <= '9' {
+            index = index * 10 + (g.name.byte(j) - '0').to_u64()
+            j += 1
+        }
+        for s in b.settings { if s.index == index || !s.name.is_empty() && g.name.contains(s.name) { bits = s.bits.clone() } }
+    } else if g.first != 0 && g.first - 1 < m.values.len() {
+        let values = m.values.clone()
+        b.words(mut m, values, values[g.first - 1], mut bits)
+    }
+    let runs: Vec<(u64, u64, u32)> = []
+    m.runs(g.type_, 0, mut runs)
+    let c: u64 = 0
+    for (how, far, n) in runs {
+        let size = gpu.code.bytes_of(how)
+        for j in 0..if how == gpu.code.WIDE { n.to_u64() / 2 } else { n.to_u64() } {
+            if c >= bits.len() { break }
+            if how == gpu.code.WIDE {
+                k.w64(at + far + j * 8, bits[c].to_u64() | bits[c + 1].to_u64() << 32)
+                c += 2
+                continue
+            }
+            gpu.code.put(at + far + j * size, how, bits[c])
+            c += 1
+        }
+    }
+    at
+}
+
+// ---- functions ----
+
+/// One instruction with what it is made of: numbers of values, then other numbers.
+struct Ins { code: u64, type_: u64, to: u64, args: Vec<u64>, x: Vec<u64> }
+
+/// The cells of a value.
+priv fn Builder.at(mut b: Builder, mut m: Module, values: [Value], i: u64) -> u32 needs { std.Unsafe, k.Sys } {
+    if i >= values.len() { return b.m.word(0) }
+    let v = values[i]
+    if v.what == CELLS { return v.at.to_u32() }
+    let key = v.what << 32 | v.at
+    if v.at != std.u64.MAX && b.cells.contains(key) { return b.cells.get(key) ?? 0 }
+    let bits: Vec<u32> = []
+    b.words(mut m, values, v, mut bits)
+    if bits.is_empty() { bits.push(0) }
+    let c = b.m.words(bits)
+    if v.at != std.u64.MAX { b.cells.insert(key, c) }
+    c
+}
+
+/// Writes a function out for these arguments; the answer is where its result is.
+priv fn Builder.inline(mut b: Builder, mut m: Module, f: u64, args: [u32]) -> u32 needs { std.Unsafe, k.Sys } {
+    let body = m.bodies[m.functions[f].body].clone()
+    let shape = m.types[m.functions[f].type_].clone()
+    let values = m.values.clone()
+    let out = b.m.cells(m.cells(shape.of[0]))
+    if b.depth > 40 {
+        b.wrong = "a function that calls itself"
+        return out
+    }
+    b.depth += 1
+    for i in 1..shape.of.len() { values.push(Value { type_: shape.of[i], what: CELLS, at: if i <= args.len() { args[i - 1].to_u64() } else { 0 } }) }
+    for c in body.blocks { if c.id == 11 { read_constants(c, mut m.pool, mut values, m.types) } }
+    let blocks: u64 = 1
+    for r in body.records { if r.code == 1 { blocks = r.ops[0] } }
+    // First what each instruction is, and cells for its result: some are used before they are written.
+    let list: Vec<Ins> = []
+    for r in body.records {
+        if r.code == 1 || r.code == 35 || r.code == 33 || r.code == 60 || r.code == 55 { continue }
+        let one = b.decode(m, r, values)
+        let n = m.cells(one.type_)
+        let gives = m.types.len() > one.type_ && m.types[one.type_].kind != .Void
+        if gives {
+            one.to = values.len()
+            values.push(Value { type_: one.type_, what: CELLS, at: b.m.cells(n).to_u64() })
+        }
+        list.push(move one)
+    }
+    let labels = [b.m.label() for i in 0..blocks]
+    let end = b.m.label()
+    // Which values the start of each block takes over, by the block one comes from.
+    let joins: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for i in 0..list.len() {
+        if list[i].code == 16 { joins.push((at, i)) }
+        if ends(list[i].code) { at += 1 }
+    }
+    at = 0
+    b.m.place(labels[0])
+    for i in 0..list.len() {
+        let one = list[i].clone()
+        if !ends(one.code) {
+            if one.code != 16 { b.instruction(mut m, values, one) }
+            continue
+        }
+        match one.code {
+            10 => {
+                if !one.args.is_empty() {
+                    let from = b.at(mut m, values, one.args[0])
+                    b.m.carry(out, from, m.cells(shape.of[0]))
+                }
+                b.m.jump(end)
+            }
+            11 => if one.args.is_empty() {
+                b.take_over(mut m, values, list, joins, at, one.x[0])
+                b.m.jump(labels[one.x[0]])
+            } else {
+                let ask = b.at(mut m, values, one.args[0])
+                let (yes, no) = (b.m.label(), b.m.label())
+                b.m.branch(ask, yes, no)
+                b.m.place(yes)
+                b.take_over(mut m, values, list, joins, at, one.x[0])
+                b.m.jump(labels[one.x[0]])
+                b.m.place(no)
+                b.take_over(mut m, values, list, joins, at, one.x[1])
+                b.m.jump(labels[one.x[1]])
+            }
+            12 => {
+                let ask = b.at(mut m, values, one.args[0])
+                let rest: Vec<(u32, u32)> = []
+                let ways: Vec<(u32, u64)> = []
+                for j in 1..one.x.len() {
+                    let bits: Vec<u32> = []
+                    b.words(mut m, values, values[one.args[j]], mut bits)
+                    let way = b.m.label()
+                    rest.push((bits[0], way))
+                    ways.push((way, one.x[j]))
+                }
+                let other = b.m.label()
+                ways.push((other, one.x[0]))
+                b.m.emit(.Switch, 0, 0, ask, other, 0, b.m.made.choices.len())
+                b.m.made.choices.push(move rest)
+                b.m.over = true
+                for (way, to) in ways {
+                    b.m.place(way)
+                    b.take_over(mut m, values, list, joins, at, to)
+                    b.m.jump(labels[to])
+                }
+            }
+            _ => b.m.jump(end)
+        }
+        at += 1
+        if at < blocks { b.m.place(labels[at]) }
+    }
+    b.m.place(end)
+    b.depth -= 1
+    out
+}
+fn ends(code: u64) -> bool { code == 10 || code == 11 || code == 12 || code == 15 }
+
+/// What a block takes over from the one before it, all at once.
+priv fn Builder.take_over(mut b: Builder, mut m: Module, values: [Value], list: [Ins], joins: [(u64, u64)], from: u64, to: u64) needs { std.Unsafe, k.Sys } {
+    let moves: Vec<(u32, u32, u32)> = []
+    for (block, i) in joins {
+        if block != to { continue }
+        for j in 0..list[i].args.len() {
+            if list[i].x[j] != from { continue }
+            let cell = b.at(mut m, values, list[i].args[j])
+            moves.push((values[list[i].to].at.to_u32(), cell, m.cells(list[i].type_)))
+            break
+        }
+    }
+    // If one reads what another writes, all are read first.
+    let mixed = false
+    for a in moves { for c in moves { if a.0 != c.0 && a.1 < c.0 + c.2 && c.0 < a.1 + a.2 { mixed = true } } }
+    if mixed { for one in mut moves {
+        let hold = b.m.cells(one.2)
+        b.m.carry(hold, one.1, one.2)
+        one.1 = hold
+    } }
+    for one in moves { b.m.carry(one.0, one.1, one.2) }
+}
+
+/// Goes through a record. Values are counted back from the one that it makes; one that comes later has
+/// its type with it.
+struct Counter { i: u64, now: u64, ops: Vec<u64>, later: Map<u64, u64> }
+fn Counter.pair(mut c: Counter) -> u64 {
+    let id = c.plain()
+    if id >= c.now {
+        c.later.insert(id, c.ops[c.i])
+        c.i += 1
+    }
+    id
+}
+fn Counter.plain(mut c: Counter) -> u64 {
+    c.i += 1
+    c.now.wrapping_sub(c.ops[c.i - 1] & 0xffff_ffff) & 0xffff_ffff
+}
+fn Counter.type_of(c: Counter, id: u64, values: [Value], void: u64) -> u64 { if id < c.now { values[id].type_ } else { c.later.get(id) ?? void } }
+
+/// Reads a record: which values it is made of and what type it gives.
+priv fn Builder.decode(mut b: Builder, m: Module, r: gpu.bits.Record, values: [Value]) -> Ins {
+    let now = values.len()
+    let void = m.find(.Void, 0, 0)
+    let out = Ins { code: r.code, type_: void, to: 0, args: [], x: [] }
+    let ops = r.ops.clone()
+    let c = Counter { i: 0, now, ops: r.ops.clone(), later: Map.new() }
+    match r.code {
+        2 => {
+            let a = c.pair()
+            out.args = [a, c.plain()]
+            out.x = [ops[c.i]]
+            out.type_ = c.type_of(a, values, void)
+        }
+        3 => {
+            out.args = [c.pair()]
+            out.type_ = ops[c.i]
+            out.x = [ops[c.i + 1], c.type_of(out.args[0], values, void)]
+        }
+        56 => {
+            out.args = [c.pair()]
+            out.type_ = c.type_of(out.args[0], values, void)
+        }
+        58 => {
+            out.args = [c.pair()]
+            out.type_ = c.type_of(out.args[0], values, void)
+        }
+        6 => {
+            let a = c.pair()
+            out.args = [a, c.pair()]
+            out.x = [c.type_of(a, values, void)]
+            out.type_ = m.types[c.type_of(a, values, void)].of[0]
+        }
+        7 => {
+            let a = c.pair()
+            let v = c.plain()
+            out.args = [a, v, c.pair()]
+            out.type_ = c.type_of(a, values, void)
+        }
+        8 => {
+            let a = c.pair()
+            let v = c.plain()
+            out.args = [a, v, c.pair()]
+            let from = c.type_of(a, values, void)
+            let mask = c.type_of(out.args[2], values, void)
+            out.type_ = m.find(.Vector, m.types[mask].n, m.types[from].of[0])
+            out.x = [from]
+        }
+        28 | 9 => {
+            let a = c.pair()
+            out.args = [a, c.plain()]
+            let from = c.type_of(a, values, void)
+            out.x = [ops[c.i], from]
+            let bit = m.find(.Whole, 1, 0)
+            out.type_ = if m.types[from].kind == .Vector { m.find(.Vector, m.types[from].n, bit) } else { bit }
+        }
+        29 => {
+            let a = c.pair()
+            let v = c.plain()
+            out.args = [c.pair(), a, v]
+            out.type_ = c.type_of(a, values, void)
+            out.x = [c.type_of(out.args[0], values, void)]
+        }
+        10 => if !ops.is_empty() { out.args = [c.pair()] }
+        11 => {
+            out.x = [ops[0]]
+            if ops.len() > 2 {
+                out.x.push(ops[1])
+                out.args = [now.wrapping_sub(ops[2] & 0xffff_ffff) & 0xffff_ffff]
+            }
+        }
+        12 => {
+            out.args = [now.wrapping_sub(ops[1] & 0xffff_ffff) & 0xffff_ffff]
+            out.x = [ops[2]]
+            let j: u64 = 3
+            while j + 1 < ops.len() {
+                out.args.push(ops[j])
+                out.x.push(ops[j + 1])
+                j += 2
+            }
+        }
+        16 => {
+            out.type_ = ops[0]
+            let j: u64 = 1
+            while j + 1 < ops.len() {
+                out.args.push(now.to_i64().wrapping_sub(gpu.bits.signed(ops[j])).to_u64())
+                out.x.push(ops[j + 1])
+                j += 2
+            }
+        }
+        19 => {
+            out.type_ = m.find(.Pointer, 0, 0)
+            // How many: an absolute number of a constant.
+            out.args = [ops[2]]
+            out.x = [ops[0]]
+        }
+        20 => {
+            out.args = [c.pair()]
+            out.type_ = ops[c.i]
+        }
+        44 => {
+            let a = c.pair()
+            out.args = [a, c.pair()]
+            out.x = [c.type_of(out.args[1], values, void)]
+        }
+        43 => {
+            c.i = 2
+            out.x = [ops[1]]
+            while c.i < ops.len() {
+                let v = c.pair()
+                out.args.push(v)
+                out.x.push(c.type_of(v, values, void))
+            }
+            out.type_ = m.find(.Pointer, 0, 0)
+        }
+        26 | 27 => {
+            let a = c.pair()
+            out.args = [a]
+            let from = c.type_of(a, values, void)
+            out.x = [from]
+            if r.code == 27 {
+                out.args.push(c.pair())
+                out.type_ = from
+            }
+            let t = from
+            while c.i < ops.len() {
+                out.x.push(ops[c.i])
+                t = m.part(t, ops[c.i]).2
+                c.i += 1
+            }
+            if r.code == 26 { out.type_ = t }
+        }
+        34 => {
+            // Attributes, how it is called, perhaps how exact, the type of the function, which.
+            let how = ops[1]
+            c.i = 2
+            if how >> 17 & 1 != 0 { c.i += 1 }
+            let t = std.u64.MAX
+            if how >> 15 & 1 != 0 {
+                t = ops[c.i]
+                c.i += 1
+            }
+            let f = c.pair()
+            if t == std.u64.MAX { t = c.type_of(f, values, void) }
+            out.args = [f]
+            out.type_ = m.types[t].of[0]
+            for j in 1..m.types[t].of.len() { out.args.push(if m.types[m.types[t].of[j]].kind == .Other { c.plain() & 0 } else { c.plain() }) }
+        }
+        59 | 38 => {
+            let a = c.pair()
+            out.args = [a, if r.code == 59 { c.pair() } else { c.plain() }]
+            out.type_ = c.type_of(out.args[1], values, void)
+            out.x = [ops[c.i]]
+        }
+        15 => {}
+        _ => b.wrong = "the instruction ${r.code}"
+    }
+    if out.type_ == std.u64.MAX { b.wrong = "a type of the instruction ${r.code}" }
+    out
+}
+
+/// The kind of number in a type, and how many bits a whole one has.
+fn Module.number(m: Module, t: u64) -> (Kind, u64) {
+    if t >= m.types.len() { return (.Other, 0) }
+    let ty = m.types[t].clone()
+    if ty.kind == .Vector { m.number(ty.of[0]) } else { (ty.kind, ty.n) }
+}
+
+priv fn Builder.instruction(mut b: Builder, mut m: Module, values: [Value], s: Ins) needs { std.Unsafe, k.Sys } {
+    let to = if s.to == 0 { 0 } else { values[s.to].at.to_u32() }
+    let n = m.cells(s.type_)
+    if s.code == 34 { return b.call(mut m, values, s, to, n) }
+    let a = if s.args.is_empty() || s.code == 19 { 0 } else { b.at(mut m, values, s.args[0]) }
+    let c = if s.args.len() < 2 || s.code == 43 { 0 } else { b.at(mut m, values, s.args[1]) }
+    match s.code {
+        2 => {
+            let (kind, bits) = m.number(s.type_)
+            if kind == .Whole { b.whole(s.x[0], to, n, a, c, bits) } else {
+                b.m.emit(match s.x[0] { 0 => .Add, 1 => .Sub, 2 => .Mul, 4 => .Div, _ => .Rem }, to, n, a, c, 0, 0)
+            }
+        }
+        56 => b.m.emit(.Neg, to, n, a, 0, 0, 0)
+        58 => b.m.carry(to, a, n)
+        3 => b.cast(m, s.x[0], s.x[1], s.type_, to, a)
+        6 => if b.known(m, values, s.args[1]) is .Some(i) { b.m.carry(to, a + i.to_u32() * n, n) } else if n == 1 { b.m.emit(.At, to, 1, a, c, 0, m.types[s.x[0]].n) } else { b.wrong = "an element of a vector of large numbers" }
+        7 => {
+            let index = b.at(mut m, values, s.args[2])
+            let one = m.cells(m.types[s.type_].of[0])
+            if b.known(m, values, s.args[2]) is .Some(i) {
+                b.m.carry(to, a, n)
+                b.m.carry(to + i.to_u32() * one, c, one)
+            } else { b.m.emit(.Put, to, n, a, index, c, 0) }
+        }
+        8 => {
+            let had = m.types[s.x[0]].n
+            let one = m.cells(m.types[s.x[0]].of[0])
+            let picks: Vec<u32> = []
+            b.words(mut m, values, values[s.args[2]], mut picks)
+            for j in 0..picks.len() {
+                let i = picks[j].to_u64()
+                b.m.carry(to + j.to_u32() * one, if i < had { a + i.to_u32() * one } else if i < 2 * had { c + (i - had).to_u32() * one } else { a }, one)
+            }
+        }
+        28 | 9 => b.compare(m, s.x[0], s.x[1], to, n, a, c)
+        29 => {
+            let no = b.at(mut m, values, s.args[2])
+            b.m.emit(.Select, to, n, a, c, no, if m.types[s.x[0]].kind == .Vector { 1 } else { 0 })
+        }
+        19 => {
+            let many: Vec<u32> = []
+            if s.args[0] < values.len() { b.words(mut m, values, values[s.args[0]], mut many) }
+            let size = m.stride(s.x[0]) * if many.is_empty() { 1 } else { std.num.max(many[0].to_u64(), 1) }
+            b.m.made.room = k.round_up(b.m.made.room, 16)
+            // The address in the lane's own memory is put there when the program starts.
+            b.own.push((to, b.m.made.room))
+            b.m.made.room += size
+        }
+        20 => b.load(m, s.type_, to, a)
+        44 => b.store(m, s.x[0], a, c)
+        43 => {
+            // Constant steps add up, the others are added one by one.
+            let far: u64 = 0
+            let now = a
+            let t = s.x[0]
+            for j in 1..s.args.len() {
+                let index = b.known(m, values, s.args[j])
+                let size = if j == 1 { m.stride(t) } else { 0 }
+                if j > 1 {
+                    if m.types[t].kind == .Struct {
+                        let (before, _, inner) = m.part(t, index ?? 0)
+                        far = far.wrapping_add(before)
+                        t = inner
+                        continue
+                    }
+                    t = m.types[t].of[0]
+                    size = m.stride(t)
+                }
+                if index is .Some(i) { far = far.wrapping_add(i.wrapping_mul(size)) } else {
+                    let cell = b.at(mut m, values, s.args[j])
+                    let next = b.m.cells(2)
+                    b.m.emit(.Place, next, 2, now, cell, if m.cells(s.x[j + 1]) == 2 { 1 } else { 0 }, size)
+                    now = next
+                }
+            }
+            if far == 0 { b.m.carry(to, now, 2) } else {
+                let add = b.m.wide(far)
+                b.m.emit(.WAdd, to, 2, now, add, 0, 0)
+            }
+        }
+        26 => {
+            let (at, t) = (a, s.x[0])
+            for j in 1..s.x.len() {
+                let (_, cell, inner) = m.part(t, s.x[j])
+                at += cell
+                t = inner
+            }
+            b.m.carry(to, at, n)
+        }
+        27 => {
+            b.m.carry(to, a, n)
+            let (at, t) = (to, s.x[0])
+            for j in 1..s.x.len() {
+                let (_, cell, inner) = m.part(t, s.x[j])
+                at += cell
+                t = inner
+            }
+            b.m.carry(at, c, m.cells(t))
+        }
+        59 | 38 => b.m.emit(.Change, to, 1, a, c, 0, s.x[0])
+        _ => b.wrong = "the instruction ${s.code}"
+    }
+}
+/// The number of a constant, with its sign, or nothing.
+fn Builder.known(b: Builder, m: Module, values: [Value], i: u64) -> Option<u64> {
+    let _ = b
+    if i >= values.len() || values[i].what != CONSTANT || values[i].at >= m.pool.len() { return .None }
+    match m.pool[values[i].at].how {
+        .Zero => .Some(0)
+        .Number => .Some(m.pool[values[i].at].n)
+        _ => .None
+    }
+}
+
+/// Whole numbers of any width: those that care about the sign get it first, and what does not fit is cut off.
+fn Builder.whole(mut b: Builder, how: u64, to: u32, n: u32, a: u32, c: u32, bits: u64) {
+    if bits > 32 {
+        b.m.emit(match how { 0 => .WAdd, 1 => .WSub, 2 => .WMul, 3 => .WDivU, 4 => .WDivS, 5 => .WRemU, 6 => .WRemS, 7 => .WShl, 8 => .WShrU, 9 => .WShrS, 10 => .WAnd, 11 => .WOr, _ => .WXor }, to, n, a, c, 0, 0)
+        return
+    }
+    let (x, y) = (a, c)
+    if bits < 32 && (how == 4 || how == 6 || how == 9) {
+        x = b.m.cells(n)
+        b.m.emit(.SignFrom, x, n, a, 0, 0, bits)
+        if how != 9 {
+            y = b.m.cells(n)
+            b.m.emit(.SignFrom, y, n, c, 0, 0, bits)
+        }
+    }
+    b.m.emit(match how { 0 => .IAdd, 1 => .ISub, 2 => .IMul, 3 => .DivU, 4 => .DivS, 5 => .RemU, 6 => .RemS, 7 => .Shl, 8 => .ShrU, 9 => .ShrS, 10 => .And, 11 => .Or, _ => .Xor }, to, n, x, y, 0, 0)
+    if bits < 32 && how < 10 && how != 8 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+}
+
+fn Builder.cast(mut b: Builder, m: Module, how: u64, from: u64, t: u64, to: u32, a: u32) needs { std.Unsafe } {
+    let n = m.cells(t)
+    let (was, had) = m.number(from)
+    let (now, bits) = m.number(t)
+    match how {
+        0 => if had > 32 && bits > 32 { b.m.carry(to, a, n) } else {
+            // The lower halves of large ones.
+            for j in 0..n { b.m.carry(to + j, if had > 32 { a + 2 * j } else { a + j }, 1) }
+            if bits < 32 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+        }
+        1 => if bits > 32 && had <= 32 { b.m.emit(.WideU, to, n, a, 0, 0, 0) } else { b.m.carry(to, a, n) }
+        2 => {
+            let x = a
+            if had < 32 {
+                x = if bits > 32 { b.m.cells(n / 2) } else { to }
+                b.m.emit(.SignFrom, x, if bits > 32 { n / 2 } else { n }, a, 0, 0, had)
+            }
+            if bits > 32 { b.m.emit(.WideS, to, n, x, 0, 0, 0) } else {
+                b.m.carry(to, x, n)
+                if bits < 32 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+            }
+        }
+        3 | 4 => if bits > 32 { b.m.emit(.WOfF, to, n, a, 0, 0, if how == 4 { 1 } else { 0 }) } else {
+            b.m.emit(if how == 4 { .ToS } else { .ToU }, to, n, a, 0, 0, 0)
+            if bits < 32 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+        }
+        5 => b.m.emit(if had > 32 { .WToF } else { .FromU }, to, n, a, 0, 0, 0)
+        6 => if had > 32 { b.m.emit(.WToF, to, n, a, 0, 0, 1) } else {
+            let x = a
+            if had < 32 {
+                x = b.m.cells(n)
+                b.m.emit(.SignFrom, x, n, a, 0, 0, had)
+            }
+            b.m.emit(.FromS, to, n, x, 0, 0, 0)
+        }
+        9 => if bits > 32 { b.m.carry(to, a, n) } else { b.m.carry(to, a, 1) }
+        10 => if had > 32 { b.m.carry(to, a, n) } else { b.m.emit(.WideU, to, n, a, 0, 0, 0) }
+        11 => {
+            let same = was == now && had == bits || was != .Half && now != .Half && had == bits || m.cells(from) == n && had == 32 && bits == 32
+            if same { return b.m.carry(to, a, n) }
+            // Through memory, as its bytes.
+            let at = b.m.cells(2)
+            b.m.made.room = k.round_up(b.m.made.room, 16)
+            b.own.push((at, b.m.made.room))
+            b.m.made.room += k.round_up(std.num.max(m.size(from).0, m.size(t).0), 16)
+            b.store(m, from, at, a)
+            b.load(m, t, to, at)
+        }
+        _ => b.m.carry(to, a, n)
+    }
+}
+fn Builder.load(mut b: Builder, m: Module, t: u64, to: u32, a: u32) {
+    let runs: Vec<(u64, u64, u32)> = []
+    m.runs(t, 0, mut runs)
+    let cell = to
+    for (how, far, n) in runs {
+        b.m.emit(.Load, cell, n, a, 0, 0, how | far << 8)
+        cell += n
+    }
+}
+fn Builder.store(mut b: Builder, m: Module, t: u64, a: u32, from: u32) {
+    let runs: Vec<(u64, u64, u32)> = []
+    m.runs(t, 0, mut runs)
+    let cell = from
+    for (how, far, n) in runs {
+        b.m.emit(.Store, 0, 0, a, cell, n, how | far << 8)
+        cell += n
+    }
+}
+
+fn Builder.compare(mut b: Builder, m: Module, how: u64, t: u64, to: u32, n: u32, a: u32, c: u32) {
+    let (kind, bits) = m.number(t)
+    if how < 32 {
+        // Those that are also true if a side is no number are the opposite of others.
+        let (op, turned, other): (gpu.code.Op, bool, bool) = match how {
+            1 | 9 => (.FEq, false, false)
+            2 => (.FLt, true, false)
+            3 => (.FLe, true, false)
+            4 => (.FLt, false, false)
+            5 => (.FLe, false, false)
+            6 | 14 => (.FNe, false, false)
+            10 => (.FLe, false, true)
+            11 => (.FLt, false, true)
+            12 => (.FLe, true, true)
+            13 => (.FLt, true, true)
+            7 | 8 => (.FEq, false, how == 8)
+            _ => (.FEq, false, false)
+        }
+        if how == 0 || how == 15 { return b.m.carry(to, b.m.spread(b.m.word(if how == 0 { 0 } else { 1 }), n), n) }
+        if how == 7 || how == 8 {
+            // Is each side equal to itself?
+            let y = b.m.cells(n)
+            b.m.emit(.FEq, to, n, a, a, 0, 0)
+            b.m.emit(.FEq, y, n, c, c, 0, 0)
+            b.m.emit(.And, to, n, to, y, 0, 0)
+        } else { b.m.emit(op, to, n, if turned { c } else { a }, if turned { a } else { c }, 0, 0) }
+        if other { b.m.emit(.Not, to, n, to, 0, 0, 0) }
+        return
+    }
+    let (x, y) = (a, c)
+    if kind == .Whole && bits < 32 && how >= 38 {
+        x = b.m.cells(n)
+        y = b.m.cells(n)
+        b.m.emit(.SignFrom, x, n, a, 0, 0, bits)
+        b.m.emit(.SignFrom, y, n, c, 0, 0, bits)
+    }
+    let wide = kind == .Pointer || bits > 32
+    let (op, turned): (gpu.code.Op, bool) = match how {
+        32 => (if wide { .WEq } else { .Eq }, false)
+        33 => (if wide { .WNe } else { .Ne }, false)
+        34 | 36 => (if wide { .WLtU } else { .LtU }, how == 34)
+        35 | 37 => (if wide { .WLeU } else { .LeU }, how == 35)
+        38 | 40 => (if wide { .WLtS } else { .LtS }, how == 38)
+        _ => (if wide { .WLeS } else { .LeS }, how == 39)
+    }
+    b.m.emit(op, to, n, if turned { y } else { x }, if turned { x } else { y }, 0, 0)
+}
+
+// ---- calls ----
+
+const ONE: [(str, gpu.code.Op); 28] = [
+    ("floor", .Floor), ("ceil", .Ceil), ("trunc", .Trunc), ("round", .Round), ("rint", .Even), ("fract", .Fract), ("sqrt", .Sqrt), ("rsqrt", .Rsqrt), ("sin", .Sin), ("cos", .Cos), ("tan", .Tan),
+    ("asin", .Asin), ("acos", .Acos), ("atan", .Atan), ("sinh", .Sinh), ("cosh", .Cosh), ("tanh", .Tanh), ("exp", .Exp), ("exp2", .Exp2), ("exp10", .Exp10), ("log", .Log), ("log2", .Log2),
+    ("log10", .Log10), ("fabs", .Abs), ("sign", .Sign), ("saturate", .Saturate), ("dfdx", .Dx), ("dfdy", .Dy),
+]
+const MORE: [(str, gpu.code.Op); 13] = [("fmin", .Min), ("fmax", .Max), ("pow", .Pow), ("powr", .Pow), ("fmod", .Rem), ("atan2", .Atan2), ("copysign", .CopySign), ("mix", .Mix), ("clamp", .Clamp), ("fma", .Mad), ("mad", .Mad), ("smoothstep", .Smooth), ("mul24", .IMul)]
+
+pub fn op_of(name: str) -> Option<gpu.code.Op> {
+    for one in ONE { if one.0 == name { return .Some(one.1) } }
+    for one in MORE { if one.0 == name { return .Some(one.1) } }
+    .None
+}
+
+priv fn Builder.call(mut b: Builder, mut m: Module, values: [Value], s: Ins, to: u32, n: u32) needs { std.Unsafe, k.Sys } {
+    if s.args[0] >= values.len() || values[s.args[0]].what != FUNCTION {
+        b.wrong = "a call through a pointer"
+        return
+    }
+    let f = values[s.args[0]].at
+    let name = m.functions[f].name.clone()
+    if name.starts_with("llvm.lifetime") || name.starts_with("llvm.dbg") || name.starts_with("llvm.assume") || name.contains("barrier") || name.contains("fence") { return }
+    let args = [b.at(mut m, values, s.args[i]) for i in 1..s.args.len()]
+    if m.functions[f].body != std.u64.MAX {
+        let from = b.inline(mut m, f, args)
+        return b.m.carry(to, from, n)
+    }
+    let parts = [p.clone() for p in name.split(".")]
+    if name.starts_with("llvm.memcpy") || name.starts_with("llvm.memset") {
+        let size = b.known(m, values, s.args[3]) ?? 0
+        let at: u64 = 0
+        let hold = b.m.cells(1)
+        while at < size {
+            let how = if size - at >= 4 { gpu.code.WORD } else { gpu.code.BYTE }
+            if parts[1] == "memcpy" { b.m.emit(.Load, hold, 1, args[1], 0, 0, how | at << 8) } else {
+                let v = b.known(m, values, s.args[2]) ?? 0
+                hold = b.m.word((v & 255).to_u32().wrapping_mul(if how == gpu.code.WORD { 0x0101_0101 } else { 1 }))
+            }
+            b.m.emit(.Store, 0, 0, args[0], hold, 1, how | at << 8)
+            at += gpu.code.bytes_of(how)
+        }
+        return
+    }
+    if name.starts_with("_ZNK9coreimage7Sampler") {
+        // Its picture, its sampler, a matrix that is not needed here, and where this pixel is in it.
+        if name.contains("5coord") { return b.m.emit(.Load, to, 2, args[0], 0, 0, 24 << 8) }
+        if name.contains("6sample") {
+            let from = b.m.cells(4)
+            b.m.emit(.Load, from, 4, args[0], 0, 0, gpu.code.WIDE)
+            return b.m.emit(.Sample, to, 4, from, args[1], 0, 0)
+        }
+    }
+    if parts.len() < 2 || parts[0] != "air" && parts[0] != "llvm" {
+        b.wrong = "the function $name"
+        return
+    }
+    let base = parts[1].clone()
+    if base.starts_with("fast_") { base = base[5..].clone() }
+    if base.starts_with("precise_") { base = base[8..].clone() }
+    let bits = if s.args.len() > 1 && s.args[1] < values.len() { m.number(values[s.args[1]].type_).1 } else { 32 }
+    let has_sign = parts.len() > 2 && parts[2] == "s"
+    match base {
+        "convert" => {
+            // air.convert.f.v2f32.u.v2i32: to what, and from what.
+            let had = m.number(values[s.args[1]].type_).1
+            let now = m.number(s.type_).1
+            let (into, from) = (parts[2].clone(), parts[4].clone())
+            if into == "f" && from == "f" { return b.m.carry(to, args[0], n) }
+            if into == "f" { return b.cast(m, if from == "s" { 6 } else { 5 }, values[s.args[1]].type_, s.type_, to, args[0]) }
+            if from == "f" { return b.cast(m, if into == "s" { 4 } else { 3 }, values[s.args[1]].type_, s.type_, to, args[0]) }
+            return b.cast(m, if now < had { 0 } else if now == had { 12 } else if from == "s" { 2 } else { 1 }, values[s.args[1]].type_, s.type_, to, args[0])
+        }
+        "dot" => return b.m.emit(.Dot, to, 1, args[0], args[1], 0, m.cells(values[s.args[1]].type_).to_u64())
+        "discard_fragment" => {
+            b.m.stop(.Drop)
+            // Code after it is never reached, but may be read.
+            let after = b.m.label()
+            return b.m.place(after)
+        }
+        "fwidth" => {
+            let (x, y) = (b.m.cells(n), b.m.cells(n))
+            b.m.emit(.Dx, x, n, args[0], 0, 0, 0)
+            b.m.emit(.Dy, y, n, args[0], 0, 0, 0)
+            b.m.emit(.Abs, x, n, x, 0, 0, 0)
+            b.m.emit(.Abs, y, n, y, 0, 0, 0)
+            return b.m.emit(.Add, to, n, x, y, 0, 0)
+        }
+        "any" | "all" => {
+            b.m.carry(to, args[0], 1)
+            for j in 1..m.cells(values[s.args[1]].type_) { b.m.emit(if base == "any" { .Or } else { .And }, to, 1, to, args[0] + j, 0, 0) }
+            return
+        }
+        "min" | "max" | "abs" | "mul_hi" | "umin" | "umax" | "smin" | "smax" if bits <= 32 => {
+            let sign = has_sign || base.starts_with("s")
+            let (x, y) = (args[0], if args.len() > 1 { args[1] } else { args[0] })
+            if sign && bits < 32 {
+                x = b.m.cells(n)
+                y = b.m.cells(n)
+                b.m.emit(.SignFrom, x, n, args[0], 0, 0, bits)
+                b.m.emit(.SignFrom, y, n, if args.len() > 1 { args[1] } else { args[0] }, 0, 0, bits)
+            }
+            b.m.emit(if base == "abs" { .AbsS } else if base == "mul_hi" { if sign { .HighS } else { .HighU } } else if base.contains("min") { if sign { .MinS } else { .MinU } } else if sign { .MaxS } else { .MaxU }, to, n, x, y, 0, 0)
+            if bits < 32 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+            return
+        }
+        "clamp" if has_sign || parts.len() > 2 && parts[2] == "u" => {
+            let x = b.m.cells(n)
+            b.m.emit(if has_sign { .MaxS } else { .MaxU }, x, n, args[0], args[1], 0, 0)
+            return b.m.emit(if has_sign { .MinS } else { .MinU }, to, n, x, args[2], 0, 0)
+        }
+        "popcount" | "ctpop" => return b.m.emit(.Pop, to, n, args[0], 0, 0, 0)
+        "clz" | "ctlz" | "ctz" | "cttz" | "reverse_bits" | "bitreverse" if bits == 32 => return b.m.emit(if base.starts_with("cl") || base == "ctlz" { .Clz } else if base.contains("rev") { .Reverse } else { .Ctz }, to, n, args[0], 0, 0, 0)
+        "extract_bits" => {
+            // Shifted down, then all but the lowest are cut off.
+            let (off, many) = (b.m.spread(args[1], n), b.m.spread(args[2], n))
+            let (x, up, keep) = (b.m.cells(n), b.m.cells(n), b.m.cells(n))
+            b.m.emit(.ShrU, x, n, args[0], off, 0, 0)
+            b.m.emit(.ISub, up, n, b.m.spread(b.m.word(32), n), many, 0, 0)
+            b.m.emit(.Shl, keep, n, x, up, 0, 0)
+            b.m.emit(if has_sign { .ShrS } else { .ShrU }, to, n, keep, up, 0, 0)
+            if has_sign && bits < 32 { b.m.emit(.Low, to, n, to, 0, 0, bits) }
+            return
+        }
+        "sincos" => {
+            b.m.emit(.Sin, to, n, args[0], 0, 0, 0)
+            let c = b.m.cells(n)
+            b.m.emit(.Cos, c, n, args[0], 0, 0, 0)
+            return b.store(m, s.type_, args[1], c)
+        }
+        "sinpi" | "cospi" | "tanpi" => {
+            let x = b.m.cells(n)
+            b.m.emit(.Mul, x, n, args[0], b.m.spread(b.m.real(3.1415927), n), 0, 0)
+            return b.m.emit(if base == "sinpi" { .Sin } else if base == "cospi" { .Cos } else { .Tan }, to, n, x, 0, 0, 0)
+        }
+        "ldexp" => {
+            let (x, y) = (b.m.cells(n), b.m.cells(n))
+            b.m.emit(.FromS, x, n, args[1], 0, 0, 0)
+            b.m.emit(.Exp2, y, n, x, 0, 0, 0)
+            return b.m.emit(.Mul, to, n, args[0], y, 0, 0)
+        }
+        "fmin3" | "fmax3" | "fmedian3" => {
+            let x = b.m.cells(n)
+            if base == "fmedian3" {
+                let y = b.m.cells(n)
+                b.m.emit(.Min, x, n, args[0], args[1], 0, 0)
+                b.m.emit(.Max, y, n, args[0], args[1], 0, 0)
+                return b.m.emit(.Clamp, to, n, args[2], x, y, 0)
+            }
+            b.m.emit(if base == "fmin3" { .Min } else { .Max }, x, n, args[0], args[1], 0, 0)
+            return b.m.emit(if base == "fmin3" { .Min } else { .Max }, to, n, x, args[2], 0, 0)
+        }
+        "atomic" => if name.contains(".i32") && args.len() > 1 {
+            let how = parts.len() - 2
+            let what = if has_sign { "s" } else { "u" }
+            let word = parts[3].clone()
+            if word == "load" { return b.m.emit(.Load, to, 1, args[0], 0, 0, 0) }
+            if word == "store" { return b.m.emit(.Store, 0, 0, args[0], args[1], 1, 0) }
+            let _ = (how, what)
+            let sign = name.contains(".s.")
+            return b.m.emit(.Change, if to == 0 { b.m.cells(1) } else { to }, 1, args[0], args[1], 0, match word { "xchg" => 0, "add" => 1, "sub" => 2, "and" => 3, "or" => 5, "xor" => 6, "max" => if sign { 7 } else { 9 }, "min" => if sign { 8 } else { 10 }, _ => 99 })
+        }
+        _ => {}
+    }
+    if base.contains("texture") && !base.contains("depth") && !base.contains("3d") && !base.contains("cube") {
+        let many = base.contains("2d_array")
+        let where_ = b.m.cells(3)
+        // Pictures behind each other have their number after the place.
+        if base.starts_with("sample_") {
+            b.m.carry(where_, args[2], 2)
+            if many { b.m.carry(where_ + 2, args[3], 1) }
+            if base.contains("1d") { b.m.carry(where_ + 1, b.m.real(0.5), 1) }
+            // Whole pixels beside it.
+            let more = if many { 4 } else { 3 }
+            if args.len() > more + 1 && b.known(m, values, s.args[more + 1]) == .Some(1) {
+                let (far, size) = (b.m.cells(2), b.m.cells(2))
+                b.m.emit(.FromS, far, 2, args[more + 1], 0, 0, 0)
+                b.m.emit(.SizeOf, size, 1, args[0], 0, 0, 0)
+                b.m.emit(.SizeOf, size + 1, 1, args[0], 0, 0, 1)
+                b.m.emit(.FromU, size, 2, size, 0, 0, 0)
+                b.m.emit(.Div, far, 2, far, size, 0, 0)
+                b.m.emit(.Add, where_, 2, where_, far, 0, 0)
+            }
+            // The texture and its sampler side by side.
+            let both = b.m.cells(4)
+            b.m.carry(both, args[0], 2)
+            b.m.carry(both + 2, args[1], 2)
+            return b.m.emit(.Sample, to, 4, both, where_, 0, if many { 1 } else { 0 })
+        }
+        if base.starts_with("read_") || base.starts_with("write_") {
+            // Places of 16 bits come as they are.
+            b.m.carry(where_, args[1], if base.contains("1d") { 1 } else { 2 })
+            if base.contains("1d") { b.m.carry(where_ + 1, b.m.word(0), 1) }
+            if many { b.m.carry(where_ + 2, args[2], 1) }
+            if base.starts_with("read_") { return b.m.emit(.Read, to, 4, args[0], where_, 0, if many { 1 } else { 0 }) }
+            return b.m.emit(.Write, 0, 0, args[0], where_, args[if many { 3u64 } else { 2 }], if many { 1 } else { 0 })
+        }
+        if base.starts_with("get_") { return b.m.emit(.SizeOf, to, 1, args[0], 0, 0, if base.contains("width") { 0 } else if base.contains("height") { 1 } else if base.contains("array") { 2 } else { 3 }) }
+    }
+    if op_of(base) is .Some(op) { return b.m.emit(op, to, n, args[0], if args.len() > 1 { args[1] } else { 0 }, if args.len() > 2 { args[2] } else { 0 }, 0) }
+    b.wrong = "the function $name"
+}
+
+// ---- whole functions ----
+
+fn Module.text(m: Module, i: u64) -> str {
+    if i == 0 || i - 1 >= m.notes.len() { return "" }
+    m.notes[i - 1].text.clone() ?? ""
+}
+
+pub fn use_of(name: str) -> gpu.code.Use {
+    match name {
+        "air.buffer" | "air.indirect_buffer" => .Buffer
+        "air.texture" => .Texture
+        "air.sampler" => .Sampler
+        "air.vertex_input" => .Attribute
+        "air.fragment_input" | "air.vertex_output" => .Varying
+        "air.position" => .Position
+        "air.point_size" => .PointSize
+        "air.point_coord" => .PointCoord
+        "air.vertex_id" => .VertexId
+        "air.instance_id" => .InstanceId
+        "air.base_vertex" => .BaseVertex
+        "air.base_instance" => .BaseInstance
+        "air.front_facing" => .FrontFacing
+        "air.primitive_id" => .Primitive
+        "air.render_target" => .Color
+        "air.depth" => .Depth
+        "air.sample_mask" => .Coverage
+        "air.render_target_array_index" => .Layer
+        "air.thread_position_in_grid" => .Grid
+        "air.threads_per_grid" => .GridSize
+        "air.thread_position_in_threadgroup" => .InGroup
+        "air.thread_index_in_threadgroup" => .InGroupIndex
+        "air.threadgroup_position_in_grid" => .Group
+        "air.threadgroups_per_grid" => .Groups
+        "air.threads_per_threadgroup" | "air.dispatch_threads_per_threadgroup" => .GroupSize
+        "air.visible_input" | "air.visible_output" => .Plain
+        _ => .None
+    }
+}
+
+/// What a function takes or gives, from the notes about it.
+fn Module.port(m: Module, note: u64, given: bool) -> gpu.code.Port {
+    let p = gpu.code.Port { use: .None, index: 0, name: "", cell: 0, n: 0, sort: .Real, flat: false, straight: false, bytes: 0 }
+    if note == 0 || note - 1 >= m.notes.len() { return p }
+    let of = m.notes[note - 1].of.clone()
+    let i: u64 = 0
+    while i < of.len() {
+        let t = m.text(of[i])
+        if p.use == .None && use_of(t) != .None { p.use = use_of(t) }
+        match t {
+            "air.location_index" => p.index = m.number_of(of[i + 1])
+            "air.render_target" => p.index = m.number_of(of[i + 1])
+            "air.buffer_size" => p.bytes = m.number_of(of[i + 1])
+            "air.flat" => p.flat = true
+            "air.no_perspective" => p.straight = true
+            "air.arg_type_name" => {
+                let name = m.text(of[i + 1])
+                p.sort = if name.starts_with("u") || name.starts_with("bool") { .Unsigned } else if name.starts_with("int") || name.starts_with("short") || name.starts_with("char") { .Signed } else { .Real }
+                i += 1
+            }
+            "air.arg_name" => if p.name.is_empty() { p.name = m.text(of[i + 1]) }
+            _ => if t.starts_with("generated(") || t.starts_with("user(") { p.name = t }
+        }
+        i += 1
+    }
+    let _ = given
+    p
+}
+fn Module.number_of(m: Module, i: u64) -> u64 {
+    if i == 0 || i - 1 >= m.notes.len() { return 0 }
+    let v = m.notes[i - 1].value
+    if v >= m.values.len() || m.values[v].what != CONSTANT || m.values[v].at >= m.pool.len() { 0 } else { m.pool[m.values[v].at].n }
+}
+
+/// The steps of the entry function in a file of LLVM's.
+pub fn translate(d: [u8], settings: [Setting]) -> gpu.code.Program needs { std.Unsafe, k.Sys } {
+    let bad = gpu.code.nothing()
+    bad.wrong = "it cannot be read"
+    let m = read_module(d) ?? return bad
+    let b = Builder { m: gpu.code.maker(), wrong: "", settings: settings.to_vec(), cells: Map.new(), depth: 0, own: [] }
+    let entry: Vec<u64> = []
+    for name in ["air.vertex", "air.fragment", "air.kernel", "air.visible"] {
+        if m.named.contains(name) && entry.is_empty() {
+            let list: Vec<u64> = m.named.get(name) ?? []
+            if !list.is_empty() { entry = m.notes[list[0]].of.clone() }
+        }
+    }
+    if entry.len() < 3 { return bad }
+    let v = m.notes[entry[0] - 1].value
+    if v >= m.values.len() || m.values[v].what != FUNCTION { return bad }
+    let f = m.values[v].at
+    let shape = m.types[m.functions[f].type_].clone()
+    // What is set once before anything runs.
+    for i in 0..m.functions.len() { if m.functions[i].name.starts_with("_GLOBAL__sub_I") && m.functions[i].body != std.u64.MAX { let _ = b.inline(mut m, i, []) } }
+    let args: Vec<u32> = []
+    let inputs: Vec<gpu.code.Port> = []
+    let notes = if entry[2] == 0 { [] } else { m.notes[entry[2] - 1].of.clone() }
+    for i in 1..shape.of.len() {
+        let n = m.cells(shape.of[i])
+        let c = b.m.cells(n)
+        args.push(c)
+        let p = if i - 1 < notes.len() { m.port(notes[i - 1], true) } else { m.port(0, true) }
+        p.cell = c
+        p.n = n
+        inputs.push(move p)
+    }
+    let from = b.inline(mut m, f, args)
+    let n = m.cells(shape.of[0])
+    let out = b.m.cells(std.num.max(n, 1))
+    b.m.emit(.CopyOut, out, n, from, 0, 0, 0)
+    b.m.stop(.Return)
+    let outputs: Vec<gpu.code.Port> = []
+    let gives = if entry[1] == 0 { [] } else { m.notes[entry[1] - 1].of.clone() }
+    let is_struct = m.types[shape.of[0]].kind == .Struct
+    let at = out
+    for i in 0..gives.len() {
+        let p = m.port(gives[i], false)
+        p.n = if is_struct && i < m.types[shape.of[0]].of.len() { m.cells(m.types[shape.of[0]].of[i]) } else { n }
+        p.cell = at
+        at += p.n
+        outputs.push(move p)
+    }
+    let wrong = b.wrong.clone()
+    // Memory of a lane's own: `Local` is where in it.
+    for (cell, far) in b.own { inputs.push(gpu.code.Port { use: .Local, index: far, name: "", cell, n: 2, sort: .Unsigned, flat: false, straight: false, bytes: 0 }) }
+    let p = gpu.code.finish(move b.m)
+    p.inputs = move inputs
+    p.outputs = move outputs
+    p.wrong = wrong
+    p
+}
+
+// ---- libraries ----
+
+/// A function in a library: its name, its kind (0 for vertices, 1 for pixels, 2 for threads, 4 for
+/// others to call), and where its code is.
+pub struct Entry { pub name: str, pub kind: u64, pub at: u64, pub size: u64 }
+
+fn number(d: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { if at + i < d.len() { v |= d[at + i].to_u64() << (i * 8) } }
+    v
+}
+pub fn functions(d: [u8]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if d.len() < 88 || d[0] != 'M' || d[1] != 'T' || d[2] != 'L' || d[3] != 'B' { return out }
+    let (list, code) = (number(d, 24, 8), number(d, 72, 8))
+    let at = list + 4
+    for i in 0..number(d, list, 4) {
+        let end = at + number(d, at, 4)
+        let one = Entry { name: "", kind: 0, at: 0, size: 0 }
+        let j = at + 4
+        while j + 6 <= end && j + 6 <= d.len() {
+            let (tag, n) = (number(d, j, 4), number(d, j + 4, 2))
+            j += 6
+            if j + n > d.len() { break }
+            match tag {
+                0x454d_414e => one.name = std.text.from_utf8_lossy(d[j..j + n - std.num.min(n, 1)])
+                0x4550_5954 => one.kind = number(d, j, 1)
+                0x5a53_444d => one.size = number(d, j, 8)
+                0x5446_464f => one.at = code + number(d, j + 16, 8)
+                0x5444_4e45 => break
+                _ => {}
+            }
+            j += n
+        }
+        if end <= at || one.at + one.size > d.len() { break }
+        out.push(move one)
+        at = end
+    }
+    out
+}

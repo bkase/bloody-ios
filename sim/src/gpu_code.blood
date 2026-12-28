@@ -1,0 +1,783 @@
+/// What a shader becomes here: steps, each done for 64 pixels, vertices or threads at once.
+///
+/// Every number has a cell: room for 64 numbers of 32 bits, one for each lane. A vector is some cells in
+/// a row, a number of 64 bits is two cells, the lower half first. Small whole numbers are kept without
+/// their sign, `half` is computed as `float`.
+///
+/// Where lanes go different ways, each remembers which block it comes to next, and the first block that
+/// any of them waits for goes on, for those lanes only. Blocks are numbered as they were written, so
+/// lanes that left a loop wait until the others have left it too, and go on with them.
+namespace gpu.code
+
+pub const LANES: u64 = 64
+pub const CELL: u64 = 256
+/// Cells at the start where results wait that are not for all lanes.
+pub const SPARE: u32 = 64
+/// How many cells one step may write.
+pub const MOST: u32 = 64
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Copy, CopyOut, Spread,
+    Add, Sub, Mul, Div, Rem, Neg, Min, Max, Abs, Floor, Ceil, Trunc, Round, Even, Fract, Sqrt, Rsqrt, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh,
+    Exp, Exp2, Exp10, Log, Log2, Log10, Pow, Mad, Mix, Clamp, Sign, Saturate, Dot, Smooth, CopySign,
+    IAdd, ISub, IMul, DivS, DivU, RemS, RemU, And, Or, Xor, Shl, ShrU, ShrS, MinS, MaxS, MinU, MaxU, AbsS, Clz, Ctz, Pop, Reverse, HighS, HighU, SignFrom, Low,
+    FEq, FNe, FLt, FLe, Eq, Ne, LtU, LeU, LtS, LeS, Not, Select,
+    FromS, FromU, ToS, ToU, ToHalf, OfHalf,
+    WideS, WideU, WAdd, WSub, WMul, WAnd, WOr, WXor, WShl, WShrU, WShrS, WDivU, WDivS, WRemU, WRemS, WEq, WNe, WLtU, WLtS, WLeU, WLeS, WToF, WOfF,
+    Place, At, Put,
+    Load, Store, Change,
+    Sample, Read, Write, SizeOf,
+    Dx, Dy, Jump, Branch, Switch, Return, Drop,
+}
+
+/// How numbers lie in memory: `Load` and `Store` have one of these in the low byte of `x`, and above it
+/// how far from the address.
+pub const WORD: u64 = 0
+pub const HALF: u64 = 1
+pub const BYTE: u64 = 2
+pub const SHORT: u64 = 3
+pub const WIDE: u64 = 4
+/// How many bytes one takes.
+pub fn bytes_of(how: u64) -> u64 { match how { 1 | 3 => 2, 2 => 1, 4 => 8, _ => 4 } }
+
+@derive(Copy)
+pub struct Step {
+    pub op: Op
+    /// How many cells it writes.
+    pub n: u32
+    pub to: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub x: u64
+}
+
+/// What an entry function wants to be given, or gives.
+@derive(Copy, Eq, Show)
+pub enum Use {
+    Buffer, Texture, Sampler, Attribute, Varying, Position, PointSize, PointCoord, VertexId, InstanceId, BaseVertex, BaseInstance, FrontFacing, Primitive,
+    Color, Depth, Coverage, Grid, GridSize, InGroup, InGroupIndex, Group, Groups, GroupSize, Lanes, Local, Plain, Layer, None,
+}
+@derive(Copy, Eq, Show)
+pub enum Sort { Real, Signed, Unsigned }
+
+pub struct Port {
+    pub use: Use
+    pub index: u64
+    pub name: str
+    pub cell: u32
+    pub n: u32
+    pub sort: Sort
+    /// Of a varying: the same for a whole triangle, and whether it is straight on the screen.
+    pub flat: bool
+    pub straight: bool
+    /// Bytes of a buffer in a function's own arguments.
+    pub bytes: u64
+}
+
+pub struct Program {
+    pub steps: Vec<Step>
+    /// Where each block starts.
+    pub starts: Vec<u32>
+    pub cells: u32
+    pub constants: Vec<(u32, u32)>
+    /// Bytes of memory that each lane has for itself.
+    pub room: u64
+    pub choices: Vec<Vec<(u32, u32)>>
+    pub inputs: Vec<Port>
+    pub outputs: Vec<Port>
+    /// What cannot be done, for whoever asks for the function.
+    pub wrong: str
+}
+pub fn nothing() -> Program { Program { steps: [], starts: [], cells: SPARE, constants: [], room: 0, choices: [], inputs: [], outputs: [], wrong: "" } }
+
+// ---- writing programs ----
+
+/// A program in the making. Jumps go to labels, which become blocks where they are placed.
+pub struct Maker {
+    pub made: Program
+    pub known: Map<u32, u32>
+    /// For each block the label it began with.
+    pub placed: Vec<u32>
+    pub labels: u32
+    /// Has the block ended? What comes then can never be reached.
+    pub over: bool
+}
+pub fn maker() -> Maker {
+    let m = Maker { made: nothing(), known: Map.new(), placed: [], labels: 0, over: true }
+    let first = m.label()
+    m.place(first)
+    m
+}
+pub fn Maker.label(mut m: Maker) -> u32 {
+    m.labels += 1
+    m.labels - 1
+}
+/// Goes on at a label. The block before runs into it.
+pub fn Maker.place(mut m: Maker, label: u32) {
+    if !m.over { m.jump(label) }
+    m.made.starts.push(m.made.steps.len().to_u32())
+    m.placed.push(label)
+    m.over = false
+}
+pub fn Maker.cells(mut m: Maker, n: u32) -> u32 {
+    let at = m.made.cells
+    m.made.cells += n
+    at
+}
+pub fn Maker.emit(mut m: Maker, op: Op, to: u32, n: u32, a: u32, b: u32, c: u32, x: u64) {
+    if m.over { return }
+    // No step writes more than the spare cells hold.
+    if n > MOST && (op == .Copy || op == .CopyOut) {
+        let done: u32 = 0
+        while done < n {
+            m.made.steps.push(Step { op, n: std.num.min(n - done, MOST), to: to + done, a: a + done, b: 0, c: 0, x: 0 })
+            done += MOST
+        }
+        return
+    }
+    m.made.steps.push(Step { op, n, to, a, b, c, x })
+}
+/// A step with a result in new cells.
+pub fn Maker.new(mut m: Maker, op: Op, n: u32, a: u32, b: u32, c: u32) -> u32 {
+    let to = m.cells(n)
+    m.emit(op, to, n, a, b, c, 0)
+    to
+}
+pub fn Maker.carry(mut m: Maker, to: u32, from: u32, n: u32) { if to != from && n > 0 { m.emit(.Copy, to, n, from, 0, 0, 0) } }
+pub fn Maker.jump(mut m: Maker, to: u32) {
+    m.emit(.Jump, 0, 0, 0, to, 0, 0)
+    m.over = true
+}
+pub fn Maker.branch(mut m: Maker, if_: u32, yes: u32, no: u32) {
+    m.emit(.Branch, 0, 0, if_, yes, no, 0)
+    m.over = true
+}
+pub fn Maker.stop(mut m: Maker, op: Op) {
+    m.emit(op, 0, 0, 0, 0, 0, 0)
+    m.over = true
+}
+pub fn Maker.word(mut m: Maker, bits: u32) -> u32 {
+    if m.known.contains(bits) { return m.known.get(bits) ?? 0 }
+    let c = m.cells(1)
+    m.made.constants.push((c, bits))
+    m.known.insert(bits, c)
+    c
+}
+pub fn Maker.real(mut m: Maker, v: f32) -> u32 { m.word(v.to_bits()) }
+/// Constants side by side.
+pub fn Maker.words(mut m: Maker, bits: [u32]) -> u32 {
+    if bits.len() == 1 { return m.word(bits[0]) }
+    let c = m.cells(bits.len().to_u32())
+    for i in 0..bits.len() { m.made.constants.push((c + i.to_u32(), bits[i])) }
+    c
+}
+pub fn Maker.wide(mut m: Maker, v: u64) -> u32 { m.words([(v & 0xffff_ffff).to_u32(), (v >> 32).to_u32()]) }
+/// The same number in some cells.
+pub fn Maker.spread(mut m: Maker, one: u32, n: u32) -> u32 { if n == 1 { one } else { m.new(.Spread, n, one, 0, 0) } }
+
+/// The program with blocks for labels.
+pub fn finish(move m: Maker) -> Program {
+    let m = move m
+    if !m.over { m.stop(.Return) }
+    let blocks: Vec<u32> = Vec.filled(m.labels.to_u64(), 0u32)
+    for i in 0..m.placed.len() { blocks[m.placed[i].to_u64()] = i.to_u32() }
+    for s in mut m.made.steps {
+        if s.op == .Jump || s.op == .Branch || s.op == .Switch { s.b = blocks[s.b.to_u64()] }
+        if s.op == .Branch { s.c = blocks[s.c.to_u64()] }
+    }
+    let places: Vec<u64> = []
+    let at: u64 = 0
+    for c in mut m.made.choices {
+        places.push(at)
+        at += 1 + 2 * c.len()
+        for one in mut c { one.1 = blocks[one.1.to_u64()] }
+    }
+    for s in mut m.made.steps { if s.op == .Switch { s.x = places[s.x] } }
+    m.made
+}
+
+// ---- keeping programs ----
+
+/// A program in the app's memory, where it stays: its steps, where its blocks start, its constants, its
+/// choices, and what it wants and gives.
+@derive(Copy)
+pub struct Kept {
+    pub at: u64
+    pub steps_at: u64
+    pub starts_at: u64
+    pub cells: u64
+    pub constants_at: u64
+    pub constants: u64
+    pub room: u64
+    pub choices_at: u64
+    pub ports_at: u64
+    pub inputs: u64
+    pub outputs: u64
+    pub wrong: u64
+}
+const KEPT_BYTES: u64 = 96
+const STEP_BYTES: u64 = 32
+const PORT_BYTES: u64 = 48
+@inline(always)
+pub fn Kept.step(p: Kept, i: u64) -> Step needs { std.Unsafe } { std.ffi.Ptr.from_raw<Step>(p.steps_at + i * STEP_BYTES).read() }
+
+pub fn keep(p: Program) -> u64 needs { std.Unsafe, k.Sys } {
+    let numbers: u64 = 0
+    for c in p.choices { numbers += 1 + 2 * c.len() }
+    let ports = p.inputs.len() + p.outputs.len()
+    let steps_at = KEPT_BYTES
+    let starts_at = steps_at + p.steps.len() * STEP_BYTES
+    let constants_at = starts_at + p.starts.len() * 4
+    let choices_at = constants_at + p.constants.len() * 8
+    let ports_at = k.round_up(choices_at + numbers * 4, 8)
+    let at = heap.alloc(ports_at + ports * PORT_BYTES)
+    for (i, v) in [(0u64, at), (1, at + steps_at), (2, at + starts_at), (3, p.cells.to_u64()), (4, at + constants_at), (5, p.constants.len()), (6, p.room), (7, at + choices_at), (8, at + ports_at), (9, p.inputs.len()), (10, p.outputs.len()), (11, if p.wrong.is_empty() { 0 } else { objc.sel(p.wrong) })] { k.w64(at + i * 8, v) }
+    for i in 0..p.steps.len() { std.ffi.MutPtr.from_raw<Step>(at + steps_at + i * STEP_BYTES).write(p.steps[i]) }
+    for i in 0..p.starts.len() { k.w32(at + starts_at + i * 4, p.starts[i]) }
+    for i in 0..p.constants.len() {
+        k.w32(at + constants_at + i * 8, p.constants[i].0)
+        k.w32(at + constants_at + i * 8 + 4, p.constants[i].1)
+    }
+    let to = at + choices_at
+    for c in p.choices {
+        k.w32(to, c.len().to_u32())
+        to += 4
+        for one in c {
+            k.w32(to, one.0)
+            k.w32(to + 4, one.1)
+            to += 8
+        }
+    }
+    for i in 0..ports {
+        let one = if i < p.inputs.len() { p.inputs[i].clone() } else { p.outputs[i - p.inputs.len()].clone() }
+        std.ffi.MutPtr.from_raw<Flat>(at + ports_at + i * PORT_BYTES).write(Flat { use: one.use, sort: one.sort, flat: one.flat, straight: one.straight, index: one.index, name: objc.sel(one.name), cell: one.cell, n: one.n, bytes: one.bytes })
+    }
+    at
+}
+@derive(Copy)
+struct Flat { index: u64, name: u64, bytes: u64, cell: u32, n: u32, use: Use, sort: Sort, flat: bool, straight: bool }
+pub fn kept(at: u64) -> Kept needs { std.Unsafe } { std.ffi.Ptr.from_raw<Kept>(at).read() }
+pub fn Kept.ports(p: Kept, given: bool) -> Vec<Port> needs { std.Unsafe, k.Sys } {
+    let from = if given { p.inputs } else { 0 }
+    let out: Vec<Port> = []
+    for i in from..from + if given { p.outputs } else { p.inputs } {
+        let one = std.ffi.Ptr.from_raw<Flat>(p.ports_at + i * PORT_BYTES).read()
+        out.push(Port { use: one.use, index: one.index, name: k.cstr(one.name), cell: one.cell, n: one.n, sort: one.sort, flat: one.flat, straight: one.straight, bytes: one.bytes })
+    }
+    out
+}
+
+// ---- numbers ----
+
+// These are written without calls and branches so that the compiler does four lanes at a time.
+@inline(always)
+fn sine(x: f32, turn: f32) -> f32 {
+    // `turn` is a quarter of a circle for the cosine: sin(x + turn).
+    let half = (x * 0.31830987f32 + turn).round()
+    let part = half - turn
+    let r = ((x - part * 3.140625f32) - part * 0.0009670257568359375f32) - part * 6.2771141529083252e-7f32
+    let q = r * r
+    let s = r * (1.0f32 + q * (-0.16666667f32 + q * (0.008333333f32 + q * (-0.0001984127f32 + q * (0.0000027557319f32 - q * 2.5052108e-8f32)))))
+    let odd = half - 2.0f32 * (half * 0.5f32).floor()
+    s * (1.0f32 - 2.0f32 * odd)
+}
+@inline(always)
+pub fn power2(x: f32) -> f32 {
+    let v = x.min(128.0f32).max(-150.0f32)
+    let whole = v.round()
+    let f = (v - whole) * 0.6931472f32
+    let p = 1.0f32 + f * (1.0f32 + f * (0.5f32 + f * (0.16666667f32 + f * (0.041666668f32 + f * (0.008333334f32 + f * 0.0013888889f32)))))
+    // In two parts, for what is very small or very large.
+    let i = whole.to_i32()
+    let half = i >> 1
+    let a = f32.from_bits((half.wrapping_add(127).to_u32()) << 23)
+    let b = f32.from_bits((i.wrapping_sub(half).wrapping_add(127).to_u32()) << 23)
+    let r = p * a * b
+    if x == x { r } else { x }
+}
+@inline(always)
+pub fn log2(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let e = (bits >> 23).to_i32().wrapping_sub(127).to_f32()
+    let m = f32.from_bits((bits & 0x7f_ffff) | 0x3f80_0000)
+    let high = m > 1.4142135f32
+    let n = if high { m * 0.5f32 } else { m }
+    let up = if high { e + 1.0f32 } else { e }
+    let t = (n - 1.0f32) / (n + 1.0f32)
+    let q = t * t
+    let l = up + 2.885390082f32 * t * (1.0f32 + q * (0.33333334f32 + q * (0.2f32 + q * (0.14285715f32 + q * 0.11111111f32))))
+    let r = if x == 0.0f32 { f32.from_bits(0xff80_0000) } else { l }
+    let s = if x < 0.0f32 || x != x { f32.from_bits(0x7fc0_0000) } else { r }
+    if bits == 0x7f80_0000 { x } else { s }
+}
+@inline(always)
+pub fn power(x: f32, y: f32) -> f32 {
+    let r = power2(y * log2(x.abs()))
+    let whole = y.floor() == y
+    let odd = y - 2.0f32 * (y * 0.5f32).floor() == 1.0f32
+    let s = if x < 0.0f32 && odd { -r } else { r }
+    let t = if x < 0.0f32 && !whole { f32.from_bits(0x7fc0_0000) } else { s }
+    if y == 0.0f32 { 1.0f32 } else { t }
+}
+
+// ---- lanes ----
+
+@inline(always)
+fn fl(at: u64, i: u64) -> f32 needs { std.Unsafe } { k.rf32(at.wrapping_add(i << 2)) }
+@inline(always)
+fn wl(at: u64, i: u64) -> u32 needs { std.Unsafe } { k.r32(at.wrapping_add(i << 2)) }
+@inline(always)
+fn one(to: u64, a: u64, n: u64, run: (f32) -> f32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.wf32(to.wrapping_add(i << 2), run(fl(a, i)))
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn two(to: u64, a: u64, b: u64, n: u64, run: (f32, f32) -> f32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.wf32(to.wrapping_add(i << 2), run(fl(a, i), fl(b, i)))
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn three(to: u64, a: u64, b: u64, c: u64, n: u64, run: (f32, f32, f32) -> f32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.wf32(to.wrapping_add(i << 2), run(fl(a, i), fl(b, i), fl(c, i)))
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn one_word(to: u64, a: u64, n: u64, run: (u32) -> u32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.w32(to.wrapping_add(i << 2), run(wl(a, i)))
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn two_words(to: u64, a: u64, b: u64, n: u64, run: (u32, u32) -> u32) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.w32(to.wrapping_add(i << 2), run(wl(a, i), wl(b, i)))
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn test_two(to: u64, a: u64, b: u64, n: u64, run: (f32, f32) -> bool) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        k.w32(to.wrapping_add(i << 2), if run(fl(a, i), fl(b, i)) { 1 } else { 0 })
+        i = i.wrapping_add(1)
+    }
+}
+@inline(always)
+fn signed(v: u32) -> i32 { v.to_i32() }
+
+@inline(always)
+pub fn wide_at(cells: u64, lane: u64) -> u64 needs { std.Unsafe } { wl(cells, lane).to_u64() | wl(cells.wrapping_add(CELL), lane).to_u64() << 32 }
+@inline(always)
+pub fn put_wide(cells: u64, lane: u64, v: u64) needs { std.Unsafe } {
+    k.w32(cells.wrapping_add(lane << 2), (v & 0xffff_ffff).to_u32())
+    k.w32(cells.wrapping_add(CELL + (lane << 2)), (v >> 32).to_u32())
+}
+/// `run` for numbers of 64 bits, each in two cells.
+@inline(always)
+fn two_wide(to: u64, a: u64, b: u64, n: u64, run: (u64, u64) -> u64) needs { std.Unsafe } {
+    for j in 0..n / 2 { for i in 0..LANES { put_wide(to + j * 2 * CELL, i, run(wide_at(a + j * 2 * CELL, i), wide_at(b + j * 2 * CELL, i))) } }
+}
+@inline(always)
+fn test_wide(to: u64, a: u64, b: u64, n: u64, run: (u64, u64) -> bool) needs { std.Unsafe } {
+    for j in 0..n { for i in 0..LANES { k.w32(to + j * CELL + i * 4, if run(wide_at(a + j * 2 * CELL, i), wide_at(b + j * 2 * CELL, i)) { 1 } else { 0 }) } }
+}
+@inline(always)
+fn each(mask: u64, run: (u64) -> ()) {
+    let left = mask
+    while left != 0 {
+        run(left.trailing_zeros())
+        left &= left.wrapping_sub(1)
+    }
+}
+
+// ---- running ----
+
+/// Memory for a program to run in. The inputs go into its cells first.
+@derive(Copy)
+pub struct Machine {
+    /// Where the cells are.
+    pub at: u64
+    pub room: u64
+    pub each: u64
+}
+pub fn machine(p: Kept) -> Machine needs { std.Unsafe, k.Sys } {
+    let own = k.round_up(p.room, 16)
+    let at = heap.alloc_aligned(64, p.cells * CELL + own * LANES)
+    let m = Machine { at, room: at + p.cells * CELL, each: own }
+    let _ = k.Sys.memset(at, 0, p.cells * CELL)
+    for i in 0..p.constants { m.fill(k.r32(p.constants_at + i * 8), k.r32(p.constants_at + i * 8 + 4)) }
+    m
+}
+pub fn Machine.end(m: Machine) needs { std.Unsafe, k.Sys } {
+    heap.free(m.at)
+}
+pub fn Machine.fill(m: Machine, cell: u32, bits: u32) needs { std.Unsafe } { for i in 0..LANES { k.w32(m.at + cell.to_u64() * CELL + i * 4, bits) } }
+pub fn Machine.fill_wide(m: Machine, cell: u32, v: u64) needs { std.Unsafe } {
+    m.fill(cell, (v & 0xffff_ffff).to_u32())
+    m.fill(cell + 1, (v >> 32).to_u32())
+}
+@inline(always)
+pub fn Machine.place(m: Machine, cell: u32, lane: u64) -> u64 { m.at + cell.to_u64() * CELL + lane * 4 }
+@inline(always)
+pub fn Machine.set(m: Machine, cell: u32, lane: u64, bits: u32) needs { std.Unsafe } { k.w32(m.place(cell, lane), bits) }
+@inline(always)
+pub fn Machine.set_real(m: Machine, cell: u32, lane: u64, v: f32) needs { std.Unsafe } { k.wf32(m.place(cell, lane), v) }
+@inline(always)
+pub fn Machine.get(m: Machine, cell: u32, lane: u64) -> u32 needs { std.Unsafe } { k.r32(m.place(cell, lane)) }
+@inline(always)
+pub fn Machine.real(m: Machine, cell: u32, lane: u64) -> f32 needs { std.Unsafe } { k.rf32(m.place(cell, lane)) }
+
+/// Runs the program for the lanes of a mask. The answer is the lanes that threw their pixel away.
+pub fn run(p: Kept, m: Machine, lanes: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let live = lanes
+    let mask = lanes
+    let dropped: u64 = 0
+    let next: [u32; 64] = [0u32; 64]
+    let block: u32 = 0
+    while live != 0 {
+        let i = k.r32(p.starts_at + block.to_u64() * 4).to_u64()
+        // Until the end of the block. Lanes that have ended may be written over: nobody looks at them.
+        let all = mask == live
+        let (yes, no) = (block, block)
+        let turn: u64 = 0
+        loop {
+            let s = p.step(i)
+            i += 1
+            match s.op {
+                .Jump => {
+                    yes = s.b
+                    turn = mask
+                    break
+                }
+                .Branch => {
+                    let at = m.at + s.a.to_u64() * CELL
+                    let set: u64 = 0
+                    for l in 0..LANES { set |= (if wl(at, l) != 0 { 1u64 } else { 0u64 }) << l }
+                    yes = s.b
+                    no = s.c
+                    turn = set & mask
+                    break
+                }
+                .Switch => {
+                    each(mask) { l =>
+                        let v = m.get(s.a, l)
+                        let to = s.b
+                        let list = p.choices_at + s.x * 4
+                        for j in 0..k.r32(list).to_u64() { if k.r32(list + 4 + j * 8) == v { to = k.r32(list + 8 + j * 8) } }
+                        next[l] = to
+                    }
+                    break
+                }
+                .Return | .Drop => {
+                    live &= ~mask
+                    if s.op == .Drop { dropped |= mask }
+                    break
+                }
+                .CopyOut => each(mask) { l => for j in 0..s.n { m.set(s.to + j, l, m.get(s.a + j, l)) } }
+                _ => if all { step(s, m, m.at + s.to.to_u64() * CELL, mask) } else {
+                    step(s, m, m.at, mask)
+                    each(mask) { l => for j in 0..s.n { m.set(s.to + j, l, m.get(j, l)) } }
+                }
+            }
+        }
+        if live == 0 { break }
+        let last = p.step(i - 1).op
+        if all && (last == .Jump || last == .Branch) && (turn == mask || turn == 0) {
+            block = if turn != 0 { yes } else { no }
+            continue
+        }
+        if last == .Jump || last == .Branch { each(mask) { l => next[l] = if turn >> l & 1 != 0 { yes } else { no } } }
+        block = std.u32.MAX
+        each(live) { l => if next[l] < block { block = next[l] } }
+        mask = 0
+        each(live) { l => if next[l] == block { mask |= 1u64 << l } }
+    }
+    dropped
+}
+
+/// One step for all lanes, whatever lies in those that are not in the mask. Memory is touched only for
+/// those that are.
+priv fn step(s: Step, m: Machine, to: u64, mask: u64) needs { std.Unsafe, k.Sys } {
+    let (a, b, c) = (m.at + s.a.to_u64() * CELL, m.at + s.b.to_u64() * CELL, m.at + s.c.to_u64() * CELL)
+    let n = s.n.to_u64() * LANES
+    match s.op {
+        .Copy => { let _ = k.Sys.memmove(to, a, n * 4) }
+        .Spread => for j in 0..s.n.to_u64() { let _ = k.Sys.memmove(to + j * CELL, a, CELL) }
+        .Add => two(to, a, b, n) { x, y => x + y }
+        .Sub => two(to, a, b, n) { x, y => x - y }
+        .Mul => two(to, a, b, n) { x, y => x * y }
+        .Div => two(to, a, b, n) { x, y => x / y }
+        .Rem => two(to, a, b, n) { x, y => x - y * (x / y).trunc() }
+        .Neg => one(to, a, n) { x => -x }
+        .Min => two(to, a, b, n) { x, y => x.min(y) }
+        .Max => two(to, a, b, n) { x, y => x.max(y) }
+        .Abs => one(to, a, n) { x => x.abs() }
+        .Floor => one(to, a, n) { x => x.floor() }
+        .Ceil => one(to, a, n) { x => x.ceil() }
+        .Trunc => one(to, a, n) { x => x.trunc() }
+        .Round => one(to, a, n) { x => x.round() }
+        .Even => one(to, a, n) { x => (x * 0.5f32).round() * 2.0f32 * 0.0f32 + even(x) }
+        .Fract => one(to, a, n) { x => (x - x.floor()).min(0.99999994f32) }
+        .Sqrt => one(to, a, n) { x => x.sqrt() }
+        .Rsqrt => one(to, a, n) { x => 1.0f32 / x.sqrt() }
+        .Sin => one(to, a, n) { x => sine(x, 0.0f32) }
+        .Cos => one(to, a, n) { x => sine(x, 0.5f32) }
+        .Tan => one(to, a, n) { x => sine(x, 0.0f32) / sine(x, 0.5f32) }
+        .Asin => one(to, a, n) { x => x.to_f64().asin().to_f32() }
+        .Acos => one(to, a, n) { x => x.to_f64().acos().to_f32() }
+        .Atan => one(to, a, n) { x => x.to_f64().atan().to_f32() }
+        .Atan2 => two(to, a, b, n) { x, y => x.to_f64().atan2(y.to_f64()).to_f32() }
+        .Sinh => one(to, a, n) { x => 0.5f32 * (power2(x * 1.442695f32) - power2(x * -1.442695f32)) }
+        .Cosh => one(to, a, n) { x => 0.5f32 * (power2(x * 1.442695f32) + power2(x * -1.442695f32)) }
+        .Tanh => one(to, a, n) { x =>
+            let e = power2(x.max(-20.0f32).min(20.0f32) * 2.88539f32)
+            (e - 1.0f32) / (e + 1.0f32)
+        }
+        .Exp => one(to, a, n) { x => power2(x * 1.442695f32) }
+        .Exp2 => one(to, a, n) { x => power2(x) }
+        .Exp10 => one(to, a, n) { x => power2(x * 3.321928f32) }
+        .Log => one(to, a, n) { x => log2(x) * 0.6931472f32 }
+        .Log2 => one(to, a, n) { x => log2(x) }
+        .Log10 => one(to, a, n) { x => log2(x) * 0.30103f32 }
+        .Pow => two(to, a, b, n) { x, y => power(x, y) }
+        .Mad => three(to, a, b, c, n) { x, y, z => x * y + z }
+        .Mix => three(to, a, b, c, n) { x, y, z => x + (y - x) * z }
+        .Clamp => three(to, a, b, c, n) { x, y, z => x.max(y).min(z) }
+        .Sign => one(to, a, n) { x => if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 } }
+        .Saturate => one(to, a, n) { x => x.max(0.0f32).min(1.0f32) }
+        .Smooth => three(to, a, b, c, n) { x, y, z =>
+            let t = ((z - x) / (y - x)).max(0.0f32).min(1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        }
+        .CopySign => two_words(to, a, b, n) { x, y => x & 0x7fff_ffff | y & 0x8000_0000 }
+        .Dot => {
+            // `x` is how many numbers each side has.
+            two(to, a, b, LANES) { x, y => x * y }
+            for j in 1..s.x { three(to, to, a + j * CELL, b + j * CELL, LANES) { sum, x, y => sum + x * y } }
+        }
+        .IAdd => two_words(to, a, b, n) { x, y => x.wrapping_add(y) }
+        .ISub => two_words(to, a, b, n) { x, y => x.wrapping_sub(y) }
+        .IMul => two_words(to, a, b, n) { x, y => x.wrapping_mul(y) }
+        .And => two_words(to, a, b, n) { x, y => x & y }
+        .Or => two_words(to, a, b, n) { x, y => x | y }
+        .Xor => two_words(to, a, b, n) { x, y => x ^ y }
+        .Shl => two_words(to, a, b, n) { x, y => x << (y & 31) }
+        .ShrU => two_words(to, a, b, n) { x, y => x >> (y & 31) }
+        .ShrS => two_words(to, a, b, n) { x, y => (signed(x) >> (y & 31).to_i32()).to_u32() }
+        .DivU => two_words(to, a, b, n) { x, y => if y == 0 { 0 } else { x / y } }
+        .RemU => two_words(to, a, b, n) { x, y => if y == 0 { 0 } else { x % y } }
+        .DivS => two_words(to, a, b, n) { x, y => if y == 0 { 0 } else { (signed(x).to_i64() / signed(y).to_i64()).to_u64().to_u32() } }
+        .RemS => two_words(to, a, b, n) { x, y => if y == 0 { 0 } else { (signed(x).to_i64() % signed(y).to_i64()).to_u64().to_u32() } }
+        .MinS => two_words(to, a, b, n) { x, y => if signed(x) < signed(y) { x } else { y } }
+        .MaxS => two_words(to, a, b, n) { x, y => if signed(x) > signed(y) { x } else { y } }
+        .MinU => two_words(to, a, b, n) { x, y => if x < y { x } else { y } }
+        .MaxU => two_words(to, a, b, n) { x, y => if x > y { x } else { y } }
+        .AbsS => one_word(to, a, n) { x => if signed(x) < 0 { 0u32.wrapping_sub(x) } else { x } }
+        .Clz => one_word(to, a, n) { x => x.leading_zeros() }
+        .Ctz => one_word(to, a, n) { x => if x == 0 { 32 } else { x.trailing_zeros() } }
+        .Pop => one_word(to, a, n) { x => x.popcount() }
+        .Reverse => one_word(to, a, n) { x => backwards(x) }
+        .HighU => two_words(to, a, b, n) { x, y => (x.to_u64() * y.to_u64() >> 32).to_u32() }
+        .HighS => two_words(to, a, b, n) { x, y => ((signed(x).to_i64() * signed(y).to_i64()).to_u64() >> 32).to_u32() }
+        // The lowest `x` bits, with the sign that they have or without.
+        .SignFrom => {
+            let up = (32 - s.x).to_u32()
+            one_word(to, a, n) { x => (signed(x << up) >> up.to_i32()).to_u32() }
+        }
+        .Low => {
+            let keep = if s.x >= 32 { std.u32.MAX } else { (1u32 << s.x.to_u32()) - 1 }
+            one_word(to, a, n) { x => x & keep }
+        }
+        .FEq => test_two(to, a, b, n) { x, y => x == y }
+        .FNe => test_two(to, a, b, n) { x, y => x != y }
+        .FLt => test_two(to, a, b, n) { x, y => x < y }
+        .FLe => test_two(to, a, b, n) { x, y => x <= y }
+        .Eq => two_words(to, a, b, n) { x, y => if x == y { 1 } else { 0 } }
+        .Ne => two_words(to, a, b, n) { x, y => if x != y { 1 } else { 0 } }
+        .LtU => two_words(to, a, b, n) { x, y => if x < y { 1 } else { 0 } }
+        .LeU => two_words(to, a, b, n) { x, y => if x <= y { 1 } else { 0 } }
+        .LtS => two_words(to, a, b, n) { x, y => if signed(x) < signed(y) { 1 } else { 0 } }
+        .LeS => two_words(to, a, b, n) { x, y => if signed(x) <= signed(y) { 1 } else { 0 } }
+        .Not => one_word(to, a, n) { x => x ^ 1 }
+        // One question for all (`x` is 0), or one for each.
+        .Select => for j in 0..s.n.to_u64() {
+            let ask = if s.x == 0 { a } else { a + j * CELL }
+            let (yes, no, out) = (b + j * CELL, c + j * CELL, to + j * CELL)
+            let i: u64 = 0
+            while i < LANES {
+                k.w32(out.wrapping_add(i << 2), if wl(ask, i) != 0 { wl(yes, i) } else { wl(no, i) })
+                i = i.wrapping_add(1)
+            }
+        }
+        .FromS => one_word(to, a, n) { x => signed(x).to_f32().to_bits() }
+        .FromU => one_word(to, a, n) { x => x.to_f32().to_bits() }
+        .ToS => one_word(to, a, n) { x => f32.from_bits(x).to_i32().to_u32() }
+        .ToU => one_word(to, a, n) { x => f32.from_bits(x).to_u32() }
+        .ToHalf => one_word(to, a, n) { x => f32.from_bits(x).to_f16().to_bits().to_u32() }
+        .OfHalf => one_word(to, a, n) { x => f16.from_bits(x.to_u16()).to_f32().to_bits() }
+        .WideS | .WideU => for j in 0..s.n.to_u64() / 2 {
+            for i in 0..LANES {
+                let v = wl(a + j * CELL, i)
+                put_wide(to + j * 2 * CELL, i, if s.op == .WideU { v.to_u64() } else { signed(v).to_i64().to_u64() })
+            }
+        }
+        .WAdd => two_wide(to, a, b, s.n.to_u64()) { x, y => x.wrapping_add(y) }
+        .WSub => two_wide(to, a, b, s.n.to_u64()) { x, y => x.wrapping_sub(y) }
+        .WMul => two_wide(to, a, b, s.n.to_u64()) { x, y => x.wrapping_mul(y) }
+        .WAnd => two_wide(to, a, b, s.n.to_u64()) { x, y => x & y }
+        .WOr => two_wide(to, a, b, s.n.to_u64()) { x, y => x | y }
+        .WXor => two_wide(to, a, b, s.n.to_u64()) { x, y => x ^ y }
+        .WShl => two_wide(to, a, b, s.n.to_u64()) { x, y => x << (y & 63) }
+        .WShrU => two_wide(to, a, b, s.n.to_u64()) { x, y => x >> (y & 63) }
+        .WShrS => two_wide(to, a, b, s.n.to_u64()) { x, y => (x.to_i64() >> (y & 63).to_i64()).to_u64() }
+        .WDivU => two_wide(to, a, b, s.n.to_u64()) { x, y => if y == 0 { 0 } else { x / y } }
+        .WRemU => two_wide(to, a, b, s.n.to_u64()) { x, y => if y == 0 { 0 } else { x % y } }
+        .WDivS => two_wide(to, a, b, s.n.to_u64()) { x, y => if y == 0 { 0 } else if y == std.u64.MAX { 0u64.wrapping_sub(x) } else { (x.to_i64() / y.to_i64()).to_u64() } }
+        .WRemS => two_wide(to, a, b, s.n.to_u64()) { x, y => if y == 0 || y == std.u64.MAX { 0 } else { (x.to_i64() % y.to_i64()).to_u64() } }
+        .WEq => test_wide(to, a, b, s.n.to_u64()) { x, y => x == y }
+        .WNe => test_wide(to, a, b, s.n.to_u64()) { x, y => x != y }
+        .WLtU => test_wide(to, a, b, s.n.to_u64()) { x, y => x < y }
+        .WLeU => test_wide(to, a, b, s.n.to_u64()) { x, y => x <= y }
+        .WLtS => test_wide(to, a, b, s.n.to_u64()) { x, y => x.to_i64() < y.to_i64() }
+        .WLeS => test_wide(to, a, b, s.n.to_u64()) { x, y => x.to_i64() <= y.to_i64() }
+        // `x` is 1 for numbers with a sign.
+        .WToF => for j in 0..s.n.to_u64() { for i in 0..LANES {
+            let v = wide_at(a + j * 2 * CELL, i)
+            k.wf32(to + j * CELL + i * 4, if s.x == 1 { v.to_i64().to_f32() } else { v.to_f32() })
+        } }
+        .WOfF => for j in 0..s.n.to_u64() / 2 { for i in 0..LANES {
+            let v = fl(a + j * CELL, i)
+            put_wide(to + j * 2 * CELL, i, if s.x == 1 { v.to_i64().to_u64() } else { v.to_u64() })
+        } }
+        // An address, and an index times `x`: of 32 bits with a sign, or of 64 if `c` is 1.
+        .Place => for i in 0..LANES {
+            let far = if s.c == 1 { wide_at(b, i) } else { signed(wl(b, i)).to_i64().to_u64() }
+            put_wide(to, i, wide_at(a, i).wrapping_add(far.wrapping_mul(s.x)))
+        }
+        // One of the `x` numbers at `a`, and the same with one put in.
+        .At => for i in 0..LANES { k.w32(to + i * 4, wl(a + std.num.min(wl(b, i).to_u64(), s.x - 1) * CELL, i)) }
+        .Put => {
+            let _ = k.Sys.memmove(to, a, n * 4)
+            for i in 0..LANES { k.w32(to + std.num.min(wl(b, i).to_u64(), s.n.to_u64() - 1) * CELL + i * 4, wl(c, i)) }
+        }
+        .Load => load(s, to, a, mask)
+        .Store => {
+            // The address is `a`, what goes there `b`, and `c` how many cells.
+            let (how, far) = (s.x & 0xff, s.x >> 8)
+            let size = bytes_of(how)
+            each(mask) { l =>
+                let at = wide_at(a, l).wrapping_add(far)
+                if how == WIDE { for j in 0..s.c.to_u64() / 2 { k.w64(at + j * 8, wide_at(b + j * 2 * CELL, l)) } } else {
+                    for j in 0..s.c.to_u64() { put(at + j * size, how, wl(b + j * CELL, l)) }
+                }
+            }
+        }
+        .Change => each(mask) { l =>
+            let at = wide_at(a, l)
+            let (was, by) = (k.r32(at), wl(b, l))
+            k.w32(to + l * 4, was)
+            k.w32(at, match s.x {
+                0 => by
+                1 => was.wrapping_add(by)
+                2 => was.wrapping_sub(by)
+                3 => was & by
+                5 => was | by
+                6 => was ^ by
+                7 => if signed(was) > signed(by) { was } else { by }
+                8 => if signed(was) < signed(by) { was } else { by }
+                9 => if was > by { was } else { by }
+                10 => if was < by { was } else { by }
+                _ => was
+            })
+        }
+        .Sample => gpu.texture.sample(to, wide_at(a, mask.trailing_zeros()), wide_at(a + 2 * CELL, mask.trailing_zeros()), b, s.x, mask)
+        .Read => gpu.texture.read(to, wide_at(a, mask.trailing_zeros()), b, s.x, mask)
+        .Write => gpu.texture.write(wide_at(a, mask.trailing_zeros()), b, c, s.x, mask)
+        .SizeOf => {
+            let v = gpu.texture.size_of(wide_at(a, mask.trailing_zeros()), s.x)
+            for i in 0..LANES { k.w32(to + i * 4, v) }
+        }
+        // Lanes are pixels in squares of two by two.
+        .Dx | .Dy => for j in 0..s.n.to_u64() { for i in 0..LANES {
+            let (low, high) = if s.op == .Dx { (i & ~1u64, i | 1) } else { (i & ~2u64, i | 2) }
+            k.wf32(to + j * CELL + i * 4, fl(a + j * CELL, high) - fl(a + j * CELL, low))
+        } }
+        _ => {}
+    }
+}
+@inline(always)
+fn even(x: f32) -> f32 {
+    let r = x.round()
+    // A half away from both goes to the even one.
+    if (x - x.trunc()).abs() == 0.5f32 { 2.0f32 * (x * 0.5f32).round() } else { r }
+}
+@inline(always)
+fn backwards(v: u32) -> u32 {
+    let a = v >> 1 & 0x5555_5555 | (v & 0x5555_5555) << 1
+    let b = a >> 2 & 0x3333_3333 | (a & 0x3333_3333) << 2
+    let c = b >> 4 & 0x0f0f_0f0f | (b & 0x0f0f_0f0f) << 4
+    let d = c >> 8 & 0x00ff_00ff | (c & 0x00ff_00ff) << 8
+    d >> 16 | d << 16
+}
+
+@inline(always)
+fn get(at: u64, how: u64) -> u32 needs { std.Unsafe } {
+    match how {
+        HALF => f16.from_bits(k.r16(at)).to_f32().to_bits()
+        BYTE => k.r8(at).to_u32()
+        SHORT => k.r16(at).to_u32()
+        _ => k.r32(at)
+    }
+}
+@inline(always)
+fn put(at: u64, how: u64, v: u32) needs { std.Unsafe } {
+    match how {
+        HALF => k.w16(at, f32.from_bits(v).to_f16().to_bits())
+        BYTE => k.w8(at, (v & 0xff).to_u8())
+        SHORT => k.w16(at, (v & 0xffff).to_u16())
+        _ => k.w32(at, v)
+    }
+}
+priv fn load(s: Step, to: u64, a: u64, mask: u64) needs { std.Unsafe } {
+    let (how, far) = (s.x & 0xff, s.x >> 8)
+    let size = bytes_of(how)
+    let first = wide_at(a, mask.trailing_zeros())
+    let same = true
+    each(mask) { l => if wide_at(a, l) != first { same = false } }
+    // Most of what shaders read is the same for all.
+    if same {
+        let at = first.wrapping_add(far)
+        if how == WIDE {
+            for j in 0..s.n.to_u64() / 2 {
+                let v = k.r64(at + j * 8)
+                for i in 0..LANES { put_wide(to + j * 2 * CELL, i, v) }
+            }
+            return
+        }
+        for j in 0..s.n.to_u64() {
+            let v = get(at + j * size, how)
+            for i in 0..LANES { k.w32(to + j * CELL + i * 4, v) }
+        }
+        return
+    }
+    each(mask) { l =>
+        let at = wide_at(a, l).wrapping_add(far)
+        if how == WIDE { for j in 0..s.n.to_u64() / 2 { put_wide(to + j * 2 * CELL, l, k.r64(at + j * 8)) } } else {
+            for j in 0..s.n.to_u64() { k.w32(to + j * CELL + l * 4, get(at + j * size, how)) }
+        }
+    }
+}

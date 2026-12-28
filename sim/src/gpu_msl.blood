@@ -1,0 +1,2297 @@
+/// Shaders in Metal's own language: from their words to steps for `gpu.code`, in one go.
+///
+/// There is no tree of the program in between. Whoever reads an expression writes its steps, and a
+/// function that is called is read again where it is called, with the arguments for its names. So all
+/// names are bound to cells or to places in memory, never to anything that is found out later.
+namespace gpu.msl
+
+@derive(Copy, Eq, Show)
+enum Kind { Void, Real, Half, Whole, Bool, Vector, Matrix, Struct, Array, Pointer, Texture, Sampler }
+
+struct Field { name: str, type_: u64, marks: Vec<(str, str)> }
+struct Type {
+    kind: Kind
+    /// Bits of a whole number; how many a vector or an array has; the columns of a matrix.
+    n: u64
+    /// Has a whole number a sign? Is a vector packed? The rows of a matrix. What a texture is of:
+    /// 0 plain, 1 several behind each other, 2 depths.
+    more: u64
+    of: u64
+    name: str
+    fields: Vec<Field>
+}
+
+// The types that are always there, in this order.
+const VOID: u64 = 0
+const REAL: u64 = 1
+const HALF: u64 = 2
+const INT: u64 = 3
+const UINT: u64 = 4
+const BOOL: u64 = 5
+const SHORT: u64 = 6
+const USHORT: u64 = 7
+const CHAR: u64 = 8
+const UCHAR: u64 = 9
+const LONG: u64 = 10
+const ULONG: u64 = 11
+const SAMPLER: u64 = 12
+const SCALARS: [(str, u64); 29] = [
+    ("void", VOID), ("float", REAL), ("half", HALF), ("int", INT), ("uint", UINT), ("bool", BOOL), ("short", SHORT), ("ushort", USHORT), ("char", CHAR), ("uchar", UCHAR), ("long", LONG), ("ulong", ULONG),
+    ("size_t", ULONG), ("ptrdiff_t", LONG), ("int32_t", INT), ("uint32_t", UINT), ("int16_t", SHORT), ("uint16_t", USHORT), ("int8_t", CHAR), ("uint8_t", UCHAR), ("int64_t", LONG), ("uint64_t", ULONG),
+    ("sampler", SAMPLER), ("atomic_int", INT), ("atomic_uint", UINT), ("unsigned", UINT), ("signed", INT), ("atomic_bool", BOOL), ("bfloat", HALF),
+]
+
+/// A value or a place: cells, one for each number, or somewhere in memory.
+struct Val {
+    type_: u64
+    memory: bool
+    /// The address, how far from it, and for some numbers of a vector how far each is.
+    at: u32
+    far: u64
+    each: Vec<u64>
+    cells: Vec<u32>
+    /// One number of a vector that is chosen while running: the cell that says which.
+    which: Option<u32>
+}
+
+struct Name { name: str, value: Val }
+/// A function: where its result, its name and its arguments begin.
+struct Function { name: str, use: str, type_: u64, args: Vec<Field>, by: Vec<u64>, body: u64, marks: Vec<(str, str)>, kinds: Vec<str> }
+
+struct Compiler {
+    w: Vec<gpu.words.Word>
+    i: u64
+    m: gpu.code.Maker
+    types: Vec<Type>
+    named: Map<str, u64>
+    functions: Vec<Function>
+    names: Vec<Name>
+    wrong: str
+    own: Vec<(u32, u64)>
+    /// Where a function that is written out gives its result, and where it ends.
+    result: Val
+    end: u32
+    /// Where `break` and `continue` go.
+    breaks: Vec<u32>
+    goes: Vec<u32>
+    depth: u64
+    settings: Vec<gpu.air.Setting>
+    /// Variables of the whole source: where each is declared.
+    globals: Vec<u64>
+    cases: Vec<Vec<(u32, u32)>>
+}
+
+// ---- words ----
+
+fn Compiler.fail(mut c: Compiler, why: str) {
+    if c.wrong.is_empty() { c.wrong = "line ${c.w[c.i].line}: $why" }
+    // Nothing more is read.
+    c.i = c.w.len() - 1
+}
+fn Compiler.text(c: Compiler) -> str { c.w[c.i].text.clone() }
+fn Compiler.next(c: Compiler, n: u64) -> str { if c.i + n < c.w.len() { c.w[c.i + n].text.clone() } else { "" } }
+fn Compiler.is(c: Compiler, t: str) -> bool { c.w[c.i].text == t && c.w[c.i].kind != .End }
+fn Compiler.over(c: Compiler) -> bool { c.w[c.i].kind == .End }
+fn Compiler.step(mut c: Compiler) { if c.i + 1 < c.w.len() { c.i += 1 } }
+fn Compiler.take(mut c: Compiler, t: str) -> bool {
+    if !c.is(t) { return false }
+    c.step()
+    true
+}
+fn Compiler.want(mut c: Compiler, t: str) { if !c.take(t) { c.fail("expected '$t' before '${c.text()}'") } }
+/// Goes past a bracket and all in it.
+fn Compiler.skip(mut c: Compiler) {
+    let depth: u64 = 0
+    while !c.over() {
+        let t = c.text()
+        if t == "(" || t == "{" || t == "[" { depth += 1 }
+        if t == ")" || t == "}" || t == "]" { depth = if depth > 0 { depth - 1 } else { 0 } }
+        c.step()
+        if depth == 0 { return }
+    }
+}
+/// `[[buffer(0), …]]`: names and what stands in brackets behind them.
+fn Compiler.marks(mut c: Compiler) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    while c.is("[") && c.next(1) == "[" {
+        c.step()
+        c.step()
+        while !c.over() && !c.is("]") {
+            let name = c.text()
+            c.step()
+            if c.take("::") {
+                name = c.text()
+                c.step()
+            }
+            let more = ""
+            if c.is("(") {
+                c.step()
+                while !c.over() && !c.is(")") {
+                    // A number that has a name.
+                    let word = c.text()
+                    more = "$more${if c.w[c.i].kind == .Name { c.number_called(word) ?? word } else { word }}"
+                    c.step()
+                }
+                c.step()
+            }
+            out.push((name, more))
+            let _ = c.take(",")
+        }
+        c.step()
+        c.want("]")
+    }
+    while c.is("__attribute__") || c.is("alignas") {
+        c.step()
+        if c.is("(") {
+            if c.next(2) == "packed" { out.push(("packed", "")) }
+            c.skip()
+        }
+    }
+    out
+}
+fn Compiler.number_called(c: Compiler, name: str) -> Option<str> {
+    for n in c.names { if n.name == name && n.value.cells.len() == 1 && c.known(n.value.cells[0]) is .Some(v) { return .Some("$v") } }
+    .None
+}
+fn mark(marks: [(str, str)], name: str) -> Option<str> {
+    for m in marks { if m.0 == name { return .Some(m.1.clone()) } }
+    .None
+}
+
+// ---- types ----
+
+fn plain(kind: Kind, n: u64, more: u64, of: u64) -> Type { Type { kind, n, more, of, name: "", fields: [] } }
+fn first_types() -> Vec<Type> {
+    [plain(.Void, 0, 0, 0), plain(.Real, 32, 1, 0), plain(.Half, 16, 1, 0), plain(.Whole, 32, 1, 0), plain(.Whole, 32, 0, 0), plain(.Bool, 1, 0, 0), plain(.Whole, 16, 1, 0), plain(.Whole, 16, 0, 0), plain(.Whole, 8, 1, 0), plain(.Whole, 8, 0, 0), plain(.Whole, 64, 1, 0), plain(.Whole, 64, 0, 0), plain(.Sampler, 0, 0, 0)]
+}
+fn Compiler.kind(c: Compiler, t: u64) -> Kind { c.types[t].kind }
+fn Compiler.make(mut c: Compiler, kind: Kind, n: u64, more: u64, of: u64) -> u64 {
+    for i in 0..c.types.len() { if c.types[i].kind == kind && c.types[i].n == n && c.types[i].more == more && c.types[i].of == of && c.types[i].fields.is_empty() { return i } }
+    c.types.push(plain(kind, n, more, of))
+    c.types.len() - 1
+}
+fn Compiler.vector(mut c: Compiler, of: u64, n: u64) -> u64 { if n == 1 { of } else { c.make(.Vector, n, 0, of) } }
+/// The type of one number in it, and how many there are.
+fn Compiler.element(c: Compiler, t: u64) -> u64 { if c.kind(t) == .Vector || c.kind(t) == .Matrix { c.types[t].of } else { t } }
+fn Compiler.count(c: Compiler, t: u64) -> u64 { if c.kind(t) == .Vector { c.types[t].n } else if c.kind(t) == .Matrix { c.types[t].n * c.types[t].more } else { 1 } }
+fn Compiler.cells(c: Compiler, t: u64) -> u32 {
+    match c.kind(t) {
+        .Void => 0
+        .Whole => if c.types[t].n > 32 { 2 } else { 1 }
+        .Vector | .Array => c.types[t].n.to_u32() * c.cells(c.types[t].of)
+        .Matrix => c.count(t).to_u32()
+        .Pointer | .Texture | .Sampler => 2
+        .Struct => {
+            let sum: u32 = 0
+            for f in c.types[t].fields { sum += c.cells(f.type_) }
+            sum
+        }
+        _ => 1
+    }
+}
+fn Compiler.size(c: Compiler, t: u64) -> (u64, u64) {
+    let of = c.types[t].of
+    let n = c.types[t].n
+    match c.kind(t) {
+        .Void => (1, 1)
+        .Real => (4, 4)
+        .Half => (2, 2)
+        .Bool => (1, 1)
+        .Whole => (n / 8, n / 8)
+        .Pointer | .Texture | .Sampler => (8, 8)
+        .Vector => {
+            let one = c.size(of).0
+            if c.types[t].more == 1 { (one * n, one) } else {
+                let all = one * if n == 3 { 4 } else { n }
+                (all, all)
+            }
+        }
+        .Matrix => {
+            let rows = if c.types[t].more == 3 { 4 } else { c.types[t].more }
+            let column = c.size(of).0 * rows
+            (column * n, column)
+        }
+        .Array => {
+            let (size, line) = c.size(of)
+            (k.round_up(size, line) * n, line)
+        }
+        .Struct => {
+            let (at, most): (u64, u64) = (0, 1)
+            for f in c.types[t].fields {
+                let (size, line) = c.size(f.type_)
+                if c.types[t].more == 0 {
+                    at = k.round_up(at, line)
+                    most = std.num.max(most, line)
+                }
+                at += size
+            }
+            (k.round_up(at, most), most)
+        }
+    }
+}
+/// How a value lies in memory: runs of numbers, as `gpu.code` says how; where, and how many cells.
+fn Compiler.runs(c: Compiler, t: u64, at: u64, mut out: Vec<(u64, u64, u32)>) {
+    let of = c.types[t].of
+    let n = c.types[t].n
+    match c.kind(t) {
+        .Void => {}
+        .Real => out.push((gpu.code.WORD, at, 1))
+        .Half => out.push((gpu.code.HALF, at, 1))
+        .Bool => out.push((gpu.code.BYTE, at, 1))
+        .Whole => out.push(if n == 64 { (gpu.code.WIDE, at, 2) } else { (if n == 32 { gpu.code.WORD } else if n == 16 { gpu.code.SHORT } else { gpu.code.BYTE }, at, 1) })
+        .Pointer | .Texture | .Sampler => out.push((gpu.code.WIDE, at, 2))
+        .Vector => {
+            let one: Vec<(u64, u64, u32)> = []
+            c.runs(of, at, mut one)
+            out.push((one[0].0, at, one[0].2 * n.to_u32()))
+        }
+        .Matrix => {
+            let column = c.size(t).0 / n
+            for i in 0..n { out.push((if of == HALF { gpu.code.HALF } else { gpu.code.WORD }, at + i * column, c.types[t].more.to_u32())) }
+        }
+        .Array => {
+            let (size, line) = c.size(of)
+            for i in 0..n { c.runs(of, at + i * k.round_up(size, line), mut out) }
+        }
+        .Struct => {
+            let far: u64 = 0
+            for f in c.types[t].fields {
+                let (size, line) = c.size(f.type_)
+                if c.types[t].more == 0 { far = k.round_up(far, line) }
+                c.runs(f.type_, at + far, mut out)
+                far += size
+            }
+        }
+    }
+}
+
+const BEFORE: str = " const constant device thread threadgroup static inline constexpr volatile extern threadgroup_imageblock ray_data object_data "
+
+/// Does a type begin here?
+fn Compiler.at_type(c: Compiler) -> bool {
+    if c.w[c.i].kind != .Name { return false }
+    let t = c.text()
+    if BEFORE.contains(" $t ") || t == "struct" || t == "enum" { return true }
+    if (t == "metal" || t == "simd") && c.next(1) == "::" { return c.named_type(c.next(2)) && c.next(3) != "(" }
+    c.named_type(t)
+}
+fn Compiler.named_type(c: Compiler, t: str) -> bool { t != "" && (c.named.contains(t) || shaped(t) is .Some(_) || t.starts_with("texture") || t.starts_with("depth2d") || t == "array" || t == "vec" || t == "matrix" || t == "atomic" || t == "auto") }
+
+/// `float4`, `packed_half3`, `float4x4`: the type of its numbers, how many, rows, and whether it is packed.
+fn shaped(name: str) -> Option<(u64, u64, u64, bool)> {
+    let packed = name.starts_with("packed_")
+    let t = if packed { name[7..].clone() } else { name.clone() }
+    for s in SCALARS {
+        if s.1 == VOID || !t.starts_with(s.0) || s.0.contains("_") { continue }
+        let rest = t[s.0.len()..].clone()
+        if rest.len() == 1 && rest.byte(0) >= '2' && rest.byte(0) <= '4' { return .Some((s.1, (rest.byte(0) - '0').to_u64(), 0, packed)) }
+        if rest.len() == 3 && rest.byte(1) == 'x' && s.1 <= HALF && rest.byte(0) >= '2' && rest.byte(0) <= '4' && rest.byte(2) >= '2' && rest.byte(2) <= '4' { return .Some((s.1, (rest.byte(0) - '0').to_u64(), (rest.byte(2) - '0').to_u64(), false)) }
+    }
+    .None
+}
+
+/// Reads a type without its stars. `spaces` learns whether it lies in memory that is shared.
+fn Compiler.type_(mut c: Compiler) -> u64 needs { std.Unsafe, k.Sys } {
+    while c.w[c.i].kind == .Name && BEFORE.contains(" ${c.text()} ") { c.step() }
+    if (c.is("metal") || c.is("simd")) && c.next(1) == "::" {
+        c.step()
+        c.step()
+    }
+    if c.is("struct") {
+        c.step()
+        if c.is("{") || c.next(1) == "{" || c.next(1) == "__attribute__" { return c.structure() }
+    }
+    if c.is("enum") { return c.enumeration() }
+    let name = c.text()
+    let was = c.i
+    c.step()
+    let t = VOID
+    if name == "unsigned" || name == "signed" {
+        let word = c.text()
+        t = if name == "unsigned" { UINT } else { INT }
+        if ["int", "char", "short", "long"].any({ w => w == word }) {
+            c.step()
+            t = match word { "char" => CHAR, "short" => SHORT, "long" => LONG, _ => INT }
+            if name == "unsigned" { t += 1 }
+        }
+    } else if c.named.contains(name) { t = c.named.get(name) ?? VOID } else if shaped(name) is .Some((of, n, rows, packed)) { t = if rows > 0 { c.make(.Matrix, n, rows, of) } else { c.make(.Vector, n, if packed { 1 } else { 0 }, of) } } else if name == "vec" || name == "matrix" || name == "atomic" || name == "array" {
+        c.want("<")
+        let of = c.type_()
+        let (n, more): (u64, u64) = (1, 0)
+        if c.take(",") { n = c.constant() }
+        if c.take(",") { more = c.constant() }
+        c.want(">")
+        t = match name { "vec" => c.make(.Vector, n, 0, of), "matrix" => c.make(.Matrix, n, more, of), "array" => c.make(.Array, n, 0, of), _ => of }
+    } else if name.starts_with("texture") || name.starts_with("depth2d") {
+        let of = REAL
+        if c.take("<") {
+            of = c.type_()
+            while !c.over() && !c.is(">") { c.step() }
+            c.want(">")
+        }
+        if name.contains("3d") || name.contains("cube") || name.contains("_ms") || name.contains("buffer") { c.fail("$name is not known") }
+        t = c.make(.Texture, if name.contains("1d") { 1 } else { 2 }, if name.starts_with("depth") { 2 } else if name.contains("array") { 1 } else { 0 }, of)
+    } else if name == "auto" { return std.u64.MAX } else {
+        c.i = was
+        c.fail("'$name' is no type")
+    }
+    while c.is("const") || c.is("constant") || c.is("device") || c.is("volatile") { c.step() }
+    t
+}
+
+fn Compiler.structure(mut c: Compiler) -> u64 needs { std.Unsafe, k.Sys } {
+    let name = ""
+    let marks = c.marks()
+    if c.w[c.i].kind == .Name {
+        name = c.text()
+        c.step()
+    }
+    for m in c.marks() { marks.push(m.clone()) }
+    c.want("{")
+    let at = c.types.len()
+    c.types.push(Type { kind: .Struct, n: at, more: 0, of: 0, name: name.clone(), fields: [] })
+    if !name.is_empty() { c.named.insert(name, at) }
+    let fields: Vec<Field> = []
+    while !c.over() && !c.is("}") {
+        if c.take(";") { continue }
+        let from = c.i
+        let base = c.type_()
+        loop {
+            let (t, called) = c.declarator(base)
+            // A function of the struct's: nobody needs it to know the struct.
+            if c.is("(") {
+                c.i = from
+                while !c.over() && !c.is("{") && !c.is(";") { c.step() }
+                if c.is("{") { c.skip() }
+                break
+            }
+            let own = c.marks()
+            fields.push(Field { name: called, type_: t, marks: move own })
+            if !c.take(",") { break }
+        }
+        let _ = c.take(";")
+    }
+    c.want("}")
+    for m in c.marks() { marks.push(m.clone()) }
+    c.types[at].fields = move fields
+    if mark(marks, "packed") is .Some(_) { c.types[at].more = 1 }
+    at
+}
+fn Compiler.enumeration(mut c: Compiler) -> u64 needs { std.Unsafe, k.Sys } {
+    c.step()
+    let _ = c.take("class")
+    let name = ""
+    if c.w[c.i].kind == .Name {
+        name = c.text()
+        c.step()
+    }
+    let t = if c.take(":") { c.type_() } else { INT }
+    if !name.is_empty() { c.named.insert(name.clone(), t) }
+    if !c.take("{") { return t }
+    let v: u64 = 0
+    while !c.over() && !c.is("}") {
+        let one = c.text()
+        c.step()
+        if c.take("=") { v = c.constant() }
+        let cell = c.m.word((v & 0xffff_ffff).to_u32())
+        c.names.push(Name { name: one, value: in_cells(t, [cell]) })
+        v = v.wrapping_add(1)
+        if !c.take(",") { break }
+    }
+    c.want("}")
+    t
+}
+/// Stars, the name, and the sizes of arrays.
+fn Compiler.declarator(mut c: Compiler, base: u64) -> (u64, str) needs { std.Unsafe, k.Sys } {
+    let t = base
+    while c.is("*") || c.is("&") || c.is("const") || c.is("constant") || c.is("restrict") || c.is("__restrict") || c.is("thread") || c.is("device") {
+        if c.is("*") { t = c.make(.Pointer, 0, 0, t) }
+        c.step()
+    }
+    let name = ""
+    if c.w[c.i].kind == .Name {
+        name = c.text()
+        c.step()
+    }
+    let sizes: Vec<u64> = []
+    while c.is("[") && c.next(1) != "[" {
+        c.step()
+        sizes.push(if c.is("]") { 0 } else { c.constant() })
+        c.want("]")
+    }
+    while !sizes.is_empty() { t = c.make(.Array, sizes.pop() ?? 1, 0, t) }
+    (t, name)
+}
+/// An expression whose number is known now.
+fn Compiler.constant(mut c: Compiler) -> u64 needs { std.Unsafe, k.Sys } {
+    let v = c.level(2)
+    let cells = c.value(v).cells
+    if cells.is_empty() { return 0 }
+    match c.known(cells[0]) {
+        .Some(v) => v.to_i32().to_i64().to_u64()
+        .None => {
+            c.fail("a number was expected that is known at once")
+            0
+        }
+    }
+}
+/// The bits of a cell that never changes.
+fn Compiler.known(c: Compiler, cell: u32) -> Option<u32> {
+    // Constants are few and the last are asked for most.
+    let i = c.m.made.constants.len()
+    while i > 0 {
+        i -= 1
+        if c.m.made.constants[i].0 == cell { return .Some(c.m.made.constants[i].1) }
+    }
+    .None
+}
+
+// ---- values ----
+
+fn in_cells(type_: u64, cells: [u32]) -> Val { Val { type_, memory: false, at: 0, far: 0, each: [], cells: cells.to_vec(), which: .None } }
+fn in_memory(type_: u64, at: u32, far: u64) -> Val { Val { type_, memory: true, at, far, each: [], cells: [], which: .None } }
+fn Compiler.nothing(c: Compiler) -> Val {
+    let _ = c
+    in_cells(VOID, [])
+}
+fn row(from: u32, n: u32) -> Vec<u32> { [from + i for i in 0..n] }
+
+/// Its numbers in cells side by side; the answer is the first.
+fn Compiler.flat(mut c: Compiler, v: Val) -> u32 {
+    if v.cells.is_empty() { return c.m.word(0) }
+    let same = true
+    for i in 1..v.cells.len() { if v.cells[i] != v.cells[0] + i.to_u32() { same = false } }
+    if same { return v.cells[0] }
+    let to = c.m.cells(v.cells.len().to_u32())
+    c.put_cells(row(to, v.cells.len().to_u32()), v.cells)
+    to
+}
+/// Copies cells, as many as follow each other at once.
+fn Compiler.put_cells(mut c: Compiler, to: [u32], from: [u32]) {
+    let i: u64 = 0
+    while i < to.len() && i < from.len() {
+        let n: u64 = 1
+        while i + n < to.len() && i + n < from.len() && to[i + n] == to[i] + n.to_u32() && from[i + n] == from[i] + n.to_u32() { n += 1 }
+        c.m.carry(to[i], from[i], n.to_u32())
+        i += n
+    }
+}
+/// What is in a place, in cells.
+fn Compiler.value(mut c: Compiler, v: Val) -> Val {
+    if v.which is .Some(which) {
+        let from = if v.memory { return c.nothing() } else { c.flat(v) }
+        let to = c.m.cells(1)
+        c.m.emit(.At, to, 1, from, which, 0, v.cells.len())
+        return in_cells(v.type_, [to])
+    }
+    if !v.memory { return v.clone() }
+    let n = c.cells(v.type_)
+    let to = c.m.cells(n)
+    if !v.each.is_empty() {
+        let how = c.how(v.type_)
+        for i in 0..v.each.len() { c.m.emit(.Load, to + i.to_u32(), 1, v.at, 0, 0, how | (v.far + v.each[i]) << 8) }
+        return in_cells(v.type_, row(to, n))
+    }
+    let runs: Vec<(u64, u64, u32)> = []
+    c.runs(v.type_, v.far, mut runs)
+    let at = to
+    for (how, far, many) in runs {
+        c.m.emit(.Load, at, many, v.at, 0, 0, how | far << 8)
+        at += many
+    }
+    in_cells(v.type_, row(to, n))
+}
+fn Compiler.how(c: Compiler, t: u64) -> u64 {
+    let runs: Vec<(u64, u64, u32)> = []
+    c.runs(c.element(t), 0, mut runs)
+    if runs.is_empty() { 0 } else { runs[0].0 }
+}
+/// Puts a value into a place. It is changed to the place's type first.
+fn Compiler.put(mut c: Compiler, to: Val, from: Val) {
+    if to.which is .Some(which) {
+        let one = c.change(from, to.type_)
+        let all = c.flat(in_cells(REAL, to.cells))
+        let n = to.cells.len().to_u32()
+        let made = c.m.cells(n)
+        c.m.emit(.Put, made, n, all, which, one.cells[0], 0)
+        c.put_cells(to.cells, row(made, n))
+        return
+    }
+    let v = c.change(from, to.type_)
+    if !to.memory { return c.put_cells(to.cells, v.cells) }
+    if !to.each.is_empty() {
+        let how = c.how(to.type_)
+        for i in 0..to.each.len() { if i < v.cells.len() { c.m.emit(.Store, 0, 0, to.at, v.cells[i], 1, how | (to.far + to.each[i]) << 8) } }
+        return
+    }
+    let from_ = c.flat(v)
+    let runs: Vec<(u64, u64, u32)> = []
+    c.runs(to.type_, to.far, mut runs)
+    for (how, far, many) in runs {
+        c.m.emit(.Store, 0, 0, to.at, from_, many, how | far << 8)
+        from_ += many
+    }
+}
+/// The same value as another type: numbers become others, one number becomes all of a vector.
+fn Compiler.change(mut c: Compiler, from: Val, t: u64) -> Val {
+    let v = c.value(from)
+    if v.type_ == t || t == VOID || c.kind(t) == .Struct || c.kind(t) == .Array || c.kind(t) == .Pointer || c.kind(t) == .Texture || c.kind(t) == .Sampler { return Val { type_: t, ..v } }
+    let (a, b) = (c.element(v.type_), c.element(t))
+    let n = c.count(t)
+    let cells = c.change_cells(v.cells, a, b)
+    if c.count(v.type_) == 1 && n > 1 {
+        if c.kind(t) == .Matrix {
+            // One number is the diagonal.
+            let zero = c.m.word(0)
+            let rows = c.types[t].more
+            return in_cells(t, [if i / rows == i % rows { cells[0] } else { zero } for i in 0..n])
+        }
+        return in_cells(t, [cells[0] for i in 0..n])
+    }
+    if cells.len() > n && c.kind(t) != .Whole { return in_cells(t, cells[0..n]) }
+    in_cells(t, cells)
+}
+fn Compiler.change_cells(mut c: Compiler, cells: [u32], a: u64, b: u64) -> Vec<u32> {
+    if a == b { return cells.to_vec() }
+    let (x, y) = (c.kind(a), c.kind(b))
+    let (is_real, to_real) = (x == .Real || x == .Half, y == .Real || y == .Half)
+    if is_real && to_real { return cells.to_vec() }
+    let (wide, to_wide) = (x == .Whole && c.types[a].n == 64, y == .Whole && c.types[b].n == 64)
+    let count = if wide { cells.len() / 2 } else { cells.len() }
+    // Constants are changed now.
+    if !wide && !to_wide && cells.len() <= 4 {
+        let all: Vec<u32> = []
+        for one in cells { if c.known(one) is .Some(v) { all.push(convert(v, is_real, c.types[a].more == 1 && x == .Whole, y, c.types[b].n, c.types[b].more == 1)) } }
+        if all.len() == cells.len() { return [c.m.word(v) for v in all] }
+    }
+    let from = c.flat(in_cells(a, cells))
+    let n = count.to_u32()
+    let to = c.m.cells(if to_wide { 2 * n } else { n })
+    let sign = x == .Whole && c.types[a].more == 1
+    let bits = c.types[a].n
+    if y == .Bool {
+        if is_real { c.m.emit(.FNe, to, n, from, c.m.spread(c.m.word(0), n), 0, 0) } else if wide { for i in 0..n { c.m.emit(.WNe, to + i, 1, from + 2 * i, c.m.wide(0), 0, 0) } } else { c.m.emit(.Ne, to, n, from, c.m.spread(c.m.word(0), n), 0, 0) }
+        return row(to, n)
+    }
+    if is_real {
+        if to_wide {
+            c.m.emit(.WOfF, to, 2 * n, from, 0, 0, c.types[b].more)
+            return row(to, 2 * n)
+        }
+        c.m.emit(if c.types[b].more == 1 { .ToS } else { .ToU }, to, n, from, 0, 0, 0)
+        if c.types[b].n < 32 { c.m.emit(.Low, to, n, to, 0, 0, c.types[b].n) }
+        return row(to, n)
+    }
+    if wide {
+        if to_real { c.m.emit(.WToF, to, n, from, 0, 0, if sign { 1 } else { 0 }) } else {
+            if to_wide { return cells.to_vec() }
+            for i in 0..n { c.m.carry(to + i, from + 2 * i, 1) }
+            if c.types[b].n < 32 { c.m.emit(.Low, to, n, to, 0, 0, c.types[b].n) }
+        }
+        return row(to, n)
+    }
+    let base = from
+    if sign && bits < 32 {
+        base = c.m.cells(n)
+        c.m.emit(.SignFrom, base, n, from, 0, 0, bits)
+    }
+    if to_real { c.m.emit(if sign { .FromS } else { .FromU }, to, n, base, 0, 0, 0) } else if to_wide {
+        c.m.emit(if sign { .WideS } else { .WideU }, to, 2 * n, base, 0, 0, 0)
+        return row(to, 2 * n)
+    } else if c.types[b].n < 32 { c.m.emit(.Low, to, n, base, 0, 0, c.types[b].n) } else { c.m.carry(to, base, n) }
+    row(to, n)
+}
+/// The same for a constant.
+fn convert(v: u32, real: bool, sign: bool, to: Kind, bits: u64, to_sign: bool) -> u32 {
+    let f = f32.from_bits(v)
+    if to == .Bool { return if real { if f != 0.0f32 { 1 } else { 0 } } else if v != 0 { 1 } else { 0 } }
+    if to == .Real || to == .Half { return if real { v } else if sign { v.to_i32().to_f32().to_bits() } else { v.to_f32().to_bits() } }
+    let w = if real { if to_sign { f.to_i32().to_u32() } else { f.to_u32() } } else { v }
+    if bits < 32 { w & ((1u32 << bits.to_u32()) - 1) } else { w }
+}
+
+// ---- expressions ----
+
+/// How tightly each sign binds.
+fn tight(t: str) -> u64 {
+    match t {
+        "||" => 3
+        "&&" => 4
+        "|" => 5
+        "^" => 6
+        "&" => 7
+        "==" | "!=" => 8
+        "<" | ">" | "<=" | ">=" => 9
+        "<<" | ">>" => 10
+        "+" | "-" => 11
+        "*" | "/" | "%" => 12
+        _ => 0
+    }
+}
+
+fn Compiler.expression(mut c: Compiler) -> Val needs { std.Unsafe, k.Sys } {
+    let v = c.level(0)
+    while c.is(",") {
+        c.step()
+        v = c.level(0)
+    }
+    v
+}
+
+/// An expression of signs that bind at least so tightly: 0 all of them, 2 no assignments.
+fn Compiler.level(mut c: Compiler, from: u64) -> Val needs { std.Unsafe, k.Sys } {
+    c.depth += 1
+    if c.depth > 200 {
+        c.fail("too deep")
+        c.depth -= 1
+        return c.nothing()
+    }
+    let v = c.unary()
+    loop {
+        let t = c.text()
+        if c.w[c.i].kind != .Sign { break }
+        let how = tight(t)
+        if how > 0 && how >= from {
+            c.step()
+            if how == 3 || how == 4 {
+                v = c.either(v, how == 3)
+                continue
+            }
+            let w = c.level(how + 1)
+            v = c.binary(t, v, w)
+            continue
+        }
+        if t == "?" && from <= 2 {
+            c.step()
+            v = c.choice(v)
+            continue
+        }
+        if from == 0 && (t == "=" || t.len() >= 2 && t.ends_with("=") && tight(t) == 0) {
+            c.step()
+            let w = c.level(0)
+            if t != "=" {
+                let sign = t[0..t.len() - 1].clone()
+                w = c.binary(sign, v, w)
+            }
+            c.put(v, w)
+            continue
+        }
+        break
+    }
+    c.depth -= 1
+    v
+}
+
+/// Steps that were written since `from` and may as well run for lanes that did not ask for them.
+fn Compiler.harmless(c: Compiler, from: u64, blocks: u64) -> bool {
+    if c.m.made.starts.len() != blocks || c.m.over { return false }
+    for i in from..c.m.made.steps.len() {
+        let op = c.m.made.steps[i].op
+        if [gpu.code.Op.Load, .Store, .Change, .Sample, .Read, .Write].any({ o => o == op }) { return false }
+    }
+    c.m.made.steps.len() - from < 24
+}
+/// `&&` and `||`: the right side only runs where it is asked for, if it reads memory.
+fn Compiler.either(mut c: Compiler, left: Val, or: bool) -> Val needs { std.Unsafe, k.Sys } {
+    let a = c.change(left, BOOL).cells[0..].to_vec()
+    if a.is_empty() { return c.nothing() }
+    let (from, blocks, at, cells) = (c.m.made.steps.len(), c.m.made.starts.len(), c.i, c.m.made.cells)
+    let w = c.level(if or { 4 } else { 5 })
+    let b = c.change(w, BOOL)
+    if b.cells.is_empty() { return c.nothing() }
+    if c.harmless(from, blocks) {
+        let to = c.m.cells(1)
+        c.m.emit(if or { .Or } else { .And }, to, 1, a[0], b.cells[0], 0, 0)
+        return in_cells(BOOL, [to])
+    }
+    let _ = cells
+    if !c.back_to(from, blocks) { c.fail("a choice in a choice") }
+    c.i = at
+    let to = c.m.cells(1)
+    c.m.carry(to, a[0], 1)
+    let (more, done) = (c.m.label(), c.m.label())
+    if or { c.m.branch(a[0], done, more) } else { c.m.branch(a[0], more, done) }
+    c.m.place(more)
+    let again = c.level(if or { 4 } else { 5 })
+    let b2 = c.change(again, BOOL)
+    c.m.carry(to, b2.cells[0], 1)
+    c.m.place(done)
+    in_cells(BOOL, [to])
+}
+/// Forgets steps written since. Labels stay: nobody goes to them.
+fn Compiler.back_to(mut c: Compiler, steps: u64, blocks: u64) -> bool {
+    c.m.made.steps.truncate(steps)
+    c.m.made.starts.truncate(blocks)
+    c.m.placed.truncate(blocks)
+    c.m.over = false
+    true
+}
+fn Compiler.choice(mut c: Compiler, ask: Val) -> Val needs { std.Unsafe, k.Sys } {
+    let a = c.change(ask, c.vector(BOOL, c.count(ask.type_)))
+    let (from, blocks, at) = (c.m.made.steps.len(), c.m.made.starts.len(), c.i)
+    let left = c.level(0)
+    let x = c.value(left)
+    c.want(":")
+    let right = c.level(2)
+    let y = c.value(right)
+    let t = c.common(x.type_, y.type_)
+    if a.cells.len() > 1 || c.harmless(from, blocks) {
+        let (p, q) = (c.change(x, t), c.change(y, t))
+        let (yes, no) = (c.flat(p), c.flat(q))
+        let n = c.cells(t)
+        let to = c.m.cells(n)
+        let ask_ = c.flat(a)
+        let done: u32 = 0
+        while done < n {
+            let many = std.num.min(n - done, gpu.code.MOST)
+            c.m.emit(.Select, to + done, many, ask_, yes + done, no + done, if a.cells.len() > 1 { 1 } else { 0 })
+            done += many
+        }
+        return in_cells(t, row(to, n))
+    }
+    let _ = c.back_to(from, blocks)
+    c.i = at
+    let to = c.m.cells(c.cells(t))
+    let place = in_cells(t, row(to, c.cells(t)))
+    let (yes, no, done) = (c.m.label(), c.m.label(), c.m.label())
+    c.m.branch(a.cells[0], yes, no)
+    c.m.place(yes)
+    let p = c.level(0)
+    c.put(place, p)
+    c.m.jump(done)
+    c.m.place(no)
+    c.want(":")
+    let q = c.level(2)
+    c.put(place, q)
+    c.m.place(done)
+    place
+}
+
+/// The type that two are changed to when they meet.
+fn Compiler.common(mut c: Compiler, a: u64, b: u64) -> u64 {
+    if a == b { return a }
+    if c.kind(a) == .Struct || c.kind(a) == .Pointer || c.kind(a) == .Array { return a }
+    if c.kind(b) == .Pointer { return b }
+    let (x, y) = (c.element(a), c.element(b))
+    let (n, m) = (c.count(a), c.count(b))
+    // Numbers of a vector decide for one alone beside it.
+    let one = if n > 1 && m == 1 && (c.is_real(x) || !c.is_real(y)) { x } else if m > 1 && n == 1 && (c.is_real(y) || !c.is_real(x)) { y } else { c.wider(x, y) }
+    if c.kind(a) == .Matrix { return a }
+    if c.kind(b) == .Matrix { return b }
+    c.vector(one, std.num.max(n, m))
+}
+fn Compiler.is_real(c: Compiler, t: u64) -> bool { c.kind(t) == .Real || c.kind(t) == .Half }
+fn Compiler.wider(c: Compiler, x: u64, y: u64) -> u64 {
+    if x == y { return if c.kind(x) == .Whole && c.types[x].n < 32 || x == BOOL { INT } else { x } }
+    if x == REAL || y == REAL { return REAL }
+    if x == HALF || y == HALF { return HALF }
+    if x == ULONG || y == ULONG { return ULONG }
+    if x == LONG || y == LONG { return LONG }
+    if x == UINT || y == UINT { UINT } else { INT }
+}
+
+fn Compiler.binary(mut c: Compiler, t: str, left: Val, right: Val) -> Val {
+    let (a, b) = (c.value(left), c.value(right))
+    if a.cells.is_empty() || b.cells.is_empty() {
+        c.fail("nothing to compute with '$t'")
+        return c.nothing()
+    }
+    if t == "*" && (c.kind(a.type_) == .Matrix || c.kind(b.type_) == .Matrix) && c.count(a.type_) > 1 && c.count(b.type_) > 1 { return c.times(a, b) }
+    if c.kind(a.type_) == .Pointer { return c.step_pointer(a, b, t) }
+    let shift = t == "<<" || t == ">>"
+    let type_ = if shift { c.vector(c.wider(c.element(a.type_), c.element(a.type_)), std.num.max(c.count(a.type_), c.count(b.type_))) } else { c.common(a.type_, b.type_) }
+    // Two small numbers of one kind stay so in vectors.
+    if !shift && c.count(a.type_) > 1 && a.type_ == b.type_ { type_ = a.type_ }
+    // One number beside a matrix goes to each of its own.
+    let spread = c.kind(type_) == .Matrix && (c.count(a.type_) == 1 || c.count(b.type_) == 1)
+    let flat_type = if spread { c.vector(c.element(type_), c.count(type_)) } else { type_ }
+    let x = if spread && c.count(a.type_) == 1 { c.change(a, flat_type) } else { c.change(a, type_) }
+    let y = if spread && c.count(b.type_) == 1 { c.change(b, flat_type) } else { c.change(b, type_) }
+    let of = c.element(type_)
+    let n = c.count(type_).to_u32()
+    let real = c.is_real(of)
+    let sign = c.types[of].more == 1 && c.kind(of) == .Whole
+    let bits = if c.kind(of) == .Bool { 32 } else { c.types[of].n }
+    let compares = tight(t) == 8 || tight(t) == 9
+    if x.cells.len() <= 4 && bits <= 32 {
+        // What is known is computed now.
+        let all: Vec<u32> = []
+        for i in 0..x.cells.len() { if c.known(x.cells[i]) is .Some(v) { if c.known(y.cells[i]) is .Some(w) { if compute(t, v, w, real, sign) is .Some(r) { all.push(if !real && bits < 32 && !compares { r & ((1u32 << bits.to_u32()) - 1) } else { r }) } } } }
+        if all.len() == x.cells.len() {
+            let cells = [c.m.word(v) for v in all]
+            return in_cells(if compares { c.vector(BOOL, n.to_u64()) } else { type_ }, cells)
+        }
+    }
+    let (p, q) = (c.flat(x), c.flat(y))
+    if bits == 64 {
+        let to = c.m.cells(if compares { n } else { 2 * n })
+        let turned = t == ">" || t == ">="
+        c.m.emit(match t {
+            "+" => .WAdd
+            "-" => .WSub
+            "*" => .WMul
+            "/" => if sign { .WDivS } else { .WDivU }
+            "%" => if sign { .WRemS } else { .WRemU }
+            "&" => .WAnd
+            "|" => .WOr
+            "^" => .WXor
+            "<<" => .WShl
+            ">>" => if sign { .WShrS } else { .WShrU }
+            "==" => .WEq
+            "!=" => .WNe
+            "<" | ">" => if sign { .WLtS } else { .WLtU }
+            _ => if sign { .WLeS } else { .WLeU }
+        }, to, if compares { n } else { 2 * n }, if turned { q } else { p }, if turned { p } else { q }, 0, 0)
+        return in_cells(if compares { c.vector(BOOL, n.to_u64()) } else { type_ }, row(to, if compares { n } else { 2 * n }))
+    }
+    let to = c.m.cells(n)
+    if !real && sign && bits < 32 && (t == "/" || t == "%" || t == ">>" || compares) {
+        let (r, s) = (c.m.cells(n), c.m.cells(n))
+        c.m.emit(.SignFrom, r, n, p, 0, 0, bits)
+        c.m.emit(.SignFrom, s, n, q, 0, 0, bits)
+        p = r
+        q = s
+    }
+    let turned = t == ">" || t == ">="
+    let op: gpu.code.Op = match t {
+        "+" => if real { .Add } else { .IAdd }
+        "-" => if real { .Sub } else { .ISub }
+        "*" => if real { .Mul } else { .IMul }
+        "/" => if real { .Div } else if sign { .DivS } else { .DivU }
+        "%" => if real { .Rem } else if sign { .RemS } else { .RemU }
+        "&" => .And
+        "|" => .Or
+        "^" => .Xor
+        "<<" => .Shl
+        ">>" => if sign { .ShrS } else { .ShrU }
+        "==" => if real { .FEq } else { .Eq }
+        "!=" => if real { .FNe } else { .Ne }
+        "<" | ">" => if real { .FLt } else if sign { .LtS } else { .LtU }
+        _ => if real { .FLe } else if sign { .LeS } else { .LeU }
+    }
+    c.m.emit(op, to, n, if turned { q } else { p }, if turned { p } else { q }, 0, 0)
+    if !real && bits < 32 && !compares { c.m.emit(.Low, to, n, to, 0, 0, bits) }
+    in_cells(if compares { c.vector(BOOL, n.to_u64()) } else { type_ }, row(to, n))
+}
+fn compute(t: str, a: u32, b: u32, real: bool, sign: bool) -> Option<u32> {
+    if real {
+        let (x, y) = (f32.from_bits(a), f32.from_bits(b))
+        return match t {
+            "+" => .Some((x + y).to_bits())
+            "-" => .Some((x - y).to_bits())
+            "*" => .Some((x * y).to_bits())
+            "/" => .Some((x / y).to_bits())
+            "<" => .Some(truth_of(x < y))
+            ">" => .Some(truth_of(x > y))
+            "<=" => .Some(truth_of(x <= y))
+            ">=" => .Some(truth_of(x >= y))
+            "==" => .Some(truth_of(x == y))
+            "!=" => .Some(truth_of(x != y))
+            _ => .None
+        }
+    }
+    let (x, y) = (a.to_i32(), b.to_i32())
+    match t {
+        "+" => .Some(a.wrapping_add(b))
+        "-" => .Some(a.wrapping_sub(b))
+        "*" => .Some(a.wrapping_mul(b))
+        "/" => if b == 0 { .None } else if sign { .Some((x.to_i64() / y.to_i64()).to_u64().to_u32()) } else { .Some(a / b) }
+        "%" => if b == 0 { .None } else if sign { .Some((x.to_i64() % y.to_i64()).to_u64().to_u32()) } else { .Some(a % b) }
+        "&" => .Some(a & b)
+        "|" => .Some(a | b)
+        "^" => .Some(a ^ b)
+        "<<" => .Some(a << (b & 31))
+        ">>" => .Some(if sign { (x >> (y & 31)).to_u32() } else { a >> (b & 31) })
+        "==" => .Some(truth_of(a == b))
+        "!=" => .Some(truth_of(a != b))
+        "<" => .Some(truth_of(if sign { x < y } else { a < b }))
+        ">" => .Some(truth_of(if sign { x > y } else { a > b }))
+        "<=" => .Some(truth_of(if sign { x <= y } else { a <= b }))
+        ">=" => .Some(truth_of(if sign { x >= y } else { a >= b }))
+        _ => .None
+    }
+}
+fn truth_of(v: bool) -> u32 { if v { 1 } else { 0 } }
+
+/// Matrices with vectors and each other.
+fn Compiler.times(mut c: Compiler, a: Val, b: Val) -> Val {
+    let of = c.wider(c.element(a.type_), c.element(b.type_))
+    let (left, right) = (c.kind(a.type_) == .Matrix, c.kind(b.type_) == .Matrix)
+    // A vector is one column on the right, one row on the left.
+    let rows = if left { c.types[a.type_].more } else { 1 }
+    let inner = if left { c.types[a.type_].n } else { c.count(a.type_) }
+    let columns = if right { c.types[b.type_].n } else { 1 }
+    let out: Vec<u32> = []
+    for j in 0..columns { for i in 0..rows {
+        let (p, q): (Vec<u32>, Vec<u32>) = ([], [])
+        for x in 0..inner {
+            p.push(a.cells[x * rows + i])
+            q.push(b.cells[j * inner + x])
+        }
+        let (s, t) = (c.flat(in_cells(of, p)), c.flat(in_cells(of, q)))
+        let to = c.m.cells(1)
+        c.m.emit(.Dot, to, 1, s, t, 0, inner)
+        out.push(to)
+    } }
+    let t = if left && right { c.make(.Matrix, columns, rows, of) } else { c.vector(of, std.num.max(rows, columns)) }
+    in_cells(t, out)
+}
+/// A pointer and a number of things to step over.
+fn Compiler.step_pointer(mut c: Compiler, a: Val, b: Val, t: str) -> Val {
+    let of = c.types[a.type_].of
+    let from = c.flat(a)
+    if t == "+" || t == "-" {
+        let far = c.index(b)
+        let to = c.m.cells(2)
+        let size = c.stride(of)
+        c.m.emit(.Place, to, 2, from, far.0, far.1, if t == "-" { 0u64.wrapping_sub(size) } else { size })
+        return in_cells(a.type_, row(to, 2))
+    }
+    let to = c.m.cells(1)
+    let other = c.flat(c.change(b, ULONG))
+    c.m.emit(if t == "!=" { .WNe } else { .WEq }, to, 1, from, other, 0, 0)
+    in_cells(BOOL, [to])
+}
+fn Compiler.stride(c: Compiler, t: u64) -> u64 {
+    let (size, line) = c.size(t)
+    k.round_up(size, line)
+}
+/// A number that counts things: its cells, and 1 if it has 64 bits.
+fn Compiler.index(mut c: Compiler, v: Val) -> (u32, u32) {
+    let x = c.value(v)
+    if c.kind(x.type_) == .Whole && c.types[x.type_].n == 64 { return (c.flat(x), 1) }
+    (c.flat(c.change(x, if x.type_ == UINT { UINT } else { INT })), 0)
+}
+
+fn Compiler.unary(mut c: Compiler) -> Val needs { std.Unsafe, k.Sys } {
+    let t = c.text()
+    if c.w[c.i].kind == .Sign {
+        match t {
+            "-" | "+" => {
+                c.step()
+                let v = c.value(c.unary())
+                if t == "+" || v.cells.is_empty() { return v }
+                let of = c.element(v.type_)
+                if c.is_real(of) {
+                    let known: Vec<u32> = []
+                    for one in v.cells { if c.known(one) is .Some(w) { known.push(w ^ 0x8000_0000) } }
+                    if known.len() == v.cells.len() && known.len() <= 4 { return in_cells(v.type_, [c.m.word(w) for w in known]) }
+                    let from = c.flat(v)
+                    let to = c.m.new(.Neg, v.cells.len().to_u32(), from, 0, 0)
+                    return in_cells(v.type_, row(to, v.cells.len().to_u32()))
+                }
+                let zero = in_cells(INT, [c.m.word(0)])
+                return c.binary("-", c.change(zero, v.type_), v)
+            }
+            "!" => {
+                c.step()
+                let v = c.unary()
+                let b = c.change(v, c.vector(BOOL, c.count(v.type_)))
+                let n = b.cells.len().to_u32()
+                let from = c.flat(b)
+                return in_cells(b.type_, row(c.m.new(.Not, n, from, 0, 0), n))
+            }
+            "~" => {
+                c.step()
+                let v = c.value(c.unary())
+                let all = in_cells(INT, [c.m.word(std.u32.MAX)])
+                return c.binary("^", v, c.change(all, v.type_))
+            }
+            "*" => {
+                c.step()
+                let v = c.value(c.unary())
+                if c.kind(v.type_) != .Pointer {
+                    c.fail("this is no pointer")
+                    return c.nothing()
+                }
+                return in_memory(c.types[v.type_].of, c.flat(v), 0)
+            }
+            "&" => {
+                c.step()
+                let v = c.unary()
+                if !v.memory {
+                    c.fail("something without an address")
+                    return c.nothing()
+                }
+                let t = c.make(.Pointer, 0, 0, v.type_)
+                if v.far == 0 { return in_cells(t, row(v.at, 2)) }
+                let to = c.m.new(.WAdd, 2, v.at, c.m.wide(v.far), 0)
+                return in_cells(t, row(to, 2))
+            }
+            "++" | "--" => {
+                c.step()
+                let v = c.unary()
+                let one = in_cells(INT, [c.m.word(1)])
+                let next = c.binary(if t == "++" { "+" } else { "-" }, v, one)
+                c.put(v, next)
+                return v
+            }
+            "(" => {
+                // A cast, or an expression in brackets.
+                let was = c.i
+                c.step()
+                if c.at_type() {
+                    let base = c.type_()
+                    let (type_, name) = c.declarator(base)
+                    if c.is(")") && name.is_empty() {
+                        c.step()
+                        if c.is("{") { return c.braces(type_) }
+                        let v = c.unary()
+                        return c.change(v, type_)
+                    }
+                    c.i = was
+                    c.step()
+                }
+                let v = c.expression()
+                c.want(")")
+                return c.after(v)
+            }
+            "{" => return c.braces(VOID)
+            _ => {
+                c.fail("'$t' was not expected")
+                return c.nothing()
+            }
+        }
+    }
+    if c.over() {
+        c.fail("the source ends too early")
+        return c.nothing()
+    }
+    let first = c.first()
+    c.after(first)
+}
+
+fn real_of(t: str) -> f32 {
+    let s = t.clone()
+    while s.ends_with("f") || s.ends_with("F") || s.ends_with("h") || s.ends_with("H") || s.ends_with("L") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with(".") { s = "${s}0" }
+    if s.starts_with(".") { s = "0$s" }
+    s = std.text.replace(s, ".e", ".0e")
+    let v = std.num.parse_f64(s) ?? 0.0
+    v.to_f32()
+}
+
+/// Numbers, names, calls and what makes a value of a type.
+fn Compiler.first(mut c: Compiler) -> Val needs { std.Unsafe, k.Sys } {
+    let word = c.w[c.i].clone()
+    if word.kind == .Real {
+        c.step()
+        return in_cells(if word.text.ends_with("h") { HALF } else { REAL }, [c.m.real(real_of(word.text))])
+    }
+    if word.kind == .Whole {
+        c.step()
+        let v = gpu.words.whole(word.text)
+        let u = word.text.contains("u") || word.text.contains("U") || v > 0x7fff_ffff
+        if v > 0xffff_ffff { return in_cells(ULONG, row(c.m.wide(v), 2)) }
+        return in_cells(if u { UINT } else { INT }, [c.m.word(v.to_u32())])
+    }
+    if (c.is("metal") || c.is("simd")) && c.next(1) == "::" {
+        c.step()
+        c.step()
+    }
+    let t = c.text()
+    if t == "true" || t == "false" {
+        c.step()
+        return in_cells(BOOL, [c.m.word(if t == "true" { 1 } else { 0 })])
+    }
+    if t == "static_cast" || t == "reinterpret_cast" || t == "as_type" {
+        c.step()
+        c.want("<")
+        let base = c.type_()
+        let (type_, _) = c.declarator(base)
+        c.want(">")
+        c.want("(")
+        let v = c.expression()
+        c.want(")")
+        return if t == "as_type" { c.same_bits(v, type_) } else { c.change(v, type_) }
+    }
+    if t == "sizeof" {
+        c.step()
+        c.want("(")
+        let size: u64 = 0
+        if c.at_type() {
+            let base = c.type_()
+            size = c.stride(c.declarator(base).0)
+        } else { size = c.stride(c.expression().type_) }
+        c.want(")")
+        return in_cells(UINT, [c.m.word(size.to_u32())])
+    }
+    // The nearest name wins.
+    let i = c.names.len()
+    while i > 0 {
+        i -= 1
+        if c.names[i].name == t && !(c.next(1) == "(" && c.kind(c.names[i].value.type_) != .Texture && c.is_function(t)) {
+            c.step()
+            return c.names[i].value.clone()
+        }
+    }
+    if c.at_type() {
+        let type_ = c.type_()
+        if c.is("(") {
+            c.step()
+            let given: Vec<Val> = []
+            while !c.over() && !c.is(")") {
+                let v = c.level(0)
+                given.push(c.value(v))
+                if !c.take(",") { break }
+            }
+            c.want(")")
+            return c.construct(type_, given)
+        }
+        if c.is("{") { return c.braces(type_) }
+        c.fail("'${c.text()}' after a type")
+        return c.nothing()
+    }
+    if c.next(1) == "(" || c.next(1) == "<" {
+        c.step()
+        return c.call(t)
+    }
+    if named_number(t) is .Some(v) {
+        c.step()
+        return in_cells(if t.ends_with("_H") { HALF } else if t.contains("INT") || t.contains("CHAR") { if t.starts_with("U") { UINT } else { INT } } else { REAL }, [c.m.word(v)])
+    }
+    // `access::write`, `filter::linear`: only the last word says anything.
+    if c.next(1) == "::" {
+        c.step()
+        c.step()
+        return c.first()
+    }
+    c.fail("'$t' is not known")
+    c.nothing()
+}
+fn named_number(t: str) -> Option<u32> {
+    let base = if t.ends_with("_F") || t.ends_with("_H") { t[0..t.len() - 2].clone() } else { t.clone() }
+    let v: f32 = match base {
+        "M_PI" => 3.1415927
+        "M_PI_2" => 1.5707964
+        "M_PI_4" => 0.7853982
+        "M_1_PI" => 0.31830987
+        "M_2_PI" => 0.63661975
+        "M_2_SQRTPI" => 1.1283792
+        "M_SQRT2" => 1.4142135
+        "M_SQRT1_2" => 0.70710677
+        "M_E" => 2.7182817
+        "M_LN2" => 0.6931472
+        "M_LN10" => 2.3025851
+        "M_LOG2E" => 1.442695
+        "M_LOG10E" => 0.4342945
+        "INFINITY" | "HUGE_VALF" => return .Some(0x7f80_0000)
+        "NAN" => return .Some(0x7fc0_0000)
+        "FLT_MAX" | "MAXFLOAT" => return .Some(0x7f7f_ffff)
+        "FLT_MIN" => return .Some(0x0080_0000)
+        "FLT_EPSILON" => return .Some(0x3400_0000)
+        "HALF_MAX" => 65504.0
+        "INT_MAX" => return .Some(0x7fff_ffff)
+        "INT_MIN" => return .Some(0x8000_0000)
+        "UINT_MAX" => return .Some(0xffff_ffff)
+        "UCHAR_MAX" => return .Some(255)
+        "USHRT_MAX" => return .Some(65535)
+        _ => return .None
+    }
+    .Some(v.to_bits())
+}
+fn Compiler.is_function(c: Compiler, t: str) -> bool { c.functions.any({ f => f.name == t }) }
+
+/// `float4(a.xy, 0, 1)`: the numbers of all that is given, one after the other.
+fn Compiler.construct(mut c: Compiler, t: u64, given: [Val]) -> Val {
+    let kind = c.kind(t)
+    if given.is_empty() { return in_cells(t, [c.m.word(0) for i in 0..c.cells(t)]) }
+    if kind == .Struct || kind == .Array {
+        if given.len() == 1 && given[0].type_ == t { return given[0].clone() }
+        let cells: Vec<u32> = []
+        let n = if kind == .Struct { c.types[t].fields.len() } else { c.types[t].n }
+        for i in 0..n {
+            let inner = if kind == .Struct { c.types[t].fields[i].type_ } else { c.types[t].of }
+            if i < given.len() { for one in c.change(given[i], inner).cells { cells.push(one) } } else { for j in 0..c.cells(inner) { cells.push(c.m.word(0)) } }
+        }
+        return in_cells(t, cells)
+    }
+    if given.len() == 1 {
+        let v = given[0].clone()
+        if kind == .Matrix && c.kind(v.type_) == .Matrix {
+            // A part of it, and ones where there was nothing.
+            let (n, rows, had, tall) = (c.types[t].n, c.types[t].more, c.types[v.type_].n, c.types[v.type_].more)
+            let (zero, one) = (c.m.word(0), c.m.real(1.0))
+            return in_cells(t, [if i / rows < had && i % rows < tall { v.cells[i / rows * tall + i % rows] } else if i / rows == i % rows { one } else { zero } for i in 0..n * rows])
+        }
+        return c.change(v, t)
+    }
+    let of = c.element(t)
+    let cells: Vec<u32> = []
+    for v in given { for one in c.change_cells(v.cells, c.element(v.type_), of) { cells.push(one) } }
+    if cells.len().to_u32() < c.cells(t) { c.fail("too few numbers for a vector") }
+    in_cells(t, cells[0..std.num.min(cells.len(), c.cells(t).to_u64())])
+}
+/// `{ a, b, … }` for a type.
+fn Compiler.braces(mut c: Compiler, t: u64) -> Val needs { std.Unsafe, k.Sys } {
+    c.want("{")
+    let given: Vec<Val> = []
+    while !c.over() && !c.is("}") {
+        // `.name = value` in the order of the fields.
+        if c.is(".") {
+            c.step()
+            c.step()
+            c.want("=")
+        }
+        let i = given.len()
+        let inner = if c.kind(t) == .Struct && i < c.types[t].fields.len() { c.types[t].fields[i].type_ } else if c.kind(t) == .Array || c.kind(t) == .Matrix { if c.kind(t) == .Matrix { c.vector(c.types[t].of, c.types[t].more) } else { c.types[t].of } } else { REAL }
+        let v = if c.is("{") { c.braces(inner) } else { c.level(0) }
+        given.push(c.value(v))
+        if !c.take(",") { break }
+    }
+    c.want("}")
+    if t == VOID { return if given.is_empty() { c.nothing() } else { given[0].clone() } }
+    // An array whose size nobody said.
+    let type_ = if c.kind(t) == .Array && c.types[t].n == 0 { c.make(.Array, given.len(), 0, c.types[t].of) } else { t }
+    c.construct(type_, given)
+}
+/// The same bits as another type.
+fn Compiler.same_bits(mut c: Compiler, from: Val, t: u64) -> Val {
+    let v = c.value(from)
+    if c.cells(t).to_u64() == v.cells.len() && c.kind(c.element(t)) != .Half && c.kind(c.element(v.type_)) != .Half { return Val { type_: t, ..v } }
+    let at = c.room_for(16)
+    c.put(in_memory(v.type_, at, 0), v)
+    c.value(in_memory(t, at, 0))
+}
+/// Memory of each lane's own: the cells with its address.
+fn Compiler.room_for(mut c: Compiler, bytes: u64) -> u32 {
+    let at = c.m.cells(2)
+    c.m.made.room = k.round_up(c.m.made.room, 16)
+    c.own.push((at, c.m.made.room))
+    c.m.made.room += bytes
+    at
+}
+
+/// What follows a value: `.xy`, `[i]`, `->name`, `++`, and the functions of textures.
+fn Compiler.after(mut c: Compiler, from: Val) -> Val needs { std.Unsafe, k.Sys } {
+    let v = from.clone()
+    loop {
+        if c.is(".") || c.is("->") {
+            if c.is("->") {
+                let p = c.value(v)
+                v = in_memory(c.types[p.type_].of, c.flat(p), 0)
+            }
+            c.step()
+            let name = c.text()
+            c.step()
+            if c.kind(v.type_) == .Texture {
+                v = c.texture(v, name)
+                continue
+            }
+            v = c.member(v, name)
+            continue
+        }
+        if c.is("[") && c.next(1) != "[" {
+            c.step()
+            let i = c.expression()
+            c.want("]")
+            v = c.item(v, i)
+            continue
+        }
+        if c.is("++") || c.is("--") {
+            let t = c.text()
+            c.step()
+            let was = c.value(v)
+            let n = was.cells.len().to_u32()
+            let hold = c.m.cells(n)
+            c.put_cells(row(hold, n), was.cells)
+            let one = in_cells(INT, [c.m.word(1)])
+            let next = c.binary(if t == "++" { "+" } else { "-" }, in_cells(was.type_, row(hold, n)), one)
+            c.put(v, next)
+            return in_cells(was.type_, row(hold, n))
+        }
+        return v
+    }
+}
+fn Compiler.member(mut c: Compiler, v: Val, name: str) -> Val {
+    let t = v.type_
+    if c.kind(t) == .Struct {
+        let (far, cell): (u64, u32) = (0, 0)
+        for f in c.types[t].fields.clone() {
+            let (size, line) = c.size(f.type_)
+            if c.types[t].more == 0 { far = k.round_up(far, line) }
+            let n = c.cells(f.type_)
+            if f.name == name { return if v.memory { in_memory(f.type_, v.at, v.far + far) } else { in_cells(f.type_, v.cells[cell.to_u64()..(cell + n).to_u64()]) } }
+            far += size
+            cell += n
+        }
+        c.fail("there is no '$name' in ${c.types[t].name}")
+        return c.nothing()
+    }
+    if c.kind(t) != .Vector && !(name.len() <= 4 && c.count(t) == 1) {
+        c.fail("there is no '$name' in this")
+        return c.nothing()
+    }
+    let picks: Vec<u64> = []
+    for i in 0..name.len() {
+        let p: u64 = match name.byte(i) { 'x' | 'r' | 's' => 0, 'y' | 'g' | 't' => 1, 'z' | 'b' | 'p' => 2, 'w' | 'a' | 'q' => 3, _ => 9 }
+        if p >= c.count(t) {
+            c.fail("there is no '$name' in a vector of ${c.count(t)}")
+            return c.nothing()
+        }
+        picks.push(p)
+    }
+    let of = c.element(t)
+    let to = c.vector(of, picks.len())
+    if v.memory {
+        let size = c.size(of).0
+        let out = in_memory(to, v.at, v.far)
+        out.each = [if v.each.is_empty() { p * size } else { v.each[p] } for p in picks]
+        return out
+    }
+    let n = c.cells(of).to_u64()
+    let cells: Vec<u32> = []
+    for p in picks { for j in 0..n { cells.push(v.cells[p * n + j]) } }
+    in_cells(to, cells)
+}
+fn Compiler.item(mut c: Compiler, v: Val, i: Val) -> Val {
+    let t = v.type_
+    let kind = c.kind(t)
+    let (of, base) = if kind == .Pointer { (c.types[t].of, in_memory(c.types[t].of, c.flat(c.value(v)), 0)) } else if kind == .Matrix { (c.vector(c.types[t].of, c.types[t].more), v.clone()) } else { (c.types[t].of, v.clone()) }
+    let index = c.value(i)
+    if index.cells.is_empty() || kind != .Pointer && kind != .Array && kind != .Vector && kind != .Matrix {
+        c.fail("this has no numbered parts")
+        return c.nothing()
+    }
+    let stride = if kind == .Matrix { c.size(t).0 / c.types[t].n } else if kind == .Vector { c.size(of).0 } else { c.stride(of) }
+    if index.cells.len() == 1 && c.known(index.cells[0]) is .Some(at) {
+        let far = at.to_i32().to_i64().to_u64()
+        if base.memory { return in_memory(of, base.at, base.far.wrapping_add(far.wrapping_mul(stride))) }
+        let n = c.cells(of).to_u64()
+        if (far + 1) * n > base.cells.len() {
+            c.fail("there are not so many")
+            return c.nothing()
+        }
+        return in_cells(of, base.cells[far * n..(far + 1) * n])
+    }
+    let (cell, wide) = c.index(index)
+    if !base.memory {
+        if kind == .Vector {
+            let out = in_cells(of, base.cells)
+            out.which = .Some(cell)
+            return out
+        }
+        // Into memory with all of it.
+        let at = c.room_for(c.size(t).0)
+        c.put(in_memory(t, at, 0), base)
+        base = in_memory(t, at, 0)
+    }
+    let to = c.m.cells(2)
+    c.m.emit(.Place, to, 2, base.at, cell, wide, stride)
+    in_memory(of, to, base.far)
+}
+
+/// `texture.sample(…)` and its like.
+fn Compiler.texture(mut c: Compiler, v: Val, name: str) -> Val needs { std.Unsafe, k.Sys } {
+    let given = c.arguments()
+    let t = c.value(v)
+    let at = c.flat(t)
+    let kind = c.types[v.type_].more
+    let of = c.types[v.type_].of
+    let line = c.types[v.type_].n == 1
+    if name.starts_with("get_") {
+        let to = c.m.cells(1)
+        c.m.emit(.SizeOf, to, 1, at, 0, 0, if name == "get_width" { 0 } else if name == "get_height" { 1 } else if name == "get_array_size" { 2 } else { 3 })
+        return in_cells(UINT, [to])
+    }
+    let where_ = c.m.cells(3)
+    let result = c.vector(of, 4)
+    let to = c.m.cells(4)
+    if name == "sample" || name == "sample_compare" {
+        if given.len() < 2 {
+            c.fail("too little for sample")
+            return c.nothing()
+        }
+        let place = c.change(given[1], c.vector(REAL, if line { 1 } else { 2 }))
+        c.put_cells(row(where_, 2), place.cells)
+        if line { c.m.carry(where_ + 1, c.m.real(0.5), 1) }
+        if kind == 1 { c.put_cells([where_ + 2], c.change(given[2], UINT).cells) }
+        // Whole pixels beside it come last.
+        let last = given[given.len() - 1].clone()
+        if given.len() > 2 && last.type_ == c.vector(INT, 2) {
+            let far = c.change(last, c.vector(REAL, 2))
+            let size = c.m.cells(2)
+            c.m.emit(.SizeOf, size, 1, at, 0, 0, 0)
+            c.m.emit(.SizeOf, size + 1, 1, at, 0, 0, 1)
+            c.m.emit(.FromU, size, 2, size, 0, 0, 0)
+            let by = c.m.new(.Div, 2, c.flat(far), size, 0)
+            c.m.emit(.Add, where_, 2, where_, by, 0, 0)
+        }
+        let both = c.m.cells(4)
+        c.m.carry(both, at, 2)
+        c.put_cells(row(both + 2, 2), given[0].cells)
+        c.m.emit(.Sample, to, 4, both, where_, 0, if kind == 1 { 1 } else { 0 })
+        return if kind == 2 { in_cells(REAL, [to]) } else { in_cells(result, row(to, 4)) }
+    }
+    let from: u64 = if name == "write" { 1 } else { 0 }
+    if (name != "read" && name != "write") || given.len() <= from {
+        c.fail("textures cannot '$name'")
+        return c.nothing()
+    }
+    let place = c.change(given[from], c.vector(UINT, if line { 1 } else { 2 }))
+    c.put_cells(row(where_, 2), place.cells)
+    if line { c.m.carry(where_ + 1, c.m.word(0), 1) }
+    if kind == 1 && given.len() > from + 1 { c.put_cells([where_ + 2], c.change(given[from + 1], UINT).cells) }
+    if name == "write" {
+        let color = c.flat(c.change(given[0], result))
+        c.m.emit(.Write, 0, 0, at, where_, color, if kind == 1 { 1 } else { 0 })
+        return c.nothing()
+    }
+    c.m.emit(.Read, to, 4, at, where_, 0, if kind == 1 { 1 } else { 0 })
+    if kind == 2 { in_cells(REAL, [to]) } else { in_cells(result, row(to, 4)) }
+}
+fn Compiler.arguments(mut c: Compiler) -> Vec<Val> needs { std.Unsafe, k.Sys } {
+    c.want("(")
+    let given: Vec<Val> = []
+    while !c.over() && !c.is(")") {
+        let v = c.level(0)
+        given.push(c.value(v))
+        if !c.take(",") { break }
+    }
+    c.want(")")
+    given
+}
+
+// ---- functions that are always there ----
+
+fn Compiler.run(mut c: Compiler, op: gpu.code.Op, given: [Val], t: u64) -> Val {
+    let n = c.count(t).to_u32()
+    let cells: Vec<u32> = []
+    for v in given { cells.push(c.flat(c.change(v, t))) }
+    let to = c.m.cells(n)
+    c.m.emit(op, to, n, cells[0], if cells.len() > 1 { cells[1] } else { 0 }, if cells.len() > 2 { cells[2] } else { 0 }, 0)
+    in_cells(t, row(to, n))
+}
+fn Compiler.dot(mut c: Compiler, a: Val, b: Val) -> Val {
+    let t = c.common(a.type_, b.type_)
+    let (x, y) = (c.flat(c.change(a, t)), c.flat(c.change(b, t)))
+    let to = c.m.cells(1)
+    c.m.emit(.Dot, to, 1, x, y, 0, c.count(t))
+    in_cells(c.element(t), [to])
+}
+
+fn Compiler.call(mut c: Compiler, called: str) -> Val needs { std.Unsafe, k.Sys } {
+    let name = called.clone()
+    if c.is("<") { while !c.over() && !c.is("(") { c.step() } }
+    if c.is_function(name) { return c.inline(name) }
+    if name == "discard_fragment" {
+        c.want("(")
+        c.want(")")
+        c.m.stop(.Drop)
+        let after = c.m.label()
+        c.m.place(after)
+        return c.nothing()
+    }
+    let given = c.arguments()
+    if name.starts_with("fast_") { name = name[5..].clone() }
+    if name == "threadgroup_barrier" || name == "simdgroup_barrier" || name.starts_with("atomic_") {
+        return c.atomic(name, given)
+    }
+    if given.is_empty() {
+        c.fail("the function '$name' is not known")
+        return c.nothing()
+    }
+    // What all are changed to: numbers with a point, unless all are whole.
+    let t = given[0].type_
+    for v in given { t = c.common(t, v.type_) }
+    let of = c.element(t)
+    let real = if c.is_real(of) { t } else { c.vector(REAL, c.count(t)) }
+    let n = c.count(t)
+    let whole = c.kind(of) == .Whole || c.kind(of) == .Bool
+    let sign = whole && c.types[of].more == 1
+    let two = if given.len() > 1 { given[1].clone() } else { c.nothing() }
+    match name {
+        "abs" | "min" | "max" | "clamp" | "median3" | "min3" | "max3" if whole => {
+            // As 32 bits, with their sign.
+            let w = c.vector(if sign { INT } else { UINT }, n)
+            let out = match name {
+                "abs" => if sign { c.run(.AbsS, given, w) } else { given[0].clone() }
+                "min" => c.run(if sign { .MinS } else { .MinU }, given, w)
+                "max" => c.run(if sign { .MaxS } else { .MaxU }, given, w)
+                "min3" | "max3" => {
+                    let op: gpu.code.Op = if name == "min3" { if sign { .MinS } else { .MinU } } else if sign { .MaxS } else { .MaxU }
+                    let part = c.run(op, given[0..2], w)
+                    c.run(op, [part, given[2].clone()], w)
+                }
+                _ => {
+                    let low = c.run(if sign { .MaxS } else { .MaxU }, given[0..2], w)
+                    c.run(if sign { .MinS } else { .MinU }, [low, given[2].clone()], w)
+                }
+            }
+            return c.change(out, t)
+        }
+        "dot" => return c.dot(given[0], two)
+        "length" | "length_squared" | "distance" | "distance_squared" | "normalize" | "fast_length" => {
+            let v = if name.starts_with("distance") { c.binary("-", given[0], two) } else { c.change(given[0], real) }
+            let sum = c.dot(v, v)
+            if name.ends_with("squared") { return sum }
+            if name != "normalize" { return c.run(.Sqrt, [sum.clone()], sum.type_) }
+            let by = c.run(.Rsqrt, [sum.clone()], sum.type_)
+            return c.binary("*", v, by)
+        }
+        "cross" => {
+            let (a, b) = (c.member(given[0], "yzx"), c.member(two, "zxy"))
+            let (d, e) = (c.member(given[0], "zxy"), c.member(two, "yzx"))
+            let (x, y) = (c.binary("*", a, b), c.binary("*", d, e))
+            return c.binary("-", x, y)
+        }
+        "reflect" => {
+            let twice = c.binary("*", c.dot(given[0], two), in_cells(INT, [c.m.word(2)]))
+            return c.binary("-", given[0], c.binary("*", two, twice))
+        }
+        "refract" => {
+            let eta = given[2].clone()
+            let one = in_cells(REAL, [c.m.real(1.0)])
+            let d = c.dot(two, given[0])
+            let r = c.binary("-", one, c.binary("*", c.binary("*", eta, eta), c.binary("-", one, c.binary("*", d, d))))
+            let zero = in_cells(REAL, [c.m.real(0.0)])
+            let root = c.run(.Sqrt, [c.run(.Max, [r.clone(), zero.clone()], REAL)], REAL)
+            let out = c.binary("-", c.binary("*", eta, given[0]), c.binary("*", c.binary("+", c.binary("*", eta, d), root), two))
+            let is = c.binary(">=", r, zero)
+            return c.binary("*", out, c.change(is, REAL))
+        }
+        "faceforward" => {
+            let is = c.change(c.binary("<", c.dot(given[2], two), in_cells(REAL, [c.m.real(0.0)])), REAL)
+            let by = c.binary("-", c.binary("*", is, in_cells(REAL, [c.m.real(2.0)])), in_cells(REAL, [c.m.real(1.0)]))
+            return c.binary("*", given[0], by)
+        }
+        "select" => {
+            // The second where the third says so.
+            let u = c.common(given[0].type_, two.type_)
+            let count = c.count(u)
+            let ask = c.change(given[2], c.vector(BOOL, count))
+            let (a, b, q) = (c.flat(c.change(given[0], u)), c.flat(c.change(two, u)), c.flat(ask))
+            let cells = c.cells(u)
+            let to = c.m.cells(cells)
+            c.m.emit(.Select, to, cells, q, b, a, 1)
+            return in_cells(u, row(to, cells))
+        }
+        "any" | "all" => {
+            let v = c.change(given[0], c.vector(BOOL, n))
+            let out = in_cells(BOOL, [v.cells[0]])
+            for i in 1..v.cells.len() {
+                let to = c.m.new(if name == "any" { .Or } else { .And }, 1, out.cells[0], v.cells[i], 0)
+                out = in_cells(BOOL, [to])
+            }
+            return out
+        }
+        "step" => return c.change(c.binary(">=", c.change(two, real), c.change(given[0], real)), real)
+        "isnan" => return c.binary("!=", given[0], given[0])
+        "isinf" => {
+            let a = c.run(.Abs, given, real)
+            return c.binary("==", a, in_cells(REAL, [c.m.word(0x7f80_0000)]))
+        }
+        "isfinite" => {
+            let a = c.run(.Abs, given, real)
+            return c.binary("<", a, in_cells(REAL, [c.m.word(0x7f80_0000)]))
+        }
+        "transpose" => {
+            let (columns, rows) = (c.types[t].n, c.types[t].more)
+            let v = given[0].clone()
+            let to = c.make(.Matrix, rows, columns, c.types[t].of)
+            return in_cells(to, [v.cells[i % columns * rows + i / columns] for i in 0..n])
+        }
+        "determinant" => return c.determinant(given[0])
+        "fwidth" => {
+            let (x, y) = (c.run(.Dx, given, real), c.run(.Dy, given, real))
+            let (p, q) = (c.run(.Abs, [x], real), c.run(.Abs, [y], real))
+            return c.binary("+", p, q)
+        }
+        "radians" | "degrees" => return c.binary("*", given[0], in_cells(REAL, [c.m.real(if name == "radians" { 0.017453292 } else { 57.29578 })]))
+        "sinpi" | "cospi" | "tanpi" => {
+            let v = c.binary("*", given[0], in_cells(REAL, [c.m.real(3.1415927)]))
+            return c.run(if name == "sinpi" { .Sin } else if name == "cospi" { .Cos } else { .Tan }, [v], real)
+        }
+        "ldexp" => return c.binary("*", given[0], c.run(.Exp2, [two.clone()], real))
+        "popcount" => return c.run(.Pop, given, t)
+        "clz" => return c.run(.Clz, given, t)
+        "ctz" => return c.run(.Ctz, given, t)
+        "reverse_bits" => return c.run(.Reverse, given, t)
+        "mul24" => return c.run(.IMul, given, t)
+        "mulhi" | "mul_hi" => return c.run(if sign { .HighS } else { .HighU }, given, t)
+        "mad" if whole => return c.binary("+", c.binary("*", given[0], two), given[2])
+        "min3" | "max3" => {
+            let part = c.run(if name == "min3" { .Min } else { .Max }, given[0..2], real)
+            return c.run(if name == "min3" { .Min } else { .Max }, [part, given[2].clone()], real)
+        }
+        "median3" => {
+            let (low, high) = (c.run(.Min, given[0..2], real), c.run(.Max, given[0..2], real))
+            return c.run(.Clamp, [given[2].clone(), low, high], real)
+        }
+        "unpack_unorm4x8_to_float" | "unpack_unorm4x8_to_half" => {
+            let out: Vec<u32> = []
+            for i in 0..4u32 {
+                let part = c.m.new(.ShrU, 1, given[0].cells[0], c.m.word(i * 8), 0)
+                let low = c.m.cells(1)
+                c.m.emit(.Low, low, 1, part, 0, 0, 8)
+                let f = c.m.new(.FromU, 1, low, 0, 0)
+                out.push(c.m.new(.Mul, 1, f, c.m.real(0.003921569), 0))
+            }
+            return in_cells(c.vector(if name.ends_with("half") { HALF } else { REAL }, 4), out)
+        }
+        _ => {}
+    }
+    let base = match name { "fabs" | "abs" => "fabs", "min" => "fmin", "max" => "fmax", "inverse_sqrt" => "rsqrt", _ => name.clone() }
+    if gpu.air.op_of(base) is .Some(op) { return c.run(op, given, real) }
+    c.fail("the function '$name' is not known")
+    c.nothing()
+}
+fn Compiler.determinant(mut c: Compiler, m: Val) -> Val {
+    let n = c.types[m.type_].n
+    let of = c.types[m.type_].of
+    if n == 2 {
+        let a = c.binary("*", in_cells(of, [m.cells[0]]), in_cells(of, [m.cells[3]]))
+        return c.binary("-", a, c.binary("*", in_cells(of, [m.cells[2]]), in_cells(of, [m.cells[1]])))
+    }
+    // Along the first column, each times what is left without its row.
+    let sum = in_cells(of, [c.m.word(0)])
+    for i in 0..n {
+        let rest: Vec<u32> = []
+        for x in 1..n { for y in 0..n { if y != i { rest.push(m.cells[x * n + y]) } } }
+        let inner = c.determinant(in_cells(c.make(.Matrix, n - 1, n - 1, of), rest))
+        let part = c.binary("*", in_cells(of, [m.cells[i]]), inner)
+        sum = c.binary(if i % 2 == 0 { "+" } else { "-" }, sum, part)
+    }
+    sum
+}
+fn Compiler.atomic(mut c: Compiler, name: str, given: [Val]) -> Val {
+    if !name.starts_with("atomic_") || given.is_empty() { return c.nothing() }
+    let t = c.types[given[0].type_].of
+    let at = c.flat(given[0])
+    if name.contains("load") { return c.value(in_memory(t, at, 0)) }
+    if name.contains("store") {
+        c.put(in_memory(t, at, 0), given[1])
+        return c.nothing()
+    }
+    let sign = c.types[t].more == 1
+    let how: u64 = if name.contains("exchange") { 0 } else if name.contains("_add") { 1 } else if name.contains("_sub") { 2 } else if name.contains("_and") { 3 } else if name.contains("_xor") { 6 } else if name.contains("_or") { 5 } else if name.contains("_max") { if sign { 7 } else { 9 } } else if name.contains("_min") { if sign { 8 } else { 10 } } else { 99 }
+    if how == 99 || name.contains("compare") {
+        c.fail("the function '$name' is not known")
+        return c.nothing()
+    }
+    let by = c.change(given[1], t)
+    let to = c.m.cells(1)
+    c.m.emit(.Change, to, 1, at, by.cells[0], 0, how)
+    in_cells(t, [to])
+}
+
+/// Writes a function of the source out: reads its body again with these arguments for its names.
+fn Compiler.inline(mut c: Compiler, name: str) -> Val needs { std.Unsafe, k.Sys } {
+    c.want("(")
+    let given: Vec<Val> = []
+    while !c.over() && !c.is(")") {
+        given.push(c.level(0))
+        if !c.take(",") { break }
+    }
+    c.want(")")
+    // Of several with one name, the one whose arguments are most alike.
+    let (best, most) = (std.u64.MAX, 0u64)
+    for i in 0..c.functions.len() {
+        let f = c.functions[i].clone()
+        if f.name != name || f.args.len() != given.len() || f.body == 0 { continue }
+        let alike: u64 = 1
+        for j in 0..given.len() { alike += if f.args[j].type_ == given[j].type_ { 10 } else if c.count(f.args[j].type_) == c.count(given[j].type_) { 4 } else { 0 } }
+        if alike > most {
+            best = i
+            most = alike
+        }
+    }
+    if best == std.u64.MAX {
+        c.fail("no '$name' takes ${given.len()} arguments")
+        return c.nothing()
+    }
+    let f = c.functions[best].clone()
+    if c.breaks.len() > 60 || c.depth > 180 {
+        c.fail("'$name' calls itself")
+        return c.nothing()
+    }
+    let locals: Vec<Name> = []
+    for i in 0..given.len() {
+        let a = f.args[i].clone()
+        // A reference is the place itself.
+        if f.by[i] == 1 && given[i].type_ == a.type_ {
+            locals.push(Name { name: a.name.clone(), value: given[i].clone() })
+            continue
+        }
+        let place = c.fresh(a.type_)
+        c.put(place, given[i])
+        locals.push(Name { name: a.name.clone(), value: place })
+    }
+    let hidden = c.names.len()
+    // The names of whoever calls are not seen inside.
+    let theirs: Vec<Name> = c.names[c.outer()..].to_vec()
+    let outer = c.outer()
+    c.names.truncate(outer)
+    c.names.push(Name { name: "(", value: c.nothing() })
+    for l in locals { c.names.push(l.clone()) }
+    let n = c.cells(f.type_)
+    let to = c.m.cells(n)
+    let (was_result, was_end, was_i) = (c.result.clone(), c.end, c.i)
+    c.result = in_cells(f.type_, row(to, n))
+    c.end = c.m.label()
+    let out = c.result.clone()
+    let end = c.end
+    c.i = f.body
+    let (breaks, goes) = (c.breaks.clone(), c.goes.clone())
+    c.breaks.push(end)
+    c.block()
+    c.breaks = move breaks
+    c.goes = move goes
+    c.m.place(end)
+    if c.wrong.is_empty() { c.i = was_i }
+    c.result = move was_result
+    c.end = was_end
+    c.names.truncate(outer)
+    for one in theirs { c.names.push(one.clone()) }
+    let _ = hidden
+    out
+}
+/// How many names belong to the whole source.
+fn Compiler.outer(c: Compiler) -> u64 {
+    for i in 0..c.names.len() { if c.names[i].name == "(" { return i } }
+    c.names.len()
+}
+/// A place for a new variable: cells, or memory if something in it is found by number.
+fn Compiler.fresh(mut c: Compiler, t: u64) -> Val {
+    if c.has_array(t) {
+        let size = c.size(t).0
+        return in_memory(t, c.room_for(size), 0)
+    }
+    let n = c.cells(t)
+    in_cells(t, row(c.m.cells(n), n))
+}
+fn Compiler.has_array(c: Compiler, t: u64) -> bool { c.kind(t) == .Array || c.kind(t) == .Struct && c.types[t].fields.any({ f => c.has_array(f.type_) }) }
+
+// ---- statements ----
+
+/// `{ … }`: its names end with it.
+fn Compiler.block(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    c.want("{")
+    let names = c.names.len()
+    while !c.over() && !c.is("}") { c.statement() }
+    c.want("}")
+    c.names.truncate(names)
+}
+fn Compiler.truth(mut c: Compiler) -> u32 needs { std.Unsafe, k.Sys } {
+    let v = c.expression()
+    let b = c.change(v, BOOL)
+    if b.cells.is_empty() { c.m.word(0) } else { b.cells[0] }
+}
+
+fn Compiler.statement(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    let t = c.text()
+    if c.is("{") { return c.block() }
+    if c.take(";") { return }
+    if c.w[c.i].kind == .Name {
+        match t {
+            "if" => {
+                c.step()
+                let _ = c.take("constexpr")
+                c.want("(")
+                let ask = c.truth()
+                c.want(")")
+                // What is known is not asked.
+                if c.known(ask) is .Some(v) {
+                    if v != 0 { c.statement() } else { c.pass() }
+                    if c.take("else") { if v == 0 { c.statement() } else { c.pass() } }
+                    return
+                }
+                let (yes, no, done) = (c.m.label(), c.m.label(), c.m.label())
+                c.m.branch(ask, yes, no)
+                c.m.place(yes)
+                c.statement()
+                if c.is("else") {
+                    c.step()
+                    c.m.jump(done)
+                    c.m.place(no)
+                    c.statement()
+                    c.m.place(done)
+                } else { c.m.place(no) }
+                return
+            }
+            "for" => return c.for_()
+            "while" => {
+                c.step()
+                let (top, body, done) = (c.m.label(), c.m.label(), c.m.label())
+                c.m.place(top)
+                c.want("(")
+                let ask = c.truth()
+                c.want(")")
+                c.m.branch(ask, body, done)
+                c.m.place(body)
+                c.inside(done, top)
+                c.m.jump(top)
+                return c.m.place(done)
+            }
+            "do" => {
+                c.step()
+                let (top, more, done) = (c.m.label(), c.m.label(), c.m.label())
+                c.m.place(top)
+                c.inside(done, more)
+                c.m.place(more)
+                c.want("while")
+                c.want("(")
+                let ask = c.truth()
+                c.want(")")
+                let _ = c.take(";")
+                c.m.branch(ask, top, done)
+                return c.m.place(done)
+            }
+            "switch" => return c.switch_()
+            "case" | "default" => {
+                c.step()
+                let here = c.m.label()
+                c.m.place(here)
+                let last = c.cases.len()
+                if last == 0 { return c.fail("'$t' outside of a switch") }
+                if t == "default" { c.cases[last - 1].push((std.u32.MAX, here)) } else {
+                    let v = (c.constant() & 0xffff_ffff).to_u32()
+                    c.cases[last - 1].push((v, here))
+                }
+                return c.want(":")
+            }
+            "return" => {
+                c.step()
+                if !c.is(";") {
+                    let v = if c.is("{") { c.braces(c.result.type_) } else { c.expression() }
+                    let to = c.result.clone()
+                    c.put(to, v)
+                }
+                c.want(";")
+                let end = c.end
+                return c.m.jump(end)
+            }
+            "break" | "continue" => {
+                c.step()
+                c.want(";")
+                let list = if t == "break" { c.breaks.clone() } else { c.goes.clone() }
+                if list.is_empty() { return c.fail("'$t' outside of a loop") }
+                return c.m.jump(list[list.len() - 1])
+            }
+            "using" | "typedef" | "static_assert" => {
+                if t == "static_assert" {
+                    while !c.over() && !c.is(";") { c.step() }
+                    return c.want(";")
+                }
+                return c.other_name()
+            }
+            _ => {}
+        }
+    }
+    if c.at_type() && !(c.next(1) == "(" || c.next(1) == "{" || c.next(1) == "." || c.next(1) == "::" && c.next(3) == "(") { return c.variables() }
+    let _ = c.expression()
+    c.want(";")
+}
+/// Goes past a statement without writing it.
+fn Compiler.pass(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    let (steps, blocks, over) = (c.m.made.steps.len(), c.m.made.starts.len(), c.m.over)
+    c.statement()
+    let _ = c.back_to(steps, blocks)
+    c.m.over = over
+}
+/// The body of a loop.
+fn Compiler.inside(mut c: Compiler, done: u32, more: u32) needs { std.Unsafe, k.Sys } {
+    c.breaks.push(done)
+    c.goes.push(more)
+    c.statement()
+    c.breaks.truncate(c.breaks.len() - 1)
+    c.goes.truncate(c.goes.len() - 1)
+}
+fn Compiler.for_(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    let names = c.names.len()
+    c.step()
+    c.want("(")
+    if !c.take(";") { c.statement() }
+    let (top, body, more, done) = (c.m.label(), c.m.label(), c.m.label(), c.m.label())
+    c.m.place(top)
+    if c.is(";") { c.m.jump(body) } else {
+        let ask = c.truth()
+        c.m.branch(ask, body, done)
+    }
+    c.want(";")
+    // What is done after each turn stands before the body: it is read later.
+    let step = c.i
+    let depth: u64 = 1
+    while !c.over() {
+        if c.is("(") { depth += 1 }
+        if c.is(")") { depth -= 1 }
+        if depth == 0 { break }
+        c.step()
+    }
+    c.want(")")
+    c.m.place(body)
+    c.inside(done, more)
+    let after = c.i
+    c.m.place(more)
+    if c.wrong.is_empty() {
+        c.i = step
+        if !c.is(")") { let _ = c.expression() }
+        if c.wrong.is_empty() { c.i = after }
+    }
+    c.m.jump(top)
+    c.m.place(done)
+    c.names.truncate(names)
+}
+fn Compiler.switch_(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    c.step()
+    c.want("(")
+    let v = c.expression()
+    let ask = c.change(v, INT)
+    c.want(")")
+    let done = c.m.label()
+    if ask.cells.is_empty() { return c.fail("a switch over nothing") }
+    // The choices are not known yet: they are filled in at the end.
+    let at = c.m.made.steps.len()
+    let list = c.m.made.choices.len()
+    c.m.made.choices.push([])
+    let had = !c.m.over
+    c.m.emit(.Switch, 0, 0, ask.cells[0], done, 0, list)
+    c.m.over = true
+    c.cases.push([])
+    c.breaks.push(done)
+    c.block()
+    c.breaks.truncate(c.breaks.len() - 1)
+    let cases = c.cases.pop() ?? []
+    c.m.place(done)
+    let choices: Vec<(u32, u32)> = []
+    for one in cases { if one.0 == std.u32.MAX { if had { c.m.made.steps[at].b = one.1 } } else { choices.push(one) } }
+    c.m.made.choices[list] = move choices
+}
+/// `using a = b;`, `typedef b a;`.
+fn Compiler.other_name(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    let define = c.is("typedef")
+    c.step()
+    if define {
+        let base = c.type_()
+        loop {
+            let (t, name) = c.declarator(base)
+            c.named.insert(name.clone(), t)
+            if c.kind(t) == .Struct && c.types[t].name.is_empty() { c.types[t].name = name }
+            if !c.take(",") { break }
+        }
+    } else if c.next(1) == "=" {
+        let name = c.text()
+        c.step()
+        c.step()
+        let base = c.type_()
+        let (t, _) = c.declarator(base)
+        c.named.insert(name, t)
+    } else { while !c.over() && !c.is(";") { c.step() } }
+    c.want(";")
+}
+fn Compiler.variables(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    let base = c.type_()
+    if c.take(";") { return }
+    loop {
+        let is_reference = c.is("&") || c.next(1) == "&"
+        let (t, name) = c.declarator(if base == std.u64.MAX { VOID } else { base })
+        let marks = c.marks()
+        if t == SAMPLER {
+            c.sampler(name)
+        } else {
+            let from: Option<Val> = .None
+            if c.take("=") { from = .Some(if c.is("{") { c.braces(t) } else { c.level(0) }) } else if c.is("{") { from = .Some(c.braces(t)) } else if c.is("(") {
+                let given = c.arguments()
+                from = .Some(c.construct(t, given))
+            }
+            // Its value says what it is.
+            if from is .Some(v) {
+                if base == std.u64.MAX { t = v.type_ }
+                if c.kind(t) == .Array && c.types[t].n == 0 { t = v.type_ }
+            }
+            if mark(marks, "function_constant") is .Some(number) { from = .Some(c.setting(t, name, number, from)) }
+            let place = if is_reference && from is .Some(v) { v.clone() } else { c.fresh(t) }
+            if !is_reference { if from is .Some(v) {
+                // Constants stay what they are.
+                let w = c.change(v, t)
+                if !place.memory && !w.cells.is_empty() && w.cells.len() <= 4 && !w.cells.any({ x => !(c.known(x) is .Some(_)) }) && c.never_changes(name) { place = w.clone() } else { c.put(place, w) }
+            } }
+            c.names.push(Name { name, value: place })
+        }
+        if !c.take(",") { break }
+    }
+    c.want(";")
+}
+/// Is a variable that is declared here `const`, so that its number can be used as such?
+fn Compiler.never_changes(c: Compiler, name: str) -> bool {
+    let i = c.i
+    while i > 0 && c.w[i].text != name { i -= 1 }
+    while i > 0 && c.w[i].text != ";" && c.w[i].text != "{" && c.w[i].text != "}" && c.w[i].text != "(" {
+        i -= 1
+        if c.w[i].text == "const" || c.w[i].text == "constexpr" || c.w[i].text == "constant" { return true }
+    }
+    false
+}
+fn Compiler.setting(mut c: Compiler, t: u64, name: str, number: str, from: Option<Val>) -> Val {
+    let index = gpu.words.whole(number)
+    for s in c.settings.clone() { if s.index == index || !s.name.is_empty() && s.name == name { return in_cells(t, [c.m.word(b) for b in s.bits]) } }
+    if from is .Some(v) { v.clone() } else { in_cells(t, [c.m.word(0) for i in 0..c.cells(t)]) }
+}
+/// `constexpr sampler s(filter::linear, address::repeat);`
+fn Compiler.sampler(mut c: Compiler, name: str) needs { std.Unsafe, k.Sys } {
+    let (s, t, large, small, pixels): (u64, u64, u64, u64, bool) = (gpu.texture.EDGE, gpu.texture.EDGE, 0, 0, false)
+    if c.is("(") || c.is("{") {
+        c.step()
+        while !c.over() && !c.is(")") && !c.is("}") {
+            let what = c.text()
+            c.step()
+            if c.take("::") {
+                let v = c.text()
+                c.step()
+                let way: u64 = match v { "repeat" => gpu.texture.REPEAT, "mirrored_repeat" => gpu.texture.MIRROR, "clamp_to_zero" | "clamp_to_border" => 0, _ => gpu.texture.EDGE }
+                let soft: u64 = if v == "linear" || v == "bicubic" { gpu.texture.LINEAR } else { 0 }
+                match what {
+                    "address" => {
+                        s = way
+                        t = way
+                    }
+                    "s_address" => s = way
+                    "t_address" => t = way
+                    "filter" => {
+                        large = soft
+                        small = soft
+                    }
+                    "mag_filter" => large = soft
+                    "min_filter" => small = soft
+                    "coord" => pixels = v == "pixel"
+                    _ => {}
+                }
+            } else if c.is("(") { c.skip() }
+            let _ = c.take(",")
+        }
+        c.step()
+    }
+    let at = heap.alloc(16)
+    k.w64(at, gpu.texture.sampler(s, t, large, small, pixels))
+    c.names.push(Name { name: name.clone(), value: in_cells(SAMPLER, row(c.m.wide(at), 2)) })
+}
+
+// ---- the whole source ----
+
+/// Reads all declarations. Functions are only noted: they are written where they are called.
+fn Compiler.source(mut c: Compiler) needs { std.Unsafe, k.Sys } {
+    while !c.over() {
+        if c.take(";") { continue }
+        if c.is("using") || c.is("typedef") {
+            c.other_name()
+            continue
+        }
+        if c.is("namespace") || c.is("extern") {
+            // What is in it counts as if it stood outside.
+            while !c.over() && !c.is("{") && !c.is(";") { c.step() }
+            c.step()
+            continue
+        }
+        if c.take("}") { continue }
+        if c.is("static_assert") {
+            while !c.over() && !c.is(";") { c.step() }
+            continue
+        }
+        if c.is("template") {
+            // Written for any type: none of them is known here.
+            c.step()
+            while !c.over() && !c.is("{") && !c.is(";") { c.step() }
+            if c.is("{") { c.skip() }
+            continue
+        }
+        let marks = c.marks()
+        let from = c.i
+        let use = ""
+        if c.is("vertex") || c.is("fragment") || c.is("kernel") {
+            use = c.text()
+            c.step()
+        }
+        for m in marks { if m.0 == "vertex" || m.0 == "fragment" || m.0 == "kernel" || m.0 == "visible" || m.0 == "stitchable" { use = m.0.clone() } }
+        while c.is("inline") || c.is("static") || c.is("METAL_FUNC") || c.is("constexpr") { c.step() }
+        for m in c.marks() { if m.0 == "early_fragment_tests" { marks.push(m.clone()) } }
+        if c.is("struct") && c.next(2) == ";" || c.is("enum") && c.next(2) == ";" {
+            c.step()
+            c.step()
+            continue
+        }
+        let base = c.type_()
+        if c.take(";") || c.over() { continue }
+        let (t, name) = c.declarator(base)
+        if c.is("(") && t != SAMPLER {
+            c.function(use, t, name, marks)
+            continue
+        }
+        // A variable of the whole source.
+        c.i = from
+        c.variables()
+    }
+}
+fn Compiler.function(mut c: Compiler, use: str, t: u64, name: str, marks: [(str, str)]) needs { std.Unsafe, k.Sys } {
+    c.want("(")
+    let f = Function { name: name.clone(), use: use.clone(), type_: t, args: [], by: [], body: 0, marks: marks.to_vec(), kinds: [] }
+    while !c.over() && !c.is(")") {
+        if c.is("void") && c.next(1) == ")" {
+            c.step()
+            break
+        }
+        // Where it lies: what a reference to it means.
+        let shared = c.is("device") || c.is("constant") || c.is("threadgroup") || c.is("const") && (c.next(1) == "device" || c.next(1) == "constant")
+        let space = if c.is("threadgroup") { "threadgroup" } else if shared { "shared" } else { "" }
+        let base = c.type_()
+        let reference = false
+        let i = c.i
+        while c.w[i].text == "*" || c.w[i].text == "&" || c.w[i].text == "const" {
+            if c.w[i].text == "&" { reference = true }
+            i += 1
+        }
+        let (a, called) = c.declarator(base)
+        if c.kind(a) == .Array && (shared || !f.use.is_empty()) { a = c.make(.Pointer, 0, 0, c.types[a].of) }
+        let own = c.marks()
+        if c.take("=") { let _ = c.level(0) }
+        f.args.push(Field { name: called, type_: a, marks: move own })
+        f.by.push(if reference { 1 } else { 0 })
+        f.kinds.push(space)
+        if !c.take(",") { break }
+    }
+    c.want(")")
+    for m in c.marks() { f.marks.push(m.clone()) }
+    while c.is("const") { c.step() }
+    if c.is("{") {
+        f.body = c.i
+        c.skip()
+        // A declaration before it is no longer needed.
+        c.functions.push(move f)
+    } else { c.want(";") }
+}
+
+fn new_compiler(words: [gpu.words.Word], settings: [gpu.air.Setting]) -> Compiler {
+    let named: Map<str, u64> = Map.new()
+    for s in SCALARS { named.insert(s.0.clone(), s.1) }
+    Compiler { w: words.to_vec(), i: 0, m: gpu.code.maker(), types: first_types(), named, functions: [], names: [], wrong: "", own: [], result: in_cells(VOID, []), end: 0, breaks: [], goes: [], depth: 0, settings: settings.to_vec(), globals: [], cases: [] }
+}
+
+/// The functions that a source has for the outside, with their kinds as in a compiled library, or what
+/// is wrong with it.
+pub fn functions(source: str, given: [(str, str)]) -> (Vec<(str, u64)>, str) needs { std.Unsafe, k.Sys } {
+    let c = new_compiler(gpu.words.read(source, given), [])
+    c.source()
+    let out: Vec<(str, u64)> = []
+    for f in c.functions { if !f.use.is_empty() { out.push((f.name.clone(), match f.use { "vertex" => 0, "fragment" => 1, "kernel" => 2, _ => 4 })) } }
+    (out, c.wrong.clone())
+}
+
+fn use_of(marks: [(str, str)]) -> (gpu.code.Use, u64) {
+    for m in marks {
+        let n = gpu.words.whole(m.1)
+        let use: gpu.code.Use = match m.0 {
+            "buffer" => .Buffer
+            "texture" => .Texture
+            "sampler" => .Sampler
+            "attribute" => .Attribute
+            "position" => .Position
+            "point_size" => .PointSize
+            "point_coord" => .PointCoord
+            "vertex_id" => .VertexId
+            "instance_id" => .InstanceId
+            "base_vertex" => .BaseVertex
+            "base_instance" => .BaseInstance
+            "front_facing" => .FrontFacing
+            "primitive_id" => .Primitive
+            "color" => .Color
+            "depth" => .Depth
+            "sample_mask" => .Coverage
+            "render_target_array_index" => .Layer
+            "thread_position_in_grid" => .Grid
+            "threads_per_grid" => .GridSize
+            "thread_position_in_threadgroup" => .InGroup
+            "thread_index_in_threadgroup" => .InGroupIndex
+            "threadgroup_position_in_grid" => .Group
+            "threadgroups_per_grid" => .Groups
+            "threads_per_threadgroup" | "dispatch_threads_per_threadgroup" => .GroupSize
+            _ => .None
+        }
+        if use != .None { return (use, n) }
+    }
+    (.None, 0)
+}
+fn Compiler.port(c: Compiler, name: str, t: u64, marks: [(str, str)], cell: u32, other: gpu.code.Use) -> gpu.code.Port {
+    let (use, index) = use_of(marks)
+    let of = c.element(t)
+    let called = if mark(marks, "user") is .Some(u) { "user($u)" } else { name.clone() }
+    gpu.code.Port { use: if use == .None { other } else { use }, index, name: called, cell, n: c.cells(t), sort: if c.is_real(of) { .Real } else if c.kind(of) == .Whole && c.types[of].more == 1 { .Signed } else { .Unsigned }, flat: mark(marks, "flat") is .Some(_) || !c.is_real(of) && other == .Varying, straight: marks.any({ m => m.0.ends_with("no_perspective") }), bytes: 0 }
+}
+
+/// The steps of one function of a source.
+pub fn compile(source: str, given: [(str, str)], name: str, settings: [gpu.air.Setting]) -> gpu.code.Program needs { std.Unsafe, k.Sys } {
+    let c = new_compiler(gpu.words.read(source, given), settings)
+    c.source()
+    let out = gpu.code.nothing()
+    let found: Vec<Function> = [f.clone() for f in c.functions if f.name == name]
+    if !c.wrong.is_empty() || found.is_empty() {
+        out.wrong = if c.wrong.is_empty() { "there is no such function" } else { c.wrong.clone() }
+        return out
+    }
+    let f = found[found.len() - 1].clone()
+    let (inputs, outputs): (Vec<gpu.code.Port>, Vec<gpu.code.Port>) = ([], [])
+    c.names.push(Name { name: "(", value: c.nothing() })
+    // Numbers that nobody gave are counted for each kind.
+    let next: [u64; 3] = [0, 0, 0]
+    for i in 0..f.args.len() {
+        let a = f.args[i].clone()
+        let kind = c.kind(a.type_)
+        if mark(a.marks, "stage_in") is .Some(_) {
+            let n = c.cells(a.type_)
+            let at = c.m.cells(n)
+            c.names.push(Name { name: a.name.clone(), value: in_cells(a.type_, row(at, n)) })
+            for one in c.types[a.type_].fields.clone() {
+                inputs.push(c.port(one.name, one.type_, one.marks, at, if f.use == "vertex" { .Attribute } else { .Varying }))
+                at += c.cells(one.type_)
+            }
+            continue
+        }
+        if kind == .Pointer || f.by[i] == 1 && !f.kinds[i].is_empty() {
+            let at = c.m.cells(2)
+            let p = c.port(a.name, a.type_, a.marks, at, .Buffer)
+            p.n = 2
+            if use_of(a.marks).0 == .None {
+                p.index = next[0]
+            }
+            next[0] = p.index + 1
+            p.bytes = c.stride(if kind == .Pointer { c.types[a.type_].of } else { a.type_ })
+            if f.kinds[i] == "threadgroup" { p.name = "threadgroup" }
+            inputs.push(p)
+            c.names.push(Name { name: a.name.clone(), value: if kind == .Pointer && f.by[i] == 0 { in_cells(a.type_, row(at, 2)) } else { in_memory(a.type_, at, 0) } })
+            continue
+        }
+        let n = c.cells(a.type_)
+        let at = c.m.cells(n)
+        let p = c.port(a.name, a.type_, a.marks, at, if kind == .Texture { .Texture } else if kind == .Sampler { .Sampler } else { .Plain })
+        if kind == .Texture || kind == .Sampler {
+            let which: u64 = if kind == .Texture { 1 } else { 2 }
+            if use_of(a.marks).0 == .None { p.index = next[which] }
+            next[which] = p.index + 1
+        }
+        inputs.push(p)
+        c.names.push(Name { name: a.name.clone(), value: in_cells(a.type_, row(at, n)) })
+    }
+    let n = c.cells(f.type_)
+    let from = c.m.cells(n)
+    c.result = in_cells(f.type_, row(from, n))
+    c.end = c.m.label()
+    c.i = f.body
+    c.block()
+    let end = c.end
+    c.m.place(end)
+    let to = c.m.cells(std.num.max(n, 1))
+    if n > 0 { c.m.emit(.CopyOut, to, n, from, 0, 0, 0) }
+    c.m.stop(.Return)
+    if c.kind(f.type_) == .Struct {
+        let at = to
+        for one in c.types[f.type_].fields.clone() {
+            outputs.push(c.port(one.name, one.type_, one.marks, at, if f.use == "vertex" { .Varying } else { .Color }))
+            at += c.cells(one.type_)
+        }
+    } else if n > 0 { outputs.push(c.port("", f.type_, f.marks, to, if f.use == "vertex" { .Position } else if f.use == "fragment" { .Color } else { .Plain })) }
+    for (cell, far) in c.own { inputs.push(gpu.code.Port { use: .Local, index: far, name: "", cell, n: 2, sort: .Unsigned, flat: false, straight: false, bytes: 0 }) }
+    let wrong = c.wrong.clone()
+    let p = gpu.code.finish(move c.m)
+    p.inputs = move inputs
+    p.outputs = move outputs
+    p.wrong = wrong
+    p
+}

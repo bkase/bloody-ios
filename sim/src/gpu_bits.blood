@@ -1,0 +1,166 @@
+/// The file format that LLVM keeps code in, as much of it as Apple's compiled shaders use: a stream of
+/// bits with blocks in blocks and records in them, whose shapes the file describes itself.
+namespace gpu.bits
+
+pub struct Record { pub code: u64, pub ops: Vec<u64>, pub blob: Vec<u8> }
+/// A block and what is in it: records and other blocks, in order. `kinds` says which comes next.
+pub struct Block {
+    pub id: u64
+    pub records: Vec<Record>
+    pub blocks: Vec<Block>
+    /// For each thing in order whether it is a block.
+    pub order: Vec<bool>
+}
+pub fn Block.child(b: Block, id: u64) -> Option<u64> {
+    for i in 0..b.blocks.len() { if b.blocks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// One part of an abbreviation: 0 a given value, 1 a fixed number of bits, 2 groups of bits, 3 a list
+/// of the next one, 4 a letter of six bits, 5 bytes.
+@derive(Copy)
+struct Part { how: u64, value: u64 }
+
+struct Reader { at: u64, end: u64, abbreviations: Map<u64, Vec<Vec<Part>>>, bad: bool }
+
+fn Reader.fixed(mut r: Reader, d: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if r.at + n > r.end {
+        r.bad = true
+        r.at = r.end
+        return 0
+    }
+    let out: u64 = 0
+    let have: u64 = 0
+    while have < n {
+        let low = r.at & 7
+        let take = std.num.min(8 - low, n - have)
+        let v = d[r.at >> 3].to_u64() >> low & ((1u64 << take) - 1)
+        out |= v << have
+        have += take
+        r.at += take
+    }
+    out
+}
+fn Reader.groups(mut r: Reader, d: [u8], n: u64) -> u64 {
+    let out: u64 = 0
+    let by: u64 = 0
+    let more = 1u64 << (n - 1)
+    loop {
+        let v = r.fixed(d, n)
+        if by < 64 { out |= (v & (more - 1)) << by }
+        by += n - 1
+        if v & more == 0 || r.bad { return out }
+    }
+}
+fn Reader.line_up(mut r: Reader) { r.at = (r.at + 31) & ~31u64 }
+
+const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
+
+fn Reader.value(mut r: Reader, d: [u8], p: Part) -> u64 {
+    match p.how {
+        0 => p.value
+        1 => r.fixed(d, p.value)
+        2 => if p.value == 0 { 0 } else { r.groups(d, p.value) }
+        4 => LETTERS.byte(r.fixed(d, 6)).to_u64()
+        _ => 0
+    }
+}
+fn Reader.shape(mut r: Reader, d: [u8]) -> Vec<Part> {
+    let n = r.groups(d, 5)
+    let out: Vec<Part> = []
+    for i in 0..n {
+        if r.fixed(d, 1) == 1 { out.push(Part { how: 0, value: r.groups(d, 8) }) } else {
+            let how = r.fixed(d, 3)
+            out.push(Part { how, value: if how == 1 || how == 2 { r.groups(d, 5) } else { 0 } })
+        }
+    }
+    out
+}
+fn Reader.record(mut r: Reader, d: [u8], shape: [Part]) -> Record {
+    let all: Vec<u64> = []
+    let blob: Vec<u8> = []
+    let i: u64 = 0
+    while i < shape.len() && !r.bad {
+        let p = shape[i]
+        if p.how == 3 {
+            let n = r.groups(d, 6)
+            for j in 0..n { if !r.bad { all.push(r.value(d, shape[i + 1])) } }
+            i += 2
+            continue
+        }
+        if p.how == 5 {
+            let n = r.groups(d, 6)
+            r.line_up()
+            let from = r.at >> 3
+            if from + n <= r.end >> 3 { blob = d[from..from + n].to_vec() } else { r.bad = true }
+            r.at += n * 8
+            r.line_up()
+        } else { all.push(r.value(d, p)) }
+        i += 1
+    }
+    let code = if all.is_empty() { 0 } else { all[0] }
+    Record { code, ops: if all.is_empty() { [] } else { all[1..].to_vec() }, blob }
+}
+
+/// The blocks of a level until its end. `width` is how many bits say what comes next.
+fn Reader.level(mut r: Reader, d: [u8], id: u64, width: u64) -> Block {
+    let out = Block { id, records: [], blocks: [], order: [] }
+    let shapes: Vec<Vec<Part>> = r.abbreviations.get(id) ?? []
+    // Which block the notes of the first block are about.
+    let about: u64 = std.u64.MAX
+    while !r.bad && r.at + width <= r.end {
+        let what = r.fixed(d, width)
+        if what == 0 {
+            r.line_up()
+            break
+        }
+        if what == 1 {
+            let inner = r.groups(d, 8)
+            let wide = r.groups(d, 4)
+            r.line_up()
+            let _ = r.fixed(d, 32)
+            if wide == 0 {
+                r.bad = true
+                break
+            }
+            out.blocks.push(r.level(d, inner, wide))
+            out.order.push(true)
+        } else if what == 2 {
+            let shape = r.shape(d)
+            if id == 0 {
+                let list: Vec<Vec<Part>> = r.abbreviations.get(about) ?? []
+                list.push(move shape)
+                r.abbreviations.insert(about, move list)
+            } else { shapes.push(move shape) }
+        } else {
+            let one = if what == 3 {
+                let code = r.groups(d, 6)
+                let n = r.groups(d, 6)
+                let ops: Vec<u64> = []
+                for i in 0..n { if !r.bad { ops.push(r.groups(d, 6)) } }
+                Record { code, ops, blob: [] }
+            } else if what - 4 < shapes.len() { r.record(d, shapes[what - 4]) } else {
+                r.bad = true
+                break
+            }
+            if id == 0 && one.code == 1 && !one.ops.is_empty() { about = one.ops[0] }
+            out.records.push(move one)
+            out.order.push(false)
+        }
+    }
+    out
+}
+
+fn word(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { d[at].to_u64() | d[at + 1].to_u64() << 8 | d[at + 2].to_u64() << 16 | d[at + 3].to_u64() << 24 } }
+
+/// Everything in a file, or nothing if it is something else.
+pub fn read(d: [u8]) -> Option<Block> {
+    let (from, size) = if word(d, 0) == 0x0b17_c0de { (word(d, 8), word(d, 12)) } else { (0u64, d.len()) }
+    if from + size > d.len() || word(d, from) != 0xdec0_4342 { return .None }
+    let r = Reader { at: (from + 4) * 8, end: (from + size) * 8, abbreviations: Map.new(), bad: false }
+    let all = r.level(d, std.u64.MAX, 2)
+    if r.bad { .None } else { .Some(all) }
+}
+/// Numbers with a sign have it in their lowest bit.
+pub fn signed(v: u64) -> i64 { if v & 1 == 0 { (v >> 1).to_i64() } else if v == 1 { std.i64.MIN } else { -(v >> 1).to_i64() } }
