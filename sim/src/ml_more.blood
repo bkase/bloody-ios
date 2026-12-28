@@ -1,0 +1,428 @@
+/// The operations that only the older kinds of models have: layers that look at five directions, trees, lines,
+/// neighbors, and what turns words and maps into numbers.
+namespace ml.ops
+
+/// The last three directions, and all in front of them as one.
+fn folded(x: ml.value.Tensor) -> ml.value.Tensor {
+    let n = x.dims.len()
+    if n == 4 { return x.clone() }
+    let dims: Vec<u64> = [1]
+    for i in 0..n { if i + 3 < n { dims[0] = dims[0] * x.dims[i] } else { dims.push(x.dims[i]) } }
+    while dims.len() < 4 { dims = [if i < 2 { 1u64 } else { dims[i - 1] } for i in 0..dims.len() + 1] }
+    ml.value.shaped(x, move dims)
+}
+fn unfolded(x: ml.value.Tensor, like: [u64]) -> ml.value.Tensor {
+    let n = like.len()
+    if n == 4 || x.dims.len() != 4 { return x.clone() }
+    let dims: Vec<u64> = []
+    if n > 4 { for i in 0..n - 3 { dims.push(like[i]) } }
+    if n == 3 && x.dims[0] != 1 { dims.push(x.dims[0]) }
+    for i in 1..4 { dims.push(x.dims[i]) }
+    ml.value.shaped(x, move dims)
+}
+/// As [sequence, count, channels, height, width].
+fn as_five(x: ml.value.Tensor) -> ml.value.Tensor {
+    let n = x.dims.len()
+    let dims: Vec<u64> = match n {
+        1 => [1, 1, x.dims[0], 1, 1]
+        2 => [1, x.dims[0], x.dims[1], 1, 1]
+        3 => [1, 1, x.dims[0], x.dims[1], x.dims[2]]
+        4 => [1, x.dims[0], x.dims[1], x.dims[2], x.dims[3]]
+        _ => x.dims.clone()
+    }
+    ml.value.shaped(x, move dims)
+}
+/// Back from five directions to as many as the value before had, where that can be.
+fn as_before(move x: ml.value.Tensor, rank: u64) -> ml.value.Tensor {
+    let out = move x
+    while out.dims.len() > std.num.max(rank, 3) && out.dims[0] == 1 { out.dims = [out.dims[i] for i in 1..out.dims.len()] }
+    out
+}
+fn with_channels_last(x: ml.value.Tensor) -> ml.value.Tensor { moved(x, [0, 1, 3, 4, 2]) }
+
+fn Room.older(mut r: Room, o: ml.mil.Op) -> Option<Vec<ml.value.Tensor>> fails { Failed } {
+    let x = r.tensor(o, "x").to_owned()
+    let rank = x.dims.len()
+    let t: ml.value.Tensor = match o.kind {
+        "fold" => folded(x)
+        "unfold" => unfolded(x, r.tensor(o, "like").dims)
+        "sequence" => {
+            let dims: Vec<u64> = match rank { 1 => [1, 1, x.dims[0]], 2 => [1, x.dims[0], x.dims[1]], 3 => x.dims.clone(), 4 => [1, x.dims[0], x.dims[1]], _ => [x.dims[0], x.dims[1], x.cells.len() / std.num.max(x.dims[0] * x.dims[1], 1)] }
+            ml.value.shaped(x, move dims)
+        }
+        "acosh" => mapped(x) { v => (v + (v * v - 1.0).sqrt()).ln() }
+        "asinh" => mapped(x) { v => if v < 0.0 { -(-v + (v * v + 1.0).sqrt()).ln() } else { (v + (v * v + 1.0).sqrt()).ln() } }
+        "alike" => {
+            let y = r.tensor(o, "y").to_owned()
+            let (xy, xx, yy) = (channel_sum(x, y), channel_sum(x, x), channel_sum(y, y))
+            paired(xy, paired(xx, yy) { p, q => std.f32.max((p * q).sqrt(), 1e-8) }) { p, q => p / q }
+        }
+        "inner" | "embed" => {
+            let (w, bias) = (r.tensor(o, "weight").to_owned(), r.tensor(o, "bias").to_owned())
+            // With four or five directions the channels are the third from the end, and all others behind them are 1.
+            let last = if rank > 3 { rank - 3 } else { rank - 1 }
+            let dims = x.dims.clone()
+            let n = x.cells.len()
+            dims[last] = w.dims[0]
+            if o.kind == "embed" {
+                let v: Vec<f32> = Vec.with_capacity<f32>(n * w.dims[0])
+                for i in 0..n { let k = place(x.whole(i), w.dims[1]); for j in 0..w.dims[0] { v.push(w.cells[j * w.dims[1] + k] + (if bias.cells.len() > j { bias.cells[j] } else { 0.0 })) } }
+                ml.value.real(move dims, move v)
+            } else {
+                let flat = ml.value.shaped(x, [n / std.num.max(w.dims[1], 1), w.dims[1]])
+                ml.value.shaped(linear(flat, w, bias), move dims)
+            }
+        }
+        "embed_last" => {
+            let (w, bias) = (r.tensor(o, "weight").to_owned(), r.tensor(o, "bias").to_owned())
+            let dims = x.dims.clone()
+            if rank > 0 { dims[rank - 1] = w.dims[0] } else { dims.push(w.dims[0]) }
+            let v: Vec<f32> = []
+            for i in 0..x.cells.len() { let k = place(x.whole(i), w.dims[1]); for j in 0..w.dims[0] { v.push(w.cells[j * w.dims[1] + k] + (if bias.cells.len() > j { bias.cells[j] } else { 0.0 })) } }
+            ml.value.real(move dims, move v)
+        }
+        "softmax_channels" => soft(x, if rank > 2 { rank - 3 } else { std.num.max(rank, 1) - 1 })
+        "crop_like" => {
+            let like = r.tensor(o, "like").dims.clone()
+            let at = r.ints(o, "offset")
+            let y = cut(x, rank - 2, at[0].to_u64(), like[like.len() - 2])
+            cut(y, rank - 1, at[1].to_u64(), like[like.len() - 1])
+        }
+        "reshape_old" => {
+            let five_of = as_five(x)
+            let shape = r.ints(o, "shape")
+            let last = r.yes(o, "channels_last", false)
+            let y = if last { with_channels_last(five_of) } else { five_of.clone() }
+            let dims: Vec<i64> = [five_of.dims[0].to_i64(), five_of.dims[1].to_i64()]
+            let k = shape.len()
+            if k == 4 { dims[0] = shape[0] }
+            if last { dims.push(shape[k - 2]); dims.push(shape[k - 1]); dims.push(shape[k - 3]) } else { for i in k - 3..k { dims.push(shape[i]) } }
+            let have: u64 = 1
+            for d in dims { if d > 0 { have *= d.to_u64() } }
+            let sure: Vec<u64> = [if d > 0 { d.to_u64() } else { x.cells.len() / have } for d in dims]
+            let z = ml.value.shaped(y, move sure)
+            if last { z = moved(z, [0, 1, 4, 2, 3]) }
+            as_before(move z, rank)
+        }
+        "permute_old" => {
+            let y = as_five(x)
+            let perm: Vec<u64> = []
+            for a in r.ints(o, "axes") { perm.push(if a == 0 { 0 } else { a.to_u64() + 1 }); if perm.len() == 1 { perm.push(1) } }
+            if perm.len() != 5 { return .Some([move x]) }
+            as_before(moved(y, perm), rank)
+        }
+        "slice_old" => {
+            let axis = axis_of(r.int(o, "axis", -1), rank)
+            let n = x.dims[axis].to_i64()
+            let (s, e, d) = (end_at(r.int(o, "begin", 0), n), end_at(r.int(o, "end", n), n), std.num.max(r.int(o, "stride", 1), 1))
+            let parts: Vec<ml.value.Tensor> = []
+            let i = s
+            while i < e { parts.push(cut(x, axis, i.to_u64(), 1)); i += d }
+            if parts.len() == 0 { cut(x, axis, 0, 0) } else { joined(parts, axis) }
+        }
+        "slice_size_old" => {
+            let axis = axis_of(r.int(o, "axis", -1), rank)
+            cut(x, axis, place(r.int(o, "begin", 0), x.dims[axis]), std.num.max(r.int(o, "size", 1), 0).to_u64())
+        }
+        "broadcast" => {
+            let to = if r.has(o, "like") { r.tensor(o, "like").dims.clone() } else { [d.to_u64() for d in r.ints(o, "shape")] }
+            let dims = ml.value.together(x.dims, to)
+            let places = ml.value.spread(x.dims, dims)
+            ml.value.picked(x, move dims, places)
+        }
+        "ahead" => {
+            let dims: Vec<u64> = [d.to_u64() for d in r.ints(o, "dims")]
+            for d in x.dims { dims.push(d) }
+            ml.value.shaped(x, move dims)
+        }
+        "lower_part" | "upper_part" => {
+            let (h, w) = (x.dims[rank - 2], x.dims[rank - 1])
+            let k = r.int(o, "k", 0)
+            let low = o.kind == "lower_part"
+            let y = x.clone()
+            for i in 0..y.cells.len() {
+                let (row, column) = ((i / w % h).to_i64(), (i % w).to_i64())
+                if if low { column - row > k } else { column - row < k } { y.cells[i] = 0.0 }
+            }
+            y
+        }
+        "lstm_old" | "gru_old" | "rnn_old" => {
+            // As the newer ones, but the result has as many directions as what came in, and two directions have
+            // the two halves of what is kept apart.
+            let p = o.clone()
+            p.kind = match o.kind { "lstm_old" => "lstm", "gru_old" => "gru", _ => "rnn" }
+            let (many, high) = (x.dims[1], r.int(o, "size", 1).to_u64())
+            let both = r.text(o, "direction", "forward") == "bidirectional"
+            let first = r.first_memory(o, ["initial_h", "initial_h_back"], both, many * high)
+            let second = r.first_memory(o, ["initial_c", "initial_c_back"], both, many * high)
+            let l = r.slots.len()
+            for v in [first, second] {
+                let two = ml.value.cells(.Real, [if both { 2 } else { 1 }, many, high], v.clone())
+                let ready = if both { ml.value.shaped(moved(two, [1, 0, 2]), [many, 2 * high]) } else { ml.value.shaped(two, [many, high]) }
+                r.slots.push(ml.mil.Slot { name: "", of: ml.mil.Type { kind: .Real, bits: 32, dims: [], state: false } })
+                r.known.push(ml.value.empty()); r.fixed.push(false); r.now.push(move ready)
+            }
+            p.args = [a.clone() for a in p.args if !a.name.starts_with("initial_")]
+            p.args.push(ml.mil.Arg { name: "initial_h", slots: [l] })
+            p.args.push(ml.mil.Arg { name: "initial_c", slots: [l + 1] })
+            let got = r.memory(p)
+            r.slots.truncate(l); r.known.truncate(l); r.fixed.truncate(l); r.now.truncate(l)
+            let flat = r.tensor(o, "like").dims.len() == 3
+            let out: Vec<ml.value.Tensor> = []
+            let long = got[0].dims[0]
+            out.push(ml.value.shaped(got[0], memory_shape(flat, long, many, got[0].dims[2])))
+            if both {
+                for s in 0..2u64 { for i in 1..3u64 { out.push(ml.value.shaped(cut(got[i], 1, s * high, high), memory_shape(flat, 1, many, high))) } }
+            } else { for i in 1..got.len() { out.push(ml.value.shaped(got[i], memory_shape(flat, 1, many, high))) } }
+            return .Some(move out)
+        }
+        "trees" => r.trees(o, x)
+        "lines" => {
+            // One sum for each row of weights, and then what makes chances of the sums.
+            let w = r.tensor(o, "weight").to_owned()
+            let y = linear(ml.value.shaped(x, [1, x.cells.len()]), w, r.tensor(o, "bias"))
+            y.dims = [y.cells.len()]
+            odds_of(y, r.text(o, "then", ""), r.yes(o, "one_against_all", false))
+        }
+        "scaler" => {
+            let (shift, by) = (r.tensor(o, "shift").to_owned(), r.tensor(o, "scale").to_owned())
+            let v: Vec<f32> = []
+            for i in 0..x.cells.len() {
+                let s: f32 = if shift.cells.len() == 0 { 0.0 } else { shift.cells[std.num.min(i, shift.cells.len() - 1)] }
+                let b: f32 = if by.cells.len() == 0 { 1.0 } else { by.cells[std.num.min(i, by.cells.len() - 1)] }
+                v.push((x.real(i) + s) * b)
+            }
+            ml.value.real(x.dims.clone(), move v)
+        }
+        "normalizer" => {
+            let how = r.text(o, "norm", "l2")
+            let n: f32 = 0.0
+            for i in 0..x.cells.len() { let v = x.real(i); match how { "max" => { n = std.f32.max(n, v.abs()) }, "l1" => { n += v.abs() }, _ => { n += v * v } } }
+            if how == "l2" { n = n.sqrt() }
+            if n == 0.0 { n = 1.0 }
+            mapped(x) { v => v / n }
+        }
+        "vectorizer" => {
+            let v: Vec<f32> = []
+            for p in listed(r, o, "values") { for i in 0..p.cells.len() { v.push(p.real(i)) } }
+            ml.value.real([v.len()], move v)
+        }
+        "extract" => {
+            let v: Vec<f32> = [x.real(place(i, x.cells.len())) for i in r.ints(o, "places")]
+            ml.value.real([v.len()], move v)
+        }
+        "imputer" => {
+            let (from, to) = (r.number(o, "from", std.f32.NAN), r.tensor(o, "to").to_owned())
+            if x.kind == .Text { x } else {
+                let v: Vec<f32> = []
+                for i in 0..x.cells.len() { let a = x.real(i); v.push(if a == from || a.is_nan() && from.is_nan() { to.real(std.num.min(i, std.num.max(to.cells.len(), 1) - 1)) } else { a }) }
+                ml.value.real(x.dims.clone(), move v)
+            }
+        }
+        "which" => {
+            // Where a word or number stands in a list: as a row of zeros with a one, or as what belongs to it.
+            let names = r.tensor(o, "names").to_owned()
+            let n = std.num.max(names.parts.len(), names.cells.len())
+            let at: Option<u64> = .None
+            for i in 0..n { if if x.kind == .Text { i < names.parts.len() && names.parts[i].text == x.text } else { i < names.cells.len() && names.whole(i) == x.whole(0) } { at = .Some(i); break } }
+            if r.has(o, "to") {
+                let to = r.tensor(o, "to").to_owned()
+                if at is .Some(i) { if i < to.parts.len() { to.parts[i].clone() } else { ml.value.whole(to.whole(i)) } } else { r.tensor(o, "or").to_owned() }
+            } else {
+                if at is .None { if r.yes(o, "strict", true) { fail Failed { what: "An unknown category was given to the one hot encoder." } } }
+                let v = ml.big.zeros(n)
+                if at is .Some(i) { v[i] = 1.0 }
+                ml.value.real([n], move v)
+            }
+        }
+        "map_vectorizer" => {
+            // A map is a list of its keys and its numbers.
+            let names = r.tensor(o, "names").to_owned()
+            let n = std.num.max(names.parts.len(), names.cells.len())
+            let v = ml.big.zeros(n)
+            if x.parts.len() == 2 { for i in 0..n { for j in 0..x.parts[1].cells.len() {
+                let same = if names.parts.len() > 0 { j < x.parts[0].parts.len() && x.parts[0].parts[j].text == names.parts[i].text } else { x.parts[0].whole(j) == names.whole(i) }
+                if same { v[i] = x.parts[1].real(j) }
+            } } }
+            ml.value.real([n], move v)
+        }
+        "vectors" => r.vectors(o, x)
+        "five" => as_five(x)
+        "best_boxes" => return .Some(r.best_boxes(o))
+        "neighbors" => {
+            let of = r.tensor(o, "samples").to_owned()
+            let labels = r.ints(o, "labels")
+            let wide = std.num.max(of.dims[1], 1)
+            let far: Vec<(f32, u64)> = []
+            for i in 0..of.dims[0] { let d: f32 = 0.0; for j in 0..wide { let a = of.cells[i * wide + j] - (if j < x.cells.len() { x.real(j) } else { 0.0 }); d += a * a }; far.push((d, i)) }
+            far.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+            let v = ml.big.zeros(r.int(o, "classes", 1).to_u64())
+            let near = r.yes(o, "near_ones_more", false)
+            let sum: f32 = 0.0
+            for i in 0..std.num.min(far.len(), std.num.max(r.int(o, "count", 1), 1).to_u64()) {
+                let by: f32 = if near { 1.0 / std.f32.max(far[i].0.sqrt(), 1e-6) } else { 1.0 }
+                v[labels[far[i].1].to_u64()] += by
+                sum += by
+            }
+            if sum > 0.0 { for i in 0..v.len() { v[i] = v[i] / sum } }
+            ml.value.real([v.len()], move v)
+        }
+        _ => return .None
+    }
+    .Some([move t])
+}
+
+fn Room.first_memory(r: Room, o: ml.mil.Op, names: [str], both: bool, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..(if both { 2u64 } else { 1 }) {
+        let t = r.tensor(o, names[i])
+        if t.cells.len() == n { for c in t.cells { v.push(c) } } else { for _ in 0..n { v.push(0.0) } }
+    }
+    v
+}
+
+fn channel_sum(a: ml.value.Tensor, b: ml.value.Tensor) -> ml.value.Tensor { reduced(paired(a, b) { p, q => p * q }, [-3], true, "sum") }
+fn with_zero(v: [f32]) -> ml.value.Tensor {
+    let w: Vec<f32> = [0.0]
+    for a in v { w.push(a) }
+    soft(ml.value.real([w.len()], move w), 0)
+}
+fn end_at(v: i64, n: i64) -> i64 { std.num.clamp(if v < 0 { v + n } else { v }, 0, n) }
+fn memory_shape(flat: bool, long: u64, many: u64, wide: u64) -> Vec<u64> { if flat { [long, many, wide] } else { [long, many, wide, 1, 1] } }
+fn to_chance(a: f32, normal: bool) -> f32 { if normal { 0.5 * (1.0 + (a * 0.70710678f32).erf()) } else { 1.0 / (1.0 + (-a).exp()) } }
+
+/// The boxes that stay when of those that lie on each other only the best is kept.
+fn Room.best_boxes(r: Room, o: ml.mil.Op) -> Vec<ml.value.Tensor> {
+    let (boxes, odds) = (r.tensor(o, "boxes"), r.tensor(o, "scores"))
+    let n = boxes.cells.len() / 4
+    let many = odds.cells.len() / std.num.max(n, 1)
+    let (limit, least, own) = (r.number(o, "iou_threshold", 0.5), r.number(o, "score_threshold", 0.0), r.yes(o, "per_class_suppression", false))
+    let all: Vec<(f32, u64, u64)> = []
+    for i in 0..n { let top: u64 = 0; for j in 0..many { if odds.real(i * many + j) > odds.real(i * many + top) { top = j } }; let v = odds.real(i * many + top); if v >= least { all.push((v, i, top)) } }
+    all.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    let kept: Vec<(f32, u64, u64)> = []
+    for a in all {
+        let free = true
+        for k in kept {
+            if own && k.2 != a.2 { continue }
+            let (p, q) = (a.1 * 4, k.1 * 4)
+            let shared_area = overlap(boxes.real(p), boxes.real(p + 2), boxes.real(q), boxes.real(q + 2)) * overlap(boxes.real(p + 1), boxes.real(p + 3), boxes.real(q + 1), boxes.real(q + 3))
+            let whole_area = boxes.real(p + 2) * boxes.real(p + 3) + boxes.real(q + 2) * boxes.real(q + 3) - shared_area
+            if whole_area > 0.0 && shared_area / whole_area > limit { free = false; break }
+        }
+        if free { kept.push(a) }
+    }
+    let (v, w): (Vec<f32>, Vec<f32>) = ([], [])
+    for k in kept { for j in 0..4u64 { v.push(boxes.real(k.1 * 4 + j)) }; for j in 0..many { w.push(odds.real(k.1 * many + j)) } }
+    [ml.value.real([kept.len(), 4], move v), ml.value.real([kept.len(), many], move w)]
+}
+
+/// Chances from sums. With one sum for two classes, the first class has what the second leaves.
+fn odds_of(y: ml.value.Tensor, then: str, each: bool) -> ml.value.Tensor {
+    let v: Vec<f32> = [y.real(i) for i in 0..y.cells.len()]
+    match then {
+        "logit" | "probit" | "logistic" => { for i in 0..v.len() { v[i] = if then == "probit" { 0.5 * (1.0 + (v[i] * 0.70710678f32).erf()) } else { 1.0 / (1.0 + (-v[i]).exp()) } } }
+        "logit_classes" | "probit_classes" => {
+            let normal = then == "probit_classes"
+            if v.len() == 1 { let p = to_chance(v[0], normal); v = [1.0 - p, p] } else if each {
+                let sum: f32 = 0.0
+                for i in 0..v.len() { v[i] = to_chance(v[i], normal); sum += v[i] }
+                for i in 0..v.len() { v[i] = v[i] / sum }
+            } else { return with_zero(v) }
+        }
+        "softmax" => return soft(ml.value.real([v.len()], move v), 0)
+        "softmax_zero" => { return with_zero(v) }
+        _ => {}
+    }
+    ml.value.real([v.len()], move v)
+}
+
+/// Each tree from its top to a leaf; the leaves add up. A knot is a row of seven numbers: what it compares and how,
+/// where to go on, where an unknown number goes on, and for a leaf the rows of what it adds.
+fn Room.trees(r: Room, o: ml.mil.Op, x: ml.value.Tensor) -> ml.value.Tensor {
+    let (tops, how, at, yes, no, lost) = (r.ints(o, "tops"), r.ints(o, "how"), r.ints(o, "at"), r.ints(o, "yes"), r.ints(o, "no"), r.ints(o, "lost"))
+    let limit = r.tensor(o, "limit")
+    let (which, adds) = (r.ints(o, "which"), r.tensor(o, "adds"))
+    let v = r.tensor(o, "base").cells.clone()
+    for top in tops {
+        let i = top.to_u64()
+        let steps: u64 = 0
+        while how[i] != 6 && steps < how.len() {
+            let a: f32 = if at[i].to_u64() < x.cells.len() { x.real(at[i].to_u64()) } else { std.f32.NAN }
+            let b = limit.cells[i]
+            let up = if a.is_nan() { lost[i] != 0 } else { match how[i] { 0 => a <= b, 1 => a < b, 2 => a >= b, 3 => a > b, 4 => a == b, _ => a != b } }
+            i = (if up { yes[i] } else { no[i] }).to_u64()
+            steps += 1
+        }
+        if how[i] == 6 { for k in yes[i].to_u64()..no[i].to_u64() { let j = which[k].to_u64(); if j < v.len() { v[j] += adds.cells[k] } } }
+    }
+    odds_of(ml.value.real([v.len()], move v), r.text(o, "then", ""), false)
+}
+
+/// Support vectors: how alike the numbers are to each of them, weighed.
+fn Room.vectors(r: Room, o: ml.mil.Op, x: ml.value.Tensor) -> ml.value.Tensor {
+    let s = r.tensor(o, "samples")
+    let (n, wide) = (s.dims[0], std.num.max(s.dims[1], 1))
+    let (gamma, c, power) = (r.number(o, "gamma", 0.0), r.number(o, "c", 0.0), r.number(o, "degree", 1.0))
+    let how = r.text(o, "kernel", "line")
+    let v: Vec<f32> = [x.real(i) for i in 0..x.cells.len()]
+    while v.len() < wide { v.push(0.0) }
+    let near: Vec<f32> = []
+    for i in 0..n {
+        let row = s.cells.view_of()[i * wide..(i + 1) * wide]
+        near.push(if how == "near" { let d: f32 = 0.0; for j in 0..wide { let a = row[j] - v[j]; d += a * a }; (-gamma * d).exp() } else {
+            let d = ml.big.dot(row, v.view_of()[0..wide])
+            match how { "power" => (gamma * d + c).pow(power), "bend" => (gamma * d + c).tanh(), _ => d }
+        })
+    }
+    let by = r.tensor(o, "by")
+    let rho = r.tensor(o, "rho")
+    if !r.has(o, "counts") {
+        let sum: f32 = 0.0
+        for i in 0..n { sum += near[i] * by.cells[i] }
+        return ml.value.real([1], [sum - rho.real(0)])
+    }
+    // Each class against each other one.
+    let counts = r.ints(o, "counts")
+    let k = counts.len()
+    let (pa, pb) = (r.tensor(o, "prob_a"), r.tensor(o, "prob_b"))
+    let start: Vec<u64> = [0]
+    for m in counts { start.push(start[start.len() - 1] + m.to_u64()) }
+    let votes = ml.big.zeros(k)
+    let p: Vec<f64> = std.Vec.filled(k * k, 0.0f64)
+    let t: u64 = 0
+    for i in 0..k { for j in i + 1..k {
+        let sum: f32 = 0.0
+        for a in start[i]..start[i + 1] { sum += by.cells[(j - 1) * n + a] * near[a] }
+        for a in start[j]..start[j + 1] { sum += by.cells[i * n + a] * near[a] }
+        sum -= rho.cells[t]
+        if sum > 0.0 { votes[i] += 1.0 } else { votes[j] += 1.0 }
+        if t < pa.cells.len() {
+            let q = 1.0 / (1.0 + (sum * pa.cells[t] + pb.cells[t]).to_f64().exp())
+            q = std.f64.min(std.f64.max(q, 1e-7), 1.0 - 1e-7)
+            p[i * k + j] = q
+            p[j * k + i] = 1.0 - q
+        }
+        t += 1
+    } }
+    if pa.cells.len() == 0 { return ml.value.real([k], move votes) }
+    // The chances of the classes that fit those of all pairs best, step by step.
+    let q: Vec<f64> = std.Vec.filled(k * k, 0.0f64)
+    for i in 0..k { for j in 0..k { if i != j { q[i * k + i] += p[j * k + i] * p[j * k + i]; q[i * k + j] = -p[j * k + i] * p[i * k + j] } } }
+    let out: Vec<f64> = std.Vec.filled(k, 1.0 / k.to_f64())
+    for _ in 0..std.num.max(100, k) {
+        let row: Vec<f64> = []
+        let all: f64 = 0.0
+        for i in 0..k { let s2: f64 = 0.0; for j in 0..k { s2 += q[i * k + j] * out[j] }; all += out[i] * s2; row.push(s2) }
+        let worst: f64 = 0.0
+        for i in 0..k { worst = std.f64.max(worst, (row[i] - all).abs()) }
+        if worst < 0.005 / k.to_f64() { break }
+        for i in 0..k {
+            let d = (all - row[i]) / q[i * k + i]
+            out[i] += d
+            all = (all + d * (d * q[i * k + i] + 2.0 * row[i])) / (1.0 + d) / (1.0 + d)
+            for j in 0..k { row[j] = (row[j] + d * q[i * k + j]) / (1.0 + d); out[j] = out[j] / (1.0 + d) }
+        }
+    }
+    ml.value.real([k], [a.to_f32() for a in out])
+}
