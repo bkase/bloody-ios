@@ -1,0 +1,252 @@
+/// Whole numbers of any size: `1n`, `BigInt(…)`, and what one can do with them.
+///
+/// A cell holds, at +16, how many words of 64 bits its number takes, with the sign in the uppermost bit, and
+/// from +24 the words, the lowest first. What fits into 64 bits with a sign takes no words: it lies at +24.
+namespace js
+
+const T_BIG: u64 = 0xffff_0000_0000_0000
+const K_BIG: u64 = 9
+const BIG_MINUS: u64 = 1 << 63
+
+pub fn is_big(v: u64) -> bool { (v & TAGS) == T_BIG }
+
+pub fn small_big(c: u64, v: i64) -> u64 needs { std.Unsafe, k.Sys } {
+    let p = make(c, K_BIG, 32)
+    k.w64(p + 24, v.to_u64())
+    T_BIG | p
+}
+priv fn new_big(c: u64, v: std.bigint.BigInt) -> u64 needs { std.Unsafe, k.Sys } {
+    if (try v.to_i64_checked()).ok() is .Some(n) { return small_big(c, n) }
+    let rest = v.abs()
+    let words_ = (rest.bit_len() + 63) / 64
+    let p = make(c, K_BIG, 24 + words_ * 8)
+    k.w64(p + 16, words_ | if v.is_neg() { BIG_MINUS } else { 0 })
+    for i in 0..words_ {
+        k.w64(p + 24 + i * 8, rest.to_u64_wrapping())
+        rest = rest.shr(64)
+    }
+    T_BIG | p
+}
+/// The number in 64 bits, if it lies there.
+priv fn as_small(v: u64) -> Option<i64> needs { std.Unsafe } { if k.r64(cell(v) + 16) == 0 { .Some(k.r64(cell(v) + 24).to_i64()) } else { .None } }
+priv fn big_in(v: u64) -> std.bigint.BigInt needs { std.Unsafe } {
+    let p = cell(v)
+    let n = k.r64(p + 16)
+    if n == 0 { return std.bigint.BigInt.from_i64(k.r64(p + 24).to_i64()) }
+    let out = std.bigint.BigInt.zero()
+    let m = n & ~BIG_MINUS
+    for i in 0..m { out = out.shl(64).add(std.bigint.BigInt.from_u64(k.r64(p + 24 + (m - 1 - i) * 8))) }
+    if (n & BIG_MINUS) != 0 { out.neg() } else { out }
+}
+priv fn low_word(v: u64) -> u64 needs { std.Unsafe } {
+    let w_ = k.r64(cell(v) + 24)
+    if (k.r64(cell(v) + 16) & BIG_MINUS) != 0 { 0u64.wrapping_sub(w_) } else { w_ }
+}
+priv fn unsigned_big(c: u64, v: u64) -> u64 needs { std.Unsafe, k.Sys } { if v < 1 << 63 { small_big(c, v.to_i64()) } else { new_big(c, std.bigint.BigInt.from_u64(v)) } }
+priv fn big_text(v: u64, base: u32) -> str needs { std.Unsafe } { if base == 10 { if as_small(v) is .Some(n) { return "$n" } }; big_in(v).to_str_radix(base) }
+priv fn same_big(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let (p, q) = (cell(a), cell(b))
+    let n = k.r64(p + 16)
+    if n != k.r64(q + 16) { return false }
+    for i in 0..std.num.max(n & ~BIG_MINUS, 1) { if k.r64(p + 24 + i * 8) != k.r64(q + 24 + i * 8) { return false } }
+    true
+}
+/// The number with a fraction next to it.
+priv fn big_real(v: u64) -> f64 needs { std.Unsafe } { if as_small(v) is .Some(n) { n.to_f64() } else { big_in(v).to_f64() } }
+/// A number without a fraction as one of any size.
+priv fn real_big(c: u64, x: f64) -> u64 needs { std.Unsafe, k.Sys } {
+    if x.abs() < 9.0e18 { return small_big(c, x.to_i64()) }
+    let b = x.to_bits()
+    let m = std.bigint.BigInt.from_u64((b & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000).shl((b >> 52 & 0x7ff) - 1075)
+    new_big(c, if x < 0.0 { m.neg() } else { m })
+}
+/// What a text says, as in `BigInt("0x10")`; a script's own text has no spaces and is right.
+priv fn text_big(c: u64, s: str) -> Option<u64> needs { std.Unsafe, k.Sys } {
+    let t = std.text.trim(s)
+    if t.is_empty() { return .Some(small_big(c, 0)) }
+    let base: u32 = if t.len() < 3 || t.byte(0) != '0' { 10 } else { match t.byte(1) | 32 { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 } }
+    let digits = if base == 10 { t.clone() } else { t[2..].clone() }
+    if base == 10 && (digits.starts_with("-") || digits.starts_with("+")) { digits = digits[1..].clone() }
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ x => digit(x.to_u16()) < base }) { return .None }
+    let v = (try std.bigint.BigInt.parse_radix(digits, base)).ok() ?? return .None
+    .Some(new_big(c, if t.starts_with("-") { v.neg() } else { v }))
+}
+
+/// Where a number is needed, of either kind.
+priv fn numeric(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if is_num(v) || is_big(v) { return v }
+    let p = if is_object(v) { primitive(mut r, v, false)? } else { v }
+    if is_big(p) { p } else { num(number(mut r, p)?) }
+}
+/// `BigInt(v)`, and what is written into arrays of such.
+priv fn big_for(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let p = if is_object(v) { primitive(mut r, v, false)? } else { v }
+    if is_big(p) { return p }
+    if is_bool(p) { return small_big(c, if p == TRUE { 1 } else { 0 }) }
+    if is_text(p) { return text_big(c, str_of(p)) ?? return wrong(mut r, .SyntaxError, "Failed to parse String to BigInt")? }
+    let what = if is_symbol(p) { "symbol" } else if nothing(p) { if p == NULL { "null" } else { "undefined" } } else { "number" }
+    wrong(mut r, .TypeError, "Invalid argument type in ToBigInt operation: $what")?
+}
+
+@derive(Copy, Eq)
+priv enum Sum { Add, Sub, Mul, Div, Mod, Pow, And, Or, Xor, Left, Right }
+
+/// One of the operations on two numbers of which at least one is of any size.
+priv fn big_sum(mut r: Run, how: Sum, a: u64, b: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if !is_big(a) || !is_big(b) {
+        let doing = match how { .Add => "addition", .Sub => "subtraction", .Mul => "multiplication", .Div => "division", .Mod => "remainder", .Pow => "exponentiation", .And => "bitwise 'and'", .Or => "bitwise 'or'", .Xor => "bitwise 'xor'", .Left => "left shift", .Right => "signed right shift" }
+        return wrong(mut r, .TypeError, "Invalid mix of BigInt and other type in $doing${if how == Sum.Left || how == Sum.Right || how == Sum.And || how == Sum.Or || how == Sum.Xor { " operation" } else { "" }}.")?
+    }
+    if as_small(a) is .Some(x) { if as_small(b) is .Some(y) {
+        let near = x.unsigned_abs() < 1 << 62 && y.unsigned_abs() < 1 << 62
+        match how {
+            .Add => if near { return small_big(c, x + y) }
+            .Sub => if near { return small_big(c, x - y) }
+            .Mul => if x.unsigned_abs() < 1 << 31 && y.unsigned_abs() < 1 << 31 { return small_big(c, x * y) }
+            .Div => if near && y != 0 { return small_big(c, x / y) }
+            .Mod => if near && y != 0 { return small_big(c, x % y) }
+            .And => return small_big(c, x & y)
+            .Or => return small_big(c, x | y)
+            .Xor => return small_big(c, x ^ y)
+            .Right => if y >= 0 && y < 64 { return small_big(c, x >> y) }
+            .Left => if near && y >= 0 && y < 62 && x.unsigned_abs() < 1u64 << (62 - y.to_u64()) { return small_big(c, x << y) }
+            .Pow => {}
+        }
+    } }
+    let (x, y) = (big_in(a), big_in(b))
+    let too_large = x.bit_len() + y.bit_len() > 1 << 30
+    new_big(c, match how {
+        .Add => x.add(y)
+        .Sub => x.sub(y)
+        .Mul => if too_large { return wrong(mut r, .RangeError, "Out of memory: BigInt generated from this operation is too big")? } else { x.mul(y) }
+        .Div | .Mod => {
+            if y.is_zero() { return wrong(mut r, .RangeError, "0 is an invalid divisor value.")? }
+            let (q, rest) = (try x.div_rem(y)).ok() ?? return UNDEF
+            if how == Sum.Div { q } else { rest }
+        }
+        .Pow => {
+            if y.is_neg() { return wrong(mut r, .RangeError, "Negative exponent is not allowed")? }
+            let n = (try y.to_u64_checked()).ok() ?? 1 << 40
+            if x.bit_len() > 1 && n > (1u64 << 30) / x.bit_len() { return wrong(mut r, .RangeError, "Out of memory: BigInt generated from this operation is too big")? }
+            // 0, 1 and -1 stay among themselves.
+            x.pow(if x.bit_len() <= 1 && n > 2 { (2 + n % 2).to_u32() } else { n.to_u32() })
+        }
+        .And => x.bit_and(y)
+        .Or => x.bit_or(y)
+        .Xor => x.bit_xor(y)
+        .Left | .Right => {
+            let n = (try y.abs().to_u64_checked()).ok() ?? 1 << 40
+            if (how == Sum.Left) != y.is_neg() {
+                if x.is_zero() { return a }
+                if n + x.bit_len() > 1 << 30 { return wrong(mut r, .RangeError, "Out of memory: BigInt generated from this operation is too big")? }
+                x.shl(n)
+            } else if n > x.bit_len() { std.bigint.BigInt.from_i64(if x.is_neg() { -1 } else { 0 }) } else { x.shr(n) }
+        }
+    })
+}
+/// `-x`, `~x`, `x + 1`, `x - 1`.
+priv fn big_one(c: u64, v: u64, how: u32) -> u64 needs { std.Unsafe, k.Sys } {
+    let x = big_in(v)
+    let one = std.bigint.BigInt.one()
+    new_big(c, match how {
+        S_NEG => x.neg()
+        S_FLIP => x.neg().sub(one)
+        S_INC => x.add(one)
+        _ => x.sub(one)
+    })
+}
+/// How a number of any size stands to a value that is no object: below 0, 0, above; nothing if that is no number.
+priv fn big_against(mut r: Run, a: u64, b: u64) -> Option<i64> needs { guest.App } fails { Thrown } {
+    let other = b
+    if is_text(b) { other = text_big(r.c, str_of(b)) ?? return .None }
+    if is_big(other) {
+        if as_small(a) is .Some(x) { if as_small(other) is .Some(y) { return .Some(if x < y { -1 } else if x > y { 1 } else { 0 }) } }
+        let d = big_in(a).sub(big_in(other))
+        return .Some(if d.is_zero() { 0 } else if d.is_neg() { -1 } else { 1 })
+    }
+    let y = number(mut r, other)?
+    if y != y { return .None }
+    if std.f64.is_infinite(y) { return .Some(if y > 0.0 { -1 } else { 1 }) }
+    let whole = std.f64.floor(y)
+    let d = big_in(a).sub(big_in(real_big(r.c, whole)))
+    .Some(if d.is_neg() { -1 } else if !d.is_zero() { 1 } else if y > whole { -1 } else { 0 })
+}
+
+priv fn big_native(mut r: Run, i: u64, this: u64, a: Args, target: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (x, y) = (a.get(0), a.get(1))
+    match i {
+        N_NEW_BIGINT => {
+            if target != UNDEF { return wrong(mut r, .TypeError, "function is not a constructor (evaluating '${quoted(r)}')")? }
+            let p = if is_object(x) { primitive(mut r, x, false)? } else { x }
+            if is_num(p) {
+                let v = real(p)
+                if v != v || v != std.f64.trunc(v) || std.f64.is_infinite(v) { return wrong(mut r, .RangeError, "Not an integer")? }
+                return real_big(c, v)
+            }
+            big_for(mut r, p)?
+        }
+        N_NEW_BIGINT64ARRAY | N_NEW_BIGUINT64ARRAY => {
+            let kind = i - N_NEW_BIGINT64ARRAY + BIG_VIEWS
+            if target == UNDEF { return wrong(mut r, .TypeError, "calling ${KINDS[kind].0} constructor without new is invalid")? }
+            make_view(mut r, kind, a)?
+        }
+        N_BIGINT_OF_ASINTN | N_BIGINT_OF_ASUINTN => {
+            let n = integer(mut r, x)?
+            if n < 0.0 || n > 9_007_199_254_740_991.0 { return wrong(mut r, .RangeError, "number of bits must be an integer within the safe range")? }
+            let v = big_in(big_for(mut r, y)?)
+            let bits_ = n.to_u64()
+            let one = std.bigint.BigInt.one()
+            if bits_ == 0 { return small_big(c, 0) }
+            if bits_ > v.bit_len() + 1 && (i == N_BIGINT_OF_ASINTN || !v.is_neg()) { return new_big(c, v) }
+            if bits_ > 1 << 30 { return wrong(mut r, .RangeError, "Out of memory: BigInt generated from this operation is too big")? }
+            let low = v.bit_and(one.shl(bits_).sub(one))
+            new_big(c, if i == N_BIGINT_OF_ASINTN && !low.shr(bits_ - 1).is_zero() { low.sub(one.shl(bits_)) } else { low })
+        }
+        N_DATAVIEW_GETBIGINT64 | N_DATAVIEW_GETBIGUINT64 | N_DATAVIEW_SETBIGINT64 | N_DATAVIEW_SETBIGUINT64 => {
+            if !is(this, .DataView) { return wrong(mut r, .TypeError, "Receiver of DataView method must be a DataView")? }
+            let sets = i == N_DATAVIEW_SETBIGINT64 || i == N_DATAVIEW_SETBIGUINT64
+            let at = integer(mut r, x)?
+            let new = if sets { low_word(big_for(mut r, y)?) } else { 0 }
+            if at < 0.0 || at + 8.0 > get_word(this, D).to_f64() { return wrong(mut r, .RangeError, "Out of bounds access")? }
+            let p = view_at(this) + at.to_u64()
+            let low_first = truth(a.get(if sets { 2 } else { 1 }))
+            if sets { k.w64(p, if low_first { new } else { new.swap_bytes() }); return UNDEF }
+            let v = if low_first { k.r64(p) } else { k.r64(p).swap_bytes() }
+            if i == N_DATAVIEW_GETBIGINT64 { small_big(c, v.to_i64()) } else { unsigned_big(c, v) }
+        }
+        _ => {
+            let v = if is(this, .Boxed) { get_word(this, A) } else { this }
+            if !is_big(v) { return wrong(mut r, .TypeError, "'this' value must be a BigInt or BigIntObject")? }
+            if i == N_BIGINT_VALUEOF { return v }
+            if i == N_BIGINT_TOLOCALESTRING {
+                let t = big_text(v, 10)
+                let out = ""
+                let from = if t.starts_with("-") { 1 } else { 0 }
+                for j in 0..t.len() { if j > from && (t.len() - j) % 3 == 0 { out.push(",") }; out.push(t[j..(j + 1)]) }
+                return words(c, out)
+            }
+            let base = if x == UNDEF { 10.0 } else { integer(mut r, x)? }
+            if base < 2.0 || base > 36.0 { return wrong(mut r, .RangeError, "toString() radix argument must be between 2 and 36")? }
+            words(c, big_text(v, base.to_u32()))
+        }
+    }
+}
+/// The first kind of view whose numbers have 64 bits.
+const BIG_VIEWS: u64 = 9
+/// Writes a value into a view, as the number its kind takes; outside of it nothing happens.
+priv fn view_put(mut r: Run, o: u64, i: u64, v: u64) needs { guest.App } fails { Thrown } {
+    if get_word(o, E) >= BIG_VIEWS {
+        let x = low_word(big_for(mut r, v)?)
+        if i < get_word(o, D) { k.w64(view_at(o) + i * 8, x) }
+        return
+    }
+    view_set(o, i, number(mut r, v)?)
+}
+priv fn view_get(c: u64, o: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let kind = get_word(o, E)
+    let at = view_at(o) + i * KINDS[kind].1
+    if kind == BIG_VIEWS { small_big(c, k.r64(at).to_i64()) } else if kind > BIG_VIEWS { unsigned_big(c, k.r64(at)) } else { num(number_at(at, kind)) }
+}
