@@ -164,6 +164,24 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
 `fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
 drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
 
+## Metal (`kit_metal.blood`, `gpu_*.blood`)
+
+There is no graphics processor here, and shaders run all the same. A shader is compiled for lanes of 64
+pixels, vertices or threads: `gpu_air.blood` reads the compiled ones in an app's `.metallib` (LLVM bitcode),
+`gpu_msl.blood` compiles source that an app brings along. Both make the same steps (`gpu_code.blood`),
+`gpu_tidy.blood` leaves out what nobody needs, and `gpu_lanes.blood` does four numbers at a time.
+`gpu_draw.blood` draws triangles, lines and points with depth and blending, `gpu_texture.blood` reads and
+writes pixels.
+
+What an app commits is a list of records (`gpu_work.blood`). If all a list does is to paint something for a
+layer, it waits until somebody looks at that picture: an app that draws sixty times a second costs next to
+nothing while nobody watches, also in a thousand copies. Anything that reads what was made, or changes what
+is needed for it, does the waiting work first.
+
+Core Image's kernels of an app's own (`kit_picture_kernels.blood`) run in the same way. Not there: stencils,
+several samples for each pixel, indirect draws, smaller sizes of textures. SwiftUI's shader effects leave a
+view as it is. `bloody shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
+
 ## Letters and words (`typeset.blood`, `faces.blood`, `uikit_rich.blood`, `draw/src/measures.blood`)
 
 Text is as wide as on an iPhone, in letters of free fonts that are drawn into Apple's measured widths. Fonts an
