@@ -1,0 +1,202 @@
+/// Loading over HTTP from a server within the app. There is no other: see `fnd_sockets.blood`.
+/// A task comes here on a thread of its queue, which waits until the answer is there.
+namespace foundation
+
+/// What a server said, up to the empty line.
+pub struct Answer { pub status: u64, pub version: str, pub heads: Vec<(str, str)>, pub length: u64 }
+
+/// Reads the head of an answer; `.None` as long as it is not all there. A line with a status 1xx
+/// announces another one.
+pub fn read_answer(b: [u8]) -> Option<Answer> {
+    let end: u64 = 0
+    while end + 3 < b.len() && !(b[end] == 13 && b[end + 1] == 10 && b[end + 2] == 13 && b[end + 3] == 10) { end += 1 }
+    if end + 3 >= b.len() { return .None }
+    let lines = std.text.from_utf8_lossy(b[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    let heads: Vec<(str, str)> = []
+    for l in lines[1..] {
+        let at = first_of(l, ":")
+        if at < l.len() { heads.push(("${std.text.trim(l[..at])}", "${std.text.trim(l[(at + 1)..])}")) }
+    }
+    .Some(Answer { status: if first.len() < 2 { 0 } else { ((try std.num.parse_u64(first[1])).ok()) ?? 0 }, version: first[0].clone(), heads, length: end + 4 })
+}
+pub fn Answer.head(a: Answer, name: str) -> Option<str> {
+    for (n, v) in a.heads { if std.text.ascii_lower_str(n) == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// A body that comes in pieces, each with its length in front; `.None` as long as the last is missing.
+pub fn joined_pieces(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while true {
+        let n: u64 = 0
+        let any = false
+        while at < b.len() {
+            let c = b[at].to_u64()
+            let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { break }
+            if n > 0x1000_0000 { return .None }
+            n = n * 16 + v
+            any = true
+            at += 1
+        }
+        while at < b.len() && b[at] != 10 { at += 1 }
+        at += 1
+        if !any || at + n + 2 > b.len() { return .None }
+        if n == 0 { return .Some(out) }
+        out.push_bytes(b[at..(at + n)])
+        at += n + 2
+    }
+    .None
+}
+
+/// Where a URL's server is on this phone, if it can be there.
+priv fn http_target(url: u64) -> Option<Net> needs { std.Unsafe, k.Sys } {
+    if !is_this_machine(url) { return .None }
+    let u = parse_url(url_text(url))
+    if std.text.ascii_lower_str(u.scheme ?? "") != "http" { return .None }
+    let port = (try std.num.parse_u64(u.port ?? "80")).ok() ?? return .None
+    let newer = (u.host ?? "").contains(":")
+    .Some(Net { port, ip: if newer { HOME6[..].to_vec() } else { HOME4[..].to_vec() }, path: "" })
+}
+
+/// The bytes of a request as they go to the server.
+priv fn http_request(r: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let url = slot(r, 1)
+    let u = parse_url(url_text(url))
+    let method = if slot(r, 2) == 0 { "GET" } else { text(slot(r, 2)) }
+    let from = (if u.path.is_empty() { "/" } else { u.path.clone() })
+    if u.query is .Some(q) { from.push("?$q") }
+    let body: Vec<u8> = if slot(r, 4) == 0 { [] } else { data_bytes(slot(r, 4)) }
+    let head = "$method $from HTTP/1.1\r\n"
+    let own = pairs_of(slot(r, 3))
+    let usual: Vec<(str, str)> = [("Host", if u.port is .Some(p) { "${u.host ?? ""}:$p" } else { u.host ?? "" }), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9"), ("Connection", "close")]
+    if !body.is_empty() || method == "POST" || method == "PUT" { usual.push(("Content-Length", "${body.len()}")) }
+    if !body.is_empty() { usual.push(("Content-Type", "application/x-www-form-urlencoded")) }
+    let cookies = if slot(r, FIRST_ALLOWED) == 0 { [] } else { [("${text(slot(c, 2))}=${text(slot(c, 3))}") for c in cookies_for(shared_cookies(), url)] }
+    if !cookies.is_empty() { usual.push(("Cookie", join_plain(cookies, "; "))) }
+    for (n, v) in usual { if header(slot(r, 3), string(n)) == 0 || n == "Connection" { head.push("$n: $v\r\n") } }
+    for (n, v) in own { if std.text.ascii_lower_str(text(n)) != "connection" { head.push("${text(n)}: ${text(v)}\r\n") } }
+    head.push("\r\n")
+    let out = std.bytes.of_str(head)
+    out.push_bytes(body)
+    out
+}
+
+const TIMED_OUT: i64 = -1001
+const LOST: i64 = -1005
+const TOO_MANY_WAYS: i64 = -1007
+
+/// Does a task load from a server of the app? Then its whole answer is there afterwards, or what went wrong.
+priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if answer_kept(t) != 0 { return false }
+    for turn in 0..21u64 {
+        let request = current_request(t)
+        let url = slot(request, 1)
+        let to = http_target(url) ?? return turn > 0
+        let h = new_socket(if to.ip.len() == 16 { INET6 } else { INET }, BY_STREAM, 6)
+        if join_net(h, to) is .Err(_) {
+            close_handle(h)
+            objc.release(h)
+            // Whoever says "localhost" means the one or the other.
+            if to.ip.len() == 16 { return turn > 0 }
+            h = new_socket(INET6, BY_STREAM, 6)
+            if join_net(h, Net { port: to.port, ip: HOME6[..].to_vec(), path: "" }) is .Err(_) {
+                close_handle(h)
+                objc.release(h)
+                return turn > 0
+            }
+        }
+        // Whoever stops the task closes the socket.
+        objc.set_associated(t, objc.sel("__socket"), h, 1)
+        let b = http_request(request)
+        let at = heap.alloc(b.len())
+        k.put_bytes(at, b)
+        let _ = socket_send(h, at, b.len(), 0, .None)
+        heap.free(at)
+        let got: Vec<u8> = []
+        let answer: Option<Answer> = .None
+        let body: Option<Vec<u8>> = .None
+        let late = false
+        let seconds = k.rf64(request + 40)
+        let method = if slot(request, 2) == 0 { "GET" } else { text(slot(request, 2)) }
+        while body is .None {
+            let deadline = if seconds > 0.0 && seconds < 1.0e6 { sched.now() + (seconds * 1.0e9).to_u64() } else { world.FOREVER }
+            while is_dry_socket(h) && !late { late = !sched.block(slot(h, 1), deadline) }
+            if late || slot(h, 3) == 0 { break }
+            let part = slot(slot(h, 1), 1)
+            let over = slot(part, 1) == 0
+            got.push_bytes(data_bytes(part))
+            splice_data(part, 0, slot(part, 1), 0, 0)
+            tell_sender(slot(h, 3))
+            while answer is .None {
+                let a = read_answer(got) ?? break
+                got = got[a.length..].to_vec()
+                if a.status >= 200 || a.status == 0 { answer = .Some(a) }
+            }
+            if answer is .Some(a) {
+                if a.status == 204 || a.status == 304 || method == "HEAD" { body = .Some([]) } else if (a.head("transfer-encoding") ?? "").contains("chunked") { body = joined_pieces(got) } else if a.head("content-length") is .Some(n) {
+                    let n_ = (try std.num.parse_u64(n)).ok() ?? got.len()
+                    if got.len() >= n_ { body = .Some(got[0..n_].to_vec()) }
+                } else if over { body = .Some(got.clone()) }
+            }
+            if over { break }
+        }
+        objc.set_associated(t, objc.sel("__socket"), 0, 1)
+        close_handle(h)
+        objc.release(h)
+        if slot(t, T_BODY) == 0 { put(t, T_BODY, new_mutable_array(1)) }
+        if slot(t, T_STATE) == T_CANCELING { return true }
+        if body is .None {
+            put(t, 4, if late { load_error(url, TIMED_OUT, "The request timed out.") } else { load_error(url, LOST, "The network connection was lost.") })
+            return true
+        }
+        let a = answer ?? return true
+        let heads = objc.autorelease(new(DICTIONARY_M))
+        for (n, v) in a.heads {
+            if std.text.ascii_lower_str(n) == "set-cookie" { for c in read_cookies(v, parse_url(url_text(url)).host ?? "", parse_url(url_text(url)).path, right_now()) { let o = new_cookie(c); keep_cookie(shared_cookies(), o) } }
+            let before = header(heads, string(n))
+            put_header(heads, string(n), string(if before == 0 { v.clone() } else { "${text(before)}, $v" }))
+        }
+        let made = guest.send(cls(HTTP_RESPONSE), objc.sel("alloc"), 0, 0)
+        let response = objc.autorelease(guest.call8(stubs.MSG_SEND, [made, objc.sel("initWithURL:statusCode:HTTPVersion:headerFields:"), url, a.status, string(a.version), heads, 0, 0]))
+        if a.status >= 301 && a.status <= 308 && a.status != 304 { if a.head("location") is .Some(where) {
+            if turn == 20 { put(t, 4, load_error(url, TOO_MANY_WAYS, "too many HTTP redirects")); return true }
+            let next = objc.autorelease(copy_request(request, URL_REQUEST))
+            let there = guest.tell(guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [string(where), url]), "absoluteURL", [])
+            keep(next, 1, there)
+            if a.status == 303 || a.status <= 302 && method == "POST" { keep(next, 2, string("GET")); keep(next, 4, 0) }
+            let delegate = if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) }
+            let asked = objc.sel("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")
+            if objc.answers(delegate, asked) {
+                let said = heap.alloc(8)
+                k.w64(said, next)
+                let block = swift.flow.block(stubs.import(loading_number(.Decided)), said)
+                let _ = guest.call8(stubs.MSG_SEND, [delegate, asked, slot(t, 1), t, response, next, block, 0])
+                objc_api.block_release(block)
+                next = k.r64(said)
+                heap.free(said)
+            }
+            if next != 0 { set_current(t, next); continue }
+        } }
+        keep(t, 5, response)
+        let data = new_data(body ?? [])
+        push(slot(t, T_BODY), data)
+        objc.release(data)
+        return true
+    }
+    true
+}
+
+test "answers of servers are read" {
+    let a = read_answer(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX: a:b\r\n\r\nhello")) ?? return
+    assert a.status == 200 && a.version == "HTTP/1.1" && a.head("content-type") == .Some("text/html") && a.head("x") == .Some("a:b") && a.length == 51
+    assert read_answer(std.bytes.of_str("HTTP/1.1 200 OK\r\nConte")) is .None
+    assert joined_pieces(std.bytes.of_str("5\r\nhello\r\n3;x=1\r\n wo\r\n0\r\n\r\n")) == .Some(std.bytes.of_str("hello wo"))
+    assert joined_pieces(std.bytes.of_str("5\r\nhel")) is .None
+}
+priv fn join_plain(all: [str], by: str) -> str {
+    let out = ""
+    for i in 0..all.len() { if i > 0 { out.push(by) }; out.push(all[i]) }
+    out
+}
