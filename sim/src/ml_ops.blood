@@ -1,0 +1,1614 @@
+/// Computes a learned model, one operation after the other, as their public descriptions say.
+///
+/// A `Room` holds the values while a function runs. A value is dropped when the last operation that reads it is
+/// done, so that a model needs little more room than its largest layers.
+namespace ml.ops
+
+pub struct Room {
+    pub slots: Vec<ml.mil.Slot>
+    pub known: Vec<ml.value.Tensor>
+    pub fixed: Vec<bool>
+    pub now: Vec<ml.value.Tensor>
+    /// What a model keeps from one run to the next, by slot.
+    pub kept: Map<u64, ml.value.Tensor>
+    pub chance: u64
+    none: ml.value.Tensor
+}
+pub struct Model { pub name: str, pub room: Room, pub body: ml.mil.Block, frees: Map<u64, Vec<u64>> }
+pub struct Failed { pub what: str }
+
+/// Makes a function ready to run: what is packed is unpacked once.
+pub fn load(move f: ml.mil.Func) -> Model fails { Failed } {
+    let n = f.slots.len()
+    let (now, known, fixed): (Vec<ml.value.Tensor>, Vec<ml.value.Tensor>, Vec<bool>) = ([], [], [])
+    for i in 0..n {
+        now.push(ml.value.empty())
+        let t = std.mem.replace(mut f.known[i], .None)
+        fixed.push(t.is_some())
+        known.push(t.unwrap_or(ml.value.empty()))
+    }
+    let body = std.mem.replace(mut f.body, ml.mil.Block { params: [], ops: [], results: [] })
+    let r = Room { slots: std.mem.replace(mut f.slots, []), known: move known, fixed: move fixed, now: move now, kept: Map.new(), chance: 1, none: ml.value.empty() }
+    let ops: Vec<ml.mil.Op> = []
+    for o in std.mem.replace(mut body.ops, []) {
+        if o.kind.starts_with("constexpr_") {
+            let out = r.compute(o)?
+            if out.len() > 0 { r.known[o.outs[0]] = out[0].clone(); r.fixed[o.outs[0]] = true }
+        } else { ops.push(o.clone()) }
+    }
+    body.ops = move ops
+    let frees: Map<u64, Vec<u64>> = Map.new()
+    last_uses(body, mut frees)
+    Model { name: f.name.clone(), room: move r, body: move body, frees: move frees }
+}
+
+/// Which values nobody reads any more after an operation, told by the first slot that it fills.
+fn last_uses(b: ml.mil.Block, mut to: Map<u64, Vec<u64>>) {
+    let last: Map<u64, u64> = Map.new()
+    for p in b.params { last.insert(p, 0) }
+    for i in 0..b.ops.len() {
+        for s in b.ops[i].outs { last.insert(s, i) }
+        reads(b.ops[i], mut last, i)
+        for inner in b.ops[i].blocks { last_uses(inner, mut to) }
+    }
+    for s in b.results { last.remove(s) }
+    last.for_each { s, i => if i < b.ops.len() && b.ops[i].outs.len() > 0 { to.push_entry(b.ops[i].outs[0], s) } }
+}
+fn reads(o: ml.mil.Op, mut last: Map<u64, u64>, i: u64) {
+    for a in o.args { for s in a.slots { if last.contains(s) { last.insert(s, i) } } }
+    for b in o.blocks {
+        for p in b.ops { reads(p, mut last, i) }
+        for s in b.results { if last.contains(s) { last.insert(s, i) } }
+    }
+}
+
+pub fn Room.at(r: Room, s: u64) -> view ml.value.Tensor {
+    if r.fixed[s] { r.known[s] } else { r.now[s] }
+}
+pub fn Room.has(r: Room, o: ml.mil.Op, name: str) -> bool { o.arg(name) is .Some(_) }
+fn Room.tensor(r: Room, o: ml.mil.Op, name: str) -> view ml.value.Tensor {
+    if o.arg(name) is .Some(s) { return r.at(s) }
+    r.none
+}
+fn Room.number(r: Room, o: ml.mil.Op, name: str, or: f32) -> f32 {
+    let t = r.tensor(o, name)
+    if t.cells.len() > 0 { t.real(0) } else { or }
+}
+fn Room.int(r: Room, o: ml.mil.Op, name: str, or: i64) -> i64 {
+    let t = r.tensor(o, name)
+    if t.cells.len() > 0 { t.whole(0) } else { or }
+}
+fn Room.yes(r: Room, o: ml.mil.Op, name: str, or: bool) -> bool {
+    let t = r.tensor(o, name)
+    if t.cells.len() > 0 { t.yes() } else { or }
+}
+fn Room.ints(r: Room, o: ml.mil.Op, name: str) -> Vec<i64> { r.tensor(o, name).wholes() }
+fn Room.text(r: Room, o: ml.mil.Op, name: str, or: str) -> str {
+    let t = r.tensor(o, name)
+    if t.kind == .Text { t.text.clone() } else { or.clone() }
+}
+fn axis_of(a: i64, rank: u64) -> u64 { std.num.clamp(if a < 0 { a + rank.to_i64() } else { a }, 0, std.num.max(rank, 1).to_i64() - 1).to_u64() }
+
+/// Runs a model with these inputs, in the order of its parameters.
+pub fn Model.run(mut m: Model, move given: Vec<ml.value.Tensor>) -> Vec<ml.value.Tensor> fails { Failed } {
+    for i in 0..m.room.now.len() { m.room.now[i] = ml.value.empty() }
+    let i: u64 = 0
+    for t in move given {
+        if i < m.body.params.len() {
+            let s = m.body.params[i]
+            let v = move t
+            if m.room.slots[s].of.state { m.room.kept.insert(s, move v) } else {
+                if v.kind.is_real() && m.room.slots[s].of.kind.is_real() { v.kind = m.room.slots[s].of.kind; v.settle() }
+                m.room.now[s] = move v
+            }
+        }
+        i += 1
+    }
+    m.room.perform(m.body, m.frees)?
+    let out: Vec<ml.value.Tensor> = []
+    for s in m.body.results { out.push(m.room.at(s).to_owned()) }
+    for i in 0..m.room.now.len() { m.room.now[i] = ml.value.empty() }
+    out
+}
+
+fn Room.perform(mut r: Room, b: ml.mil.Block, frees: Map<u64, Vec<u64>>) fails { Failed } {
+    for o in b.ops {
+        match o.kind {
+            "cond" => {
+                let pick: u64 = if r.tensor(o, "pred").yes() { 0 } else { 1 }
+                if pick >= o.blocks.len() { fail Failed { what: "a choice without its two sides" } }
+                r.perform(o.blocks[pick], frees)?
+                for i in 0..o.outs.len() { let t = r.at(o.blocks[pick].results[i]).to_owned(); r.now[o.outs[i]] = move t }
+            }
+            "while_loop" => {
+                if o.blocks.len() < 2 { fail Failed { what: "a loop without its two parts" } }
+                let vars: Vec<u64> = []
+                for a in o.args { if a.name == "loop_vars" { for s in a.slots { vars.push(s) } } }
+                let held: Vec<ml.value.Tensor> = [r.at(s).to_owned() for s in vars]
+                loop {
+                    for i in 0..held.len() { let t = held[i].clone(); r.now[o.blocks[0].params[i]] = move t }
+                    r.perform(o.blocks[0], frees)?
+                    if !r.at(o.blocks[0].results[0]).yes() { break }
+                    for i in 0..held.len() { let t = std.mem.replace(mut held[i], ml.value.empty()); r.now[o.blocks[1].params[i]] = move t }
+                    r.perform(o.blocks[1], frees)?
+                    for i in 0..held.len() { held[i] = r.at(o.blocks[1].results[i]).to_owned() }
+                }
+                let i: u64 = 0
+                for t in move held { r.now[o.outs[i]] = move t; i += 1 }
+            }
+            "write_state" | "coreml_update_state" => {
+                let t = r.tensor(o, if r.has(o, "data") { "data" } else { "value" }).to_owned()
+                if o.arg(if r.has(o, "input") { "input" } else { "state" }) is .Some(s) { r.kept.insert(s, t.clone()) }
+                if o.outs.len() > 0 { r.now[o.outs[0]] = move t }
+            }
+            _ => {
+                let out = r.compute(o)?
+                if out.len() < o.outs.len() { fail Failed { what: "${o.kind} gave ${out.len()} values" } }
+                let i: u64 = 0
+                for v in move out {
+                    if i < o.outs.len() {
+                        let t = move v
+                        let want = r.slots[o.outs[i]].of.kind
+                        if t.kind.is_real() == want.is_real() && t.kind != .Text && t.kind != .List && want != .List { t.kind = want; t.settle() }
+                        r.now[o.outs[i]] = move t
+                    }
+                    i += 1
+                }
+            }
+        }
+        if o.outs.len() > 0 { if frees.get_view(o.outs[0]) is .Some(gone) { for i in 0..gone.len() { let s: u64 = gone[i]; r.now[s] = ml.value.empty() } } }
+    }
+}
+
+fn mapped(t: ml.value.Tensor, f: (f32) -> f32) -> ml.value.Tensor {
+    let v: Vec<f32> = Vec.with_capacity<f32>(t.cells.len())
+    if t.kind.is_real() { for x in t.cells { v.push(f(x)) } } else { for i in 0..t.cells.len() { v.push(f(t.real(i))) } }
+    ml.value.cells(if t.kind.is_real() { t.kind } else { .Real }, t.dims.clone(), move v)
+}
+/// Every pair of numbers of two values that are repeated to the same shape.
+fn paired(a: ml.value.Tensor, b: ml.value.Tensor, f: (f32, f32) -> f32) -> ml.value.Tensor {
+    let (n, m) = (a.cells.len(), b.cells.len())
+    if a.dims == b.dims || m == 1 && b.dims.len() <= a.dims.len() {
+        let v: Vec<f32> = Vec.with_capacity<f32>(n)
+        if m == 1 { let y = b.real(0); for i in 0..n { v.push(f(a.real(i), y)) } } else { for i in 0..n { v.push(f(a.real(i), b.real(i))) } }
+        return ml.value.cells(if a.kind.is_real() { a.kind } else { b.kind }, a.dims.clone(), move v)
+    }
+    let dims = ml.value.together(a.dims, b.dims)
+    let (p, q) = (ml.value.spread(a.dims, dims), ml.value.spread(b.dims, dims))
+    let v = [f(a.real(p[i].to_u64()), b.real(q[i].to_u64())) for i in 0..p.len()]
+    ml.value.cells(if a.kind.is_real() { a.kind } else { b.kind }, move dims, move v)
+}
+fn paired_wholes(a: ml.value.Tensor, b: ml.value.Tensor, f: (i64, i64) -> i64) -> ml.value.Tensor {
+    let dims = ml.value.together(a.dims, b.dims)
+    let (p, q) = (ml.value.spread(a.dims, dims), ml.value.spread(b.dims, dims))
+    let v = [ml.value.of_whole(f(a.whole(p[i].to_u64()), b.whole(q[i].to_u64())).to_i32()) for i in 0..p.len()]
+    ml.value.cells(a.kind, move dims, move v)
+}
+fn compared(a: ml.value.Tensor, b: ml.value.Tensor, f: (f64, f64) -> bool) -> ml.value.Tensor {
+    let dims = ml.value.together(a.dims, b.dims)
+    let (p, q) = (ml.value.spread(a.dims, dims), ml.value.spread(b.dims, dims))
+    let whole = !a.kind.is_real() && !b.kind.is_real()
+    let v: Vec<f32> = Vec.with_capacity<f32>(p.len())
+    for i in 0..p.len() {
+        let (j, k) = (p[i].to_u64(), q[i].to_u64())
+        let yes = if whole { f(a.whole(j).to_f64(), b.whole(k).to_f64()) } else { f(a.real(j).to_f64(), b.real(k).to_f64()) }
+        v.push(ml.value.of_whole(if yes { 1 } else { 0 }))
+    }
+    ml.value.cells(.Bool, move dims, move v)
+}
+fn floor_div(a: i64, b: i64) -> i64 { if b == 0 { 0 } else { let q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q } } }
+
+/// Numbers in a value that belong together along one direction: how many rows, how long, how far apart.
+fn lines(dims: [u64], axis: u64) -> (u64, u64, u64) {
+    let (outer, inner): (u64, u64) = (1, 1)
+    for i in 0..axis { outer *= dims[i] }
+    for i in axis + 1..dims.len() { inner *= dims[i] }
+    (outer, if dims.len() == 0 { 1 } else { dims[axis] }, inner)
+}
+
+fn soft(t: ml.value.Tensor, axis: u64) -> ml.value.Tensor {
+    let (outer, n, inner) = lines(t.dims, axis)
+    let v = t.cells.clone()
+    for o in 0..outer { for i in 0..inner {
+        let base = o * n * inner + i
+        let most: f32 = std.f32.NEG_INFINITY
+        for k in 0..n { most = std.f32.max(most, v[base + k * inner]) }
+        let sum: f32 = 0.0
+        for k in 0..n { let e = (v[base + k * inner] - most).exp(); v[base + k * inner] = e; sum += e }
+        for k in 0..n { v[base + k * inner] = v[base + k * inner] / sum }
+    } }
+    ml.value.cells(t.kind, t.dims.clone(), move v)
+}
+
+fn reduced(t: ml.value.Tensor, axes: [i64], keep: bool, how: str) -> ml.value.Tensor {
+    let rank = t.dims.len()
+    let gone: Vec<bool> = [axes.len() == 0 for _ in 0..rank]
+    for a in axes { if rank > 0 { gone[axis_of(a, rank)] = true } }
+    let dims: Vec<u64> = []
+    let left: Vec<u64> = [if gone[i] { 1u64 } else { t.dims[i] } for i in 0..rank]
+    for i in 0..rank { if !gone[i] { dims.push(t.dims[i]) } else if keep { dims.push(1) } }
+    let far = ml.value.steps(left)
+    let step: Vec<u64> = [if gone[i] { 0u64 } else { far[i] } for i in 0..rank]
+    let to = ml.value.walk(t.dims, step, 0, t.cells.len())
+    let n = ml.value.count(left)
+    let many: f64 = if n == 0 { 1.0 } else { (t.cells.len() / n).to_f64() }
+    let kind = if t.kind.is_real() { t.kind } else { ml.value.Kind.Int }
+    let start: f64 = match how {
+        "max" => std.f64.NEG_INFINITY
+        "min" => std.f64.INFINITY
+        "prod" => 1.0
+        _ => 0.0
+    }
+    let v: Vec<f64> = std.Vec.filled(n, start)
+    let top: Vec<f64> = []
+    if how == "log_sum_exp" {
+        top = std.Vec.filled(n, std.f64.NEG_INFINITY)
+        for i in 0..to.len() { let j = to[i].to_u64(); top[j] = std.f64.max(top[j], t.real(i).to_f64()) }
+    }
+    for i in 0..to.len() {
+        let j = to[i].to_u64()
+        let x: f64 = if t.kind.is_real() { t.cells[i].to_f64() } else { t.whole(i).to_f64() }
+        match how {
+            "max" => { v[j] = std.f64.max(v[j], x) }
+            "min" => { v[j] = std.f64.min(v[j], x) }
+            "prod" => { v[j] = v[j] * x }
+            "l1_norm" => { v[j] += x.abs() }
+            "l2_norm" | "sum_square" => { v[j] += x * x }
+            "log_sum_exp" => { v[j] += (x - top[j]).exp() }
+            _ => { v[j] += x }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for j in 0..n {
+        let x = v[j]
+        let y: f64 = match how {
+            "mean" => x / many
+            "l2_norm" => x.sqrt()
+            "log_sum" => x.ln()
+            "log_sum_exp" => x.ln() + top[j]
+            _ => x
+        }
+        out.push(if kind.is_real() { y.to_f32() } else { ml.value.of_whole(y.to_i32()) })
+    }
+    ml.value.cells(kind, move dims, move out)
+}
+
+/// The places of each row along a direction in order of their numbers.
+fn ordered(t: ml.value.Tensor, axis: u64, up: bool, most: u64) -> (ml.value.Tensor, ml.value.Tensor) {
+    let (outer, n, inner) = lines(t.dims, axis)
+    let k = std.num.min(most, n)
+    let dims = t.dims.clone()
+    if dims.len() > 0 { dims[axis] = k }
+    let values = ml.big.zeros(outer * k * inner)
+    let places = ml.big.zeros(outer * k * inner)
+    for o in 0..outer { for i in 0..inner {
+        let row: Vec<(f32, u64)> = [(t.real((o * n + j) * inner + i), j) for j in 0..n]
+        row.sort_by { a, b => if a.0 == b.0 { if a.1 < b.1 { .Less } else { .Greater } } else if (a.0 < b.0) == up { .Less } else { .Greater } }
+        for j in 0..k {
+            values[(o * k + j) * inner + i] = t.cells[(o * n + row[j].1) * inner + i]
+            places[(o * k + j) * inner + i] = ml.value.of_whole(row[j].1.to_i32())
+        }
+    } }
+    (ml.value.cells(t.kind, dims.clone(), move values), ml.value.cells(.Int, move dims, move places))
+}
+
+fn moved(t: ml.value.Tensor, perm: [u64]) -> ml.value.Tensor {
+    let far = ml.value.steps(t.dims)
+    let dims: Vec<u64> = [t.dims[p] for p in perm]
+    let step: Vec<u64> = [far[p] for p in perm]
+    let places = ml.value.walk(dims, step, 0, t.cells.len())
+    ml.value.picked(t, move dims, places)
+}
+fn joined(all: [ml.value.Tensor], axis: u64) -> ml.value.Tensor {
+    let dims = all[0].dims.clone()
+    if dims.len() == 0 { return ml.value.cells(all[0].kind, [all.len()], [t.cells[0] for t in all]) }
+    let wide: u64 = 0
+    for t in all { if t.dims.len() == dims.len() { wide += t.dims[axis] } }
+    dims[axis] = wide
+    let (outer, _, inner) = lines(dims, axis)
+    let v: Vec<f32> = Vec.with_capacity<f32>(outer * wide * inner)
+    for o in 0..outer { for t in all {
+        if t.dims.len() != dims.len() { continue }
+        let part = t.dims[axis] * inner
+        for i in o * part..(o + 1) * part { v.push(t.cells[i]) }
+    } }
+    ml.value.cells(all[0].kind, move dims, move v)
+}
+fn cut(t: ml.value.Tensor, axis: u64, from: u64, n: u64) -> ml.value.Tensor {
+    let (outer, all, inner) = lines(t.dims, axis)
+    let dims = t.dims.clone()
+    dims[axis] = n
+    let v: Vec<f32> = Vec.with_capacity<f32>(outer * n * inner)
+    for o in 0..outer { for i in (o * all + from) * inner..(o * all + from + n) * inner { v.push(t.cells[i]) } }
+    ml.value.cells(t.kind, move dims, move v)
+}
+
+/// Which numbers a cut with steps takes, and the shape it has.
+fn Room.cuts(r: Room, o: ml.mil.Op, dims: [u64]) -> (Vec<u32>, Vec<u64>) {
+    let begin = r.ints(o, "begin")
+    let end = r.ints(o, "end")
+    let step = r.ints(o, "stride")
+    let free = r.ints(o, "begin_mask")
+    let open = r.ints(o, "end_mask")
+    let gone = r.ints(o, "squeeze_mask")
+    let far = ml.value.steps(dims)
+    let start: i64 = 0
+    let (out, sizes): (Vec<u64>, Vec<u64>) = ([], [])
+    let strides: Vec<i64> = []
+    for i in 0..dims.len() {
+        let n = dims[i].to_i64()
+        let s: i64 = if i < step.len() { step[i] } else { 1 }
+        let b: i64 = if i < begin.len() { begin[i] } else { 0 }
+        let e: i64 = if i < end.len() { end[i] } else { n }
+        if b < 0 { b += n }
+        if i < gone.len() && gone[i] != 0 {
+            start += std.num.clamp(b, 0, std.num.max(n - 1, 0)) * far[i].to_i64()
+            sizes.push(1)
+            strides.push(0)
+            continue
+        }
+        if e < 0 { e += n }
+        if i < free.len() && free[i] != 0 { b = if s > 0 { 0 } else { n - 1 } }
+        if i < open.len() && open[i] != 0 { e = if s > 0 { n } else { -1 } }
+        let many: i64 = if s > 0 {
+            b = std.num.clamp(b, 0, n)
+            e = std.num.clamp(e, 0, n)
+            if e > b { (e - b + s - 1) / s } else { 0 }
+        } else {
+            b = std.num.clamp(b, -1, n - 1)
+            e = std.num.clamp(e, -1, n - 1)
+            if b > e { (b - e - s - 1) / (-s) } else { 0 }
+        }
+        start += b * far[i].to_i64()
+        sizes.push(many.to_u64())
+        out.push(many.to_u64())
+        strides.push(s * far[i].to_i64())
+    }
+    let n = ml.value.count(sizes)
+    let places: Vec<u32> = Vec.with_capacity<u32>(n)
+    if n > 0 { along(sizes, strides, 0, start, mut places) }
+    (move places, move out)
+}
+fn along(sizes: [u64], step: [i64], d: u64, at: i64, mut to: Vec<u32>) {
+    if d == sizes.len() { to.push(at.to_u32()); return }
+    let p = at
+    for _ in 0..sizes[d] {
+        if d + 1 == sizes.len() { to.push(p.to_u32()) } else { along(sizes, step, d + 1, p, mut to) }
+        p += step[d]
+    }
+}
+
+/// `x` as [count, channels, d, h, w].
+fn five(dims: [u64]) -> [u64; 5] {
+    let out: [u64; 5] = [1, 1, 1, 1, 1]
+    if dims.len() > 0 { out[0] = dims[0] }
+    if dims.len() > 1 { out[1] = dims[1] }
+    for i in 2..std.num.max(dims.len(), 2) { out[i + 5 - dims.len()] = dims[i] }
+    out
+}
+fn Room.window(r: Room, o: ml.mil.Op, size: [u64], dims: [u64; 5]) -> ml.big.Window {
+    let w = ml.big.Window { size: [1, 1, 1], step: [1, 1, 1], apart: [1, 1, 1], before: [0, 0, 0], after: [0, 0, 0] }
+    let n = size.len()
+    let step = r.ints(o, "strides")
+    let apart = r.ints(o, "dilations")
+    let pad = r.ints(o, "pad")
+    let kind = r.text(o, "pad_type", "valid")
+    for i in 0..n {
+        let j = 3 - n + i
+        w.size[j] = size[i]
+        if i < step.len() { w.step[j] = step[i].to_u64() }
+        if i < apart.len() { w.apart[j] = apart[i].to_u64() }
+        if kind == "custom" && 2 * i + 1 < pad.len() { w.before[j] = pad[2 * i].to_u64(); w.after[j] = pad[2 * i + 1].to_u64() }
+        if kind == "same" || kind == "same_lower" {
+            let (a, b) = ml.big.same(dims[2 + j], w.size[j], w.step[j], w.apart[j], kind == "same_lower")
+            w.before[j] = a
+            w.after[j] = b
+        }
+    }
+    w
+}
+/// Adds a number for each channel of [count, channels, …].
+fn biased(mut v: Vec<f32>, count: u64, channels: u64, bias: ml.value.Tensor) {
+    if bias.cells.len() == 0 || count * channels == 0 { return }
+    let area = v.len() / (count * channels)
+    for b in 0..count { for c in 0..channels {
+        let y = bias.real(if bias.cells.len() == 1 { 0 } else { c })
+        let at = (b * channels + c) * area
+        for i in at..at + area { v[i] += y }
+    } }
+}
+fn sizes(dims: [u64], channels: u64, n: [u64; 3]) -> Vec<u64> {
+    let out: Vec<u64> = [dims[0], channels]
+    for i in 2..dims.len() { out.push(n[i + 3 - dims.len()]) }
+    out
+}
+
+/// Products of the last two directions, repeated over those before.
+pub fn product(a: ml.value.Tensor, b: ml.value.Tensor, flip_a: bool, flip_b: bool) -> ml.value.Tensor {
+    let (one, two) = (a.dims.len() == 1, b.dims.len() == 1)
+    let da: Vec<u64> = if one { [1, a.dims[0]] } else { a.dims.clone() }
+    let db: Vec<u64> = if two { [b.dims[0], 1] } else { b.dims.clone() }
+    let (ra, rb) = (da.len(), db.len())
+    let (am, ak) = if flip_a { (da[ra - 1], da[ra - 2]) } else { (da[ra - 2], da[ra - 1]) }
+    let (bk, bn) = if flip_b { (db[rb - 1], db[rb - 2]) } else { (db[rb - 2], db[rb - 1]) }
+    let k = std.num.min(ak, bk)
+    let (la, lb) = (da.slice(0, ra - 2), db.slice(0, rb - 2))
+    let lead = ml.value.together(la, lb)
+    let (pa, pb) = (ml.value.spread(la, lead), ml.value.spread(lb, lead))
+    let v = ml.big.zeros(pa.len() * am * bn)
+    let fa = [a.real(i) for i in 0..a.cells.len()]
+    let fb = [b.real(i) for i in 0..b.cells.len()]
+    if flip_a { fa = each_flipped(fa, da[ra - 2], da[ra - 1]) }
+    if flip_b { fb = each_flipped(fb, db[rb - 2], db[rb - 1]) }
+    for i in 0..pa.len() {
+        let (x, y) = (pa[i].to_u64() * am * ak, pb[i].to_u64() * bk * bn)
+        ml.big.multiply(fa.view_of()[x..x + am * k], fb.view_of()[y..y + k * bn], am, k, bn, mut v.items.slice_mut(i * am * bn, (i + 1) * am * bn))
+    }
+    let dims = move lead
+    if !one { dims.push(am) }
+    if !two { dims.push(bn) }
+    ml.value.cells(if a.kind.is_real() { a.kind } else { b.kind }, move dims, move v)
+}
+fn each_flipped(v: [f32], rows: u64, columns: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(v.len())
+    let size = rows * columns
+    if size == 0 { return out }
+    for p in 0..v.len() / size { for j in 0..columns { for i in 0..rows { out.push(v[p * size + i * columns + j]) } } }
+    out
+}
+fn linear(x: ml.value.Tensor, weight: ml.value.Tensor, bias: ml.value.Tensor) -> ml.value.Tensor {
+    let (n, k) = (weight.dims[0], weight.dims[1])
+    let m = if k == 0 { 0 } else { x.cells.len() / k }
+    let v = ml.big.zeros(m * n)
+    if m < 6 {
+        for i in 0..m { ml.big.multiply(weight.cells, x.cells.view_of()[i * k..(i + 1) * k], n, k, 1, mut v.items.slice_mut(i * n, (i + 1) * n)) }
+    } else {
+        let w = ml.big.flipped(weight.cells, n, k)
+        ml.big.multiply(x.cells, w, m, k, n, mut v)
+    }
+    if bias.cells.len() == 1 { let y = bias.real(0); for i in 0..v.len() { v[i] += y } } else if bias.cells.len() == n { for i in 0..m { for j in 0..n { v[i * n + j] += bias.cells[j] } } }
+    let dims = x.dims.clone()
+    dims[dims.len() - 1] = n
+    ml.value.cells(x.kind, move dims, move v)
+}
+
+/// Sums over the letters that two values share: `nchw,nwhu->nchu`.
+fn summed(a: ml.value.Tensor, b: ml.value.Tensor, how: str) -> ml.value.Tensor fails { Failed } {
+    let clean = how.replace(" ", "")
+    let halves = clean.split("->")
+    if halves.len() != 2 { fail Failed { what: "einsum $how" } }
+    let sides = halves[0].split(",")
+    if sides.len() != 2 { fail Failed { what: "einsum $how" } }
+    let x: [u8] = sides[0]
+    let y: [u8] = sides[1]
+    let z: [u8] = halves[1]
+    // Letters: those of the result, then those that are summed.
+    let all: Vec<u8> = [c for c in z]
+    let sizes: Vec<u64> = []
+    for c in x { if !all.contains(c) { all.push(c) } }
+    for c in y { if !all.contains(c) { all.push(c) } }
+    let (fa, fb) = (ml.value.steps(a.dims), ml.value.steps(b.dims))
+    let (sa, sb): (Vec<u64>, Vec<u64>) = ([], [])
+    for c in all {
+        let (n, p, q): (u64, u64, u64) = (1, 0, 0)
+        for i in 0..x.len() { if x[i] == c { if a.dims[i] > 1 { n = a.dims[i]; p = fa[i] } } }
+        for i in 0..y.len() { if y[i] == c { if b.dims[i] > 1 { n = b.dims[i]; q = fb[i] } } }
+        sizes.push(n)
+        sa.push(p)
+        sb.push(q)
+    }
+    let kept = z.len()
+    let dims = sizes.slice(0, kept)
+    let rest = sizes.slice(kept, sizes.len())
+    let n = ml.value.count(dims)
+    let m = ml.value.count(rest)
+    let (pa, pb) = (ml.value.walk(dims, sa.slice(0, kept), 0, n), ml.value.walk(dims, sb.slice(0, kept), 0, n))
+    let (qa, qb) = (ml.value.walk(rest, sa.slice(kept, sa.len()), 0, m), ml.value.walk(rest, sb.slice(kept, sb.len()), 0, m))
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let (p, q) = (pa[i].to_u64(), pb[i].to_u64())
+        let s: f32 = 0.0
+        for j in 0..m { s += a.real(p + qa[j].to_u64()) * b.real(q + qb[j].to_u64()) }
+        v.push(s)
+    }
+    ml.value.cells(a.kind, move dims, move v)
+}
+
+/// Takes away the mean of each stretch of `n` numbers and divides by how far they are spread.
+fn evened(mut v: Vec<f32>, n: u64, eps: f32) {
+    if n == 0 { return }
+    for p in 0..v.len() / n {
+        let sum: f64 = 0.0
+        for i in p * n..(p + 1) * n { sum += v[i].to_f64() }
+        let mean = sum / n.to_f64()
+        let wide: f64 = 0.0
+        for i in p * n..(p + 1) * n { let d = v[i].to_f64() - mean; wide += d * d }
+        let by = (1.0 / (wide / n.to_f64() + eps.to_f64()).sqrt()).to_f32()
+        let m = mean.to_f32()
+        for i in p * n..(p + 1) * n { v[i] = (v[i] - m) * by }
+    }
+}
+
+fn merged(mode: str, old: f32, new: f32) -> f32 {
+    match mode {
+        "add" => old + new
+        "sub" => old - new
+        "mul" => old * new
+        "div" => old / new
+        "max" => std.f32.max(old, new)
+        "min" => std.f32.min(old, new)
+        _ => new
+    }
+}
+fn put(mut t: ml.value.Tensor, at: u64, mode: str, new: ml.value.Tensor, i: u64) {
+    if mode == "update" { t.cells[at] = if new.kind.is_real() == t.kind.is_real() { new.cells[i] } else if t.kind.is_real() { new.real(i) } else { ml.value.of_whole(new.whole(i).to_i32()) }; return }
+    let v = merged(mode, t.real(at), new.real(i))
+    t.cells[at] = if t.kind.is_real() { v } else { ml.value.of_whole(v.to_i32()) }
+}
+fn first_cell(t: ml.value.Tensor, or: f32) -> f32 { if t.cells.len() > 0 { t.cells[0] } else { or } }
+fn place(i: i64, n: u64) -> u64 { let j = if i < 0 { i + n.to_i64() } else { i }; std.num.clamp(j, 0, std.num.max(n, 1).to_i64() - 1).to_u64() }
+
+/// A random number between 0 and 1. The same start gives the same numbers.
+fn Room.any(mut r: Room) -> f32 {
+    let x = r.chance.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    r.chance = x
+    let z = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let y = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb)
+    ((y ^ y >> 31) >> 40).to_f32() / 16777216.0
+}
+
+fn listed(r: Room, o: ml.mil.Op, name: str) -> Vec<ml.value.Tensor> {
+    let out: Vec<ml.value.Tensor> = []
+    for a in o.args { if a.name == name { for s in a.slots { out.push(r.at(s).to_owned()) } } }
+    out
+}
+
+/// What one operation gives.
+fn Room.compute(mut r: Room, o: ml.mil.Op) -> Vec<ml.value.Tensor> fails { Failed } {
+    if r.simple(o) is .Some(t) { return [t] }
+    if r.shapes(o)? is .Some(t) { return t }
+    if r.layers(o)? is .Some(t) { return t }
+    fail Failed { what: "the operation ${o.kind} is not known" }
+}
+
+/// One number for each number.
+fn Room.simple(r: Room, o: ml.mil.Op) -> Option<ml.value.Tensor> {
+    let x = r.tensor(o, "x")
+    let a = r.number(o, "alpha", 0.0)
+    let b = r.number(o, "beta", 0.0)
+    let t: ml.value.Tensor = match o.kind {
+        "relu" => mapped(x) { v => if v > 0.0 { v } else { 0.0 } }
+        "relu6" => mapped(x) { v => std.f32.min(std.f32.max(v, 0.0), 6.0) }
+        "elu" => mapped(x) { v => if v > 0.0 { v } else { a * (v.exp() - 1.0) } }
+        "leaky_relu" => mapped(x) { v => if v >= 0.0 { v } else { a * v } }
+        "gelu" => match r.text(o, "mode", "EXACT") {
+            "TANH_APPROXIMATION" => mapped(x) { v => 0.5 * v * (1.0 + (0.7978845608f32 * (v + 0.044715 * v * v * v)).tanh()) }
+            "SIGMOID_APPROXIMATION" => mapped(x) { v => v / (1.0 + (-1.702 * v).exp()) }
+            _ => mapped(x) { v => 0.5 * v * (1.0 + (v * 0.70710678f32).erf()) }
+        }
+        "sigmoid" => mapped(x) { v => 1.0 / (1.0 + (-v).exp()) }
+        "sigmoid_hard" => mapped(x) { v => std.f32.min(std.f32.max(a * v + b, 0.0), 1.0) }
+        "silu" => mapped(x) { v => v / (1.0 + (-v).exp()) }
+        "softplus" => mapped(x) { v => if v > 30.0 { v } else { v.exp().log1p() } }
+        "softsign" => mapped(x) { v => v / (1.0 + v.abs()) }
+        "scaled_tanh" => mapped(x) { v => a * (b * v).tanh() }
+        "thresholded_relu" => mapped(x) { v => if v >= a { v } else { 0.0 } }
+        "clamped_relu" => mapped(x) { v => std.f32.min(b, if v >= 0.0 { v } else { a * v }) }
+        "linear_activation" => mapped(x) { v => a * v + b }
+        "acos" => mapped(x) { v => v.acos() }
+        "asin" => mapped(x) { v => v.asin() }
+        "atan" => mapped(x) { v => v.atan() }
+        "atanh" => mapped(x) { v => 0.5 * (v.log1p() - (-v).log1p()) }
+        "ceil" => mapped(x) { v => v.ceil() }
+        "floor" => mapped(x) { v => v.floor() }
+        "round" => mapped(x) { v => v.round_ties_even() }
+        "cos" => mapped(x) { v => v.cos() }
+        "sin" => mapped(x) { v => v.sin() }
+        "tan" => mapped(x) { v => v.tan() }
+        "cosh" => mapped(x) { v => v.cosh() }
+        "sinh" => mapped(x) { v => v.sinh() }
+        "tanh" => mapped(x) { v => v.tanh() }
+        "erf" => mapped(x) { v => v.erf() }
+        "exp" => mapped(x) { v => v.exp() }
+        "exp2" => mapped(x) { v => v.exp2() }
+        "sqrt" => mapped(x) { v => v.sqrt() }
+        "rsqrt" => { let e = r.number(o, "epsilon", 1e-12); mapped(x) { v => 1.0 / (v + e).sqrt() } }
+        "log" => { let e = r.number(o, "epsilon", 1e-45); mapped(x) { v => (v + e).ln() } }
+        "inverse" => { let e = r.number(o, "epsilon", 1e-4); mapped(x) { v => 1.0 / (v + e) } }
+        "clip" => mapped(x) { v => std.f32.min(std.f32.max(v, a), b) }
+        "threshold" => mapped(x) { v => std.f32.max(v, a) }
+        "abs" | "sign" | "square" => {
+            let n = match o.kind {
+                "abs" => mapped(x) { v => v.abs() }
+                "sign" => mapped(x) { v => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }
+                _ => mapped(x) { v => v * v }
+            }
+            if x.kind.is_real() { n } else { ml.value.turned(n, .Int) }
+        }
+        "cast" => ml.value.turned(x, ml.value.Kind.named(r.text(o, "dtype", "fp32")))
+        "constexpr_cast" => ml.value.turned(r.tensor(o, "source_val"), ml.value.Kind.named(r.text(o, "output_dtype", "fp32")))
+        "logical_not" => { let v = [ml.value.of_whole(if x.real(i) == 0.0 { 1 } else { 0 }) for i in 0..x.cells.len()]; ml.value.cells(.Bool, x.dims.clone(), move v) }
+        "identity" => x.to_owned()
+        "softmax" => soft(x, axis_of(r.int(o, "axis", -1), x.dims.len()))
+        "add" | "sub" | "mul" | "real_div" | "floor_div" | "mod" | "maximum" | "minimum" | "pow" => {
+            let y = r.tensor(o, "y")
+            if x.kind.is_real() || y.kind.is_real() {
+                match o.kind {
+                    "add" => paired(x, y) { p, q => p + q }
+                    "sub" => paired(x, y) { p, q => p - q }
+                    "mul" => paired(x, y) { p, q => p * q }
+                    "real_div" => paired(x, y) { p, q => p / q }
+                    "floor_div" => paired(x, y) { p, q => (p / q).floor() }
+                    "mod" => paired(x, y) { p, q => p - (p / q).floor() * q }
+                    "maximum" => paired(x, y) { p, q => std.f32.max(p, q) }
+                    "minimum" => paired(x, y) { p, q => std.f32.min(p, q) }
+                    _ => paired(x, y) { p, q => p.pow(q) }
+                }
+            } else {
+                match o.kind {
+                    "add" => paired_wholes(x, y) { p, q => p + q }
+                    "sub" => paired_wholes(x, y) { p, q => p - q }
+                    "mul" => paired_wholes(x, y) { p, q => p * q }
+                    "real_div" => paired_wholes(x, y) { p, q => if q == 0 { 0 } else { p / q } }
+                    "floor_div" => paired_wholes(x, y) { p, q => floor_div(p, q) }
+                    "mod" => paired_wholes(x, y) { p, q => p - floor_div(p, q) * q }
+                    "maximum" => paired_wholes(x, y) { p, q => std.num.max(p, q) }
+                    "minimum" => paired_wholes(x, y) { p, q => std.num.min(p, q) }
+                    _ => paired_wholes(x, y) { p, q => p.to_f64().pow(q.to_f64()).to_i64() }
+                }
+            }
+        }
+        "equal" => compared(x, r.tensor(o, "y")) { p, q => p == q }
+        "not_equal" => compared(x, r.tensor(o, "y")) { p, q => p != q }
+        "greater" => compared(x, r.tensor(o, "y")) { p, q => p > q }
+        "greater_equal" => compared(x, r.tensor(o, "y")) { p, q => p >= q }
+        "less" => compared(x, r.tensor(o, "y")) { p, q => p < q }
+        "less_equal" => compared(x, r.tensor(o, "y")) { p, q => p <= q }
+        "logical_and" => compared(x, r.tensor(o, "y")) { p, q => p != 0.0 && q != 0.0 }
+        "logical_or" => compared(x, r.tensor(o, "y")) { p, q => p != 0.0 || q != 0.0 }
+        "logical_xor" => compared(x, r.tensor(o, "y")) { p, q => (p != 0.0) != (q != 0.0) }
+        "select" => {
+            let c = r.tensor(o, "cond")
+            let (p, q) = (r.tensor(o, "a"), r.tensor(o, "b"))
+            let both = ml.value.together(p.dims, q.dims)
+            let dims = ml.value.together(c.dims, both)
+            let (i, j, k) = (ml.value.spread(c.dims, dims), ml.value.spread(p.dims, dims), ml.value.spread(q.dims, dims))
+            let v = [if c.real(i[n].to_u64()) != 0.0 { p.cells[j[n].to_u64()] } else { q.cells[k[n].to_u64()] } for n in 0..i.len()]
+            ml.value.cells(p.kind, move dims, move v)
+        }
+        "prelu" | "softplus_parametric" => {
+            let (p, q) = (r.tensor(o, "alpha"), r.tensor(o, "beta"))
+            let many = std.num.max(x.dims[0] * x.dims[1], 1)
+            let area = x.cells.len() / many
+            let v = x.cells.clone()
+            for c in 0..many { for i in c * area..(c + 1) * area {
+                let j = c % x.dims[1]
+                let s = p.real(if p.cells.len() == 1 { 0 } else { j })
+                if o.kind == "prelu" { if v[i] < 0.0 { v[i] = v[i] * s } } else { v[i] = s * (q.real(if q.cells.len() == 1 { 0 } else { j }) * v[i]).exp().log1p() }
+            } }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        _ => return .None
+    }
+    .Some(t)
+}
+
+/// Numbers in another order or shape, picked, repeated, counted.
+fn Room.shapes(mut r: Room, o: ml.mil.Op) -> Option<Vec<ml.value.Tensor>> fails { Failed } {
+    if o.kind.starts_with("random_") { return .Some([r.random(o)]) }
+    let x = r.tensor(o, "x")
+    let rank = x.dims.len()
+    let n = x.cells.len()
+    let t: ml.value.Tensor = match o.kind {
+        "reshape" => {
+            let want = r.ints(o, "shape")
+            let dims: Vec<u64> = []
+            let known: u64 = 1
+            for i in 0..want.len() {
+                let d: u64 = if want[i] == 0 && i < rank { x.dims[i] } else if want[i] < 0 { 1 } else { want[i].to_u64() }
+                known *= d
+                dims.push(d)
+            }
+            for i in 0..want.len() { if want[i] < 0 && known > 0 { dims[i] = n / known } }
+            if ml.value.count(dims) != n { fail Failed { what: "a shape for ${ml.value.count(dims)} numbers, but there are $n" } }
+            ml.value.shaped(x, move dims)
+        }
+        "reshape_like" => {
+            let from = listed(r, o, "ref_tensors")
+            let (begins, ends, masks) = (listed(r, o, "begins"), listed(r, o, "ends"), listed(r, o, "end_masks"))
+            let dims: Vec<u64> = []
+            for i in 0..from.len() {
+                let end = if i < masks.len() && masks[i].yes() { from[i].dims.len() } else { ends[i].whole(0).to_u64() }
+                for j in begins[i].whole(0).to_u64()..end { dims.push(from[i].dims[j]) }
+            }
+            ml.value.shaped(x, move dims)
+        }
+        "expand_dims" => {
+            let axes = r.ints(o, "axes")
+            let full = rank + axes.len()
+            let new: Vec<bool> = [false for _ in 0..full]
+            for a in axes { new[axis_of(a, full)] = true }
+            let dims: Vec<u64> = []
+            let i: u64 = 0
+            for j in 0..full { if new[j] { dims.push(1) } else { dims.push(x.dims[i]); i += 1 } }
+            ml.value.shaped(x, move dims)
+        }
+        "squeeze" => {
+            let axes = r.ints(o, "axes")
+            let gone: Vec<bool> = [axes.len() == 0 && d == 1 for d in x.dims]
+            for a in axes { gone[axis_of(a, rank)] = true }
+            let dims: Vec<u64> = []
+            for i in 0..rank { if !gone[i] { dims.push(x.dims[i]) } }
+            ml.value.shaped(x, move dims)
+        }
+        "flatten2d" => {
+            let at = r.int(o, "axis", 1)
+            let a: u64 = if at < 0 { (at + rank.to_i64()).to_u64() } else { at.to_u64() }
+            let first: u64 = 1
+            for i in 0..a { first *= x.dims[i] }
+            ml.value.shaped(x, [first, if first == 0 { 0 } else { n / first }])
+        }
+        "transpose" => { let perm = [axis_of(p, rank) for p in r.ints(o, "perm")]; moved(x, perm) }
+        "reverse" | "reverse_sequence" => {
+            let far = ml.value.steps(x.dims)
+            let places: Vec<u32> = ml.value.walk(x.dims, far, 0, n)
+            if o.kind == "reverse" {
+                let axes = r.ints(o, "axes")
+                for a in 0..rank {
+                    if axes.len() > 0 && !axes.any({ v => axis_of(v, rank) == a }) { continue }
+                    for i in 0..n { let k = i / far[a] % x.dims[a]; places[i] = (places[i].to_u64() + (x.dims[a] - 1 - k) * far[a] - k * far[a]).to_u32() }
+                }
+            } else {
+                let long = r.ints(o, "lengths")
+                let (s, b) = (axis_of(r.int(o, "seq_axis", 0), rank), axis_of(r.int(o, "batch_axis", 0), rank))
+                for i in 0..n {
+                    let k = i / far[s] % x.dims[s]
+                    let m = long[i / far[b] % x.dims[b]].to_u64()
+                    if k < m { places[i] = (i - k * far[s] + (m - 1 - k) * far[s]).to_u32() }
+                }
+            }
+            ml.value.picked(x, x.dims.clone(), places)
+        }
+        "tile" => {
+            let reps = r.ints(o, "reps")
+            let far = ml.value.steps(x.dims)
+            // Each direction twice: how often, then how long.
+            let (dims, both, step): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+            for i in 0..rank {
+                let m = std.num.max(reps[i], 1).to_u64()
+                dims.push(x.dims[i] * m)
+                both.push(m)
+                step.push(0)
+                both.push(x.dims[i])
+                step.push(far[i])
+            }
+            let places = ml.value.walk(both, step, 0, ml.value.count(dims))
+            ml.value.picked(x, move dims, places)
+        }
+        "band_part" => {
+            let (low, up) = (r.int(o, "lower", -1), r.int(o, "upper", -1))
+            let v = x.cells.clone()
+            let w = x.dims[rank - 1]
+            let h = x.dims[rank - 2]
+            for i in 0..n {
+                let (c, l) = ((i % w).to_i64(), (i / w % h).to_i64())
+                if low >= 0 && l - c > low || up >= 0 && c - l > up { v[i] = 0.0 }
+            }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "sliding_windows" => {
+            let a = axis_of(r.int(o, "axis", 0), rank)
+            let (size, step) = (r.int(o, "size", 1).to_u64(), r.int(o, "stride", 1).to_u64())
+            let far = ml.value.steps(x.dims)
+            let (dims, by): (Vec<u64>, Vec<u64>) = ([], [])
+            for i in 0..rank {
+                if i == a { dims.push((x.dims[i] - size) / step + 1); by.push(far[i] * step); dims.push(size) } else { dims.push(x.dims[i]) }
+                by.push(far[i])
+            }
+            let places = ml.value.walk(dims, by, 0, ml.value.count(dims))
+            ml.value.picked(x, move dims, places)
+        }
+        "concat" | "stack" => {
+            let all = listed(r, o, "values")
+            if all.len() == 0 { return .Some([ml.value.empty()]) }
+            let k = all[0].dims.len()
+            if o.kind == "stack" || r.yes(o, "interleave", false) {
+                let a = axis_of(r.int(o, "axis", 0), if o.kind == "stack" { k + 1 } else { k })
+                let at = if o.kind == "stack" { a } else { a + 1 }
+                for i in 0..all.len() {
+                    let d: Vec<u64> = []
+                    for j in 0..=k { if j == at { d.push(1) }; if j < k { d.push(all[i].dims[j]) } }
+                    all[i].dims = move d
+                }
+                let t = joined(all, at)
+                if o.kind == "concat" { let d = t.dims.clone(); d[a] = d[a] * d[at]; d.remove(at) catch { NotFound => 0u64 }; t.dims = move d }
+                t
+            } else { joined(all, axis_of(r.int(o, "axis", 0), k)) }
+        }
+        "split" => {
+            let a = axis_of(r.int(o, "axis", 0), rank)
+            let parts = [p.to_u64() for p in r.ints(o, "split_sizes")]
+            if parts.len() == 0 { let m = std.num.max(r.int(o, "num_splits", 1), 1).to_u64(); parts = std.Vec.filled(m, x.dims[a] / m) }
+            let out: Vec<ml.value.Tensor> = []
+            let from: u64 = 0
+            for p in parts { out.push(cut(x, a, from, p)); from += p }
+            return .Some(move out)
+        }
+        "slice_by_index" => {
+            let (places, dims) = r.cuts(o, x.dims)
+            ml.value.picked(x, move dims, places)
+        }
+        "slice_update" => {
+            let (places, _) = r.cuts(o, x.dims)
+            let t = x.to_owned()
+            let u = r.tensor(o, "update")
+            for i in 0..places.len() { let j: u64 = if u.cells.len() == 1 { 0 } else { i }; t.cells[places[i].to_u64()] = u.cells[j] }
+            t
+        }
+        "slice_by_size" => {
+            let (begin, size) = (r.ints(o, "begin"), r.ints(o, "size"))
+            let far = ml.value.steps(x.dims)
+            let start: u64 = 0
+            let dims: Vec<u64> = []
+            for i in 0..rank {
+                let b = place(begin[i], x.dims[i])
+                start += b * far[i]
+                dims.push(if size[i] < 0 { x.dims[i] - b } else { size[i].to_u64() })
+            }
+            let places = ml.value.walk(dims, far, start, ml.value.count(dims))
+            ml.value.picked(x, move dims, places)
+        }
+        "pad" => {
+            let pad = r.ints(o, "pad")
+            let mode = r.text(o, "mode", "constant")
+            let fill = r.tensor(o, "constant_val")
+            let empty: f32 = if fill.cells.len() == 0 { 0.0 } else if x.kind.is_real() { fill.real(0) } else { ml.value.of_whole(fill.whole(0).to_i32()) }
+            let first = rank - pad.len() / 2
+            let far = ml.value.steps(x.dims)
+            let places: Vec<i64> = [0]
+            let dims: Vec<u64> = []
+            for i in 0..rank {
+                let (b, e): (i64, i64) = if i < first { (0, 0) } else { (pad[2 * (i - first)], pad[2 * (i - first) + 1]) }
+                let d = x.dims[i].to_i64()
+                dims.push((d + b + e).to_u64())
+                let next: Vec<i64> = []
+                for p in places { for k in 0..(d + b + e).to_u64() {
+                    let j = k.to_i64() - b
+                    let from: i64 = if j >= 0 && j < d { j } else if mode == "reflect" { if j < 0 { -j } else { 2 * (d - 1) - j } } else if mode == "replicate" { std.num.clamp(j, 0, d - 1) } else { -1 }
+                    next.push(if p < 0 || from < 0 { -1 } else { p + from * far[i].to_i64() })
+                } }
+                places = move next
+            }
+            let v = [if p < 0 { empty } else { x.cells[p.to_u64()] } for p in places]
+            ml.value.cells(x.kind, move dims, move v)
+        }
+        "depth_to_space" | "pixel_shuffle" => {
+            let b = std.num.max(r.int(o, "block_size", 0), r.int(o, "upscale_factor", 0)).to_u64()
+            let d = x.dims.clone()
+            let c = d[1] / (b * b)
+            if o.kind == "pixel_shuffle" {
+                let y = moved(ml.value.shaped(x, [d[0], c, b, b, d[2], d[3]]), [0, 1, 4, 2, 5, 3])
+                ml.value.shaped(y, [d[0], c, d[2] * b, d[3] * b])
+            } else {
+                let y = moved(ml.value.shaped(x, [d[0], b, b, c, d[2], d[3]]), [0, 3, 4, 1, 5, 2])
+                ml.value.shaped(y, [d[0], c, d[2] * b, d[3] * b])
+            }
+        }
+        "space_to_depth" | "pixel_unshuffle" => {
+            let b = std.num.max(r.int(o, "block_size", 0), r.int(o, "downscale_factor", 0)).to_u64()
+            let d = x.dims.clone()
+            let y = ml.value.shaped(x, [d[0], d[1], d[2] / b, b, d[3] / b, b])
+            let z = if o.kind == "pixel_unshuffle" { moved(y, [0, 1, 3, 5, 2, 4]) } else { moved(y, [0, 3, 5, 1, 2, 4]) }
+            ml.value.shaped(z, [d[0], d[1] * b * b, d[2] / b, d[3] / b])
+        }
+        "space_to_batch" => {
+            let (b, p) = (r.ints(o, "block_shape"), r.ints(o, "paddings"))
+            let (bh, bw) = (b[0].to_u64(), b[1].to_u64())
+            let d = x.dims.clone()
+            let (h, w) = (d[2] + (p[0] + p[1]).to_u64(), d[3] + (p[2] + p[3]).to_u64())
+            let v = ml.big.zeros(d[0] * d[1] * h * w)
+            for i in 0..n { v[((i / (d[2] * d[3])) * h + i / d[3] % d[2] + p[0].to_u64()) * w + i % d[3] + p[2].to_u64()] = x.cells[i] }
+            let y = moved(ml.value.cells(x.kind, [d[0], d[1], h / bh, bh, w / bw, bw], move v), [3, 5, 0, 1, 2, 4])
+            ml.value.shaped(y, [d[0] * bh * bw, d[1], h / bh, w / bw])
+        }
+        "batch_to_space" => {
+            let (b, p) = (r.ints(o, "block_shape"), r.ints(o, "crops"))
+            let (bh, bw) = (b[0].to_u64(), b[1].to_u64())
+            let d = x.dims.clone()
+            let y = moved(ml.value.shaped(x, [bh, bw, d[0] / (bh * bw), d[1], d[2], d[3]]), [2, 3, 4, 0, 5, 1])
+            let z = ml.value.shaped(y, [d[0] / (bh * bw), d[1], d[2] * bh, d[3] * bw])
+            let s = cut(z, 2, p[0].to_u64(), d[2] * bh - (p[0] + p[1]).to_u64())
+            cut(s, 3, p[2].to_u64(), d[3] * bw - (p[2] + p[3]).to_u64())
+        }
+        "gather" => {
+            let i = r.tensor(o, "indices")
+            let a = axis_of(r.int(o, "axis", 0), rank)
+            let same = std.num.max(r.int(o, "batch_dims", 0), 0).to_u64()
+            let dims = x.dims.slice(0, a)
+            for d in i.dims.view_of()[same..] { dims.push(d) }
+            for d in x.dims.view_of()[a + 1..] { dims.push(d) }
+            let far = ml.value.steps(x.dims)
+            let inner = far[a]
+            let (lead, between, picks): (u64, u64, u64) = (1, 1, 1)
+            for j in 0..same { lead *= x.dims[j] }
+            for j in same..a { between *= x.dims[j] }
+            for d in i.dims.view_of()[same..] { picks *= d }
+            let v: Vec<f32> = Vec.with_capacity<f32>(lead * between * picks * inner)
+            for l in 0..lead { for m in 0..between { for p in 0..picks {
+                let at = ((l * between + m) * x.dims[a] + place(i.whole(l * picks + p), x.dims[a])) * inner
+                for q in at..at + inner { v.push(x.cells[q]) }
+            } } }
+            ml.value.cells(x.kind, move dims, move v)
+        }
+        "gather_along_axis" => {
+            let i = r.tensor(o, "indices")
+            let a = axis_of(r.int(o, "axis", 0), rank)
+            let (far, step) = (ml.value.steps(x.dims), ml.value.steps(i.dims))
+            let places: Vec<u32> = []
+            for k in 0..i.cells.len() {
+                let at: u64 = 0
+                for d in 0..rank { at += (if d == a { place(i.whole(k), x.dims[d]) } else { k / step[d] % i.dims[d] }) * far[d] }
+                places.push(at.to_u32())
+            }
+            ml.value.picked(x, i.dims.clone(), places)
+        }
+        "gather_nd" => {
+            let i = r.tensor(o, "indices")
+            let same = std.num.max(r.int(o, "batch_dims", 0), 0).to_u64()
+            let last = i.dims.len() - 1
+            let deep = i.dims[last]
+            let far = ml.value.steps(x.dims)
+            let dims = i.dims.slice(0, last)
+            for d in x.dims.view_of()[same + deep..] { dims.push(d) }
+            let inner = if same + deep == 0 { n } else { far[same + deep - 1] }
+            let lead = ml.value.count(x.dims.view_of()[0..same])
+            let picks = i.cells.len() / std.num.max(deep * lead, 1)
+            let v: Vec<f32> = []
+            for l in 0..lead { for p in 0..picks {
+                let at = l * (n / lead)
+                for d in 0..deep { at += place(i.whole((l * picks + p) * deep + d), x.dims[same + d]) * far[same + d] }
+                for q in at..at + inner { v.push(x.cells[q]) }
+            } }
+            ml.value.cells(x.kind, move dims, move v)
+        }
+        "scatter" => {
+            let t = r.tensor(o, "data").to_owned()
+            let (i, u) = (r.tensor(o, "indices"), r.tensor(o, "updates"))
+            let mode = r.text(o, "mode", "add")
+            let (outer, long, inner) = lines(t.dims, axis_of(r.int(o, "axis", 0), t.dims.len()))
+            let m = i.cells.len()
+            for a in 0..outer { for p in 0..m { for q in 0..inner { put(mut t, (a * long + place(i.whole(p), long)) * inner + q, mode, u, (a * m + p) * inner + q) } } }
+            t
+        }
+        "scatter_along_axis" => {
+            let t = r.tensor(o, "data").to_owned()
+            let (i, u) = (r.tensor(o, "indices"), r.tensor(o, "updates"))
+            let mode = r.text(o, "mode", "add")
+            let a = axis_of(r.int(o, "axis", 0), t.dims.len())
+            let (far, step) = (ml.value.steps(t.dims), ml.value.steps(i.dims))
+            for k in 0..i.cells.len() {
+                let at: u64 = 0
+                for d in 0..far.len() { at += (if d == a { place(i.whole(k), t.dims[d]) } else { k / step[d] % i.dims[d] }) * far[d] }
+                put(mut t, at, mode, u, k)
+            }
+            t
+        }
+        "scatter_nd" => {
+            let t = r.tensor(o, "data").to_owned()
+            let (i, u) = (r.tensor(o, "indices"), r.tensor(o, "updates"))
+            let mode = r.text(o, "mode", "add")
+            let deep = i.dims[i.dims.len() - 1]
+            let far = ml.value.steps(t.dims)
+            let inner = if deep == 0 { t.cells.len() } else { far[deep - 1] }
+            for p in 0..i.cells.len() / std.num.max(deep, 1) {
+                let at: u64 = 0
+                for d in 0..deep { at += place(i.whole(p * deep + d), t.dims[d]) * far[d] }
+                for q in 0..inner { put(mut t, at + q, mode, u, p * inner + q) }
+            }
+            t
+        }
+        "one_hot" => {
+            let i = r.tensor(o, "indices")
+            let size = r.int(o, "one_hot_vector_size", 1).to_u64()
+            let k = i.dims.len()
+            let a = axis_of(r.int(o, "axis", -1), k + 1)
+            let (on, off) = (r.tensor(o, "on_value"), r.tensor(o, "off_value"))
+            let yes = first_cell(on, ml.value.of_whole(1))
+            let no = first_cell(off, ml.value.of_whole(0))
+            let kind: ml.value.Kind = if on.cells.len() > 0 { on.kind } else { .Int }
+            let dims: Vec<u64> = []
+            for j in 0..=k { if j == a { dims.push(size) }; if j < k { dims.push(i.dims[j]) } }
+            let v: Vec<f32> = std.Vec.filled(ml.value.count(dims), no)
+            let inner = ml.value.count(i.dims.view_of()[a..])
+            for p in 0..i.cells.len() {
+                let h = i.whole(p)
+                if h >= 0 && h < size.to_i64() { v[(p / inner * size + h.to_u64()) * inner + p % inner] = yes }
+            }
+            ml.value.cells(kind, move dims, move v)
+        }
+        "range_1d" => {
+            let (start, end, step) = (r.tensor(o, "start"), r.tensor(o, "end"), r.tensor(o, "step"))
+            let v: Vec<f32> = []
+            if start.kind.is_real() {
+                let (s, d) = (start.real(0), step.real(0))
+                let many = std.f32.max(((end.real(0) - s) / d).ceil(), 0.0).to_u64()
+                for i in 0..many { v.push(s + i.to_f32() * d) }
+            } else {
+                let (s, e, d) = (start.whole(0), end.whole(0), step.whole(0))
+                while d > 0 && s < e || d < 0 && s > e { v.push(ml.value.of_whole(s.to_i32())); s += d }
+            }
+            let many = v.len()
+            ml.value.cells(start.kind, [many], move v)
+        }
+        "fill" => { let v = r.tensor(o, "value"); let dims = [d.to_u64() for d in r.ints(o, "shape")]; let m = ml.value.count(dims); ml.value.cells(v.kind, move dims, std.Vec.filled(m, first_cell(v, 0.0))) }
+        "fill_like" => { let v = r.tensor(o, "value"); let l = r.tensor(o, "ref_tensor"); ml.value.cells(v.kind, l.dims.clone(), std.Vec.filled(l.cells.len(), first_cell(v, 0.0))) }
+        "shape" => { let d = [v.to_i64() for v in x.dims]; ml.value.wholes([rank], d) }
+        "non_zero" => {
+            let far = ml.value.steps(x.dims)
+            let v: Vec<f32> = []
+            for i in 0..n { if x.real(i) != 0.0 { for d in 0..rank { v.push(ml.value.of_whole((i / far[d] % x.dims[d]).to_i32())) } } }
+            let many = v.len() / std.num.max(rank, 1)
+            ml.value.cells(.Int, [many, rank], move v)
+        }
+        "cumsum" => {
+            let (outer, long, inner) = lines(x.dims, axis_of(r.int(o, "axis", 0), rank))
+            let (without, back) = (r.yes(o, "exclusive", false), r.yes(o, "reverse", false))
+            let v = x.cells.clone()
+            for a in 0..outer { for i in 0..inner {
+                let s: f64 = 0.0
+                for k in 0..long {
+                    let p = (a * long + (if back { long - 1 - k } else { k })) * inner + i
+                    let old = s
+                    s += x.real(p).to_f64()
+                    let y = if without { old } else { s }
+                    v[p] = if x.kind.is_real() { y.to_f32() } else { ml.value.of_whole(y.to_i32()) }
+                }
+            } }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "argsort" => { let (_, places) = ordered(x, axis_of(r.int(o, "axis", -1), rank), r.yes(o, "ascending", false), n); places }
+        "topk" => {
+            let (values, places) = ordered(x, axis_of(r.int(o, "axis", -1), rank), r.yes(o, "ascending", false), std.num.max(r.int(o, "k", 1), 0).to_u64())
+            return .Some([move values, move places])
+        }
+        "reduce_argmax" | "reduce_argmin" => {
+            let a = axis_of(r.int(o, "axis", -1), rank)
+            let (_, places) = ordered(x, a, o.kind == "reduce_argmin", 1)
+            if !r.yes(o, "keep_dims", false) { let d = places.dims.slice(0, a); for e in x.dims.view_of()[a + 1..] { d.push(e) }; places.dims = move d }
+            places
+        }
+        "read_state" => {
+            if o.arg("input") is .Some(s) {
+                if r.kept.get_view(s) is .Some(t) { return .Some([t.to_owned()]) }
+                let dims = [d.to_u64() for d in r.slots[s].of.dims]
+                let m = ml.value.count(dims)
+                return .Some([ml.value.cells(r.slots[s].of.kind, move dims, ml.big.zeros(m))])
+            }
+            ml.value.empty()
+        }
+        "make_list" => {
+            let many = r.int(o, "init_length", 1).to_u64()
+            let shape = [std.num.max(d, 0).to_u64() for d in r.ints(o, "elem_shape")]
+            let m = ml.value.count(shape)
+            let t = ml.value.empty()
+            t.kind = .List
+            for _ in 0..many { t.parts.push(ml.value.cells(ml.value.Kind.named(r.text(o, "dtype", "fp32")), shape.clone(), ml.big.zeros(m))) }
+            t
+        }
+        "list_length" => ml.value.whole(r.tensor(o, "ls").parts.len().to_i64())
+        "list_read" => { let l = r.tensor(o, "ls"); l.parts[place(r.int(o, "index", 0), l.parts.len())].clone() }
+        "list_write" => {
+            let t = r.tensor(o, "ls").to_owned()
+            let i = r.int(o, "index", 0).to_u64()
+            while t.parts.len() <= i { t.parts.push(ml.value.empty()) }
+            t.parts[i] = r.tensor(o, "value").to_owned()
+            t
+        }
+        "list_gather" => {
+            let l = r.tensor(o, "ls")
+            let all: Vec<ml.value.Tensor> = []
+            for i in r.ints(o, "indices") { let p = l.parts[place(i, l.parts.len())].clone(); let d: Vec<u64> = [1]; for e in p.dims { d.push(e) }; p.dims = move d; all.push(move p) }
+            if all.len() == 0 { ml.value.empty() } else { joined(all, 0) }
+        }
+        "list_scatter" => {
+            let t = r.tensor(o, "ls").to_owned()
+            let v = r.tensor(o, "value")
+            let k: u64 = 0
+            for i in r.ints(o, "indices") {
+                while t.parts.len() <= i.to_u64() { t.parts.push(ml.value.empty()) }
+                let one = cut(v, 0, k, 1)
+                one.dims = v.dims.slice(1, v.dims.len())
+                t.parts[i.to_u64()] = move one
+                k += 1
+            }
+            t
+        }
+        "constexpr_affine_dequantize" => {
+            let q = r.tensor(o, "quantized_data")
+            let (zero, by) = (r.tensor(o, "zero_point"), r.tensor(o, "scale"))
+            let (_, long, inner) = lines(q.dims, axis_of(r.int(o, "axis", 0), q.dims.len()))
+            let v: Vec<f32> = Vec.with_capacity<f32>(q.cells.len())
+            for i in 0..q.cells.len() {
+                let c = i / inner % long
+                let z: f32 = if zero.cells.len() == 0 { 0.0 } else { zero.real(if zero.cells.len() == 1 { 0 } else { c }) }
+                v.push((q.real(i) - z) * by.real(if by.cells.len() == 1 { 0 } else { c }))
+            }
+            ml.value.cells(by.kind, q.dims.clone(), move v)
+        }
+        "constexpr_blockwise_shift_scale" => {
+            let (q, by, zero) = (r.tensor(o, "data"), r.tensor(o, "scale"), r.tensor(o, "offset"))
+            let places = blocks(q.dims, by.dims)
+            let v: Vec<f32> = Vec.with_capacity<f32>(q.cells.len())
+            for i in 0..q.cells.len() { let c = places[i].to_u64(); v.push((q.real(i) - (if zero.cells.len() > 0 { zero.real(c) } else { 0.0 })) * by.real(c)) }
+            ml.value.cells(by.kind, q.dims.clone(), move v)
+        }
+        "constexpr_lut_to_dense" => {
+            let (i, t) = (r.tensor(o, "indices"), r.tensor(o, "lut"))
+            if r.has(o, "shape") {
+                // Places packed one behind the other in bytes.
+                let dims = [d.to_u64() for d in r.ints(o, "shape")]
+                let bits: u64 = 0
+                while 1u64 << bits < t.cells.len() { bits += 1 }
+                let v: Vec<f32> = []
+                for k in 0..ml.value.count(dims) { v.push(t.cells[packed(i, k * bits, bits)]) }
+                ml.value.cells(t.kind, move dims, move v)
+            } else { looked_up(i, t, r.int(o, "vector_axis", -1)) }
+        }
+        "constexpr_sparse_to_dense" => {
+            let (d, m) = (r.tensor(o, "nonzero_data"), r.tensor(o, "mask"))
+            let loose = r.has(o, "shape")
+            let dims = if loose { [d.to_u64() for d in r.ints(o, "shape")] } else { m.dims.clone() }
+            let v: Vec<f32> = []
+            let next: u64 = 0
+            for k in 0..ml.value.count(dims) {
+                let yes = if loose { packed(m, k, 1) == 1 } else { m.whole(k) != 0 }
+                if yes { v.push(d.cells[next]); next += 1 } else { v.push(0.0) }
+            }
+            ml.value.cells(d.kind, move dims, move v)
+        }
+        "constexpr_lut_to_sparse" => {
+            let (m, i, t) = (r.tensor(o, "indices_mask"), r.tensor(o, "indices_nonzero_data"), r.tensor(o, "lut"))
+            let places = blocks(m.dims, t.dims.view_of()[0..m.dims.len()])
+            let many = t.dims[m.dims.len()]
+            let v: Vec<f32> = []
+            let next: u64 = 0
+            for k in 0..m.cells.len() { if m.whole(k) != 0 { v.push(t.cells[places[k].to_u64() * many + i.whole(next).to_u64()]); next += 1 } }
+            return .Some([m.to_owned(), ml.value.cells(t.kind, [next], move v)])
+        }
+        "constexpr_sparse_blockwise_shift_scale" => {
+            let (m, d, by, zero) = (r.tensor(o, "data_mask"), r.tensor(o, "nonzero_data"), r.tensor(o, "scale"), r.tensor(o, "offset"))
+            let places = blocks(m.dims, by.dims)
+            let v: Vec<f32> = []
+            for k in 0..m.cells.len() { if m.whole(k) != 0 { let c = places[k].to_u64(); let i = v.len(); v.push((d.real(i) - (if zero.cells.len() > 0 { zero.real(c) } else { 0.0 })) * by.real(c)) } }
+            let many = v.len()
+            return .Some([m.to_owned(), ml.value.cells(by.kind, [many], move v)])
+        }
+        "non_maximum_suppression" => return .Some(r.fewer(o))
+        _ => {
+            if o.kind.starts_with("reduce_") { let how: view str = o.kind[7..]; reduced(x, r.ints(o, "axes"), r.yes(o, "keep_dims", false), how) } else { return .None }
+        }
+    }
+    .Some([move t])
+}
+/// Bits of numbers of eight bits each that belong to one place.
+fn packed(t: ml.value.Tensor, at: u64, bits: u64) -> u64 {
+    let v = t.whole(at / 8).to_u64()
+    if at / 8 + 1 < t.cells.len() { v = v | t.whole(at / 8 + 1).to_u64() << 8 }
+    v >> (at & 7) & ((1u64 << bits) - 1)
+}
+/// For every place of `dims`, which of the fewer numbers of `few` belongs to its block.
+fn blocks(dims: [u64], few: [u64]) -> Vec<u32> {
+    let (far, step) = (ml.value.steps(dims), ml.value.steps(few))
+    let out: Vec<u32> = []
+    for i in 0..ml.value.count(dims) {
+        let at: u64 = 0
+        for d in 0..dims.len() { at += i / far[d] % dims[d] / (dims[d] / std.num.max(few[d], 1)) * step[d] }
+        out.push(at.to_u32())
+    }
+    out
+}
+fn looked_up(i: ml.value.Tensor, t: ml.value.Tensor, along: i64) -> ml.value.Tensor {
+    let k = i.dims.len()
+    let (many, wide) = (t.dims[k], t.dims[k + 1])
+    let dims = i.dims.clone()
+    let a = axis_of(along, k)
+    dims[a] = dims[a] * wide
+    let (far, step) = (ml.value.steps(dims), ml.value.steps(i.dims))
+    let few = t.dims.slice(0, k)
+    let lead = ml.value.steps(few)
+    let v: Vec<f32> = []
+    for p in 0..ml.value.count(dims) {
+        let (from, table, j): (u64, u64, u64) = (0, 0, 0)
+        for d in 0..k {
+            let c = p / far[d] % dims[d]
+            table += c / (dims[d] / std.num.max(few[d], 1)) * lead[d]
+            if d == a { j = c % wide; c = c / wide }
+            from += c * step[d]
+        }
+        v.push(t.cells[(table * many + i.whole(from).to_u64()) * wide + j])
+    }
+    ml.value.cells(t.kind, move dims, move v)
+}
+
+fn Room.random(mut r: Room, o: ml.mil.Op) -> ml.value.Tensor {
+    let seed = r.int(o, "seed", -1)
+    if seed >= 0 { r.chance = seed.to_u64() }
+    if o.kind == "random_categorical" {
+        let x = r.tensor(o, "x").to_owned()
+        let many = r.int(o, "size", 1).to_u64()
+        let p = if r.text(o, "mode", "logits") == "logits" { soft(x, x.dims.len() - 1) } else { x.clone() }
+        let n = x.dims[x.dims.len() - 1]
+        let v: Vec<f32> = []
+        for l in 0..x.cells.len() / n { for _ in 0..many {
+            let u = r.any()
+            let k: u64 = 0
+            while k + 1 < n && u >= p.real(l * n + k) { u -= p.real(l * n + k); k += 1 }
+            v.push(k.to_f32())
+        } }
+        let dims = x.dims.clone()
+        dims[dims.len() - 1] = many
+        return ml.value.real(move dims, move v)
+    }
+    let dims = [d.to_u64() for d in r.ints(o, "shape")]
+    let v: Vec<f32> = []
+    let (low, high, mean, wide, p) = (r.number(o, "low", 0.0), r.number(o, "high", 1.0), r.number(o, "mean", 0.0), r.number(o, "stddev", 1.0), r.number(o, "prob", 0.5))
+    for _ in 0..ml.value.count(dims) {
+        let u = r.any()
+        v.push(match o.kind {
+            "random_bernoulli" => if u < p { 1.0 } else { 0.0 }
+            "random_normal" => { let w = r.any(); mean + wide * (-2.0 * std.f32.max(u, 1e-7).ln()).sqrt() * (6.2831855f32 * w).cos() }
+            _ => low + (high - low) * u
+        })
+    }
+    ml.value.real(move dims, move v)
+}
+
+/// Boxes that do not lie over a better one.
+fn Room.fewer(r: Room, o: ml.mil.Op) -> Vec<ml.value.Tensor> {
+    let (b, s) = (r.tensor(o, "boxes"), r.tensor(o, "scores"))
+    let (count, many, kinds) = (b.dims[0], b.dims[1], s.dims[2])
+    let most = r.int(o, "max_boxes", 1).to_u64()
+    let over = r.number(o, "iou_threshold", 0.0)
+    let least = r.number(o, "score_threshold", std.f32.NEG_INFINITY)
+    let own = r.yes(o, "per_class_suppression", false)
+    let boxes = ml.big.zeros(count * most * 4)
+    let scores = ml.big.zeros(count * most * kinds)
+    let places: Vec<f32> = std.Vec.filled(count * most, ml.value.of_whole(-1))
+    let found: Vec<f32> = []
+    for c in 0..count {
+        let all: Vec<(f32, u64, u64)> = []
+        for i in 0..many {
+            let (best, kind): (f32, u64) = (std.f32.NEG_INFINITY, 0)
+            for k in 0..kinds { let v = s.real((c * many + i) * kinds + k); if v > best { best = v; kind = k } }
+            if best >= least { all.push((best, i, kind)) }
+        }
+        all.sort_by { p, q => if p.0 == q.0 { if p.1 < q.1 { .Less } else { .Greater } } else if p.0 > q.0 { .Less } else { .Greater } }
+        let taken: Vec<(u64, u64)> = []
+        for a in all {
+            if taken.len() == most { break }
+            let hidden = false
+            for t in taken { if (!own || t.1 == a.2) && shared(b, c * many + a.1, c * many + t.0) > over { hidden = true; break } }
+            if hidden { continue }
+            let j = c * most + taken.len()
+            for k in 0..4u64 { boxes[j * 4 + k] = b.real((c * many + a.1) * 4 + k) }
+            for k in 0..kinds { scores[j * kinds + k] = s.real((c * many + a.1) * kinds + k) }
+            places[j] = ml.value.of_whole(a.1.to_i32())
+            taken.push((a.1, a.2))
+        }
+        found.push(ml.value.of_whole(taken.len().to_i32()))
+    }
+    [ml.value.cells(b.kind, [count, most, 4], move boxes), ml.value.cells(s.kind, [count, most, kinds], move scores), ml.value.cells(.Int, [count, most], move places), ml.value.cells(.Int, [count], move found)]
+}
+/// Which part of what two boxes cover together both cover. Each is its middle and its size.
+fn shared(b: ml.value.Tensor, i: u64, j: u64) -> f32 {
+    let w = overlap(b.real(i * 4), b.real(i * 4 + 2), b.real(j * 4), b.real(j * 4 + 2))
+    let h = overlap(b.real(i * 4 + 1), b.real(i * 4 + 3), b.real(j * 4 + 1), b.real(j * 4 + 3))
+    let both = w * h
+    let all = b.real(i * 4 + 2) * b.real(i * 4 + 3) + b.real(j * 4 + 2) * b.real(j * 4 + 3) - both
+    if all <= 0.0 { 0.0 } else { both / all }
+}
+fn overlap(a: f32, wide: f32, b: f32, long: f32) -> f32 { std.f32.max(std.f32.min(a + wide / 2.0, b + long / 2.0) - std.f32.max(a - wide / 2.0, b - long / 2.0), 0.0) }
+
+/// Layers with weights, and pictures in other sizes.
+fn Room.layers(r: Room, o: ml.mil.Op) -> Option<Vec<ml.value.Tensor>> fails { Failed } {
+    let x = r.tensor(o, "x")
+    let rank = x.dims.len()
+    let t: ml.value.Tensor = match o.kind {
+        "conv" => {
+            let w = r.tensor(o, "weight")
+            let d = five(x.dims)
+            let window = r.window(o, w.dims.view_of()[2..], d)
+            let (v, n) = ml.big.conv(x.cells, d, w.cells, w.dims[0], std.num.max(r.int(o, "groups", 1), 1).to_u64(), window)
+            biased(mut v, d[0], w.dims[0], r.tensor(o, "bias"))
+            ml.value.cells(x.kind, sizes(x.dims, w.dims[0], n), move v)
+        }
+        "conv_transpose" => {
+            let w = r.tensor(o, "weight")
+            let d = five(x.dims)
+            let g = std.num.max(r.int(o, "groups", 1), 1).to_u64()
+            let window = r.window(o, w.dims.view_of()[2..], [d[0], d[1], 1, 1, 1])
+            let kind = r.text(o, "pad_type", "valid")
+            let want = r.ints(o, "output_shape")
+            let n: [u64; 3] = [0, 0, 0]
+            for i in 0..3u64 {
+                let full = (d[2 + i] - 1) * window.step[i] + (window.size[i] - 1) * window.apart[i] + 1
+                let k = i + rank
+                if kind == "same" || kind == "same_lower" {
+                    n[i] = d[2 + i] * window.step[i]
+                    let more = if full > n[i] { full - n[i] } else { 0 }
+                    window.before[i] = if kind == "same" { more / 2 } else { (more + 1) / 2 }
+                } else {
+                    let less = window.before[i] + window.after[i]
+                    n[i] = if full > less { full - less } else { 0 }
+                }
+                if want.len() == rank && k >= 5 { n[i] = want[k - 3].to_u64() }
+            }
+            let out = w.dims[1] * g
+            let v = ml.big.spread(x.cells, d, w.cells, out, g, window, n)
+            biased(mut v, d[0], out, r.tensor(o, "bias"))
+            ml.value.cells(x.kind, sizes(x.dims, out, n), move v)
+        }
+        "max_pool" | "avg_pool" | "l2_pool" => {
+            let d = five(x.dims)
+            let size = [k.to_u64() for k in r.ints(o, "kernel_sizes")]
+            let w = r.window(o, size, d)
+            let up = r.yes(o, "ceil_mode", false)
+            let n: [u64; 3] = [1, 1, 1]
+            for i in 0..3u64 {
+                let all = w.before[i] + w.after[i]
+                n[i] = ml.big.places(d[2 + i], w.size[i], w.step[i], 1, all)
+                if up {
+                    let m = (d[2 + i] + all - w.size[i] + w.step[i] - 1) / w.step[i] + 1
+                    if (m - 1) * w.step[i] >= d[2 + i] + w.before[i] && all > 0 { m -= 1 }
+                    n[i] = m
+                }
+            }
+            let how: ml.big.Pool = match o.kind {
+                "max_pool" => .Most
+                "l2_pool" => .Length
+                _ => if r.yes(o, "exclude_padding_from_average", false) { .MeanInside } else { .Mean }
+            }
+            let v = ml.big.pool(x.cells, d, w, n, how)
+            ml.value.cells(x.kind, sizes(x.dims, d[1], n), move v)
+        }
+        "linear" => linear(x, r.tensor(o, "weight"), r.tensor(o, "bias"))
+        "matmul" => product(x, r.tensor(o, "y"), r.yes(o, "transpose_x", false), r.yes(o, "transpose_y", false))
+        "einsum" => {
+            let all = listed(r, o, "values")
+            if all.len() != 2 { fail Failed { what: "einsum of ${all.len()} values" } }
+            summed(all[0], all[1], r.text(o, "equation", ""))?
+        }
+        "scaled_dot_product_attention" => {
+            let (q, k, v, mask) = (r.tensor(o, "query"), r.tensor(o, "key"), r.tensor(o, "value"), r.tensor(o, "attn_mask"))
+            let by = 1.0 / q.dims[q.dims.len() - 1].to_f32().sqrt()
+            let s = mapped(product(q, k, false, true)) { p => p * by }
+            if mask.cells.len() > 0 {
+                let m = if mask.kind == .Bool { mapped(mask) { p => if p != 0.0 { 0.0 } else { std.f32.NEG_INFINITY } } } else { mask.to_owned() }
+                s = paired(s, m) { a, b => a + b }
+            }
+            product(soft(s, s.dims.len() - 1), v, false, false)
+        }
+        "batch_norm" => {
+            let (mean, wide, gamma, beta) = (r.tensor(o, "mean"), r.tensor(o, "variance"), r.tensor(o, "gamma"), r.tensor(o, "beta"))
+            let eps = r.number(o, "epsilon", 1e-5)
+            let c = x.dims[1]
+            let area = x.cells.len() / std.num.max(x.dims[0] * c, 1)
+            let v = x.cells.clone()
+            for i in 0..x.dims[0] * c {
+                let j = i % c
+                let by = (if gamma.cells.len() > 0 { gamma.real(j) } else { 1.0 }) / (wide.real(j) + eps).sqrt()
+                let more = (if beta.cells.len() > 0 { beta.real(j) } else { 0.0 }) - mean.real(j) * by
+                for k in i * area..(i + 1) * area { v[k] = v[k] * by + more }
+            }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "instance_norm" => {
+            let (gamma, beta) = (r.tensor(o, "gamma"), r.tensor(o, "beta"))
+            let c = x.dims[1]
+            let area = x.cells.len() / std.num.max(x.dims[0] * c, 1)
+            let v = x.cells.clone()
+            evened(mut v, area, r.number(o, "epsilon", 1e-5))
+            for i in 0..x.dims[0] * c {
+                let (g, b): (f32, f32) = (if gamma.cells.len() > 0 { gamma.real(i % c) } else { 1.0 }, if beta.cells.len() > 0 { beta.real(i % c) } else { 0.0 })
+                for k in i * area..(i + 1) * area { v[k] = v[k] * g + b }
+            }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "layer_norm" => {
+            let axes = [axis_of(a, rank) for a in r.ints(o, "axes")]
+            if axes.len() == 0 { axes = [i for i in 0..rank] }
+            // The directions that are evened stand last while it is done.
+            let perm: Vec<u64> = []
+            for i in 0..rank { if !axes.contains(i) { perm.push(i) } }
+            let lead = perm.len()
+            axes.sort()
+            for a in axes { perm.push(a) }
+            let straight = true
+            for i in 0..rank { if perm[i] != i { straight = false } }
+            let y = if straight { x.to_owned() } else { moved(x, perm) }
+            let n = ml.value.count(y.dims.view_of()[lead..])
+            evened(mut y.cells, n, r.number(o, "epsilon", 1e-5))
+            let (gamma, beta) = (r.tensor(o, "gamma"), r.tensor(o, "beta"))
+            if gamma.cells.len() == n { for i in 0..y.cells.len() { y.cells[i] = y.cells[i] * gamma.cells[i % n] } }
+            if beta.cells.len() == n { for i in 0..y.cells.len() { y.cells[i] += beta.cells[i % n] } }
+            if straight { y } else {
+                let back: Vec<u64> = [0u64 for _ in 0..rank]
+                for i in 0..rank { back[perm[i]] = i }
+                moved(y, back)
+            }
+        }
+        "l2_norm" => {
+            let n = ml.value.count(x.dims.view_of()[rank - std.num.min(rank, 3)..])
+            let eps = r.number(o, "epsilon", 1e-6)
+            let v = x.cells.clone()
+            for p in 0..v.len() / std.num.max(n, 1) {
+                let s: f32 = 0.0
+                for i in p * n..(p + 1) * n { s += v[i] * v[i] }
+                let by = 1.0 / (s + eps).sqrt()
+                for i in p * n..(p + 1) * n { v[i] = v[i] * by }
+            }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "local_response_norm" => {
+            let size = r.int(o, "size", 1)
+            let (alpha, beta, k) = (r.number(o, "alpha", 1e-4), r.number(o, "beta", 0.75), r.number(o, "k", 1.0))
+            let (outer, c, inner) = lines(x.dims, 1)
+            let v = x.cells.clone()
+            for a in 0..outer { for j in 0..c { for i in 0..inner {
+                let s: f32 = 0.0
+                let first = j.to_i64() - (size - 1) / 2
+                for m in 0..size.to_u64() { let p = first + m.to_i64(); if p >= 0 && p < c.to_i64() { let q = x.cells[(a * c + p.to_u64()) * inner + i]; s += q * q } }
+                let at = (a * c + j) * inner + i
+                v[at] = v[at] / (k + alpha / size.to_f32() * s).pow(beta)
+            } } }
+            ml.value.cells(x.kind, x.dims.clone(), move v)
+        }
+        "lstm" | "gru" | "rnn" => return .Some(r.memory(o))
+        "upsample_nearest_neighbor" | "upsample_bilinear" | "resize_nearest_neighbor" | "resize_bilinear" | "resize" => r.sizes_of(o)
+        "crop" => {
+            let (h, w) = (r.ints(o, "crop_height"), r.ints(o, "crop_width"))
+            let y = cut(x, rank - 2, h[0].to_u64(), x.dims[rank - 2] - (h[0] + h[1]).to_u64())
+            cut(y, rank - 1, w[0].to_u64(), x.dims[rank - 1] - (w[0] + w[1]).to_u64())
+        }
+        "crop_resize" => r.crops(o)
+        "resample" | "affine" => {
+            let (b, c, h, w) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3])
+            let mode = r.text(o, "coordinates_mode", "unnormalized")
+            let edge = r.text(o, "padding_mode", "constant")
+            let empty = r.number(o, "padding_value", 0.0)
+            let near = r.text(o, "sampling_mode", "bilinear") == "nearest"
+            let corners = r.yes(o, "align_corners", true)
+            let turn = r.tensor(o, "transform_matrix")
+            let at = r.tensor(o, "coordinates")
+            let free = o.kind == "affine"
+            let (oh, ow) = if free { (r.int(o, "output_height", 1).to_u64(), r.int(o, "output_width", 1).to_u64()) } else { (at.dims[1], at.dims[2]) }
+            let v: Vec<f32> = []
+            for i in 0..b { for j in 0..c { for y in 0..oh { for z in 0..ow {
+                let (p, q): (f32, f32) = if free {
+                    let m = if turn.dims[0] == 1 { 0 } else { i * 6 }
+                    let u: f32 = if ow == 1 { 0.0 } else { 2.0 * z.to_f32() / (ow - 1).to_f32() - 1.0 }
+                    let s: f32 = if oh == 1 { 0.0 } else { 2.0 * y.to_f32() / (oh - 1).to_f32() - 1.0 }
+                    (turn.real(m) * u + turn.real(m + 1) * s + turn.real(m + 2), turn.real(m + 3) * u + turn.real(m + 4) * s + turn.real(m + 5))
+                } else { let k = ((i * oh + y) * ow + z) * 2; (at.real(k), at.real(k + 1)) }
+                v.push(ml.big.looked(x.cells, (i * c + j) * h * w, h, w, meant(q, h, mode, corners), meant(p, w, mode, corners), near, edge, empty))
+            } } } }
+            ml.value.cells(x.kind, [b, c, oh, ow], move v)
+        }
+        "classify" => {
+            let (p, names) = (r.tensor(o, "probabilities"), r.tensor(o, "classes"))
+            let best: u64 = 0
+            for i in 0..p.cells.len() { if p.real(i) > p.real(best) { best = i } }
+            let first = if best < names.parts.len() { names.parts[best].clone() } else if names.cells.len() > best { ml.value.whole(names.whole(best)) } else { ml.value.word("") }
+            return .Some([move first, p.to_owned()])
+        }
+        _ => return .None
+    }
+    .Some([move t])
+}
+/// A place between -1 and 1 or 0 and 1 in numbers of a row of `n`.
+fn meant(v: f32, n: u64, mode: str, corners: bool) -> f32 {
+    let m = n.to_f32()
+    match mode {
+        "normalized_minus_one_to_one" => if corners { (v + 1.0) / 2.0 * (m - 1.0) } else { ((v + 1.0) * m - 1.0) / 2.0 }
+        "normalized_zero_to_one" => if corners { v * (m - 1.0) } else { v * m - 0.5 }
+        _ => v
+    }
+}
+fn Room.sizes_of(r: Room, o: ml.mil.Op) -> ml.value.Tensor {
+    let x = r.tensor(o, "x")
+    let rank = x.dims.len()
+    let (h, w) = (x.dims[rank - 2], if rank > 1 { x.dims[rank - 1] } else { 1 })
+    let (nh, nw) = (h, w)
+    let near = o.kind.contains("nearest") || r.text(o, "interpolation_mode", "LINEAR") == "NEAREST_NEIGHBOR"
+    let mode = r.text(o, "sampling_mode", "DEFAULT")
+    if o.kind.starts_with("upsample") {
+        nh = (h.to_f32() * r.number(o, "scale_factor_height", 1.0)).floor().to_u64()
+        nw = (w.to_f32() * r.number(o, "scale_factor_width", 1.0)).floor().to_u64()
+        let corners = r.yes(o, "align_corners", true)
+        mode = if corners { "STRICT_ALIGN_CORNERS" } else if r.yes(o, "half_pixel_centers", true) { "UNALIGN_CORNERS" } else { "DEFAULT" }
+        if near { mode = "DEFAULT" }
+    } else if o.kind == "resize" {
+        let shape = r.ints(o, "shape")
+        let k = shape.len()
+        if k > 0 && shape[k - 1] != 0 { nw = shape[k - 1].to_u64() }
+        if k > 1 && r.int(o, "resized_dims", 2) > 1 && shape[k - 2] != 0 { nh = shape[k - 2].to_u64() }
+    } else {
+        nh = r.int(o, "target_size_height", 1).to_u64()
+        nw = r.int(o, "target_size_width", 1).to_u64()
+        if near { mode = "DEFAULT" }
+    }
+    let rows = [ml.big.sample(mode, i, h, nh, 0.0, (h - 1).to_f32()) for i in 0..nh]
+    let columns = [ml.big.sample(mode, i, w, nw, 0.0, (w - 1).to_f32()) for i in 0..nw]
+    let v = ml.big.sized(x.cells, h, w, rows, columns, near)
+    let dims = x.dims.clone()
+    dims[rank - 2] = nh
+    dims[rank - 1] = nw
+    ml.value.cells(x.kind, move dims, move v)
+}
+fn Room.crops(r: Room, o: ml.mil.Op) -> ml.value.Tensor {
+    let x = r.tensor(o, "x")
+    let (b, c, h, w) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3])
+    let (nh, nw) = (r.int(o, "target_height", 1).to_u64(), r.int(o, "target_width", 1).to_u64())
+    let old = r.has(o, "roi")
+    let boxes = r.tensor(o, if old { "roi" } else { "boxes" })
+    let which = r.tensor(o, "box_indices")
+    let long: u64 = if old { boxes.dims[2] } else { 4 }
+    let many = boxes.cells.len() / std.num.max(long, 1)
+    let mode = r.text(o, "box_coordinate_mode", "CORNERS_HEIGHT_FIRST")
+    let how = r.text(o, "sampling_mode", "DEFAULT")
+    let empty = r.number(o, "pad_value", 0.0)
+    let by = r.number(o, "spatial_scale", 1.0)
+    let unit = r.yes(o, "normalized_coordinates", false)
+    let each = if old && long == 4 { b } else { 1 }
+    let v: Vec<f32> = []
+    for i in 0..many { for e in 0..each {
+        let at = i * long + long - 4
+        let p: [f32; 4] = [boxes.real(at), boxes.real(at + 1), boxes.real(at + 2), boxes.real(at + 3)]
+        if mode == "CORNERS_WIDTH_FIRST" || mode == "CENTER_SIZE_WIDTH_FIRST" { p = [p[1], p[0], p[3], p[2]] }
+        if mode.starts_with("CENTER") { p = [p[0] - p[2] / 2.0, p[1] - p[3] / 2.0, p[0] + p[2] / 2.0, p[1] + p[3] / 2.0] }
+        let (sh, sw) = if unit { ((h - 1).to_f32() * by, (w - 1).to_f32() * by) } else { (by, by) }
+        let from: u64 = if old { if long == 5 { boxes.whole(i * long).to_u64() } else { e } } else if which.cells.len() > i { which.whole(i).to_u64() } else { i }
+        for j in 0..c { for y in 0..nh { for z in 0..nw {
+            let row = ml.big.sample(how, y, h, nh, p[0] * sh, p[2] * sh)
+            let column = ml.big.sample(how, z, w, nw, p[1] * sw, p[3] * sw)
+            let out = row < 0.0 || column < 0.0 || row > (h - 1).to_f32() || column > (w - 1).to_f32()
+            v.push(if out { empty } else { ml.big.looked(x.cells, (from * c + j) * h * w, h, w, row, column, false, "border", empty) })
+        } } }
+    } }
+    ml.value.cells(x.kind, if old { [many, each, c, nh, nw] } else { [many, c, nh, nw] }, move v)
+}
+
+fn Room.weights(r: Room, o: ml.mil.Op, back: str) -> ml.big.Lstm {
+    ml.big.Lstm {
+        ih: r.tensor(o, "weight_ih$back").cells.clone(), hh: r.tensor(o, "weight_hh$back").cells.clone(), bias: r.tensor(o, "bias$back").cells.clone(), peep: r.tensor(o, "peephole$back").cells.clone()
+        gate: r.text(o, "recurrent_activation", "sigmoid"), cell: r.text(o, "cell_activation", "tanh"), out: r.text(o, "activation", "tanh"), clip: r.number(o, "clip", 0.0)
+    }
+}
+fn Room.memory(r: Room, o: ml.mil.Op) -> Vec<ml.value.Tensor> {
+    let x = r.tensor(o, "x")
+    let (long, count, wide) = (x.dims[0], x.dims[1], x.dims[2])
+    let way = r.text(o, "direction", "forward")
+    let high = r.tensor(o, "weight_hh").dims[1]
+    let all = r.yes(o, "output_sequence", false)
+    let (h, c) = (r.tensor(o, "initial_h"), r.tensor(o, "initial_c"))
+    let outs: Vec<ml.value.Tensor> = []
+    if o.kind == "lstm" && way == "bidirectional" {
+        let one = ml.big.lstm(x.cells, long, count, wide, high, r.weights(o, ""), cut(h, 1, 0, high).cells.clone(), cut(c, 1, 0, high).cells.clone(), false)
+        let two = ml.big.lstm(x.cells, long, count, wide, high, r.weights(o, "_back"), cut(h, 1, high, high).cells.clone(), cut(c, 1, high, high).cells.clone(), true)
+        let hs = joined([ml.value.cells(x.kind, [count, high], one.h.clone()), ml.value.cells(x.kind, [count, high], two.h.clone())], 1)
+        let cs = joined([ml.value.cells(x.kind, [count, high], one.c.clone()), ml.value.cells(x.kind, [count, high], two.c.clone())], 1)
+        let every = if all { joined([ml.value.cells(x.kind, [long, count, high], one.all.clone()), ml.value.cells(x.kind, [long, count, high], two.all.clone())], 2) } else { ml.value.shaped(hs, [1, count, 2 * high]) }
+        return [move every, move hs, move cs]
+    }
+    let back = way == "reverse"
+    let m = match o.kind {
+        "lstm" => ml.big.lstm(x.cells, long, count, wide, high, r.weights(o, ""), h.cells.clone(), c.cells.clone(), back)
+        "gru" => ml.big.gru(x.cells, long, count, wide, high, r.weights(o, ""), r.tensor(o, "input_bias").cells.clone(), r.yes(o, "reset_after", false), h.cells.clone(), back)
+        _ => ml.big.rnn(x.cells, long, count, wide, high, r.weights(o, ""), h.cells.clone(), back)
+    }
+    let last = m.h.clone()
+    outs.push(if all { ml.value.cells(x.kind, [long, count, high], m.all.clone()) } else { ml.value.cells(x.kind, [1, count, high], last.clone()) })
+    outs.push(ml.value.cells(x.kind, [count, high], move last))
+    if o.kind == "lstm" { outs.push(ml.value.cells(x.kind, [count, high], m.c.clone())) }
+    outs
+}
