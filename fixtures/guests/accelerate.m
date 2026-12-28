@@ -15,6 +15,9 @@ extern void *vDSP_biquad_CreateSetup(const double *, len); extern void vDSP_biqu
 extern void vvlog10f(float *, const float *, const int *), vvpowf(float *, const float *, const float *, const int *), vvsincosf(float *, float *, const float *, const int *);
 extern float cblas_sdot(int, const float *, int, const float *, int); extern void cblas_scopy(int, const float *, int, float *, int);
 extern void cblas_sgemm(int, int, int, int, int, int, float, const float *, int, const float *, int, float, float *, int);
+extern void vDSP_mmul(const float *, step, const float *, step, float *, step, len, len, len), vDSP_mtrans(const float *, step, float *, step, len, len), vDSP_normalize(const float *, step, float *, step, float *, float *, len);
+typedef __attribute__((ext_vector_type(4))) float four; typedef __attribute__((ext_vector_type(2))) double pair;
+extern four _simd_sin_f4(four), _simd_pow_f4(four, four), _simd_asinh_f4(four); extern pair _simd_atanh_d2(pair), _simd_remainder_d2(pair, pair);
 static void show(const char *what, const float *v, int n) { printf("%s", what); for (int i = 0; i < n; i++) printf(" %.4f", v[i] == 0 ? 0 : v[i]); printf("\n"); }
 int main(void) {
     float a[16], b[16], c[32], v; len at; int n = 8;
@@ -47,5 +50,10 @@ int main(void) {
     float p[6] = { 1, 2, 3, 4, 5, 6 }, q[6] = { 1, 0, 0, 1, 1, 1 }, r[4] = { 100, 100, 100, 100 };
     cblas_sgemm(101, 111, 111, 2, 2, 3, 1, p, 3, q, 2, 0, r, 2); show("matrix", r, 4);
     cblas_sgemm(101, 112, 112, 2, 2, 3, 2, p, 2, q, 3, 1, r, 2); show("turned", r, 4);
+    vDSP_mmul(p, 1, q, 1, r, 1, 2, 3, 2); show("product", r, 4); vDSP_mtrans(p, 1, p, 1, 3, 2); show("on its side", p, 6);
+    vDSP_normalize(a, 1, c, 1, c + 8, c + 9, 4); show("normal", c, 4); show("middle and spread", c + 8, 2);
+    four u = { 0, 1, 2, -3 }; u = _simd_sin_f4(u); show("sin of four", (float *)&u, 4); u = _simd_pow_f4((four){ 2, 3, 4, 9 }, (four){ 3, 2, 1, 0.5 }); show("powers", (float *)&u, 4);
+    u = _simd_asinh_f4((four){ 0, 1, -1, 100 }); show("asinh", (float *)&u, 4); pair w = _simd_atanh_d2((pair){ 0.5, -0.25 }); printf("atanh %.6f %.6f\n", w[0], w[1]);
+    w = _simd_remainder_d2((pair){ 5, 7 }, (pair){ 3, 4 }); printf("left %.1f %.1f\n", w[0], w[1]);
     return 0;
 }
