@@ -60,7 +60,11 @@ const LENGTH_TABLE: u64 = CODE_LENGTHS + 320
 const TABLE_BYTES: u64 = 32 + 640
 const LITERAL_TABLE: u64 = LENGTH_TABLE + TABLE_BYTES
 const DISTANCE_TABLE: u64 = LITERAL_TABLE + TABLE_BYTES
-const INFLATE_BYTES: u64 = DISTANCE_TABLE + TABLE_BYTES
+/// For the next ten bits, or nine for a distance: the symbol they start with times 16 and how many of them
+/// it takes; 0 if it takes more.
+const QUICK_LITERALS: u64 = DISTANCE_TABLE + TABLE_BYTES
+const QUICK_DISTANCES: u64 = QUICK_LITERALS + 2048
+const INFLATE_BYTES: u64 = QUICK_DISTANCES + 1024
 const WINDOW: u64 = 32768
 
 const M_HEAD: u64 = 0
@@ -133,6 +137,129 @@ priv fn lay_out(table: u64, lengths: u64, n: u64) -> bool needs { std.Unsafe } {
         next[l] += 1
     }
     true
+}
+
+/// The table by the next `bits` bits, for [[hurry]].
+priv fn lay_out_quick(quick: u64, bits: u64, lengths: u64, n: u64) needs { std.Unsafe } {
+    let size = 1u64 << bits
+    for i in 0..size / 4 { k.w64(quick + i * 8, 0) }
+    let counts: [u64; 16] = [0; 16]
+    for i in 0..n { counts[k.r8(lengths + i).to_u64()] += 1 }
+    counts[0] = 0
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for l in 1..16u64 {
+        code = (code + counts[l - 1]) << 1
+        next[l] = code
+    }
+    for i in 0..n {
+        let l = k.r8(lengths + i).to_u64()
+        if l == 0 { continue }
+        let c = next[l]
+        next[l] += 1
+        if l > bits { continue }
+        // The first bit of a code comes first, and a number starts with its last.
+        let turned: u64 = 0
+        for j in 0..l { turned = turned | (c >> j & 1) << (l - 1 - j) }
+        while turned < size {
+            k.w16(quick + turned * 2, (i << 4 | l).to_u16())
+            turned += 1u64 << l
+        }
+    }
+}
+
+/// The symbol that `hold` starts with, times 16, and how many bits it takes; 0 if there is no such code.
+@inline
+priv fn first_of(hold: u64, quick: u64, bits: u64, table: u64) -> u64 needs { std.Unsafe } {
+    let e = k.r16(quick + (hold & ((1u64 << bits) - 1)) * 2).to_u64()
+    if e != 0 { e } else { long_symbol(hold, table) }
+}
+priv fn long_symbol(hold: u64, table: u64) -> u64 needs { std.Unsafe } {
+    let (code, first, index): (u64, u64, u64) = (0, 0, 0)
+    for l in 1..16u64 {
+        code = code | (hold >> (l - 1) & 1)
+        let count = k.r16(table + l * 2).to_u64()
+        if code < first + count { return k.r16(table + 32 + (index + code - first) * 2).to_u64() << 4 | l }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    0
+}
+
+/// The symbols of a block for as long as there is plenty of input and room, with everything at hand.
+/// Whatever is wrong, or is the end of something, it leaves to [[run]].
+priv fn hurry(z: u64, s: u64) needs { std.Unsafe, k.Sys } {
+    let (from, into) = (k.r64(z + NEXT_IN), k.r64(z + NEXT_OUT))
+    let (at, out) = (from, into)
+    let last_in = from + k.r32(z + AVAIL_IN).to_u64() - 8
+    let last_out = into + k.r32(z + AVAIL_OUT).to_u64() - 258
+    let (hold, held) = (k.r64(s + HOLD), k.r64(s + HELD))
+    let written = k.r64(s + WRITTEN)
+    let window = k.r64(s + WINDOW_AT)
+    while at <= last_in && out <= last_out {
+        // Up to 63 bits, of which a length and a distance take 48 at most.
+        hold = hold & ((1u64 << held) - 1) | k.r64(at) << held
+        at += (63 - held) >> 3
+        held = held | 56
+        let e = first_of(hold, s + QUICK_LITERALS, 10, s + LITERAL_TABLE)
+        let v = e >> 4
+        if e == 0 || v == 256 || v > 285 { break }
+        if v < 256 {
+            k.w8(out, v.to_u8())
+            out += 1
+            hold = hold >> (e & 15)
+            held -= e & 15
+            continue
+        }
+        let used = e & 15
+        let i = v - 257
+        let more = LENGTH_EXTRA[i].to_u64()
+        let length = LENGTH_BASE[i].to_u64() + (hold >> used & ((1u64 << more) - 1))
+        used += more
+        let d = first_of(hold >> used, s + QUICK_DISTANCES, 9, s + DISTANCE_TABLE)
+        let j = d >> 4
+        if d == 0 || j > 29 { break }
+        used += d & 15
+        let farther = DISTANCE_EXTRA[j].to_u64()
+        let back = DISTANCE_BASE[j].to_u64() + (hold >> used & ((1u64 << farther) - 1))
+        used += farther
+        let here = out - into
+        if back > written + here { break }
+        hold = hold >> used
+        held -= used
+        if back <= here && back >= length { k.Sys.memcpy(out, out - back, length) } else {
+            for n in 0..length {
+                let b = if back <= here + n { k.r8(out + n - back) } else { k.r8(window + (written + here + n - back) % WINDOW) }
+                k.w8(out + n, b)
+            }
+        }
+        out += length
+    }
+    // Whole bytes that were not needed go back.
+    at -= held / 8
+    held = held % 8
+    k.w64(s + HOLD, hold & ((1u64 << held) - 1))
+    k.w64(s + HELD, held)
+    let (read, made) = (at - from, out - into)
+    k.w64(z + NEXT_IN, at)
+    k.w32(z + AVAIL_IN, k.r32(z + AVAIL_IN) - read.to_u32())
+    k.w64(z + TOTAL_IN, k.r64(z + TOTAL_IN) + read)
+    has_made(z, s, made)
+}
+/// So many bytes more are where the output goes: notes that, and keeps them for what refers back to them.
+priv fn has_made(z: u64, s: u64, made: u64) needs { std.Unsafe, k.Sys } {
+    let out = k.r64(z + NEXT_OUT) + made
+    k.w64(z + NEXT_OUT, out)
+    k.w32(z + AVAIL_OUT, k.r32(z + AVAIL_OUT) - made.to_u32())
+    k.w64(z + TOTAL_OUT, k.r64(z + TOTAL_OUT) + made)
+    let (written, window) = (k.r64(s + WRITTEN), k.r64(s + WINDOW_AT))
+    let keep = std.num.min(made, WINDOW)
+    let place = (written + made - keep) % WINDOW
+    let head = std.num.min(keep, WINDOW - place)
+    if head > 0 { let _ = k.Sys.memcpy(window + place, out - keep, head) }
+    if keep > head { let _ = k.Sys.memcpy(window, out - keep + head, keep - head) }
+    k.w64(s + WRITTEN, written + made)
 }
 
 const NO_INPUT: u64 = 1 << 20
@@ -280,8 +407,10 @@ priv fn run(z: u64, s: u64) -> i64 needs { std.Unsafe, k.Sys } {
                     1 => {
                         for i in 0..288u64 { k.w8(s + CODE_LENGTHS + i, if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
                         let _ = lay_out(s + LITERAL_TABLE, s + CODE_LENGTHS, 288)
+                        lay_out_quick(s + QUICK_LITERALS, 10, s + CODE_LENGTHS, 288)
                         for i in 0..30u64 { k.w8(s + CODE_LENGTHS + i, 5) }
                         let _ = lay_out(s + DISTANCE_TABLE, s + CODE_LENGTHS, 30)
+                        lay_out_quick(s + QUICK_DISTANCES, 9, s + CODE_LENGTHS, 30)
                         go(s, M_SYMBOL)
                     }
                     2 => go(s, M_TABLE)
@@ -297,6 +426,19 @@ priv fn run(z: u64, s: u64) -> i64 needs { std.Unsafe, k.Sys } {
             }
             M_COPY => {
                 while k.r64(s + LENGTH) > 0 {
+                    if k.r64(s + HELD) == 0 {
+                        // Nothing is held any more: as much as there is, at once.
+                        let n = std.num.min(k.r64(s + LENGTH), std.num.min(k.r32(z + AVAIL_IN), k.r32(z + AVAIL_OUT)).to_u64())
+                        if n == 0 { return OK }
+                        let from = k.r64(z + NEXT_IN)
+                        let _ = k.Sys.memcpy(k.r64(z + NEXT_OUT), from, n)
+                        k.w64(z + NEXT_IN, from + n)
+                        k.w32(z + AVAIL_IN, k.r32(z + AVAIL_IN) - n.to_u32())
+                        k.w64(z + TOTAL_IN, k.r64(z + TOTAL_IN) + n)
+                        has_made(z, s, n)
+                        k.w64(s + LENGTH, k.r64(s + LENGTH) - n)
+                        continue
+                    }
                     if k.r32(z + AVAIL_OUT) == 0 || !need(z, s, 8) { return OK }
                     put_byte(z, s, take(s, 8).to_u8())
                     k.w64(s + LENGTH, k.r64(s + LENGTH) - 1)
@@ -352,9 +494,12 @@ priv fn run(z: u64, s: u64) -> i64 needs { std.Unsafe, k.Sys } {
                 if k.r8(s + CODE_LENGTHS + 256) == 0 { return refuse(z, s, "invalid code -- missing end-of-block") }
                 if !lay_out(s + LITERAL_TABLE, s + CODE_LENGTHS, n) { return refuse(z, s, "invalid literal/lengths set") }
                 if !lay_out(s + DISTANCE_TABLE, s + CODE_LENGTHS + n, k.r64(s + DISTANCES)) { return refuse(z, s, "invalid distances set") }
+                lay_out_quick(s + QUICK_LITERALS, 10, s + CODE_LENGTHS, n)
+                lay_out_quick(s + QUICK_DISTANCES, 9, s + CODE_LENGTHS + n, k.r64(s + DISTANCES))
                 go(s, M_SYMBOL)
             }
             M_SYMBOL => {
+                if k.r32(z + AVAIL_IN) >= 8 && k.r32(z + AVAIL_OUT) >= 258 { hurry(z, s) }
                 if k.r32(z + AVAIL_OUT) == 0 { return OK }
                 // A length whose extra bits have not come yet waits in HAVE.
                 let v = symbol(z, s, s + LITERAL_TABLE)
