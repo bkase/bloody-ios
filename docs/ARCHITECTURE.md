@@ -226,7 +226,31 @@ compared with what the driver of a Linux machine draws.
 | `kit_math*.blood`, `solving.blood` | LAPACK, BLAS, BNNS, vImage | only against itself (`maths`) |
 | `kit_samples.blood` | Core Media's buffers and samples | nothing yet (`samples`) |
 | `kit_ml*.blood`, `kit_vision.blood` | Core ML and Vision | a Mac (`fixtures/ml`) |
-| `kit_pencil.blood` | PencilKit; its data format is our own | nothing yet (`uikit_pencil`) |
+| `kit_pencil.blood` | PencilKit; its data format is our own | nothing yet (`uikit_pencil`, `uikit_picker`) |
+
+## Web pages (`kit_pages.blood`, `js_*.blood`, `css_*.blood`, `web_*.blood`)
+
+`kit_pages.blood` has the classes of WebKit and JavaScriptCore. Behind them is an engine of our own:
+
+- **The language** (`js_run`, `js_grammar`, `js_objects`, …) works on cells in the app's memory, so a fork has its page
+  with it. A `JSContext` of an app has the same engine and no document: whatever asks for one must bear that there is none.
+- **The page.** `js_dom` has the nodes, `css_*` reads sheets and says what counts for an element, `web_*` lays out and paints
+  with the operations everybody else draws with. A change of a script marks the page; it is laid out once, when somebody asks.
+- **Frames** (`js_frames`) are a second window and document in the same context, each in a view of its own. An app is asked
+  about a frame after it has heard what the scripts before it posted.
+- **`canvas`** in two dimensions (`js_canvas`) is a display list; WebGL (`js_gl`) goes through `kit_gl` to our shaders.
+- **Media queries.** What `matchMedia` gave tells its listeners when the phone turns, the text grows or darkness falls.
+- **No network** but what the app serves itself. Web Audio runs its clock and is silent, as is the rest of the phone.
+
+To compare, a page runs in a browser engine on Linux as well; `fixtures/guests/web_*.m` are compared with Apple's simulator.
+One difference is known: `scrollTo` beyond the end of a page says so until the script is over on Apple's, and stops at the
+end at once here.
+
+## Services that need an account, a camera or a server
+
+CloudKit, WeatherKit and Live Text answer as they do in Apple's simulator without an account: they refuse with the same
+error, or look and find nothing. What such an object is told to remember it remembers. The table `REFUSALS` in
+`swift_strangers.blood` has the errors, `kit_scan.blood` the types of VisionKit; `fixtures/swift/SvcAbsent` compares.
 
 ## Letters and words (`typeset.blood`, `faces.blood`, `uikit_rich.blood`, `draw/src/measures.blood`)
 
@@ -321,6 +345,13 @@ stands still while a thread is busy.
 
 Files that the user picks lie in `phone.files`; the sheets for photos and files are ours, in the app's
 own process, so a script can press everything in them.
+
+## Particles, the palette of tools, paste buttons
+
+`layer_particles.blood` works out where a `CAEmitterLayer`'s particles are from the time and a seed alone, so nothing is
+stored for a picture and a fork shows the same ones. `kit_pencil_picker.blood` is the palette above a canvas that is first
+responder. A `UIPasteControl` (`rare_more.blood`) is pale until something on the pasteboard fits the `pasteConfiguration`
+of its target.
 
 ## Trying things
 
