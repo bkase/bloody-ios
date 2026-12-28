@@ -59,7 +59,7 @@ const CLASSES: [kits.objects.Class; 44] = [
 @derive(Copy, Eq)
 pub enum Fn {
     ViewFrame, ViewCoder, ViewPlain, Laid, LoadText, LoadRequest, LoadFile, LoadData, Reload, Stop, Began, Loaded, Failed, Got, Decided, DecidedToo
-    Back, Forward, GoTo, Script, ScriptIn, ScriptCall, Tapped, Snapshot, Pdf, Find, Gone, Say, Scale, LoadSimulated
+    Back, Forward, GoTo, Script, ScriptIn, ScriptCall, Fetched, Snapshot, Pdf, Find, Gone, Say, Scale, LoadSimulated
     Scripts, AddScript, AddHandler, AddHandlerIn, RemoveHandler, RemoveHandlers, RemoveScripts
     ListCurrent, ListBack, ListForward, ListAt, ListBacks, ListForwards
     Store, StoreFresh, StoreTypes, StoreRecords, StoreRemove, Cookies, SetCookie, DropCookie, Rules, RuleIds, Handles, SetScheme, SchemeOf, Config
@@ -122,7 +122,7 @@ const TABLE: [(str, Fn); 99] = [
     ("-[WKWebView findString:withConfiguration:completionHandler:]", .Find)
     ("-[WKWebView setPageZoom:]", .Scale)
     ("+[WKWebView handlesURLScheme:]", .Handles)
-    ("-[WKWebView _tapped:]", .Tapped)
+    ("", .Fetched)
     ("-[WKWebViewConfiguration init]", .Config)
     ("-[WKWebViewConfiguration setURLSchemeHandler:forURLScheme:]", .SetScheme)
     ("-[WKWebViewConfiguration urlSchemeHandlerForURLScheme:]", .SchemeOf)
@@ -340,13 +340,8 @@ priv fn show(l: u64, policy: u64) needs { guest.App } {
     kits.objects.change_real(v, "estimatedProgress", 0.5)
     let _ = kits.objects.tell(delegate(v), "webView:didCommitNavigation:", [v, k.r64(l + L_NAVIGATION)])
     end_scripts(v)
-    let looks: str = ""
-    for one in html.sheets(foundation.text(k.r64(l + L_TEXT))) { if resolved(v, one) != 0 && foundation.contents(resolved(v, one)) is .Some(b) { looks.push("${std.text.from_utf8_lossy(b)}\n") } }
-    put(v, "_looks", foundation.string(looks.replace("</style", "")))
     run_page(v)
-    let c = get(v, "_js")
-    if c != 0 { let _ = js.was_changed(c) }
-    change(v, "title", foundation.string(if c != 0 { js.page_title(c) } else { page_of(v).title }))
+    change(v, "title", foundation.string(js.page_title(context_of(v))))
     if current(v) != 0 { put(current(v), "title", get(v, "title")) }
     lay_out(v)
     kits.objects.change_real(v, "estimatedProgress", 1.0)
@@ -402,12 +397,129 @@ priv fn request_for(url: u64) -> u64 needs { guest.App } { if url == 0 { 0 } els
 
 // ---- how it looks ----
 
-priv fn page_of(v: u64) -> html.Page needs { guest.App } {
-    let text = foundation.text(get(v, "_html"))
-    if words(v, "_kind") == "text/plain" { return html.Page { blocks: [html.Block { runs: [html.Run { text, look: html.Look { fixed: true, size: 13.0 } }], kept: true }], fits: false } }
-    let shown: str = if get(v, "_js") != 0 { js.page_shown(get(v, "_js")) } else { text }
-    let looks = words(v, "_looks")
-    html.read(if looks.is_empty() { shown } else { "<style>$looks</style>$shown" })
+/// The window that the page is laid out for, and how much larger the page is on the screen than it thinks. One that says
+/// nothing about phones gets a wide window.
+priv fn window(v: u64) -> (f64, f64, f64) needs { guest.App } {
+    let b = uikit.piece_bounds(v)
+    let zoom = std.num.max(kits.objects.real(v, "pageZoom"), 0.01)
+    let (w, h) = (std.num.max(b.w, 1.0), std.num.max(b.h, 1.0))
+    if words(v, "_kind") == "text/plain" { return (w / zoom, h / zoom, zoom) }
+    let said = js.page_meta(context_of(v), "viewport")
+    let wide = 0.0
+    for one in said.replace(";", ",").split(",") {
+        let at = one.find("=") ?? continue
+        let (name, value) = (css.tidy(one[..at].clone()), css.tidy(one[(at + 1)..].clone()))
+        if name == "width" { wide = if value == "device-width" { w } else { css.number(value) ?? w } } else if name == "initial-scale" && wide == 0.0 { wide = w / std.num.clamp(css.number(value) ?? 1.0, 0.25, 5.0) }
+    }
+    if wide <= 0.0 { wide = DESK }
+    let by = zoom * w / wide
+    (w / by, h / by, by)
+}
+const DESK: f64 = 980.0
+
+/// What an address has to say, wherever it is: an app's own server on this phone is asked as well. Waits for the answer.
+priv fn fetched(v: u64, url: u64) -> Option<Vec<u8>> needs { guest.App } {
+    if url == 0 { return .None }
+    if foundation.contents(url) is .Some(b) { return .Some(b) }
+    let kind = foundation.text(guest.tell(url, "scheme", []))
+    if kind != "http" && kind != "https" { return .None }
+    let _ = v
+    let ends = objc.create(k.r64(world.ROOTS), 0)
+    let a = heap.zalloc(16)
+    k.w64(a, ends)
+    let done = swift.flow.block(address(.Fetched), a)
+    let task = guest.tell(guest.tell(objc.find("NSURLSession"), "sharedSession", []), "dataTaskWithRequest:completionHandler:", [request_for(url), done])
+    let _ = guest.tell(task, "resume", [])
+    objc_api.block_release(done)
+    let _ = libsystem.semaphore_wait(ends, dispatch.moment(0xffff_ffff_ffff_ffff))
+    let data = objc.autorelease(k.r64(a + 8))
+    heap.free(a)
+    objc.release(ends)
+    if data == 0 { .None } else { .Some(foundation.data_bytes(data)) }
+}
+/// Loads a sheet, with those it asks for in front of it, and makes its addresses whole.
+priv fn sheet_at(v: u64, from: str, base: u64, deep: u64) -> str needs { guest.App } {
+    let u = guest.tell(guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [foundation.string(from), base]), "absoluteURL", [])
+    let b = fetched(v, u) ?? return ""
+    let text = std.text.from_utf8_lossy(b)
+    let out = css.rebased(text, { s => whole_address(u, s) })
+    if !text.contains("@import") || deep > 5 { return out }
+    let t = css.sheet()
+    t.read(text, css.Screen { wide: 390.0, high: 800.0, dark: false })
+    let all = ""
+    for w in t.wants { all.push(sheet_at(v, w, u, deep + 1)); all.push("\n") }
+    all.push(out)
+    all
+}
+priv fn whole_address(base: u64, s: str) -> str needs { guest.App } {
+    let u = guest.tell(guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [foundation.string(s), base]), "absoluteURL", [])
+    if u == 0 { s.clone() } else { foundation.url_text(u) }
+}
+/// Loads what the page's `link`s name.
+priv fn load_sheets(v: u64) needs { guest.App } {
+    let c = context_of(v)
+    for (link, from) in js.page_wants(c) { js.page_sheet_is(c, link, sheet_at(v, from, get(v, "_base"), 0)) }
+}
+/// A picture's number and size, by its address as the page has it. What nobody can read has no number.
+priv fn load_picture(v: u64, from: str) needs { guest.App } {
+    let c = context_of(v)
+    let u = resolved(v, from)
+    let b = fetched(v, u) ?? return js.page_keep(c, "picture $from", [0.0, 0.0, 0.0])
+    let head = std.text.from_utf8_lossy([b[i] for i in 0..std.num.min(b.len(), 400)])
+    if head.contains("<svg") || head.contains("<?xml") && std.text.from_utf8_lossy(b).contains("<svg") {
+        if web.svg_file(std.text.from_utf8_lossy(b)) is .Some((file, w, h)) { return js.page_keep(c, "picture $from", split_number(images.add(file), w, h)) }
+        return js.page_keep(c, "picture $from", [0.0, 0.0, 0.0])
+    }
+    let size = graphics.picture_size(b) ?? return js.page_keep(c, "picture $from", [0.0, 0.0, 0.0])
+    js.page_keep(c, "picture $from", split_number(images.add(b), size.w, size.h))
+}
+/// Numbers of scripts hold no more than 53 bits.
+priv fn split_number(hash: u64, w: f64, h: f64) -> Vec<f64> { [(hash >> 32).to_f64(), w, h, (hash & 0xffff_ffff).to_f64()] }
+
+/// The document with everything that style sheets say of it.
+priv fn dressed(v: u64) -> web.Doc needs { guest.App } {
+    let c = context_of(v)
+    load_sheets(v)
+    let (wide, high, zoom) = window(v)
+    let dark = page_dark(v)
+    let d = js.page_doc(c, wide, high, dark)
+    let offset = page_scrolled_to(v)
+    let _ = zoom
+    d.scrolled_x = offset.0
+    d.scrolled_y = offset.1
+    let sheet = css.sheet()
+    for (text, media) in js.page_sheets(c) { if css.holds(media, d.screen) { sheet.read(text, d.screen) } }
+    for name in js.page_names(c, "picture ") { if js.page_kept(c, "picture $name") is .Some(x) { d.things.pictures.insert(name, (if x.len() > 3 { x[0].to_u64() << 32 | x[3].to_u64() } else { 0 }, x[1], x[2])) } }
+    for f in sheet.faces {
+        let key = "font ${f.from}"
+        if js.page_kept(c, key) is .None {
+            let made: Vec<u64> = match fetched(v, resolved(v, f.from)) { .Some(b) => faces.add(b, v), .None => [] }
+            js.page_keep(c, key, [x.to_f64() for x in made])
+        }
+        let have = js.page_kept(c, key) ?? continue
+        if !have.is_empty() { d.things.fonts.push((f.clone(), faces.fitting(have[0].to_u64(), faces.Wish { weight: (css.number(f.weight) ?? if f.weight == "bold" { 700.0 } else { 400.0 }).to_u32(), italic: f.slanted }))) }
+    }
+    d.dress(sheet)
+    d
+}
+/// The page with every place in it.
+priv fn laid(v: u64) -> web.Tree needs { guest.App } {
+    let round: u64 = 0
+    loop {
+        let t = web.boxes(dressed(v), 0)
+        t.lay_page()
+        round += 1
+        if t.doc.wants.is_empty() || round > 3 { return t }
+        for s in t.doc.wants { load_picture(v, s) }
+    }
+}
+/// Finds the places anew, for scripts that ask.
+pub fn page_lay(v: u64) needs { guest.App } { if js.page_has_nodes(context_of(v)) { js.page_placed(context_of(v), laid(v)) } }
+/// How an element looks, by its names.
+pub fn page_style(v: u64, node: u64, has: bool, size: geo.Size) -> Vec<(str, str)> needs { guest.App } {
+    let d = dressed(v)
+    for i in 0..d.nodes.len() { if d.nodes[i].cell == node { return d.styles[i].listed(has, size) } }
+    []
 }
 
 /// Makes the page anew for the width the view has.
@@ -417,45 +529,41 @@ priv fn lay_out(v: u64) needs { guest.App } {
     let b = uikit.piece_bounds(v)
     if page == 0 || get(v, "_html") == 0 || b.w <= 0.0 { return }
     kits.objects.put_real(v, "_wide", b.w)
-    for old in foundation.items(guest.tell(guest.tell(page, "subviews", []), "copy", [])) { let _ = guest.tell(old, "removeFromSuperview", []) }
-    let p = page_of(v)
-    let zoom = kits.objects.real(v, "pageZoom") * if p.fits { 1.0 } else { b.w / web.DESK }
-    let laid = web.lay(p, b.w / zoom)
-    let ops: Vec<draw.Op> = [.Push { id: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, a: zoom.to_f32(), b: 0.0, c: 0.0, d: zoom.to_f32(), opacity: 1.0, clip: false, radius: 0.0 }]
-    for op in laid.ops { ops.push(op.clone()) }
+    let c = context_of(v)
+    if !js.page_has_nodes(c) { return }
+    let _ = js.was_changed(c)
+    let t = laid(v)
+    let (ink, paper) = t.paint()
+    if !t.doc.wants.is_empty() {
+        for s in t.doc.wants { load_picture(v, s) }
+        t = laid(v)
+        let again = t.paint()
+        ink = again.0
+        paper = again.1
+    }
+    js.page_placed(c, t)
+    let (_, _, zoom) = window(v)
+    let size = t.size()
+    let ops: Vec<draw.Op> = [web.through(geo.scaling(zoom, zoom))]
+    for op in move ink { ops.push(move op) }
     ops.push(.Pop)
-    let height = std.num.max(laid.height * zoom, b.h)
-    kits.objects.put_real(v, "_height", laid.height * zoom)
-    uikit.piece_place(page, geo.rect(0.0, 0.0, b.w, height))
-    if guest.tell(v, "isOpaque", []) & 1 != 0 || p.back != 0 { uikit.piece_color(page, if p.back == 0 { 0xffff_ffff } else { p.back }, if p.back == 0 { 0xffff_ffff } else { p.back }) }
+    let whole = geo.size(std.num.max(size.w * zoom, b.w), std.num.max(size.h * zoom, b.h))
+    if (whole.w - b.w).abs() < 1.0 { whole = geo.size(b.w, whole.h) }
+    if (whole.h - b.h).abs() < 1.0 { whole = geo.size(whole.w, b.h) }
+    kits.objects.put_real(v, "_height", size.h * zoom)
+    put(v, "_fixed", if t.has_fixed() { 1 } else { 0 })
+    uikit.piece_place(page, geo.rect(0.0, 0.0, whole.w, whole.h))
+    if guest.tell(v, "isOpaque", []) & 1 != 0 || paper & 255 != 0 { let q = if paper & 255 == 0 { 0xffff_ffff } else { paper }; uikit.piece_color(page, q, q) }
     uikit.piece_draw(page, ops)
-    for h in laid.holes {
-        let image = picture_at(v, h.from)
-        let i = uikit.piece_view("UIImageView", geo.rect(h.at.x * zoom, h.at.y * zoom, h.at.w * zoom, h.at.h * zoom))
-        if image != 0 { let _ = guest.tell(i, "setImage:", [image]) }
-        uikit.piece_add(page, i)
-        objc.release(i)
+    for old in foundation.items(objc.autorelease(guest.tell(guest.tell(page, "subviews", []), "copy", []))) { let _ = guest.tell(old, "removeFromSuperview", []) }
+    for s in t.spots {
+        let q = uikit.piece_view("UIView", geo.rect(s.at.x * zoom, s.at.y * zoom, s.at.w * zoom, s.at.h * zoom))
+        uikit.piece_touchless(q)
+        uikit.piece_name(q, s.says)
+        uikit.piece_add(page, q)
+        objc.release(q)
     }
-    for s in laid.spots {
-        let r = geo.rect(s.at.x * zoom, s.at.y * zoom, s.at.w * zoom, s.at.h * zoom)
-        if s.link.is_empty() {
-            let t = uikit.piece_view("UIView", r)
-            uikit.piece_touchless(t)
-            uikit.piece_name(t, s.says)
-            uikit.piece_add(page, t)
-            objc.release(t)
-        } else {
-            let t = uikit.piece_button(page, v, "_tapped:", s.says, r)
-            let _ = guest.tell(t, "setAccessibilityHint:", [foundation.string(s.link)])
-        }
-    }
-    let _ = guest.ask(scroll, objc.sel("setContentSize:"), [], [b.w, laid.height * zoom])
-}
-priv fn picture_at(v: u64, from: str) -> u64 needs { guest.App } {
-    let url = guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [foundation.string(from), get(v, "_base")])
-    if url == 0 { return 0 }
-    let b = foundation.contents(url) ?? return 0
-    guest.tell(objc.find("UIImage"), "imageWithData:", [objc.autorelease(foundation.new_data(b))])
+    let _ = guest.ask(scroll, objc.sel("setContentSize:"), [], [whole.w, whole.h])
 }
 
 priv fn begin(v: u64, configuration: u64) needs { guest.App } {
@@ -591,10 +699,29 @@ pub fn page_size(v: u64) -> (f64, f64) needs { guest.App } {
     (b.w, b.h)
 }
 pub fn page_height(v: u64) -> f64 needs { guest.App } { std.num.max(kits.objects.real(v, "_height"), uikit.piece_bounds(v).h) }
-pub fn page_scrolled(v: u64) -> f64 needs { guest.App } { guest.ask(get(v, "scrollView"), objc.sel("contentOffset"), [], []).point().y }
-pub fn page_scroll(v: u64, to: f64) needs { guest.App } {
-    let most = std.num.max(page_height(v) - uikit.piece_bounds(v).h, 0.0)
-    let _ = guest.ask(get(v, "scrollView"), objc.sel("setContentOffset:"), [], [0.0, std.num.max(std.num.min(to, most), 0.0)])
+/// The window, in the page's own points.
+pub fn page_window(v: u64) -> (f64, f64) needs { guest.App } { let w = window(v); (w.0, w.1) }
+/// How far the page is scrolled, in its own points.
+pub fn page_scrolled_to(v: u64) -> (f64, f64) needs { guest.App } {
+    let p = guest.ask(get(v, "scrollView"), objc.sel("contentOffset"), [], []).point()
+    let zoom = window(v).2
+    (p.x / zoom, p.y / zoom)
+}
+pub fn page_scrolled(v: u64) -> f64 needs { guest.App } { page_scrolled_to(v).1 }
+pub fn page_scroll_to(v: u64, x: f64, y: f64) needs { guest.App } {
+    let zoom = window(v).2
+    let b = uikit.piece_bounds(v)
+    let size = js.page_extent(context_of(v))
+    let to = geo.point(std.num.clamp(x * zoom, 0.0, std.num.max(size.w * zoom - b.w, 0.0)), std.num.clamp(y * zoom, 0.0, std.num.max(size.h * zoom - b.h, 0.0)))
+    let _ = guest.ask(get(v, "scrollView"), objc.sel("setContentOffset:"), [], [to.x, to.y])
+}
+pub fn page_scroll(v: u64, to: f64) needs { guest.App } { page_scroll_to(v, page_scrolled_to(v).0, to) }
+/// The scroll view of a page has moved: scripts hear of it, and what stands still on the screen moves on the page.
+pub fn page_moved(scroll: u64) needs { guest.App } {
+    let v = guest.tell(scroll, "superview", [])
+    if v == 0 || !part.is(v, "WKWebView") || get(v, "scrollView") != scroll || get(v, "_js") == 0 { return }
+    js.page_moved(get(v, "_js"), get(v, "_fixed") != 0)
+    if get(v, "_fixed") != 0 { lay_out(v) }
 }
 pub fn page_dark(v: u64) -> bool needs { guest.App } { guest.tell(guest.tell(v, "traitCollection", []), "userInterfaceStyle", []) == 2 }
 pub fn page_agent(v: u64) -> str needs { guest.App } { if get(v, "customUserAgent") != 0 { words(v, "customUserAgent") } else if words(get(v, "configuration"), "applicationNameForUserAgent") != "" { "${AGENT.replace(" Mobile/15E148", "")} ${words(get(v, "configuration"), "applicationNameForUserAgent")}" } else { AGENT } }
@@ -608,7 +735,7 @@ pub fn page_full(v: u64, s: str) -> str needs { guest.App } {
 pub fn page_file(v: u64, s: str) -> Option<str> needs { guest.App } {
     let u = resolved(v, s)
     if u == 0 { return .None }
-    match foundation.contents(u) { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
+    match fetched(v, u) { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
 }
 pub fn page_goes(v: u64, s: str) needs { guest.App } {
     let u = resolved(v, s)
@@ -655,26 +782,25 @@ pub fn page_typing(page: u64) -> bool needs { guest.App } {
     let v = get(page, "_owner")
     v != 0 && get(v, "_js") != 0 && js.page_types(get(v, "_js"))
 }
-/// A finger on the page, where no link is.
+/// A finger on the page.
 priv fn touched(v: u64, p: geo.Point) needs { guest.App } {
     if get(v, "_js") == 0 { return }
-    let shown = page_of(v)
-    let zoom = kits.objects.real(v, "pageZoom") * if shown.fits { 1.0 } else { uikit.piece_bounds(v).w / web.DESK }
+    let zoom = window(v).2
     let (x, y) = (p.x / zoom, p.y / zoom)
-    // Whose words are there, or else those of the line that ends last above it.
-    let best = ""
-    let near = -1.0
-    for (r, from) in web.lay(shown, uikit.piece_bounds(v).w / zoom).parts {
-        if r.y > y || r.y < near { continue }
-        if r.y > near || x >= r.x { best = from.clone() }
-        near = r.y
-    }
+    let on = page_at(v, x, y)
     let _ = objc.autorelease(objc.retain(v))
     let r = js.Run.of(get(v, "_js"))
-    js.page_touched(mut r, best, x, y)
+    js.page_touched(mut r, on, x, y)
     settle(v)
     let page = get(v, "_page")
     if page_typing(page) { let _ = guest.tell(page, "becomeFirstResponder", []) } else if guest.tell(page, "isFirstResponder", []) & 1 != 0 { let _ = guest.tell(page, "resignFirstResponder", []) }
+}
+/// The element that shows at a place of the page, 0 if none does.
+pub fn page_at(v: u64, x: f64, y: f64) -> u64 needs { guest.App } {
+    if !js.page_has_nodes(get(v, "_js")) { return 0 }
+    let t = laid(v)
+    let _ = t.paint()
+    match t.hit(x, y) { .Some(n) => t.doc.nodes[n].cell, .None => 0 }
 }
 /// A key for the page.
 pub fn typed(v: u64, code: u64) needs { guest.App } {
@@ -903,17 +1029,10 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         }
         .Replied => replied(swift.flow.about(o), f.x(1), f.x(2))
         .Nothing => {}
-        .Tapped => {
-            // The link is what the button tells about itself; scripts may want to hear of it first.
-            let link = foundation.text(guest.tell(f.x(2), "accessibilityHint", [])).clone()
-            if get(o, "_js") != 0 {
-                let r = js.Run.of(get(o, "_js"))
-                let went = js.page_tapped(mut r, link)
-                settle(o)
-                if went { return }
-            }
-            let url = guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [guest.tell(f.x(2), "accessibilityHint", []), get(o, "_base")])
-            if url != 0 { let _ = load(o, request_for(guest.tell(url, "absoluteURL", [])), 0, 0, BY_LINK, 0) }
+        .Fetched => {
+            let a = swift.flow.about(o)
+            k.w64(a + 8, objc.retain(f.x(1)))
+            let _ = libsystem.semaphore_signal(k.r64(a))
         }
         .Snapshot => {
             let b = uikit.piece_bounds(o)
@@ -927,7 +1046,9 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         .Pdf => kits.objects.run_later(STEP, f.x(if what.contains("PDF") { 3 } else { 2 }), [0, kits.objects.error(PAGE_ERRORS, UNKNOWN, "An unknown error occurred")])
         .Find => {
             let r = objc.autorelease(kits.objects.new("WKFindResult"))
-            let text = std.text.join([std.text.join([r.text.clone() for r in b.runs], "") for b in page_of(o).blocks], "\n")
+            let t = laid(o)
+            let _ = t.paint()
+            let text = t.words()
             put(r, "matchFound", if std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(foundation.text(f.x(2)))) { 1 } else { 0 })
             kits.objects.run_later(STEP, f.x(4), [r])
         }
