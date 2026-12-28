@@ -1,0 +1,764 @@
+/// `WebAssembly` as scripts have it: modules, instances and what these share. The code is made by [[wasm.code]].
+///
+/// An object of these has the class `.Wasm`: H which kind, A an address, then
+///
+///     module      A the words `Q_*`
+///     memory      A where it lies, how long it is, how long it may get, for how much there is room; B its buffer
+///     table       A where it lies, how many, how many at most, for how many there is room; B who lent it something; D its type
+///     global      A where it lies; B its type; D whether it changes; E whose it is, or UNDEF
+///     instance    A its words; B its exports; D its module; E what it uses; G its functions as scripts have them
+namespace js
+
+const Q_BYTES: u64 = 0
+const Q_LENGTH: u64 = 8
+const Q_CODE: u64 = 16
+const Q_CODE_BYTES: u64 = 24
+const Q_STARTS: u64 = 32
+const Q_ALL: u64 = 40
+const PAGE_OF_WASM: u64 = 65536
+const MOST_PAGES: u64 = 65536
+
+const IS_MODULE: u64 = 1
+const IS_MEMORY: u64 = 2
+const IS_TABLE: u64 = 3
+const IS_GLOBAL: u64 = 4
+const IS_INSTANCE: u64 = 5
+
+priv fn new_wasm(c: u64, kind: u64, whose: str, at: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = object(c, .Wasm, kept(c, whose))
+    for w_ in [B, D, E, G] { set_word(o, w_, UNDEF) }
+    set_word(o, H, count(kind))
+    set_word(o, A, at)
+    o
+}
+priv fn is_wasm(v: u64, kind: u64) -> bool needs { std.Unsafe } { is(v, .Wasm) && get_word(v, H) == count(kind) }
+/// Gives back what an object had outside of the scripts' memory.
+priv fn end_wasm(p: u64) needs { std.Unsafe, k.Sys } {
+    let at = k.r64(p + A)
+    if at == 0 { return }
+    match real(k.r64(p + H)).to_u64() {
+        IS_MODULE => {
+            mappings.end(k.r64(at + Q_CODE), k.r64(at + Q_CODE_BYTES))
+            heap.free(k.r64(at + Q_BYTES))
+            heap.free(k.r64(at + Q_STARTS))
+        }
+        IS_MEMORY => if k.r64(at + 24) != 0 { mappings.end(k.r64(at), k.r64(at + 24)) }
+        IS_TABLE => heap.free(k.r64(at))
+        IS_GLOBAL => if k.r64(p + E) != UNDEF { return }
+        _ => {
+            for w_ in [wasm.code.I_BYTES, wasm.code.I_ROWS] { if k.r64(at + w_) != 0 { heap.free(k.r64(at + w_)) } }
+            heap.free(k.r64(at + wasm.code.I_RECORDS))
+        }
+    }
+    heap.free(at)
+}
+
+/// The machine of a context.
+priv fn machine(c: u64) -> u64 needs { guest.App } {
+    let m = kept(c, "wasm")
+    if m != UNDEF { return real(m).to_u64() }
+    let at = heap.zalloc(wasm.code.M_BYTES)
+    k.w64(at + wasm.code.M_RESULTS, heap.zalloc(wasm.code.MOST_RESULTS * 8))
+    k.w64(at + wasm.code.M_GATE, kits.pages.wasm_gate(true))
+    k.w64(at + wasm.code.M_CONTEXT, c)
+    // The ways in and out are the same for all modules.
+    if (try wasm.code.make(wasm.Module {}, [], [])) is .Ok(q) {
+        let code = put_code(q.words)
+        k.w64(at + wasm.code.M_ENTER, code + q.enter * 4)
+        k.w64(at + wasm.code.M_HOST, code + q.host * 4)
+    }
+    keep(c, "wasm", count(at))
+    keep(c, "wasm types", list(c, []))
+    keep(c, "wasm things", list(c, []))
+    at
+}
+priv fn put_code(words_: [u32]) -> u64 needs { std.Unsafe, k.Sys } {
+    let bytes = words_.len() * 4
+    let at = mappings.near(0, bytes)
+    if at == 0 { return 0 }
+    for i in 0..words_.len() { k.w32(at + i * 4, words_[i]) }
+    let _ = k.Sys.mprotect(at, k.round_up(bytes, k.PAGE), k.PROT_RX)
+    at
+}
+/// The number of a type among all of this context, from 1.
+priv fn type_number(c: u64, s: wasm.Sig) -> u64 needs { std.Unsafe, k.Sys } {
+    let all = kept(c, "wasm types")
+    let want = "${s.takes}:${s.gives}"
+    let i: u64 = 0
+    for t in items_of(all) { i += 1; if str_of(t) == want { return i } }
+    append(c, all, words(c, want))
+    i + 1
+}
+priv fn type_numbered(c: u64, n: u64) -> wasm.Sig needs { std.Unsafe, k.Sys } {
+    let s = str_of(item(kept(c, "wasm types"), n - 1))
+    let at = s.find(":") ?? 0
+    let gives = s[(at + 1)..].clone()
+    let takes = s[..at].clone()
+    wasm.Sig { takes, gives }
+}
+
+// ---- values ----
+
+priv fn to_wasm(mut r: Run, v: u64, type: u8) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    match type {
+        'i' => low_bits(number(mut r, v)?).to_u64()
+        'I' => big_bits(mut r, v)?
+        'f' => number(mut r, v)?.to_f32().to_bits().to_u64()
+        'F' => number(mut r, v)?.to_bits()
+        'r' => {
+            if v == NULL { return 0 }
+            let at = record_of(c, v)
+            if at == 0 { return wrong(mut r, .TypeError, "Argument value did not match the reference type")? }
+            at
+        }
+        _ => {
+            if v == NULL { return 0 }
+            let all = kept(c, "wasm things")
+            let i: u64 = 0
+            for x in items_of(all) { i += 1; if x == v { return i } }
+            append(c, all, v)
+            i + 1
+        }
+    }
+}
+priv fn from_wasm(mut r: Run, v: u64, type: u8) -> u64 needs { guest.App } {
+    let c = r.c
+    match type {
+        'i' => int((v & 0xffff_ffff).to_u32().to_i32().to_i64())
+        'I' => big_from(c, v)
+        'f' => num(f32.from_bits((v & 0xffff_ffff).to_u32()).to_f64())
+        'F' => num(f64.from_bits(v))
+        'r' => if v == 0 { NULL } else { wasm_function(c, v) }
+        _ => if v == 0 { NULL } else { item(kept(c, "wasm things"), v - 1) }
+    }
+}
+/// The record behind a function that scripts got from here, or 0.
+priv fn record_of(c: u64, f: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if !is(f, .Native) || !is(get_word(f, B), .List) { return 0 }
+    if get_word(f, A) != get_word(web_native(c, "wasmCall", UNDEF), A) { return 0 }
+    real(item(get_word(f, B), 1)).to_u64()
+}
+/// A function as scripts have it: always the same one for the same record.
+priv fn wasm_function(c: u64, record: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let about = k.r64(record + wasm.code.R_ABOUT)
+    let inst = k.r64(record + wasm.code.R_SELF)
+    let owner = k.r64(inst + wasm.code.I_OBJECT)
+    let all = get_word(owner, G)
+    if is(all, .Table) { let known_ = table_get(all, count(record)); if known_ != UNDEF { return known_ } } else {
+        all = object(c, .Table, NULL)
+        set_word(all, A, list(c, []))
+        set_word(all, B, list(c, []))
+        set_word(owner, G, all)
+    }
+    let f = web_native(c, "wasmCall", list(c, [owner, count(record)]))
+    set_word(f, D, type_numbered(c, k.r64(record + wasm.code.R_TYPE)).takes.len())
+    put(f, w(c, .Name), words(c, "$about"), FREE)
+    table_set(c, all, count(record), f)
+    f
+}
+
+/// Calls a function of an instance.
+priv fn call_wasm(mut r: Run, record: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let m = machine(c)
+    let s = type_numbered(c, k.r64(record + wasm.code.R_TYPE))
+    let n = s.takes.len()
+    let at = heap.zalloc(128 + n * 8 + 16)
+    defer { heap.free(at) }
+    let (ints, reals, more) = (0u64, 0u64, 0u64)
+    for i in 0..n {
+        let t = s.takes.byte(i)
+        let v = to_wasm(mut r, a.get(i), t)?
+        if (t == 'f' || t == 'F') && reals < 8 { k.w64(at + 64 + reals * 8, v); reals += 1 } else if t != 'f' && t != 'F' && ints < 8 { k.w64(at + ints * 8, v); ints += 1 } else { k.w64(at + 128 + more * 8, v); more += 1 }
+    }
+    nest(mut r)?
+    defer { r.depth -= 1 }
+    // What a script it calls sees; and how far down the stack it may go.
+    let before = k.r64(c + C_NESTED)
+    let limit = k.r64(m + wasm.code.M_LIMIT)
+    k.w64(c + C_NESTED, r.depth)
+    k.w64(m + wasm.code.M_LIMIT, k.r64(sched.current() + sched.STACK_LO) + 0x1_8000)
+    k.w64(m + wasm.code.M_TRAP, 0)
+    let _ = guest.call8(k.r64(m + wasm.code.M_ENTER), [k.r64(record + wasm.code.R_CODE), k.r64(record + wasm.code.R_SELF), at, (more + 1) / 2 * 16, m, 0, 0, 0])
+    k.w64(m + wasm.code.M_LIMIT, limit)
+    k.w64(c + C_NESTED, before)
+    let trap = k.r64(m + wasm.code.M_TRAP)
+    if trap != 0 {
+        k.w64(m + wasm.code.M_TRAP, 0)
+        return trapped(mut r, trap)?
+    }
+    match s.gives.len() {
+        0 => UNDEF
+        1 => from_wasm(mut r, k.r64(at + if s.gives == "f" || s.gives == "F" { 64 } else { 0 }), s.gives.byte(0))
+        _ => {
+            let all = [k.r64(k.r64(m + wasm.code.M_RESULTS) + i * 8) for i in 0..s.gives.len()]
+            list(c, [from_wasm(mut r, all[i], s.gives.byte(i)) for i in 0..all.len()])
+        }
+    }
+}
+priv fn trapped(mut r: Run, trap: u64) -> u64 needs { guest.App } fails { Thrown } {
+    if trap == wasm.code.THREW {
+        let v = k.r64(machine(r.c) + wasm.code.M_VALUE)
+        let_go(v)
+        return throw_value(v)?
+    }
+    if trap == wasm.code.TOO_DEEP { return wrong(mut r, .RangeError, "Maximum call stack size exceeded.")? }
+    let said = match trap {
+        wasm.code.UNREACHABLE => "Unreachable code should not be executed"
+        wasm.code.OUTSIDE => "Out of bounds memory access"
+        wasm.code.BY_ZERO => "Division by zero"
+        wasm.code.TOO_LARGE => "Integer overflow"
+        wasm.code.NO_NUMBER => "Out of bounds Trunc operation"
+        wasm.code.OUTSIDE_TABLE => "Out of bounds call_indirect"
+        wasm.code.NO_FUNCTION => "call_indirect to a null table entry"
+        wasm.code.OTHER_TYPE => "call_indirect to a signature that does not match"
+        _ => "Out of bounds table access"
+    }
+    wasm_wrong(mut r, "RuntimeError", said)?
+}
+priv fn wasm_error(mut r: Run, name: str, what: str) -> u64 needs { guest.App } {
+    let e = error(mut r, .Error, what)
+    set_word(e, 24, kept(r.c, name))
+    e
+}
+priv fn wasm_wrong<T>(mut r: Run, name: str, what: str) -> T needs { guest.App } fails { Thrown } {
+    fail Thrown { value: wasm_error(mut r, name, what) }
+}
+
+// ---- called from the code ----
+
+/// A function of a script is called: x8 is what the code has for it.
+pub fn wasm_script(f: frame.Frame) needs { guest.App } {
+    let inst = f.x(8)
+    let m = k.r64(inst + wasm.code.I_MACHINE)
+    let r = Run.of(k.r64(m + wasm.code.M_CONTEXT))
+    if (try call_script_from(mut r, f, inst, m)) is .Err(e) {
+        hold(e.value)
+        k.w64(m + wasm.code.M_VALUE, e.value)
+        k.w64(m + wasm.code.M_TRAP, wasm.code.THREW)
+    }
+}
+priv fn call_script_from(mut r: Run, f: frame.Frame, inst: u64, m: u64) needs { guest.App } fails { Thrown } {
+    let s = type_numbered(r.c, k.r64(inst + wasm.code.I_TYPE))
+    let (ints, reals, more) = (0u64, 0u64, 0u64)
+    let args: Vec<u64> = []
+    for t in std.bytes.of_str(s.takes) {
+        let v: u64 = 0
+        if (t == 'f' || t == 'F') && reals < 8 { v = f.d(reals).to_bits(); reals += 1 } else if t != 'f' && t != 'F' && ints < 8 { v = f.x(ints); ints += 1 } else { v = k.r64(f.stack() + 16 + more * 8); more += 1 }
+        args.push(from_wasm(mut r, v, t))
+    }
+    let v = call(mut r, k.r64(inst + wasm.code.I_SCRIPT), UNDEF, args)?
+    let n = s.gives.len()
+    if n == 0 { return }
+    if n == 1 {
+        let t = s.gives.byte(0)
+        let x = to_wasm(mut r, v, t)?
+        if t == 'f' || t == 'F' { f.ret_d(f64.from_bits(x)) } else { f.ret(x) }
+        return
+    }
+    let all = all_of(mut r, v)?
+    if all.len() != n { return wrong(mut r, .TypeError, "Incorrect number of values returned to Wasm from JS")? }
+    for i in 0..n { k.w64(k.r64(m + wasm.code.M_RESULTS) + i * 8, to_wasm(mut r, all[i], s.gives.byte(i))?) }
+}
+
+/// What the code does not do itself: x7 says what, x8 is the instance, the answer is in x0 and why it failed in x1.
+pub fn wasm_helps(f: frame.Frame) needs { guest.App } {
+    let inst = f.x(8)
+    let (a, b, n) = (f.x(0), f.x(1), f.x(2))
+    let (p, q) = (f.x(3), f.x(4))
+    let memory = k.r64(inst + wasm.code.I_MEMORY)
+    let (at, long) = (k.r64(memory), k.r64(memory + 8))
+    f.set(1, 0)
+    let c = k.r64(k.r64(inst + wasm.code.I_MACHINE) + wasm.code.M_CONTEXT)
+    match f.x(7) {
+        wasm.code.G_GROW => f.ret(grow_memory(c, memory, a) & 0xffff_ffff)
+        wasm.code.G_MEMORY_FILL => if a + n > long { f.set(1, wasm.code.OUTSIDE) } else if n > 0 { let _ = k.Sys.memset(at + a, (b & 255).to_i32(), n) }
+        wasm.code.G_MEMORY_COPY => if a + n > long || b + n > long { f.set(1, wasm.code.OUTSIDE) } else if n > 0 { let _ = k.Sys.memmove(at + a, at + b, n) }
+        wasm.code.G_MEMORY_INIT => {
+            let s = k.r64(inst + wasm.code.I_BYTES) + p * 16
+            if a + n > long || b + n > k.r64(s + 8) { f.set(1, wasm.code.OUTSIDE) } else if n > 0 { let _ = k.Sys.memcpy(at + a, k.r64(s) + b, n) }
+        }
+        wasm.code.G_DATA_DROP => k.w64(k.r64(inst + wasm.code.I_BYTES) + p * 16 + 8, 0)
+        wasm.code.G_ROW_DROP => k.w64(k.r64(inst + wasm.code.I_ROWS) + p * 16 + 8, 0)
+        what => {
+            // The tables lie behind the globals.
+            let tables = k.r64(inst + wasm.code.I_OBJECT + 8)
+            let t = k.r64(tables + p * 8)
+            let (at, long) = (k.r64(t), k.r64(t + 8))
+            match what {
+                wasm.code.G_TABLE_GET => if a >= long { f.set(1, wasm.code.OUTSIDE_TABLE + 100) } else { f.ret(k.r64(at + a * 8)) }
+                wasm.code.G_TABLE_SET => if a >= long { f.set(1, wasm.code.OUTSIDE_TABLE + 100) } else { k.w64(at + a * 8, b) }
+                wasm.code.G_TABLE_SIZE => f.ret(long)
+                wasm.code.G_TABLE_GROW => f.ret(grow_table(t, b, a) & 0xffff_ffff)
+                wasm.code.G_TABLE_FILL => if a + n > long { f.set(1, wasm.code.OUTSIDE_TABLE + 100) } else { for i in 0..n { k.w64(at + (a + i) * 8, b) } }
+                wasm.code.G_TABLE_COPY => {
+                    let u = k.r64(tables + q * 8)
+                    if a + n > long || b + n > k.r64(u + 8) { f.set(1, wasm.code.OUTSIDE_TABLE + 100) } else if n > 0 { let _ = k.Sys.memmove(at + a * 8, k.r64(u) + b * 8, n * 8) }
+                }
+                _ => {
+                    let s = k.r64(inst + wasm.code.I_ROWS) + q * 16
+                    if a + n > long || b + n > k.r64(s + 8) { f.set(1, wasm.code.OUTSIDE_TABLE + 100) } else if n > 0 { let _ = k.Sys.memcpy(at + a * 8, k.r64(s) + b * 8, n * 8) }
+                }
+            }
+        }
+    }
+}
+
+// ---- memories and tables ----
+
+priv fn new_memory(c: u64, size: wasm.Size) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = heap.zalloc(32)
+    let most = std.num.min(size.most, MOST_PAGES)
+    // Room to grow without moving costs nothing until it is used.
+    let room = std.num.max(std.num.min(most, 4096), size.least) * PAGE_OF_WASM
+    k.w64(at, if room == 0 { 0 } else { mappings.near(0, room) })
+    k.w64(at + 8, size.least * PAGE_OF_WASM)
+    k.w64(at + 16, most)
+    k.w64(at + 24, if k.r64(at) == 0 { 0 } else { room })
+    let o = new_wasm(c, IS_MEMORY, "WasmMemory", at)
+    // So that the code can find it when it grows.
+    let all = kept(c, "wasm memories")
+    if !is(all, .List) { all = list(c, []); keep(c, "wasm memories", all) }
+    append(c, all, o)
+    o
+}
+/// More pages; how many there were, or all bits set.
+priv fn grow_memory(c: u64, at: u64, more: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let bytes = k.r64(at + 8)
+    let now = bytes / PAGE_OF_WASM
+    if more == 0 { return now }
+    if now + more > k.r64(at + 16) || k.r64(at + 16) == 0 { return wasm.NONE }
+    let want = (now + more) * PAGE_OF_WASM
+    if want > k.r64(at + 24) {
+        let room = std.num.min(std.num.max(want, k.r64(at + 24) * 2), k.r64(at + 16) * PAGE_OF_WASM)
+        let new = mappings.near(0, room)
+        if new == 0 { return wasm.NONE }
+        if bytes > 0 { let _ = k.Sys.memcpy(new, k.r64(at), bytes) }
+        if k.r64(at + 24) != 0 { mappings.end(k.r64(at), k.r64(at + 24)) }
+        k.w64(at, new)
+        k.w64(at + 24, room)
+    }
+    k.w64(at + 8, want)
+    // Who had the old buffer has nothing.
+    for o in items_of(kept(c, "wasm memories")) { if get_word(o, A) == at && get_word(o, B) != UNDEF {
+        set_word(get_word(o, B), A, 0)
+        set_word(get_word(o, B), B, 0)
+        set_word(o, B, UNDEF)
+    } }
+    now
+}
+priv fn buffer_of(c: u64, o: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    if get_word(o, B) == UNDEF {
+        let b = object(c, .Bytes, proto(c, .Bytes))
+        set_word(b, A, k.r64(get_word(o, A)))
+        set_word(b, B, k.r64(get_word(o, A) + 8))
+        // It must not outlive its memory.
+        hide(c, b, "#memory", o)
+        set_word(o, B, b)
+    }
+    get_word(o, B)
+}
+priv fn new_wasm_table(c: u64, kind: str, size: wasm.Size) -> u64 needs { std.Unsafe, k.Sys } {
+    let at = heap.zalloc(32)
+    let room = std.num.max(size.least, 8)
+    k.w64(at, heap.zalloc(room * 8))
+    k.w64(at + 8, size.least)
+    k.w64(at + 16, std.num.min(size.most, 10_000_000))
+    k.w64(at + 24, room)
+    let o = new_wasm(c, IS_TABLE, "WasmTable", at)
+    set_word(o, B, list(c, []))
+    set_word(o, D, words(c, kind))
+    o
+}
+priv fn grow_table(at: u64, more: u64, with: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let now = k.r64(at + 8)
+    if now + more > k.r64(at + 16) { return wasm.NONE }
+    if now + more > k.r64(at + 24) {
+        let room = std.num.max(now + more, k.r64(at + 24) * 2)
+        k.w64(at, heap.realloc(k.r64(at), room * 8))
+        k.w64(at + 24, room)
+    }
+    for i in now..(now + more) { k.w64(k.r64(at) + i * 8, with) }
+    k.w64(at + 8, now + more)
+    now
+}
+/// What lies in a table must stay as long as the table does.
+priv fn lend(c: u64, table: u64, owner: u64) needs { std.Unsafe, k.Sys } { if !items_of(get_word(table, B)).any({ x => x == owner }) { append(c, get_word(table, B), owner) } }
+
+// ---- modules and instances ----
+
+priv fn compile_wasm(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let b = raw_bytes(c, v) ?? return wrong(mut r, .TypeError, "first argument must be an ArrayBufferView or an ArrayBuffer")?
+    let _ = machine(c)
+    match try made_of(c, b) {
+        .Ok(q) => {
+            let code = put_code(q.words)
+            if code == 0 { return wrong(mut r, .RangeError, "Out of memory")? }
+            let at = heap.zalloc(Q_ALL)
+            let copy = heap.alloc(b.len())
+            k.put_bytes(copy, b)
+            k.w64(at + Q_BYTES, copy)
+            k.w64(at + Q_LENGTH, b.len())
+            k.w64(at + Q_CODE, code)
+            k.w64(at + Q_CODE_BYTES, q.words.len() * 4)
+            let starts = heap.alloc(q.starts.len() * 8 + 8)
+            for i in 0..q.starts.len() { k.w64(starts + i * 8, code + q.starts[i] * 4) }
+            k.w64(at + Q_STARTS, starts)
+            new_wasm(c, IS_MODULE, "WasmModule", at)
+        }
+        .Err(e) => wasm_wrong(mut r, "CompileError", "WebAssembly.Module doesn't parse: ${e.why}")?
+    }
+}
+priv fn made_of(c: u64, b: [u8]) -> wasm.code.Made needs { std.Unsafe, k.Sys } fails { wasm.Bad } {
+    let m = wasm.read(b)?
+    wasm.code.make(m, b, [type_number(c, s) for s in m.sigs])?
+}
+priv fn module_read(mut r: Run, o: u64) -> wasm.Module needs { guest.App } fails { Thrown } {
+    let at = get_word(o, A)
+    match try wasm.read(k.bytes(k.r64(at + Q_BYTES), k.r64(at + Q_LENGTH))) { .Ok(m) => m, .Err(e) => wasm_wrong(mut r, "CompileError", e.why)? }
+}
+priv fn new_global(c: u64, kind: str, changes: bool, at: u64, owner: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let o = new_wasm(c, IS_GLOBAL, "WasmGlobal", at)
+    set_word(o, B, words(c, kind))
+    set_word(o, D, bool_(changes))
+    set_word(o, E, owner)
+    o
+}
+
+priv fn instantiate(mut r: Run, module: u64, imports: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let m = module_read(mut r, module)?
+    if !m.imports.is_empty() && !is_object(imports) { return wrong(mut r, .TypeError, "can't make WebAssembly.Instance because there is no imports Object and the WebAssembly.Module requires imports")? }
+    let mach = machine(c)
+    let uses = list(c, [])
+    let (nf, nt) = (m.outside[wasm.FUNCTION], m.tables.len())
+    let ng = m.globals.len()
+    let own = m.bodies.len()
+    let globals_at = wasm.code.I_WORDS
+    let tables_at = globals_at + ng * 8
+    let imports_at = tables_at + nt * 8
+    let own_globals = imports_at + nf * 8
+    // The instance, then the numbers of its own globals.
+    let inst = heap.zalloc(own_globals + ng * 8 + 8)
+    let o = new_wasm(c, IS_INSTANCE, "WasmInstance", inst)
+    set_word(o, B, UNDEF)
+    set_word(o, D, module)
+    set_word(o, E, uses)
+    let records = heap.zalloc(own * wasm.code.R_BYTES + 8)
+    k.w64(inst + wasm.code.I_MEMORY, mach + wasm.code.M_EMPTY)
+    k.w64(inst + wasm.code.I_MACHINE, mach)
+    k.w64(inst + wasm.code.I_RECORDS, records)
+    k.w64(inst + wasm.code.I_OBJECT, o)
+    k.w64(inst + wasm.code.I_OBJECT + 8, inst + tables_at)
+    let starts = k.r64(get_word(module, A) + Q_STARTS)
+    for i in 0..own {
+        let at = records + i * wasm.code.R_BYTES
+        k.w64(at + wasm.code.R_CODE, k.r64(starts + i * 8))
+        k.w64(at + wasm.code.R_SELF, inst)
+        k.w64(at + wasm.code.R_TYPE, type_number(c, m.sigs[m.functions[nf + i]]))
+        k.w64(at + wasm.code.R_ABOUT, nf + i)
+    }
+    let memories: Vec<u64> = []
+    let tables: Vec<u64> = []
+    let globals: Vec<u64> = [UNDEF for _ in 0..ng]
+    for i in m.imports {
+        let what = "${i.module}:${i.name}"
+        let from = get_named(mut r, imports, i.module)?
+        if !is_object(from) { return wrong(mut r, .TypeError, "import $what must be an object")? }
+        let v = get_named(mut r, from, i.name)?
+        match i.kind {
+            wasm.FUNCTION => {
+                if !callable(v) { return wasm_wrong(mut r, "LinkError", "import function $what must be callable")? }
+                let type = type_number(c, m.sigs[m.functions[i.index]])
+                let record = record_of(c, v)
+                if record != 0 { if k.r64(record + wasm.code.R_TYPE) != type { return wasm_wrong(mut r, "LinkError", "imported function $what signature doesn't match the provided WebAssembly function's signature")? } } else {
+                    // The words that stand for an instance here, then the record.
+                    let me = heap.zalloc(64 + wasm.code.R_BYTES)
+                    k.w64(me + wasm.code.I_MACHINE, mach)
+                    k.w64(me + wasm.code.I_GATE, kits.pages.wasm_gate(false))
+                    k.w64(me + wasm.code.I_SCRIPT, v)
+                    k.w64(me + wasm.code.I_TYPE, type)
+                    k.w64(me + wasm.code.I_OBJECT, o)
+                    record = me + 64
+                    k.w64(record + wasm.code.R_CODE, k.r64(mach + wasm.code.M_HOST))
+                    k.w64(record + wasm.code.R_SELF, me)
+                    k.w64(record + wasm.code.R_TYPE, type)
+                    k.w64(record + wasm.code.R_ABOUT, i.index)
+                }
+                append(c, uses, v)
+                k.w64(inst + imports_at + i.index * 8, record)
+            }
+            wasm.MEMORY => {
+                if !is_wasm(v, IS_MEMORY) { return wasm_wrong(mut r, "LinkError", "Memory import $what is not an instance of WebAssembly.Memory")? }
+                let (has, want) = (get_word(v, A), m.memories[i.index])
+                if k.r64(has + 8) < want.least * PAGE_OF_WASM { return wasm_wrong(mut r, "LinkError", "Memory import $what provided an 'initial' that is smaller than the module's declared 'initial' import memory size")? }
+                if want.most != wasm.NONE && k.r64(has + 16) > want.most { return wasm_wrong(mut r, "LinkError", "Memory import $what provided a 'maximum' that is larger than the module's declared 'maximum' import memory size")? }
+                memories.push(v)
+            }
+            wasm.TABLE => {
+                if !is_wasm(v, IS_TABLE) { return wasm_wrong(mut r, "LinkError", "Table import $what is not an instance of WebAssembly.Table")? }
+                if k.r64(get_word(v, A) + 8) < m.tables[i.index].size.least { return wasm_wrong(mut r, "LinkError", "Table import $what provided an 'initial' that is too small")? }
+                tables.push(v)
+            }
+            _ => {
+                let kind = m.globals[i.index].kind.clone()
+                if is_wasm(v, IS_GLOBAL) {
+                    if str_of(get_word(v, B)) != kind || (get_word(v, D) == TRUE) != m.globals[i.index].changes { return wasm_wrong(mut r, "LinkError", "imported global $what must be the same type and mutability")? }
+                    globals[i.index] = v
+                } else {
+                    if m.globals[i.index].changes || kind != "r" && kind != "x" && !is_num(v) && !is_big(v) { return wasm_wrong(mut r, "LinkError", "imported global $what must be a number")? }
+                    let cell_ = heap.zalloc(8)
+                    k.w64(cell_, to_wasm(mut r, v, kind.byte(0))?)
+                    globals[i.index] = new_global(c, kind, false, cell_, UNDEF)
+                }
+                k.w64(inst + globals_at + i.index * 8, get_word(globals[i.index], A))
+            }
+        }
+    }
+    for i in m.outside[wasm.MEMORY]..m.memories.len() { memories.push(new_memory(c, m.memories[i])) }
+    for i in m.outside[wasm.TABLE]..nt { tables.push(new_wasm_table(c, m.tables[i].kind, m.tables[i].size)) }
+    for i in 0..nt { k.w64(inst + tables_at + i * 8, get_word(tables[i], A)) }
+    for x in memories { append(c, uses, x) }
+    for x in tables { append(c, uses, x) }
+    if !memories.is_empty() { k.w64(inst + wasm.code.I_MEMORY, get_word(memories[0], A)) }
+    for i in m.outside[wasm.GLOBAL]..ng {
+        let at = inst + own_globals + i * 8
+        k.w64(at, start_value(inst, m, m.globals[i].start))
+        k.w64(inst + globals_at + i * 8, at)
+    }
+    for g in globals { if g != UNDEF { append(c, uses, g) } }
+    // What it gives.
+    let out = object(c, .Plain, NULL)
+    for e in m.exports {
+        let v = match e.kind {
+            wasm.FUNCTION => wasm_function(c, record_at(inst, m, e.index))
+            wasm.MEMORY => memories[e.index]
+            wasm.TABLE => tables[e.index]
+            _ => {
+                if globals[e.index] == UNDEF { globals[e.index] = new_global(c, m.globals[e.index].kind, m.globals[e.index].changes, k.r64(inst + globals_at + e.index * 8), o) }
+                globals[e.index]
+            }
+        }
+        put(out, named(c, e.name), v, SEEN)
+    }
+    close_object(out)
+    set_word(o, B, out)
+    // What lies in its memory and its tables from the start.
+    let from = k.r64(get_word(module, A) + Q_BYTES)
+    let rows = heap.zalloc(m.rows.len() * 16 + 8)
+    k.w64(inst + wasm.code.I_ROWS, rows)
+    for i in 0..m.rows.len() {
+        let q: view wasm.Row = m.rows[i]
+        let n = q.all.len()
+        let all = [start_value(inst, m, x) for x in q.all]
+        if q.mode == 0 {
+            let at = start_value(inst, m, q.at) & 0xffff_ffff
+            let t = get_word(tables[q.table], A)
+            if at + n > k.r64(t + 8) { return wasm_wrong(mut r, "RuntimeError", "Out of bounds table access")? }
+            for j in 0..n { k.w64(k.r64(t) + (at + j) * 8, all[j]) }
+            lend(c, tables[q.table], o)
+        } else if q.mode == 1 {
+            let at = heap.alloc(n * 8 + 8)
+            for j in 0..n { k.w64(at + j * 8, all[j]) }
+            k.w64(rows + i * 16, at)
+            k.w64(rows + i * 16 + 8, n)
+            for t in tables { lend(c, t, o) }
+        }
+    }
+    let bytes = heap.zalloc(m.bytes.len() * 16 + 8)
+    k.w64(inst + wasm.code.I_BYTES, bytes)
+    for i in 0..m.bytes.len() {
+        let q = m.bytes[i]
+        let n = q.to - q.from
+        if !q.active {
+            k.w64(bytes + i * 16, from + q.from)
+            k.w64(bytes + i * 16 + 8, n)
+            continue
+        }
+        let at = start_value(inst, m, q.at) & 0xffff_ffff
+        let memory = k.r64(inst + wasm.code.I_MEMORY)
+        if at + n > k.r64(memory + 8) { return wasm_wrong(mut r, "RuntimeError", "Out of bounds memory access")? }
+        if n > 0 { let _ = k.Sys.memcpy(k.r64(memory) + at, from + q.from, n) }
+    }
+    if m.start != wasm.NONE {
+        let room = heap.zalloc(8)
+        defer { heap.free(room) }
+        let _ = call_wasm(mut r, record_at(inst, m, m.start), Args { at: room, n: 0 })?
+    }
+    o
+}
+priv fn record_at(inst: u64, m: wasm.Module, f: u64) -> u64 needs { std.Unsafe } {
+    let nf = m.outside[wasm.FUNCTION]
+    if f < nf { k.r64(inst + wasm.code.I_WORDS + (m.globals.len() + m.tables.len() + f) * 8) } else { k.r64(inst + wasm.code.I_RECORDS) + (f - nf) * wasm.code.R_BYTES }
+}
+priv fn start_value(inst: u64, m: wasm.Module, s: wasm.Start) -> u64 needs { std.Unsafe } {
+    match s.op {
+        wasm.AS_GLOBAL => k.r64(k.r64(inst + wasm.code.I_WORDS + s.n * 8))
+        wasm.AS_FUNCTION => record_at(inst, m, s.n)
+        wasm.EMPTY => 0
+        _ => s.n
+    }
+}
+
+// ---- what scripts call ----
+
+priv fn wasm_letter(mut r: Run, v: u64) -> str needs { guest.App } fails { Thrown } {
+    match str_for(mut r, v)? {
+        "i32" => "i"
+        "i64" => "I"
+        "f32" => "f"
+        "f64" => "F"
+        "anyfunc" | "funcref" => "r"
+        "externref" => "x"
+        _ => wrong(mut r, .TypeError, "WebAssembly expects a value type")?
+    }
+}
+priv fn wasm_type_name(s: str) -> str { match s { "i" => "i32", "I" => "i64", "f" => "f32", "F" => "f64", "r" => "funcref", _ => "externref" } }
+priv fn wasm_size(mut r: Run, o: u64) -> wasm.Size needs { guest.App } fails { Thrown } {
+    if !is_object(o) { return wrong(mut r, .TypeError, "WebAssembly expects its first argument to be an object")? }
+    let least = option(mut r, o, "initial")?
+    if least == UNDEF { least = option(mut r, o, "minimum")? }
+    let most = option(mut r, o, "maximum")?
+    let n = number(mut r, least)?
+    if !(n >= 0.0 && n <= 4294967295.0) { return wrong(mut r, .TypeError, "WebAssembly 'initial' must be a number of pages")? }
+    let q = wasm.Size { least: n.to_u64() }
+    if most != UNDEF { q.most = std.num.max(number(mut r, most)?, 0.0).to_u64() }
+    if q.most < q.least { return wrong(mut r, .RangeError, "'maximum' must be at least 'initial'")? }
+    q
+}
+/// `new WebAssembly.X(…)`.
+priv fn wasm_new(mut r: Run, what: str, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (x, y) = (a.get(0), a.get(1))
+    match what {
+        "WebAssembly.Module" => compile_wasm(mut r, x)?
+        "WebAssembly.Instance" => {
+            if !is_wasm(x, IS_MODULE) { return wrong(mut r, .TypeError, "first argument to WebAssembly.Instance must be a WebAssembly.Module")? }
+            instantiate(mut r, x, y)?
+        }
+        "WebAssembly.Memory" => {
+            let q = wasm_size(mut r, x)?
+            if q.least > MOST_PAGES { return wrong(mut r, .RangeError, "WebAssembly.Memory 'initial' page count is too large")? }
+            new_memory(c, q)
+        }
+        "WebAssembly.Table" => {
+            let q = wasm_size(mut r, x)?
+            let kind = wasm_letter(mut r, option(mut r, x, "element")?)?
+            if q.least > 10_000_000 { return wrong(mut r, .RangeError, "couldn't create Table")? }
+            let t = new_wasm_table(c, kind, q)
+            if y != UNDEF { let v = to_wasm(mut r, y, kind.byte(0))?; for i in 0..q.least { k.w64(k.r64(get_word(t, A)) + i * 8, v) }; if record_of(c, y) != 0 { lend(c, t, item(get_word(y, B), 0)) } }
+            t
+        }
+        "WebAssembly.Global" => {
+            let kind = wasm_letter(mut r, option(mut r, x, "value")?)?
+            let changes = truth(option(mut r, x, "mutable")?)
+            let v: u64 = if y != UNDEF { to_wasm(mut r, y, kind.byte(0))? } else if kind == "x" { to_wasm(mut r, UNDEF, 'x')? } else { 0 }
+            let at = heap.zalloc(8)
+            k.w64(at, v)
+            new_global(c, kind, changes, at, UNDEF)
+        }
+        _ => wasm_error(mut r, what[12..].clone(), if x == UNDEF { "" } else { str_for(mut r, x)? })
+    }
+}
+priv fn wasm_native(mut r: Run, whose: str, how: str, what: str, this: u64, a: Args) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    let (x, y) = (a.get(0), a.get(1))
+    let at = if is(this, .Wasm) { get_word(this, A) } else { 0 }
+    let kind = match whose { "WasmInstance" => IS_INSTANCE, "WasmMemory" => IS_MEMORY, "WasmTable" => IS_TABLE, "WasmGlobal" => IS_GLOBAL, _ => 0 }
+    if kind != 0 && !is_wasm(this, kind) { return wrong(mut r, .TypeError, "Illegal invocation")? }
+    match whose {
+        "WasmInstance" => return get_word(this, B)
+        "WasmMemory" => {
+            if what == "buffer" { return buffer_of(c, this) }
+            let n = number(mut r, x)?
+            let was = if n >= 0.0 && n <= 65536.0 { grow_memory(c, at, n.to_u64()) } else { wasm.NONE }
+            return if was == wasm.NONE { wrong(mut r, .RangeError, "WebAssembly.Memory.grow is not able to grow the memory")? } else { count(was) }
+        }
+        "WasmTable" => {
+            if what == "length" { return count(k.r64(at + 8)) }
+            let q = str_of(get_word(this, D)).byte(0)
+            let n = number(mut r, x)?
+            let v = if what == "set" || what == "grow" { if a.n < 2 { 0 } else { to_wasm(mut r, y, q)? } } else { 0 }
+            if record_of(c, y) != 0 { lend(c, this, item(get_word(y, B), 0)) }
+            if what == "grow" {
+                let was = if n >= 0.0 && n <= 10_000_000.0 { grow_table(at, n.to_u64(), v) } else { wasm.NONE }
+                return if was == wasm.NONE { wrong(mut r, .RangeError, "WebAssembly.Table.prototype.grow could not grow the table")? } else { count(was) }
+            }
+            if !(n >= 0.0) || n >= k.r64(at + 8).to_f64() { return wrong(mut r, .RangeError, "WebAssembly.Table.prototype.$what expects an integer less than the length of the table")? }
+            let place_ = k.r64(at) + n.to_u64() * 8
+            if what == "get" { return from_wasm(mut r, k.r64(place_), q) }
+            k.w64(place_, v)
+            return UNDEF
+        }
+        "WasmGlobal" => {
+            let q = str_of(get_word(this, B)).byte(0)
+            if how != "set" { return from_wasm(mut r, k.r64(at), q) }
+            if get_word(this, D) != TRUE { return wrong(mut r, .TypeError, "WebAssembly.Global.prototype.value attempts to modify immutable global value")? }
+            k.w64(at, to_wasm(mut r, x, q)?)
+            return UNDEF
+        }
+        _ => {}
+    }
+    match what {
+        "validate" => { let b = raw_bytes(c, x) ?? return wrong(mut r, .TypeError, "first argument must be an ArrayBufferView or an ArrayBuffer")?; let _ = machine(c); bool_((try made_of(c, b)).is_ok()) }
+        "compile" => match try compile_wasm(mut r, x) { .Ok(v) => settled(mut r, v), .Err(e) => failed_promise(mut r, e.value) }
+        "instantiate" => match try compile_and_start(mut r, x, y) { .Ok(v) => settled(mut r, v), .Err(e) => failed_promise(mut r, e.value) }
+        _ => {
+            // Of what an answer brings: it may be a promise itself.
+            let p = settled(mut r, x)
+            let q = new_promise(c)
+            then(mut r, p, web_native(c, "wasmBytes", list(c, [q, y, bool_(what == "instantiateStreaming")])), web_native(c, "wasmFails", q), UNDEF)
+            q
+        }
+    }
+}
+priv fn compile_and_start(mut r: Run, x: u64, imports: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if is_wasm(x, IS_MODULE) { return instantiate(mut r, x, imports)? }
+    let m = compile_wasm(mut r, x)?
+    let i = instantiate(mut r, m, imports)?
+    let o = plain(c)
+    put(o, named(c, "module"), m, ALL)
+    put(o, named(c, "instance"), i, ALL)
+    o
+}
+/// The steps between an answer from the net and its module: first its bytes, then what is made of them.
+priv fn wasm_step(mut r: Run, what: str, about: u64, v: u64) needs { guest.App } {
+    let c = r.c
+    if what == "wasmFails" { return reject(mut r, about, v) }
+    let q = item(about, 0)
+    let done = if is(v, .Bytes) { if item(about, 2) == TRUE { try compile_and_start(mut r, v, item(about, 1)) } else { try compile_wasm(mut r, v) } } else { try invoke(mut r, v, "arrayBuffer", []) }
+    match done {
+        .Ok(x) => if is(x, .Promise) { then(mut r, x, web_native(c, "wasmBytes", about), web_native(c, "wasmFails", q), UNDEF) } else { resolve(mut r, q, x) }
+        .Err(e) => reject(mut r, q, e.value)
+    }
+}
+priv fn wasm_static(mut r: Run, what: str, x: u64, y: u64) -> u64 needs { guest.App } fails { Thrown } {
+    let c = r.c
+    if !is_wasm(x, IS_MODULE) { return wrong(mut r, .TypeError, "WebAssembly.Module.$what called with non WebAssembly.Module argument")? }
+    let m = module_read(mut r, x)?
+    let kinds = ["function", "table", "memory", "global"]
+    let out = list(c, [])
+    if what == "customSections" {
+        let want = str_for(mut r, y)?
+        for (n, from, to) in m.others { if n == want { append(c, out, new_bytes_of(c, k.bytes(k.r64(get_word(x, A) + Q_BYTES) + from, to - from))) } }
+        return out
+    }
+    if what == "imports" { for i in m.imports {
+        let o = plain(c)
+        for (n, v) in [("module", i.module.clone()), ("name", i.name.clone()), ("kind", kinds[i.kind].clone())] { put(o, named(c, n), words(c, v), ALL) }
+        append(c, out, o)
+    } } else { for i in m.exports {
+        let o = plain(c)
+        for (n, v) in [("name", i.name.clone()), ("kind", kinds[i.kind].clone())] { put(o, named(c, n), words(c, v), ALL) }
+        append(c, out, o)
+    } }
+    out
+}
+
+// Whole numbers of 64 bits, until scripts have such.
+priv fn is_big(v: u64) -> bool { false && v == 0 }
+priv fn big_bits(mut r: Run, v: u64) -> u64 needs { guest.App } fails { Thrown } { number(mut r, v)?.to_i64().to_u64() }
+priv fn big_from(c: u64, v: u64) -> u64 { if c == 0 { UNDEF } else { int(v.to_i64()) } }
