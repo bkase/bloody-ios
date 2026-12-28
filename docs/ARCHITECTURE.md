@@ -194,8 +194,15 @@ layer, it waits until somebody looks at that picture: an app that draws sixty ti
 nothing while nobody watches, also in a thousand copies. Anything that reads what was made, or changes what
 is needed for it, does the waiting work first.
 
-Core Image's kernels of an app's own (`kit_picture_kernels.blood`) run in the same way. Not there: stencils,
-several samples for each pixel, indirect draws, smaller sizes of textures.
+Once an app uses buffers that name other buffers and textures, nobody can tell what a list needs, and nothing
+waits any more. Threads that wait for each other stop their machine at the barrier and go on when all have come.
+
+There is all that a phone's GPU does but this: tile, object and mesh shaders, tessellation, ray tracing, sparse
+textures, places of samples that an app chooses, and counters. `MetalMore` compares the pixels with a Mac's GPU.
+A `default.metallib` may also be a source: it is compiled when it is loaded, so that shaders can be changed
+without Apple's tools. The tests with shaders run a second time in that way.
+
+Core Image's kernels of an app's own (`kit_picture_kernels.blood`) run in the same way.
 
 SwiftUI's shaders (`shaders.blood`, `swiftui_shaders.blood`) work on what a layer shows. A display list has a
 picture instead of it, whose record holds the drawings and the shader; the pixels are made when somebody
