@@ -1,19 +1,26 @@
 # Building our SwiftUI apps on a Mac
 
+This folder is only for what Apple's simulator shows: it builds the apps and records references. bloody-ios
+itself needs none of it. There, tests are written in Blood with `nav` (../../../docs/NAVIGATION_DSL.md), and
+`../compare.py` compares its screens with the pictures and places recorded here.
+
 Needs Xcode with an iOS 17 or later simulator runtime. No packages, no signing identity.
 Everything these scripts make goes to `work/` next to them (or `$BLOODY_WORK`).
 
 ```sh
 ./build.sh ../Tasks out                 # out/release/Tasks.app and out/debug/Tasks.app
 ./build.sh ../Tasks out Release         # only one of them
-./apple.sh out/release/Tasks.app ../Tasks/Tasks.script out/apple
+./apple.sh out/release/Tasks.app steps.txt out/apple      # the moments of Tasks in ../compare.py
 ```
 
 `build.sh` takes the `*.swift` files of any folder. The app gets the folder's name, the bundle id
 `dev.bloody.<name>`, iOS 17.0, arm64, iPhone, portrait and light (`preferredColorScheme` still works).
 `app.pbxproj` is the project template. Swift is in language mode 5 without default main actor isolation.
 
-`apple.sh` plays a script on a simulator called `bloody-ref` (iPhone 16 Pro, iOS 18 if installed,
+`apple.sh` plays a list of steps, one in a line, such as `tap Add`, `run 1000`, `expect New Task` or `shot adding`;
+all of them are in `play/Play/Play.swift`. It is a format of this player alone, for XCTest: `bloody` does not read
+it, and no such lists are kept here. Write one when you need new references, with the `shot` names of `WAYS`
+in `../compare.py`. It is played on a simulator called `bloody-ref` (iPhone 16 Pro, iOS 18 if installed,
 otherwise the newest; made and booted on first use). `play/` is the UI test that does it. It writes:
 
 - `NAME.png`, `NAME.json` for each `shot NAME`: the screen at 3x and the accessibility tree as a flat list

@@ -47,39 +47,265 @@ priv fn regions() -> Vec<Region> needs { std.Unsafe } {
     out
 }
 
+/// Freezes one page-aligned range `[from, to)` into `fd` at `off` and maps it back with `prot`.
+priv fn freeze_range(fd: i32, from: u64, to: u64, prot: i32, mut off: u64, mut pages: u64) needs { std.Unsafe, k.Sys } {
+    let bytes = to - from
+    if bytes == 0 { return }
+    let _ = k.Sys.ftruncate(fd, off + bytes)
+    // Untouched pages stay holes in the file: no memory for them either.
+    let at = from
+    while at < to {
+        if zero_page(at) {
+            at += k.PAGE
+            continue
+        }
+        let end = at + k.PAGE
+        while end < to && !zero_page(end) { end += k.PAGE }
+        if k.Sys.pwrite(fd, at, end - at, off + at - from) != (end - at).to_i64() { k.die("cannot write the frozen image") }
+        pages += (end - at) / k.PAGE
+        at = end
+    }
+    if k.Sys.mmap(from, bytes, prot, k.MAP_FILE_AT, fd, off) != from { k.die("cannot map the frozen image") }
+    if (prot & 2) != 0 { let _ = k.Sys.madvise(from, bytes, 15) }
+    off += bytes
+}
+
+priv fn freeze_guest(fd: i32, mut off: u64, mut pages: u64) needs { std.Unsafe, k.Sys } {
+    for r in regions() { freeze_range(fd, r.from, r.to, k.PROT_RW, mut off, mut pages) }
+}
+
+/// Parses a hex integer at `at` up to `end`, returning `(value, next_pos)`.
+priv fn parse_hex(at: u64, end: u64) -> (u64, u64) needs { std.Unsafe } {
+    let v: u64 = 0
+    let p = at
+    while p < end {
+        let c = k.r8(p)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { break }
+        v = (v << 4) | d.to_u64()
+        p += 1
+    }
+    (v, p)
+}
+
+/// Whether the bytes `[at, end)` start with `prefix`.
+priv fn has_prefix(at: u64, end: u64, prefix: [u8]) -> bool needs { std.Unsafe } {
+    if end - at < prefix.len() { return false }
+    for i in 0..prefix.len() { if k.r8(at + i) != prefix[i] { return false } }
+    true
+}
+
+/// Whether the bytes `[at, end)` equal `want`.
+priv fn bytes_eq(at: u64, end: u64, want: [u8]) -> bool needs { std.Unsafe } {
+    end - at == want.len() && has_prefix(at, end, want)
+}
+
+/// Whether the bytes `[at, end)` contain `needle`.
+priv fn has_sub(at: u64, end: u64, needle: [u8]) -> bool needs { std.Unsafe } {
+    if end - at < needle.len() { return false }
+    let last = end - needle.len()
+    let p = at
+    while p <= last {
+        if has_prefix(p, end, needle) { return true }
+        p += 1
+    }
+    false
+}
+
+/// Parses the first decimal integer in `[at, end)`.
+priv fn parse_dec(at: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let p = at
+    while p < end && (k.r8(p) < '0' || k.r8(p) > '9') { p += 1 }
+    let v: u64 = 0
+    while p < end && k.r8(p) >= '0' && k.r8(p) <= '9' {
+        v = v * 10 + (k.r8(p) - '0').to_u64()
+        p += 1
+    }
+    v
+}
+
+/// Whether a host/remaining VMA from `/proc/self/smaps` should be frozen into the memfd.
+/// Keeps the active stack, vDSO/vvar, our scratch buffer, and libc/ld writable/TLS segments alone.
+priv fn should_freeze_vma(from: u64, to: u64, prot: i32, is_priv: bool, name_from: u64, name_to: u64, scratch: u64, scratch_end: u64) -> bool needs { std.Unsafe } {
+    if !is_priv || (prot & 1) == 0 || to <= from { return false }
+    if from < scratch_end && to > scratch { return false }
+    if bytes_eq(name_from, name_to, "[stack]") || bytes_eq(name_from, name_to, "[vvar]") || bytes_eq(name_from, name_to, "[vdso]") || bytes_eq(name_from, name_to, "[vsyscall]") { return false }
+    // Read-only / execute-only private VMAs (RELRO data, stubs, app __DATA_CONST) are never mutated.
+    if (prot & 2) == 0 { return true }
+    // Writable VMAs: [heap], previously frozen regions, stubs/signal-stack tail, large anon mmaps,
+    // and our own binary's .data — skipping libc/libm/ld-linux writable data and small TLS VMAs.
+    if bytes_eq(name_from, name_to, "[heap]") || has_prefix(name_from, name_to, "/memfd:bloody-frozen") { return true }
+    if from >= world.STUBS && to <= world.STUBS + world.STUBS_BYTES + 0x1_0000 { return true }
+    if name_from == name_to { return to - from >= 65536 }
+    if k.r8(name_from) == '[' { return false }
+    !has_sub(name_from, name_to, "/libc.") && !has_sub(name_from, name_to, "/libm.") && !has_sub(name_from, name_to, "/ld-linux")
+}
+
+/// Freezes the remaining anonymous host memory (binary RELRO/data, stubs, host brk heap, large
+/// anonymous mappings) so `fork()` does not have to copy their page tables. Uses a temporary mmap
+/// buffer so nothing writes to `[heap]` between reading `/proc/self/smaps` and remapping it.
+priv fn freeze_host(fd: i32, mut off: u64, mut pages: u64) needs { std.Unsafe, k.Sys } {
+    let entries_cap: u64 = 16384
+    let scratch_bytes: u64 = 2 * 1024 * 1024
+    // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    let scratch = k.Sys.mmap(0, scratch_bytes, k.PROT_RW, 0x4022, -1, 0)
+    if scratch == std.u64.MAX { return }
+    let text = scratch + entries_cap
+    let text_cap = scratch_bytes - entries_cap
+    let sfd = k.Sys.open_text("/proc/self/smaps\0", 0, 0)
+    if sfd < 0 {
+        let _ = k.Sys.munmap(scratch, scratch_bytes)
+        return
+    }
+    let len: u64 = 0
+    while len < text_cap {
+        let n = k.Sys.read(sfd, text + len, text_cap - len)
+        if n <= 0 { break }
+        len += n.to_u64()
+    }
+    let _ = k.Sys.close(sfd)
+
+    let max_entries = entries_cap / 24
+    let count: u64 = 0
+    let cur_from: u64 = 0
+    let cur_to: u64 = 0
+    let cur_prot: i32 = 0
+    let cur_ok = false
+    let cur_anon = false
+
+    let p = text
+    let end = text + len
+    while p < end {
+        let line = p
+        while p < end && k.r8(p) != '\n' { p += 1 }
+        let lend = p
+        if p < end { p += 1 }
+        if line == lend { continue }
+        let c0 = k.r8(line)
+        if (c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'f') {
+            if cur_ok && cur_anon && count < max_entries {
+                k.w64(scratch + count * 24, cur_from)
+                k.w64(scratch + count * 24 + 8, cur_to)
+                k.w64(scratch + count * 24 + 16, cur_prot.to_u64())
+                count += 1
+            }
+            let (from, q) = parse_hex(line, lend)
+            let to: u64 = 0
+            if q < lend && k.r8(q) == '-' {
+                let (t, q2) = parse_hex(q + 1, lend)
+                to = t
+                q = q2
+            }
+            while q < lend && k.r8(q) == ' ' { q += 1 }
+            let prot: i32 = 0
+            let is_priv = false
+            if q + 4 <= lend {
+                if k.r8(q) == 'r' { prot |= 1 }
+                if k.r8(q + 1) == 'w' { prot |= 2 }
+                if k.r8(q + 2) == 'x' { prot |= 4 }
+                is_priv = k.r8(q + 3) == 'p'
+                q += 4
+            }
+            // Skip offset, dev, inode (three space-separated fields) to reach the optional pathname.
+            for _ in 0..3 {
+                while q < lend && k.r8(q) == ' ' { q += 1 }
+                while q < lend && k.r8(q) != ' ' { q += 1 }
+            }
+            while q < lend && k.r8(q) == ' ' { q += 1 }
+            cur_from = from
+            cur_to = to
+            cur_prot = prot
+            cur_ok = should_freeze_vma(from, to, prot, is_priv, q, lend, scratch, scratch + scratch_bytes)
+            cur_anon = false
+        } else if cur_ok && !cur_anon && has_prefix(line, lend, "Anonymous:") {
+            if parse_dec(line + 10, lend) > 0 { cur_anon = true }
+        }
+    }
+    if cur_ok && cur_anon && count < max_entries {
+        k.w64(scratch + count * 24, cur_from)
+        k.w64(scratch + count * 24 + 8, cur_to)
+        k.w64(scratch + count * 24 + 16, cur_prot.to_u64())
+        count += 1
+    }
+
+    for i in 0..count {
+        let from = k.r64(scratch + i * 24)
+        let to = k.r64(scratch + i * 24 + 8)
+        let prot = k.r64(scratch + i * 24 + 16).to_i32()
+        freeze_range(fd, from, to, prot, mut off, mut pages)
+    }
+    let _ = k.Sys.munmap(scratch, scratch_bytes)
+}
+
+/// Builds the deterministic write-set iovec table for newly forked children: pages every child
+/// unconditionally writes right after `fork()` (`world.BASE` hot page, active thread records,
+/// active thread stack tips, and the `META`/`COUNTS`/`HEAP` tips touched by `sched.start_timer`).
+priv fn build_precopy() needs { std.Unsafe, k.Sys } {
+    let items: Vec<(u64, u64)> = []
+    let nthreads = k.r64(world.NTHREADS)
+    let threads_bytes = k.round_up(nthreads * world.THREAD_BYTES, k.PAGE)
+    // world.BASE page 0 and world.THREADS (at BASE + 0x1000) are contiguous.
+    items.push((world.BASE, k.PAGE + threads_bytes))
+    for i in 0..nthreads {
+        let t = sched.thread(i)
+        if k.r64(t + sched.STATE) == sched.UNUSED { continue }
+        let sp = k.r64(t + sched.SP_AT) / k.PAGE * k.PAGE
+        let lo = k.r64(t + sched.STACK_LO)
+        let hi = k.r64(t + sched.STACK_HI)
+        let from = if i == 0 && sp > lo { sp - k.PAGE } else { sp }
+        if hi > from { items.push((from, hi - from)) }
+    }
+    let meta_page = (world.META + k.r64(world.HEAP_TOP) * 32) / k.PAGE * k.PAGE
+    items.push((meta_page, k.PAGE))
+    let counts_page = (world.COUNTS + k.r64(world.COUNTS_TOP) * 4) / k.PAGE * k.PAGE
+    items.push((counts_page, k.PAGE))
+    let heap_page = world.HEAP + k.r64(world.FROZEN) * 65536
+    items.push((heap_page, k.PAGE))
+
+    let count = items.len()
+    let table = if count <= world.PRECOPY_INLINE_CAP { world.PRECOPY_INLINE } else { world.statics(count * 16) }
+    for i in 0..count {
+        k.w64(table + i * 16, items[i].0)
+        k.w64(table + i * 16 + 8, items[i].1)
+    }
+    k.w64(world.PRECOPY, table)
+    k.w64(world.PRECOPY_LEN, count)
+}
+
+/// Pre-copies the deterministic write set in one `process_madvise(MADV_POPULATE_WRITE)` batch so
+/// the new copy pays one syscall instead of page-by-page CoW traps on its hot pages.
+priv fn precopy() needs { std.Unsafe, k.Sys } {
+    let iov = k.r64(world.PRECOPY)
+    let count = k.r64(world.PRECOPY_LEN)
+    if iov == 0 || count == 0 || k.r64(world.HEAP_TOP) != k.r64(world.FROZEN) { return }
+    if k.Sys.syscall6(PROCESS_MADVISE, PIDFD_SELF, iov, count, MADV_POPULATE_WRITE, 0, 0) < 0 {
+        for i in 0..count { k.fill(k.r64(iov + i * 16), k.r64(iov + i * 16 + 8)) }
+    }
+}
+
 /// Freezes a parked app. Call it from the host, never from inside an app thread.
 pub fn freeze() -> Frozen needs { std.Unsafe, k.Sys } {
-    objc.note_plain()
-    heap.seal()
     if std.os.target() is .MacOs {
+        objc.note_plain()
+        heap.seal()
         drop_old_stacks()
         return Frozen { fd: -1, pages: 0 }
     }
+    // Keep SIGVTALRM from running on SIGNAL_STACK or dirtying world.BASE while we remap.
+    let vtalrm: [u8; 128] = [0u8; 128]
+    vtalrm[3] = 2u8
+    let _ = k.Sys.signal_mask(0, vtalrm, 0)
+    objc.note_plain()
+    heap.seal()
+    build_precopy()
     let fd = k.Sys.memfd_create(c"bloody-frozen", 1)
     if fd < 0 { k.die("cannot create the frozen image") }
     let off: u64 = 0
     let pages: u64 = 0
-    for r in regions() {
-        let bytes = r.to - r.from
-        if bytes == 0 { continue }
-        let _ = k.Sys.ftruncate(fd, off + bytes)
-        // Untouched pages stay holes in the file: no memory for them either.
-        let at = r.from
-        while at < r.to {
-            if zero_page(at) {
-                at += k.PAGE
-                continue
-            }
-            let end = at + k.PAGE
-            while end < r.to && !zero_page(end) { end += k.PAGE }
-            if k.Sys.pwrite(fd, at, end - at, off + at - r.from) != (end - at).to_i64() { k.die("cannot write the frozen image") }
-            pages += (end - at) / k.PAGE
-            at = end
-        }
-        if k.Sys.mmap(r.from, bytes, k.PROT_RW, k.MAP_FILE_AT, fd, off) != r.from { k.die("cannot map the frozen image") }
-        off += bytes
-    }
+    freeze_guest(fd, mut off, mut pages)
     drop_old_stacks()
+    let _ = k.Sys.malloc_trim(0)
+    freeze_host(fd, mut off, mut pages)
+    let _ = k.Sys.signal_mask(1, vtalrm, 0)
     Frozen { fd, pages }
 }
 
@@ -125,9 +351,13 @@ pub fn private_kb() -> u64 needs { std.Unsafe, k.Sys } {
 /// Splits the running app in two. Returns 0 in the new copy, its process id in the old one.
 pub fn split() -> i32 needs { std.Unsafe, k.Sys } {
     foundation.copy_mapped()
-    let pid = k.Sys.fork()
+    // SIGCHLD. There is one Linux thread, so libc has nothing to prepare.
+    let pid = if std.os.target() is .MacOs { k.Sys.fork() } else { k.Sys.syscall6(CLONE, 17, 0, 0, 0, 0, 0).to_i32() }
     foundation.part_mapped(pid == 0)
-    if pid == 0 { sched.start_timer() }
+    if pid == 0 {
+        if !(std.os.target() is .MacOs) { precopy() }
+        sched.start_timer()
+    }
     pid
 }
 
@@ -142,10 +372,13 @@ pub fn split_beside() -> i32 needs { std.Unsafe, k.Sys } {
     foundation.part_mapped(pid == 0)
     if pid == 0 {
         // `fork` does not pass this on, and the copy may have copies of its own.
-        if std.os.target() is .MacOs { let _ = k.set_nocldwait() }
+        if std.os.target() is .MacOs { let _ = k.set_nocldwait() } else { precopy() }
         sched.start_timer()
     }
     pid
 }
 
 const CLONE: i64 = 220
+const PROCESS_MADVISE: i64 = 440
+const PIDFD_SELF: u64 = (-10000i64).to_u64()
+const MADV_POPULATE_WRITE: u64 = 23

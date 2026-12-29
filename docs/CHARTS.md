@@ -22,7 +22,7 @@ charts_legend     entries
 charts_layout     how much room labels, legend, titles take; the plot is what is left
 charts_notes      annotations; if one would reach out of the plot, the domain grows, once
 charts_drawing    every mark as an outline, those of one color in one path
-charts_telling    what assistive tools and scripts find
+charts_telling    what assistive tools and tests find
 charts_scene      all of that in the app's memory, for the views, the proxy, and the next time
 ```
 
@@ -62,10 +62,10 @@ in `ForEach`, bars by their category.
 
 ### What is told
 
-`charts_telling.blood` makes the elements that VoiceOver finds on Apple's phone and scripts find here:
+`charts_telling.blood` makes the elements that VoiceOver finds on Apple's phone and tests find here:
 one for each category, or for each of about ten parts of a domain of numbers or dates, with a label
-such as `0 to 2` and a value such as `3 to 5, 2 values`. So a script can `tap Mon`, and it can say
-where Apple's phone finds something: `at 16,96.3 2 Mon`. Tick labels are not told, there or here.
+such as `0 to 2` and a value such as `3 to 5, 2 values`. So a test can `nav.tap(nav.label("Mon"))`, and it can say
+where Apple's phone finds something: `nav.expect_at(nav.label("Mon"), 16.0, 96.3)`. Tick labels are not told, there or here.
 
 ## Rules that were measured
 

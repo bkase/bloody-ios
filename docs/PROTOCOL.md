@@ -41,6 +41,13 @@ has been tried least often anywhere comes first. Nobody ever has to find a way b
 everything began with is still where it was. Nodes it has found stand still, and cost nothing but
 their memory, until somebody touches them.
 
+`bloody explore APP --out FOLDER` does the same without a canvas and writes down what it found: for each
+screen `NNN.png` and `NNN.blood`, a test that leads there; `screens.json`; and `graph.json`, with every edge,
+also those to screens that were known.
+
+Tests do not use this protocol. They talk to `bloody daemon` over a Unix socket; its frames are in
+[NAVIGATION_DSL.md](NAVIGATION_DSL.md) and at the top of `sim/src/daemon.blood`.
+
 ## Hot reload
 
 The server watches the app bundle. When it changes and has been quiet for a moment, a new copy of

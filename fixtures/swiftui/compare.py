@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Plays an app's script here and compares every `shot` with Apple's simulator.
+"""Uses an app here, on a phone of `bloody daemon`, and compares its screen with Apple's simulator's at the
+moments that WAYS names.
 
     compare.py Tasks            the release build
     compare.py Tasks debug
-    compare.py Tasks --shots F  look at the pictures already in folder F
+    compare.py Tasks --shots F  look at the pictures already in folder F, such as those that a test in Blood
+                                has made there: BLOODY_SHOTS=F, and `nav.shot("list")`
 
 Apple's side is build/apple/NAME/SHOT.{json,png}: what accessibility says is where, and a picture.
 For each labelled thing there, the nearest one here with the same label must be in the same place.
@@ -12,11 +14,105 @@ may differ: a flick coasts to another place each time. There a thing of ours is 
 between the outermost of Apple's; how far those are apart is printed.
 Pictures are compared by blocks of 6 points; the number is how many blocks differ visibly.
 """
-import glob, json, os, re, subprocess, sys, tempfile
+import glob, json, os, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, f"{ROOT}/fixtures")
+import phones
+from phones import BACK, advance, button, by_role, drag, early, label, tap, type_text
+
 # Containers whose label repeats what is inside them, and what only the simulator has.
 SKIP = {"application", "window", "other", "statusBar", "scrollBar", "keyboard", "key"}
+
+
+
+
+class Shot(str):
+    """A moment to compare."""
+
+
+class Sees(str):
+    """This must be on the screen: a whole label or value."""
+
+
+class Lacks(str):
+    """And this must not."""
+
+
+def press(name): return tap(label(name))
+def flip(name): return {"Activate": {"on": by_role("Toggle", name)}}
+
+
+WAYS = {
+    "Tasks": [
+        Sees("Tasks"), Sees("Buy milk"), Sees("90 min"), Sees("1 finished, 115 minutes left"), Shot("list"),
+        press("Finish Buy milk"), Sees("2 finished, 100 minutes left"), Sees("Reopen Buy milk"), Shot("finished"),
+        press("Sort"), advance(1000), Shot("sorted"),
+        press("Write the report"), advance(1000), Sees("Delete Task"), Shot("detail"),
+        press("90 minutes, Increment"), Sees("95 minutes"), press("Low"), flip("Finished"), advance(500), Shot("changed"),
+        press("Delete Task"), advance(500), Sees("This cannot be undone."), Shot("alert"),
+        press("Cancel"), advance(500), BACK, advance(1000), Sees("3 finished, 10 minutes left"),
+        press("Add"), advance(1000), Sees("New Task"), type_text("Feed the cat"), Shot("adding"),
+        press("Save"), advance(1000), Sees("Feed the cat"), Sees("3 finished, 25 minutes left"), Shot("added"),
+    ],
+    "Settings": [
+        Sees("Settings"), Sees("Volume 40%"), Sees("Country, Norway"), Shot("light"),
+        flip("Dark Mode"), advance(1000), Shot("dark"), flip("Dark Mode"), advance(1000),
+        press("Password"), advance(500), type_text("hunter2"), advance(200), Sees("Characters, 7"), Shot("typed"),
+        type_text("\n"), advance(500), press("Country"), advance(1000), Sees("New Zealand"), Shot("countries"),
+        press("Peru"), advance(1000), Sees("Country, Peru"),
+        press("More"), advance(1000), Sees("Website"), Shot("more"), drag(200, 600, 200, 300, 150), advance(1500),
+        tap(button("Actions")), advance(1000), Sees("Quieter"), Shot("menu"), press("Louder"), advance(1000),
+        tap(button("Reset…")), advance(1000), Sees("Reset everything?"), Shot("dialog"), press("Reset"), advance(1000), Shot("reset"),
+    ],
+    "Shapes": [
+        Sees("Gradient text"), Sees("70%"), Shot("shapes"),
+        press("Grid"), advance(500), Sees("0 picked"), press("Tile 5"), press("Tile 8"), Sees("2 picked"),
+        tap(by_role("Other", "Tile 5")), Sees("1 picked"), Shot("grid"), drag(200, 650, 200, 300, 150), advance(2000), Shot("scrolled"),
+        press("Motion"), advance(500), Shot("still"), press("Animate"), advance(2000), Shot("moved"),
+        press("Show"), advance(1000), Sees("Hello there"), Shot("shown"), press("Hide"), advance(1000), Lacks("Hello there"),
+        press("Layout"), advance(500), Sees("It has a width"), Sees("This fits"), Sees("370 wide"), Shot("layout"),
+    ],
+    "Tiles": [
+        Sees("Tiles"), Sees("0 moves"), Shot("start"),
+        press("Left"), press("Up"), press("Left"), press("Up"), press("Right"), press("Down"), Shot("played"),
+        drag(200, 450, 320, 450, 100), drag(200, 450, 200, 300, 100), Shot("swiped"),
+        press("Undo"), Shot("undone"), press("New Game"), advance(100), Sees("0 moves"), Shot("again"),
+    ],
+    "Weather": [
+        advance(1000), Sees("Monday"), Sees("-4°"), Sees("80%"), Shot("oslo"),
+        flip("Fahrenheit"), Sees("24°"), Shot("fahrenheit"),
+        press("Lagos"), early(100, advance(0)), Sees("Loading Lagos…"), advance(1000), Sees("90°"),
+        press("Atlantis"), advance(1000), Sees("There is no city called Atlantis."), Shot("failed"),
+        press("Try Again"), advance(1000), Sees("There is no city called Atlantis."),
+        press("Compare"), advance(1500), Sees("Warmest: Lagos"), press("Oslo"), advance(1000),
+        press("Start"), early(1700, press("Stop")), Sees("3 ticks"), advance(1000), Sees("3 ticks"), Shot("end"),
+    ],
+}
+
+
+def play(name, app, shots):
+    """Goes the whole way, and says what was not as it should be. Leaves NAME.png and NAME.frames of each moment."""
+    ok = True
+    with phones.Daemon(app, {"BLOODY_SHOTS": shots}) as daemon:
+        phone = daemon.launch()
+        for step in WAYS[name]:
+            try:
+                if isinstance(step, Shot):
+                    phone.shot(step)
+                elif isinstance(step, (Sees, Lacks)):
+                    there = any(step in (n["label"], n["value"]) for n in phone.tree()["nodes"])
+                    if there != isinstance(step, Sees):
+                        print(f"\"{step}\" is {'there' if there else 'not there'}")
+                        ok = False
+                else:
+                    phone.act(step)
+            except phones.Refused as e:
+                print(f"{step}: {e}")
+                ok = False
+                if e.code in (phones.CRASHED, phones.EXITED):
+                    break
+    return ok
 
 
 def apple(path):
@@ -87,6 +183,8 @@ def picture(a, b):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args or args[0] not in WAYS:
+        sys.exit(f"{__doc__}\nThere are {', '.join(WAYS)}.")
     name = args[0]
     build = args[1] if len(args) > 1 and "--shots" not in sys.argv else "release"
     here = f"{ROOT}/fixtures/swiftui/{name}"
@@ -95,17 +193,10 @@ def main():
     else:
         shots = f"{ROOT}/build/shots/{name}-{build}"
         os.makedirs(shots, exist_ok=True)
-        run = subprocess.run(
-            [f"{ROOT}/build/bloody", "script", f"{here}/{build}/{name}.app", f"{here}/{name}.script"],
-            env={**os.environ, "BLOODY_SHOTS": shots}, timeout=100, capture_output=True, text=True)
-        ok = run.returncode == 0
-        print("\n".join((run.stderr or "").splitlines()[-12:]))
-        print(f"script: {'ok' if ok else 'FAILED'}")
+        ok = play(name, f"{here}/{build}/{name}.app", shots)
+        print(f"way: {'ok' if ok else 'FAILED'}")
     total = close = 0
-    for line in open(f"{here}/{name}.script"):
-        if not line.startswith("shot "):
-            continue
-        s = line.split()[1]
+    for s in [step for step in WAYS[name] if isinstance(step, Shot)]:
         ref = f"{ROOT}/build/apple/{name}/{s}"
         if not os.path.exists(ref + ".json"):
             continue

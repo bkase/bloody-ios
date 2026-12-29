@@ -12,6 +12,10 @@ interpreter. Needs an arm64 Linux host.
 |---|---|
 | `sim` | The simulator: a native program, `build/bloody`. The only package that touches raw memory. |
 | `draw` | Display lists, fonts, and turning lists into pixels. Plain Blood, no C, so it also runs in the browser. |
+| `nav` | The language for tests: the screen as a tree, acts, temporal logic, graphs. Plain Blood, no C. |
+| `nav_sim` | `nav`'s phones as copies in a `bloody daemon`; the explorer for tests, and lockfiles. |
+| `nav_ui` | `nav`'s phones for apps written with Blood's own `pkg/ui`, in the test's process, without the simulator. |
+| `examples` | An app for `nav_ui`, Astral Observatory, and tests that use all that `nav` has. |
 | `viewer` | The infinite canvas, compiled to WebAssembly. |
 | `web` | One HTML page and the small JavaScript shim WebAssembly needs to reach the browser. |
 
@@ -36,11 +40,11 @@ changes one word on it, and then has 4 KB of its own. So:
 - `madvise` on frozen memory brings back what the file holds, not zeros. To empty something in a copy,
   map new memory over it, as `objc.flush` does.
 - `snapshot.tidy()` gives back what is not used any more: pages of the heap without a living block,
-  stacks of ended threads, the host's own heap. It runs after a script has been played in many copies,
+  stacks of ended threads, the host's own heap. It runs after acts have been played in many copies,
   and in a node on the canvas whenever that has grown by a quarter of a megabyte.
-- To find something that is never freed, write `memory` in a script, repeat an action ten times and
-  write it again: it lists how many blocks of each size are in use. `python3 fixtures/swift/leaks.py
-  NAME…` does so with the scripts of tests; `blocks SIZE` in a script shows the blocks of one size.
+- To find something that is never freed, repeat an act and see whether `nav.Phone.metric("heap_bytes")`
+  grows. `python3 fixtures/swift/leaks.py NAME…` does so with everything there is to do on an app's first
+  screen, or with a list of acts.
 - `blood build bloody.main --symbols -o build/bloody-symbols` names the functions in the backtrace of a
   crash.
 
@@ -70,7 +74,7 @@ All app threads are ours and share one Linux thread. They switch only when one b
 for 10 ms). So there are no data races inside our code and no locks are needed. Time is virtual:
 it jumps to the next deadline when everyone is waiting.
 
-Host code (`main`, `script`, `farm`) runs the app with `sched.run(until)`. When that returns, every
+Host code (`main`, `gesture`, `hand`, `daemon`, `farm`) runs the app with `sched.run(until)`. When that returns, every
 thread is parked and the process can be forked. The host must never call app code itself.
 
 ## Objective-C (`objc.blood`, `objc_api.blood`)
@@ -139,6 +143,31 @@ real time, real randomness or addresses from the host into the app.
 A framework has nothing to do for this: events come through `ui.handle` and pictures from the
 layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images.add` first.
 
+## Tests (`daemon.blood`, `semtree.blood`, `probe.blood`, `gesture.blood`, `nav`)
+
+Tests are Blood programs of their own, which know nothing of `sim` and so compile at once. They say what they
+want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains it and has the frames of the socket.
+
+- `daemon.blood` is `bloody daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
+  frozen, and passes requests on. Every phone is a fork of that or of another phone, in a process of its own, so a
+  crash ends one phone and not the test, and a test can hold several. An app gets 20 seconds of computing for an act.
+- `hand.blood` does one `nav.Act` to the app in its process and lets it come to rest. `bloody stress … play`
+  uses it as well.
+- `semtree.blood` puts together what is on the screen: SwiftUI's layers, UIKit's views, elements that a view only
+  tells about (`accessibilityElements`), pages. `nav`'s locators find things in it. A tree is made in a fork that is
+  thrown away, so asking an app changes nothing in it.
+- `probe.blood` is the way in for apps that want to tell more: `dlsym` finds `bloody_probe_v1`, a table of functions
+  for the route, facts, numbers and seeds. On a real phone there is no such symbol.
+- `gesture.blood` moves fingers, presses keys, lets time pass and takes pictures. `session.blood` writes down what
+  was done, for reloads.
+
+In `nav`, a phone is the service `Phone`, and what a test wants besides is a layer around it: `Phone.Monitor` checks
+laws after each act, `Phone.Adverse` disturbs, `Phone.Traced` writes down. `nav.tl` has the laws: about one run (past
+and future), about the graph of all runs, about margins, and about twins. `nav_sim.Daemon` is a `Phone` over the socket.
+`nav_ui` makes one of a `ui.ios.Surface`, for apps in Blood, so the same tests run without a simulator.
+
+`bloody explore --out` writes such tests (`NNN.blood`) and the graph of what it found (`graph.json`).
+
 ## UIKit and QuartzCore
 
 UIKit is split into *parts* (`part.blood`): each `uikit_*.blood` file has its own classes, one table
@@ -161,8 +190,8 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
   sources) is in `uikit_structs.blood`, `uikit_overlay.blood` and `uikit_diffing.blood`; section 17 of
   `SWIFTUI.md` says how they belong together.
 
-`fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps, each with a `.script` that
-drives it: `./build/bloody script build/guests/uikit_demo fixtures/guests/uikit_demo.script`.
+`fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps. `./build/bloody serve
+build/guests/uikit_demo` shows one, and `./build/bloody explore build/guests/uikit_demo` goes through it.
 
 ## Extensions (`extension.blood`, `kit_widget_home.blood`, `kit_widget_live.blood`)
 
@@ -344,7 +373,7 @@ end (`fnd_handles.blood`): apps wait in a loop for what their reader has not see
 stands still while a thread is busy.
 
 Files that the user picks lie in `phone.files`; the sheets for photos and files are ours, in the app's
-own process, so a script can press everything in them.
+own process, so a test can press everything in them.
 
 ## Particles, the palette of tools, paste buttons
 
@@ -359,7 +388,7 @@ of its target.
 blood check && blood test && blood build bloody.main -o build/bloody
 sh fixtures/guests/build.sh workers                    # compile a test app on Linux
 sh fixtures/guests/check.sh                            # run test apps with known output
-printf 'tree\ntap Tap me\nexpect Count: 1\n' | timeout 20 ./build/bloody script APP
+blood test nav_examples                                # tests with nav; yours can use nav_sim.Daemon("APP")
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
 BLOODY_TRACE=1 …    # print every call the app makes
 BLOODY_LOG=1 …      # print what the app writes to Apple's log
@@ -367,16 +396,17 @@ BLOODY_STRICT=1 …   # stop at the first missing function instead of answering 
 BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
 BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
-BLOODY_SHOTS=dir …  # where a script's `shot NAME` puts its pictures
+BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
+BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a daemon that runs already
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 
 `bloody stress APP COPIES` forks that many copies at once and says what each costs; with `play FILE` every
-copy plays that script to its end, and answers that differ from the first copy's are counted. All are
+copy does the acts in that file, a JSON list of `nav.Act`, and answers that differ from the first copy's are counted. All are
 there from the start, but only twice as many as there are processors play at a time: a copy needs
 several times more memory while it plays than when it waits.
-`fixtures/swift/check.sh` is the large test: small programs and screens, each with what Apple's
-simulator printed or showed.
+`fixtures/swift/check.sh` is the large test: small programs, each with what Apple's simulator printed or
+showed. Of apps that somebody has to touch it only says that they start.
 
 To measure, and for a program that others use, add `--lto thin` to `blood build`: it takes a minute
 instead of seconds, and our own code runs three times as fast, because without it every read of a
