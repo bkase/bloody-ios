@@ -1,0 +1,511 @@
+namespace nav_ui
+
+// Phones that are values: a Blood `ui.App` and its `ui.Scene`, in this process, on a clock of their
+// own. Nothing is simulated twice: touches go in by the way UIKit's do (`ui.ios.route`), frames are
+// built, laid out and sprung by `pkg/ui`, and the tree is the one VoiceOver would get. A fork is a
+// copy of memory.
+//
+// A layer cannot take a type, so an app that wants to be a `nav.Phone` says which it is in a layer
+// that only hands on. All of it, for `App` with messages `Msg`:
+//
+//     fn phones(init: App) -> std.sync.Shared<std.sync.Mutex<nav_ui.World<App, Msg>>> { std.sync.Shared.new_mutex<nav_ui.World<App, Msg>>(nav_ui.World.open<App, Msg>(init.clone(), nav_ui.Device {})) }
+//     pub layer Phone.Mine(init: view App): nav.Phone {
+//         let all: std.sync.Shared<std.sync.Mutex<nav_ui.World<App, Msg>>> = phones(init)
+//         fn act(a: nav.Act) -> nav.Ack fails { nav.NavError } { all.with_mutex { mut w => w.act(a)? } }
+//         fn tree() -> nav.SemTree { all.with_mutex { mut w => w.tree() } }
+//         ...
+//     }
+//
+// `surface_driver_tests.blood` has one in full.
+//
+// When time passes. An act is over after the first frame that shows what it did, so what a person
+// sees in that moment can be judged, springs in full flight; `Ack.settled` says whether they were
+// at rest. The next act first waits for them, as a person would, but `Act.Early` waits only as long
+// as it says and so lands in the middle. Timers of the app do not hold anybody up. Between frames
+// in which nothing moves the clock jumps.
+
+/// What the app tells about itself. Only what differs from the defaults has to be written.
+pub trait ProbeApp {
+    /// What it calls the place it is in.
+    fn route(s: Self) -> str from {} { "" }
+    fn facts(s: Self) -> Map<str, str> from {} { Map.new() }
+    fn metrics(s: Self) -> Map<str, f64> from {} { Map.new() }
+    /// The keys of `View` calls that shall be identifiers in the tree. A `ui.Id` is only a hash.
+    fn ids(s: Self) -> Vec<str> from {} { [] }
+    /// The role of a node with such an identifier, where `pkg/ui` has no word for it, such as
+    /// `.Progress`, `.Heading` or `.Tab`.
+    fn role(s: Self, id: str) -> Option<nav.Role> from {} { .None }
+    /// All it has logged since it was launched.
+    fn journal(s: Self) -> str from {} { "" }
+    /// Whether something moves that it moves itself, with timers.
+    fn animating(s: Self) -> bool from {} { false }
+    /// The world around it changed. Is also told when it is launched.
+    fn on_env(mut s: Self, env: Env) from {} {}
+    /// False if it knows no such seed.
+    fn on_seed(mut s: Self, name: str, arg: str) -> bool from {} { false }
+    /// What is left of it after its process ended and began anew.
+    fn relaunch_state(s: Self) -> Self from {}
+}
+
+/// The world around the app.
+@derive(Copy, Eq, Show)
+pub struct Env { pub online: bool = true, pub dark: bool = true, pub foreground: bool = true, pub text_scale: f32 = 1.0 }
+
+/// The screen, and how many nodes there is room for at first.
+@derive(Copy, Eq, Show)
+pub struct Device { pub w: f32 = 390.0, pub h: f32 = 844.0, pub nodes: u64 = 256 }
+
+/// A frame of 60 in a second, near enough.
+pub const FRAME_MS: u64 = 16
+/// Motion that is not over by then is nothing anybody waits for.
+pub const PATIENCE_MS: u64 = 3000
+const MS: u64 = 1000000
+
+struct NativePhone<A, Msg> {
+    app: A
+    scene: ui.Scene<Msg>
+    env: Env
+    /// What earlier processes logged.
+    logged: str
+    /// Where a finger rests, after `Hold`.
+    finger: Option<(f32, f32)>
+    /// A copy has no spare room in its buffers, which a frame counts on. It gets some before it moves.
+    thin: bool
+    act_ns: u64
+    /// How long what the last act set off was in motion, so far.
+    settle_ns: u64
+    /// What is on the screen, until something happens.
+    seen: Option<nav.SemTree>
+}
+
+/// All phones of a test, and which of them is meant.
+pub struct World<A, Msg> {
+    device: Device
+    phones: Map<nav.PhoneHandle, NativePhone<A, Msg>>
+    pub current: nav.PhoneHandle
+    next: u32
+    /// Frames are only encoded to be audited, all by this one.
+    encoder: ui.Window
+}
+
+
+fn launch<A: ui.App<Msg> + ProbeApp + std.Clone, Msg: std.Clone>(move init: A, device: Device, env: Env, now_ns: u64, logged: str) -> NativePhone<A, Msg> {
+    let app = move init
+    app.on_env(env)
+    let p = NativePhone<A, Msg> {
+        app: move app, scene: ui.Scene.open<Msg>(device.nodes, device.w, device.h), env, logged: logged.clone()
+        finger: .None, thin: false, act_ns: now_ns, settle_ns: 0, seen: .None
+    }
+    p.frame(now_ns)
+    p
+}
+
+/// The phones of a test, of which there is one at first.
+pub fn World.open<A: ui.App<Msg> + ProbeApp + std.Clone, Msg: std.Clone>(move init: A, device: Device) -> World<A, Msg> {
+    let first = nav.PhoneHandle { node: 0 }
+    let phones: Map<nav.PhoneHandle, NativePhone<A, Msg>> = Map.new()
+    let p = launch<A, Msg>(move init, device, Env {}, 0, "")
+    phones.insert(first, move p)
+    World<A, Msg> { device, phones, current: first, next: 1, encoder: ui.Window.headless(.Dark) }
+}
+
+// Time.
+
+/// Draws what there is at `now_ns`.
+fn NativePhone.frame<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, now_ns: u64) {
+    p.send(ui.engine.EV_TICK, 0, 0, 0, now_ns)
+    p.paint()
+}
+
+fn NativePhone.paint<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>) {
+    let sh = ui.FakeShell {}
+    let _ = p.scene.step(p.app, mut sh, ui.OutlineText {})
+    p.seen = .None
+}
+
+fn NativePhone.send<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64) {
+    ui.ios.route(mut p.scene, mut p.app, ui.engine.HostEvent { kind, mods, a, b, t_ns })
+}
+
+/// Something is on its way. A canvas that turns for ever is not, nor is a timer.
+fn NativePhone.moving<A: ProbeApp, Msg>(p: NativePhone<A, Msg>) -> bool {
+    let w = p.scene
+    w.slab.v.springs.moving || w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || p.app.animating()
+}
+
+/// Lets `ms` pass, frame by frame while something moves, and from timer to timer otherwise. Ends
+/// early when all has come to rest, if `rest`.
+fn NativePhone.pass<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, ms: u64, rest: bool) {
+    let until = p.scene.now_ns + ms * MS
+    loop {
+        let moving = p.moving()
+        if p.scene.now_ns >= until || (rest && !moving) { break }
+        let next = if moving { std.num.min(until, p.scene.now_ns + FRAME_MS * MS) } else { until }
+        for l in p.scene.later { if l.due_ns > p.scene.now_ns && l.due_ns < next { next = l.due_ns } }
+        p.frame(next)
+        if moving { p.settle_ns = next - p.act_ns }
+    }
+}
+
+// Acts.
+
+fn px(v: f32) -> i32 { (v * 16.0).round().to_i32() }
+
+fn NativePhone.touch<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, kind: u32, at: (f32, f32)) {
+    let now = p.scene.now_ns
+    p.send(kind, 0, px(at.0), px(at.1), now)
+}
+
+fn NativePhone.tap<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, at: (f32, f32)) {
+    p.touch(ui.engine.EV_DOWN, at)
+    p.frame(p.scene.now_ns + FRAME_MS * MS)
+    p.touch(ui.engine.EV_UP, at)
+}
+
+/// The finger goes from where it is to `to`. Whatever takes no drags is scrolled, as UIKit does it.
+fn NativePhone.slide<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, from: (f32, f32), to: (f32, f32), ms: u64) {
+    let steps = std.num.max(ms / FRAME_MS, 1)
+    let (dx, dy) = ((to.0 - from.0) / steps.to_f32(), (to.1 - from.1) / steps.to_f32())
+    let scrolls = !p.scene.is_dragging()
+    if scrolls && (dx != 0.0 || dy != 0.0) { p.send(ui.engine.EV_BLUR, 0, 0, 0, p.scene.now_ns) }
+    for i in 0..steps {
+        let k = (i + 1).to_f32()
+        let now = p.scene.now_ns
+        if !scrolls { p.touch(ui.engine.EV_MOVE, (from.0 + dx * k, from.1 + dy * k)) }
+        else if dx != 0.0 || dy != 0.0 { p.scene.input(mut p.app, .Wheel { x: from.0, y: from.1, dx: -dx, dy: -dy, precise: true }) }
+        p.frame(now + FRAME_MS * MS)
+    }
+}
+
+fn key_in(name: str) -> Option<ui.KeyIn> {
+    match std.text.lower(name) {
+        "escape" | "esc" => .Some(.Escape)
+        "return" | "enter" => .Some(.Enter)
+        "tab" => .Some(.Tab)
+        "space" => .Some(.Space)
+        "delete" | "backspace" => .Some(.Backspace)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "up" => .Some(.Up)
+        "down" => .Some(.Down)
+        "home" => .Some(.Home)
+        "end" => .Some(.End)
+        _ => .None
+    }
+}
+
+/// How much larger than usual text is at a `DynamicTypeSize`, as for the body style on an iPhone.
+pub fn text_scale(size: str) -> Option<f32> {
+    match size {
+        "xSmall" => .Some(0.82)
+        "small" => .Some(0.88)
+        "medium" => .Some(0.94)
+        "large" => .Some(1.0)
+        "xLarge" => .Some(1.12)
+        "xxLarge" => .Some(1.24)
+        "xxxLarge" => .Some(1.35)
+        "accessibility1" => .Some(1.65)
+        "accessibility2" => .Some(1.94)
+        "accessibility3" => .Some(2.35)
+        "accessibility4" => .Some(2.76)
+        "accessibility5" => .Some(3.12)
+        _ => .None
+    }
+}
+
+fn NativePhone.surround<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, env: Env) {
+    p.env = env
+    p.app.on_env(env)
+    p.scene.invalidate()
+}
+
+fn cannot(what: str) -> nav.NavError { nav.NavError.Protocol("a Blood UI in this process has no $what") }
+
+/// Where on the screen a finger lands that means `on`, and which node that is.
+fn NativePhone.aim<A: ui.App<Msg> + ProbeApp, Msg: std.Clone>(mut p: NativePhone<A, Msg>, on: nav.Locator) -> (nav.SemNode, (f32, f32)) fails { nav.NavError } {
+    if on is .ByPoint { x, y } { return (nav.SemNode.new(.Other, ""), (x.to_f32(), y.to_f32())) }
+    let n = p.look().find(on)?
+    let at = (n.frame.mid_x().to_f32(), n.frame.mid_y().to_f32())
+    (n, at)
+}
+
+fn NativePhone.act<A: ui.App<Msg> + ProbeApp + std.Clone, Msg: std.Clone>(mut p: NativePhone<A, Msg>, device: Device, a: nav.Act, early: Option<u64>) fails { nav.NavError } {
+    let around = a is .Network { .. } | .TextSize { .. } | .Leave | .ReturnApp | .Relaunch | .ProbeSeed { .. } | .Advance { .. }
+    if !around && !p.env.foreground { fail nav.NavError.Protocol("the app is not in front: return to it first") }
+    if p.thin { p.fatten() }
+    if early is .Some(ms) { p.pass(ms, false) }
+    else if !(a is .Advance { .. } | .Lift) { p.pass(PATIENCE_MS, true) }
+    if a is .Advance { ms } { p.pass(ms, false); return }
+    p.act_ns = p.scene.now_ns
+    p.settle_ns = 0
+    match a {
+        .Tap { on } => {
+            let (n, at) = p.aim(on)?
+            if n.enabled { p.tap(at) }
+        }
+        .DoubleTap { on } => {
+            let (n, at) = p.aim(on)?
+            if n.enabled {
+                p.tap(at)
+                // Two taps of one gesture are nearer than anybody can react to the first.
+                p.pass(80, false)
+                p.frame(p.scene.now_ns + FRAME_MS * MS)
+                p.tap(at)
+            }
+        }
+        .Activate { on } => {
+            let (i, t) = (p.look().find_index(on)?, p.look())
+            let id = p.shown_ids()[i]
+            if t.nodes[i].enabled {
+                p.send(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id.bits & 0xFFFFFFFF).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32(), p.scene.now_ns)
+            }
+        }
+        .Drag { from, to, ms } | .Hold { from, to, ms } => {
+            let (n, x) = p.aim(from)?
+            let (_, y) = p.aim(to)?
+            if n.enabled {
+                p.touch(ui.engine.EV_DOWN, x)
+                p.frame(p.scene.now_ns + FRAME_MS * MS)
+                p.slide(x, y, ms)
+                if a is .Hold { .. } { p.finger = .Some(y) } else { p.touch(ui.engine.EV_UP, y) }
+            }
+        }
+        .Lift => {
+            let .Some(at) = p.finger else { fail nav.NavError.Protocol("no finger is down") }
+            p.finger = .None
+            p.touch(ui.engine.EV_UP, at)
+        }
+        .TypeText { text } => {
+            if !p.look().nodes.any({ n => n.role.is_field() && n.focused }) { fail nav.NavError.NotFound { at: "a field with the keyboard", near: "" } }
+            p.scene.input(mut p.app, .Commit { text: text.clone() })
+        }
+        .Key { key } => {
+            let .Some(k) = key_in(key) else { fail cannot("key called $key") }
+            p.scene.input(mut p.app, .Key { key: k })
+        }
+        // There is no edge to swipe from: an app binds Escape to what leads back.
+        .Back => p.scene.input(mut p.app, .Key { key: .Escape })
+        .Network { on } => p.surround(Env { online: on, ..p.env })
+        .TextSize { size } => {
+            let .Some(text_scale) = text_scale(size) else { fail cannot("text size called $size") }
+            p.surround(Env { text_scale, ..p.env })
+        }
+        .Leave => p.surround(Env { foreground: false, ..p.env })
+        .ReturnApp => p.surround(Env { foreground: true, ..p.env })
+        .Relaunch => {
+            let logged = "${p.logged}${p.app.journal()}"
+            let app = p.app.relaunch_state()
+            p = launch<A, Msg>(move app, device, Env { foreground: true, ..p.env }, p.scene.now_ns, logged)
+        }
+        .ProbeSeed { name, arg } => {
+            if name == "dark" { p.surround(Env { dark: arg != "off", ..p.env }) }
+            else if p.app.on_seed(name, arg) { p.scene.invalidate() }
+            else { fail nav.NavError.HookFailed("no seed is called $name") }
+        }
+        .CustomAction { .. } => fail cannot("custom actions")
+        .Pinch { .. } | .Rotate { .. } => fail cannot("gestures of two fingers")
+        .OpenUrl { .. } => fail cannot("links from outside")
+        .Location { .. } => fail cannot("location")
+        .Permission { .. } => fail cannot("permissions")
+        .Shot { .. } => fail cannot("pictures")
+        .Advance { .. } | .Early { .. } => ()
+    }
+    p.frame(p.scene.now_ns + FRAME_MS * MS)
+    if p.scene.quit { fail nav.NavError.Exited("the app closed its window") }
+}
+
+/// Gives a copy the room that `Scene.open` gives, which cloned buffers do not keep.
+fn NativePhone.fatten<A, Msg>(mut p: NativePhone<A, Msg>) {
+    p.scene.motion.items_cap = p.scene.motion.items.len()
+    p.scene.sidecars = ui.engine.SidecarCaps {}
+    p.scene.reserve(p.scene.slab.shown.ghost_cap + 2)
+    p.thin = false
+}
+
+// Looking.
+
+fn role_of(r: ui.engine.Role) -> nav.Role {
+    match r {
+        .Group | .Grid | .ScrollView | .Embed => nav.Role.Group
+        .List => nav.Role.List
+        .ListItem => nav.Role.Row
+        .Heading => nav.Role.Heading
+        .Label => nav.Role.Text
+        .Button => nav.Role.Button
+        .TextField => nav.Role.Field
+        .Switch => nav.Role.Toggle
+        .Dialog => nav.Role.Dialog
+    }
+}
+
+fn span(bytes: Vec<u8>, at: u32, len: u32) -> str { std.text.from_utf8(bytes[at.to_u64()..(at + len).to_u64()].to_vec()) ?? "" }
+
+/// The tree, and the `ui.Id` of each of its nodes.
+fn project<A: ProbeApp, Msg>(p: NativePhone<A, Msg>) -> (nav.SemTree, Vec<ui.Id>) {
+    let w = p.scene
+    let t = nav.SemTree.new()
+    let ids: Vec<ui.Id> = []
+    let names = p.app.ids()
+    // What the native host would be told: the nodes, and the bytes of their texts.
+    let told: Vec<ui.engine.A11yNode> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut told, mut [], mut bytes)
+    // Where each node went, itself or the nearest around it that is in the tree.
+    let went: Map<u64, u64> = Map.new()
+    for sem in told {
+        let id = ui.Id { bits: sem.id }
+        let around = went.lookup(sem.parent)
+        if around is .Some(u) { went.insert(sem.id, u) }
+        let .Some(at) = w.slab.v.decl.find(id) else { continue }
+        let i = at.to_u64()
+        let up = w.slab.v.decl.parent[i]
+        let r = ui.engine.clip_to(w.slab.shown.clip[i], w.slab.shown.presented[i])
+        if !(r.w > 0.0 && r.h > 0.0) { continue }
+        let name = ""
+        if up != ui.NO_NODE {
+            let outer = w.slab.v.decl.id[up.to_u64()]
+            for n in names { if outer.child(n) == id { name = n.clone(); break } }
+        }
+        let n = nav.SemNode {
+            role: p.app.role(name) ?? (if w.a11y.node(id) is .Some(n) { role_of(n.role) } else { nav.Role.Other })
+            id: name
+            label: span(bytes, sem.label_at, sem.label_len)
+            value: span(bytes, sem.value_at, sem.value_len)
+            frame: nav.Rect.new(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+            enabled: (sem.flags & ui.DISABLED) == 0
+            selected: (sem.flags & ui.SELECTED) != 0
+            focused: w.eph.focus == id
+            source: .BloodUi
+            parent: around
+        }
+        if n.role == nav.Role.Group && n.id.is_empty() && n.label.is_empty() && n.value.is_empty() { continue }
+        if n.role == nav.Role.Toggle { n.value = if (sem.flags & ui.CHECKED) != 0 { "1" } else { "0" } }
+        else if (sem.flags & ui.CHECKED) != 0 { n.traits.push("checked") }
+        if (sem.flags & ui.EXPANDED) != 0 { n.traits.push("expanded") }
+        if (sem.flags & ui.READ_ONLY) != 0 { n.traits.push("read-only") }
+        went.insert(sem.id, t.nodes.len())
+        t.nodes.push(move n)
+        ids.push(id)
+    }
+    // A dialog goes by what it says first.
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].role != nav.Role.Dialog || !t.nodes[i].label.is_empty() { continue }
+        for k in i + 1..t.nodes.len() {
+            if (t.nodes[k].role is .Heading | .Text) && !t.nodes[k].label.is_empty() { t.nodes[i].label = t.nodes[k].label.clone(); break }
+        }
+    }
+    let route = p.app.route()
+    if !route.is_empty() { t.route = .Some(route) }
+    t.facts = p.app.facts()
+    (t, ids)
+}
+
+/// What is there, without what only the audit knows.
+fn NativePhone.look<A: ProbeApp, Msg>(p: NativePhone<A, Msg>) -> nav.SemTree { project(p).0 }
+fn NativePhone.shown_ids<A: ProbeApp, Msg>(p: NativePhone<A, Msg>) -> Vec<ui.Id> { project(p).1 }
+
+/// Measures the frame that is on the screen as it would go to the GPU: `layout.*` in points, from
+/// `ui.audit_frame_panes`, and `motion.*`.
+fn measure<A: ProbeApp, Msg>(p: NativePhone<A, Msg>, device: Device, mut encoder: ui.Window, mut t: nav.SemTree, ids: Vec<ui.Id>) {
+    let w = p.scene
+    ui.engine.Backend.present(mut encoder, w.slab.v.decl, w.slab.shown, w.slab.out, .Relayout)
+    let text = ui.OutlineText {}
+    let advances: Vec<f32> = []
+    for r in encoder.core.fb.runs {
+        let bytes = if encoder.core.fb.text.len() > 0 { encoder.core.fb.text } else { w.slab.v.decl.bytes }
+        advances.push(text.line(ui.Font.sized(r.size_milli.to_f32() / 16.0, r.face), bytes, r.byte_off, r.byte_len).w)
+    }
+    let items: Vec<ui.AuditItem> = []
+    let least: Option<f64> = .None
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.role.is_interactive() { continue }
+        items.push(ui.AuditItem { ref_id: "$i", parent_ref: if n.parent is .Some(u) { "$u" } else { "" }, rect: ui.Rect.new(n.frame.x.to_f32(), n.frame.y.to_f32(), n.frame.w.to_f32(), n.frame.h.to_f32()) })
+        // What is half scrolled away is no smaller for that.
+        let r = w.rect_of(ids[i]) ?? ui.Rect.zero()
+        let side = std.num.min(r.w, r.h).to_f64()
+        least = .Some(std.num.min(least ?? side, side))
+    }
+    let found: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(encoder.core.fb, [], advances, items, [], [], [], [], [], [], [], ui.AuditConfig {
+        viewport: ui.Rect.new(0.0, 0.0, device.w, device.h), check_all_text_runs: true
+    }, mut found)
+    let clipped: f64 = 0.0
+    let spill: f64 = 0.0
+    let over: f64 = 0.0
+    for f in found {
+        match f.kind {
+            .ClipViolation => clipped += 1.0
+            .TextOverflow => spill = std.num.max(spill, (f.rect.w - f.limit_rect.w).to_f64())
+            .SiblingOverlap => over = std.num.max(over, std.num.min(f.rect.w, f.rect.h).to_f64())
+            _ => ()
+        }
+    }
+    t.metrics.insert("layout.clip_violations", clipped)
+    t.metrics.insert("layout.text_overflow", spill)
+    t.metrics.insert("layout.overlap_px", over)
+    // Where nothing can be tapped there is no least.
+    if least is .Some(x) { t.metrics.insert("layout.min_tap_pt", x) }
+    let active: u64 = 0
+    for m in w.motion.items { if m.s.busy(w.shown_ns) { active += 1 } }
+    if active == 0 && p.moving() { active = 1 }
+    t.metrics.insert("motion.active_springs", active.to_f64())
+    t.metrics.insert("motion.settle_ms", (p.settle_ns / MS).to_f64())
+    for (k, v) in p.app.metrics().entries() { t.metrics.insert(k.clone(), v) }
+}
+
+// The phones: what a `nav.Phone` layer hands on to.
+
+fn no_phone(h: nav.PhoneHandle) -> nav.NavError { nav.NavError.Protocol("no phone ${h.node}") }
+
+pub fn World.act<A: ui.App<Msg> + ProbeApp + std.Clone, Msg: std.Clone>(mut w: World<A, Msg>, a: nav.Act) -> nav.Ack fails { nav.NavError } {
+    let .Some(p) = w.phones.remove(w.current) else { fail no_phone(w.current) }
+    let done = if a is .Early { ms, act } { try p.act(w.device, act, .Some(ms)) } else { try p.act(w.device, a, .None) }
+    let ack = nav.Ack { now_ns: p.scene.now_ns, settled: !p.moving() }
+    // What happened before it failed stays.
+    w.phones.insert(w.current, move p)
+    if done is .Err(e) { fail e.clone() }
+    ack
+}
+
+pub fn World.tree<A: ProbeApp, Msg>(mut w: World<A, Msg>) -> nav.SemTree {
+    let .Some(p) = w.phones.remove(w.current) else { return nav.SemTree.new() }
+    if p.seen.is_none() {
+        let (t, ids) = project(p)
+        measure(p, w.device, mut w.encoder, mut t, ids)
+        p.seen = .Some(move t)
+    }
+    let t = p.seen.clone() ?? nav.SemTree.new()
+    w.phones.insert(w.current, move p)
+    t
+}
+
+pub fn World.now_ns<A: std.Clone, Msg: std.Clone>(w: World<A, Msg>) -> u64 { if (try w.phones.get(w.current)) is .Ok(p) { p.scene.now_ns } else { 0 } }
+
+pub fn World.logs_since<A: ProbeApp + std.Clone, Msg: std.Clone>(w: World<A, Msg>, mark: u64) -> nav.LogChunk {
+    let all = if (try w.phones.get(w.current)) is .Ok(p) { "${p.logged}${p.app.journal()}" } else { "" }
+    nav.LogChunk { mark: all.len(), text: all[std.num.min(mark, all.len())..].clone() }
+}
+
+/// A copy of the current phone, springs and timers in flight and all.
+pub fn World.fork<A: std.Clone, Msg: std.Clone>(mut w: World<A, Msg>) -> nav.PhoneHandle {
+    let to = nav.PhoneHandle { node: w.next }
+    w.next += 1
+    if w.phones.remove(w.current) is .Some(p) {
+        let twin = p.clone()
+        twin.thin = true
+        w.phones.insert(w.current, move p)
+        w.phones.insert(to, move twin)
+    }
+    to
+}
+
+pub fn World.switch_to<A, Msg>(mut w: World<A, Msg>, h: nav.PhoneHandle) fails { nav.NavError } {
+    if !w.phones.contains(h) { fail no_phone(h) }
+    w.current = h
+}
+
+pub fn World.close<A, Msg>(mut w: World<A, Msg>, h: nav.PhoneHandle) fails { nav.NavError } {
+    if h == w.current { fail nav.NavError.Protocol("phone ${h.node} is the current one") }
+    if w.phones.remove(h).is_none() { fail no_phone(h) }
+}
