@@ -4,7 +4,8 @@
 /// One process, one thread, one loop that waits for everything at once: browsers, the socket of
 /// each node, file changes, a build that runs. Nothing in it may block: a slow browser misses
 /// pictures, it does not slow down the others. The apps run in processes of their own (see
-/// `node.blood`), all of them children of this one, so it learns how each of them ends.
+/// `node.blood`). On Linux all of them are children of this one, so it learns how each of them ends. On
+/// macOS only the first of each build is, and of the others it just learns that they ended.
 ///
 /// docs/PROTOCOL.md describes what goes over the WebSocket, `link.blood` what goes to the nodes.
 namespace serve
@@ -63,7 +64,9 @@ priv struct Peer {
     last: bool
     raw: std.bytes.Bytes
     inbox: link.Inbox
+    /// Process and user at the other end, if it is one of ours.
     pid: i32
+    user: u32
     node: u32
     reader: websocket.Reader
     /// Bytes of messages it was sent; how many of them it had been sent at the last ping; and how
@@ -138,6 +141,8 @@ priv struct Reload {
     pid: i32
     /// Group of all its processes.
     group: i32
+    /// See [[Server.life]].
+    life: i32
     /// When the app was last written to, and whether a file is still open for writing.
     changed: u64
     writing: bool
@@ -167,6 +172,14 @@ priv struct Server {
     template_pid: i32
     /// Group of all processes of the running build.
     group: i32
+    /// On macOS, the end to write of a pipe whose other end all of these have, or -1. Nothing is ever
+    /// written: when it closes, because we are gone, they end. Each build has a pipe of its own, because
+    /// such a pipe tells only one group.
+    life: i32
+    /// On macOS, what the system calls the processes of ours, by their numbers; see [[socket.peer_token]].
+    tokens: Map<i32, [u8; 32]>
+    /// Processes that have ended and how, if they are not told of by `SIGCHLD`: see [[bury]].
+    dead: Vec<(i32, u32)>
     next: Reload
     /// Processes that were told to end, and when to lose patience with them.
     leaving: Vec<(i32, u64)>
@@ -224,10 +237,19 @@ const MAX_NODES: u64 = 10_000
 /// What a node costs the kernel, besides its own memory: page tables, a process, a socket.
 const NODE_KB: u64 = 400
 
-const SIGINT: i32 = 2
+pub const SIGINT: i32 = 2
 const SIGKILL: i32 = 9
-const SIGTERM: i32 = 15
-const SIGCHLD: i32 = 17
+pub const SIGTERM: i32 = 15
+pub const SIGCHLD: i32 = if std.os.target() is .MacOs { 20 } else { 17 }
+const SIG_BLOCK: i32 = if std.os.target() is .MacOs { 1 } else { 0 }
+const SIG_UNBLOCK: i32 = if std.os.target() is .MacOs { 2 } else { 1 }
+const RLIMIT_NOFILE: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+
+/// What events of the poller belong to that are not about a descriptor. No peer has such a tag.
+const SIG_TAG: u64 = 0xffff_ffff
+const PROC_TAG: u64 = 0xffff_fffe
+/// A process ended, and the system does not say how.
+const NOBODY_KNOWS: u32 = 0xffff_ffff
 
 // ---- start and main loop ----
 
@@ -235,7 +257,7 @@ const SIGCHLD: i32 = 17
 pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let s = open(o) catch { std.os.Errno { code } => {
         let why = match code {
-            98 => "port ${o.port} is taken; is another `bloody serve` running? (--port N takes another)"
+            code if code == socket.IN_USE => "port ${o.port} is taken; is another `bloody serve` running? (--port N takes another)"
             22 => "`${o.address}` is not an IPv4 address"
             _ => "cannot listen on ${o.address}:${o.port} (error $code)"
         }
@@ -244,6 +266,7 @@ pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std
     } }
     if !o.sources.is_empty() && !s.source_files.tree(o.sources) {
         std.sys.Stdio.eprintln("bloody: there is no folder ${o.sources} to watch")
+        socket.remove_local(s.home.name)
         return 1
     }
     let port = socket.port_of(s.web_door())
@@ -255,23 +278,27 @@ pub fn run(o: Options) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std
         launch(mut s)
     } else if o.build.is_empty() {
         std.sys.Stdio.eprintln("bloody: there is no app at ${o.app}")
+        socket.remove_local(s.home.name)
         return 1
     }
     while !s.stop {
         for r in s.poller.wait(time_left(s)) { ready(mut s, r) }
+        bury(mut s)
         timers(mut s)
         explore_on(mut s)
+        bury(mut s)
         flush(mut s)
     }
     // Every node ends with us: see `node.launch`.
     let _ = try std.sys.Fs.remove_tree(s.stage)
+    socket.remove_local(s.home.name)
     0
 }
 
 priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fails { std.os.Errno } {
     more_files()
     let secret: Vec<u8> = Vec.filled(16, 0)
-    let _ = k.Sys.fill_random(mut secret, 0)
+    k.fill_random_host(mut secret)
     let name = "bloody-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
     let s = Server {
         options: o.clone()
@@ -288,6 +315,9 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
         template: -1
         template_pid: 0
         group: 0
+        life: -1
+        tokens: Map.new()
+        dead: []
         next: no_reload()
         leaving: []
         held: []
@@ -312,9 +342,8 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
     let local = socket.listen_local(name)?
     welcome(mut s, web, .WebDoor)
     welcome(mut s, local, .NodeDoor)
-    let set = signals([SIGINT, SIGTERM, SIGCHLD])
-    let _ = k.Sys.signal_mask(0, set, 0)
-    welcome(mut s, k.Sys.signal_file(-1, set, 0x8_0800)?, .Signals)
+    let told = catch_signals(s.poller, SIG_TAG)?
+    if told >= 0 { welcome(mut s, told, .Signals) }
     welcome(mut s, s.app_files.fd, .AppFiles)
     welcome(mut s, s.source_files.fd, .SourceFiles)
     watch_app(mut s)
@@ -322,28 +351,61 @@ priv fn open(o: Options) -> Server needs { k.Sys, std.sys.Fs, std.sys.Env } fail
 }
 
 /// The canvas is built into `web` next to our own binary.
-priv fn web_folder(o: Options) -> str needs { std.sys.Fs } {
-    let own = std.path.parent(std.sys.Fs.read_link("/proc/self/exe") ?? "") ?? ""
+priv fn web_folder(o: Options) -> str needs { k.Sys, std.sys.Fs } {
+    let own = std.path.parent(k.exe_path() ?? "") ?? ""
     let folder = if o.web.is_empty() { std.path.join(own, "web") } else { o.web.clone() }
     std.sys.Fs.resolve(folder) ?? folder
 }
 
 /// Every node costs a descriptor, and the usual limit is meant for smaller programs.
 pub fn more_files() needs { k.Sys } {
-    // RLIMIT_NOFILE: what applies now, then the most it may be raised to.
+    // What applies now, then the most it may be raised to.
     let limit: [u8; 16] = [0u8; 16]
-    let _ = k.Sys.file_limit(7, mut limit)
-    for i in 0..8u64 { limit[i] = limit[i + 8] }
-    let _ = k.Sys.set_limit(7, limit)
+    if k.Sys.file_limit(RLIMIT_NOFILE, mut limit) != 0 { return }
+    let now = std.bytes.load_u64_le(limit, 0)
+    let most = std.bytes.load_u64_le(limit, 8)
+    if std.os.target() is .MacOs {
+        // It says "as many as you like" there, and refuses more than this.
+        let allowed = k.sysctl_u64("kern.maxfilesperproc")
+        most = std.num.min(most, if allowed > 0 { allowed } else { 10240 })
+    }
+    if most <= now { return }
+    let new: std.bytes.Bytes = std.bytes.Bytes.new()
+    new.push_u64_le(most)
+    new.push_u64_le(std.bytes.load_u64_le(limit, 8))
+    let _ = k.Sys.set_limit(RLIMIT_NOFILE, new)
 }
 
+/// A `sigset_t` with these in it.
 pub fn signals(list: [i32]) -> Vec<u8> {
-    let set: Vec<u8> = Vec.filled(128, 0)
+    let set: Vec<u8> = Vec.filled(if std.os.target() is .MacOs { 4 } else { 128 }, 0)
     for n in list {
         let bit = (n - 1).to_u64()
         set[bit / 8] = set[bit / 8] | (1u8 << (bit % 8).to_u8())
     }
     set
+}
+
+/// Has the poller tell of what asks us to end, and of children that did, instead of ending us. On Linux
+/// by the descriptor that is returned, see [[signals_in]]; on macOS there is none (-1), and the poller
+/// tells of [[socket.SIGNAL]] with this tag.
+pub fn catch_signals(p: socket.Poller, tag: u64) -> i32 needs { k.Sys } fails { std.os.Errno } {
+    let list = [SIGINT, SIGTERM, SIGCHLD]
+    let set = signals(list)
+    let _ = k.Sys.signal_mask(SIG_BLOCK, set, 0)
+    if std.os.target() is .MacOs {
+        for n in list { p.watch_signal(n, tag) }
+        return -1
+    }
+    // SFD_NONBLOCK | SFD_CLOEXEC
+    k.Sys.signal_file(-1, set, 0x8_0800)?
+}
+/// The signals that a descriptor of [[catch_signals]] has to tell of.
+pub fn signals_in(fd: i32) -> Vec<i32> needs { k.Sys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = socket.read(fd, mut raw)
+    // Each is told in 128 bytes that begin with its number.
+    [std.bytes.load_u32_le(raw, i * 128).to_i32() for i in 0..(raw.len() / 128)]
 }
 
 priv fn Server.web_door(s: Server) -> i32 {
@@ -370,6 +432,11 @@ priv fn timers(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, st
 }
 
 priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if (r.what & socket.SIGNAL) != 0 { return signal(mut s, [r.ident.to_i32()]) }
+    if (r.what & socket.PROC_EXIT) != 0 {
+        s.dead.push((r.ident.to_i32(), if r.data < 0 { NOBODY_KNOWS } else { r.data.to_u32() }))
+        return
+    }
     let fd = (r.tag & 0xffff_ffff).to_i32()
     let i = fd.to_u64()
     if i >= s.peers.len() || s.peers[i].serial.to_u64() != r.tag >> 32 { return }
@@ -381,9 +448,9 @@ priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, k.Call,
             }
         }
         .NodeDoor => {
-            while socket.accept(fd) is .Some(new) { welcome(mut s, new, .Stranger) }
+            while socket.accept(fd) is .Some(new) { let_in(mut s, new) }
         }
-        .Signals => signal(mut s, fd)
+        .Signals => signal(mut s, signals_in(fd))
         .AppFiles => app_changed(mut s)
         .SourceFiles => sources_changed(mut s)
         .BuildOutput => read_build(mut s, fd)
@@ -413,6 +480,7 @@ priv fn nobody() -> Peer {
         raw: std.bytes.Bytes.new()
         inbox: link.Inbox.new()
         pid: 0
+        user: 0xffff_ffff
         node: 0
         reader: websocket.Reader.new()
         sent: 0
@@ -430,6 +498,16 @@ priv fn welcome(mut s: Server, fd: i32, kind: Kind) needs { k.Sys } {
     s.serials += 1
     s.peers[fd.to_u64()] = Peer { kind, fd, serial: s.serials, ..nobody() }
     s.poller.add(fd, socket.READ, tag(s, fd))
+}
+
+/// The same for a process that wants to be a node. macOS forgets who it is when it ends, which may be
+/// soon, so that is the first thing to ask.
+priv fn let_in(mut s: Server, fd: i32) needs { k.Sys } {
+    let (pid, user) = socket.peer(fd)
+    welcome(mut s, fd, .Stranger)
+    s.peers[fd.to_u64()].pid = pid
+    s.peers[fd.to_u64()].user = user
+    if user == k.Sys.getuid() && socket.peer_token(fd) is .Some(t) { s.tokens.insert(pid, t) }
 }
 
 priv fn tag(s: Server, fd: i32) -> u64 { s.peers[fd.to_u64()].serial.to_u64() << 32 | fd.to_u64() }
@@ -953,6 +1031,8 @@ priv fn afford(mut s: Server, wanted: u32) -> u32 needs { k.Sys, std.sys.Fs } {
     n.to_u32()
 }
 
+priv fn put_down(s: Server, pid: i32) needs { k.Sys } { socket.put_down(pid, s.tokens.get_cloned(pid)) }
+
 /// Ends the process behind a node, and forgets it before it can be missed.
 priv fn end_process(mut s: Server, id: u32) needs { k.Sys } {
     let at = id.to_u64()
@@ -962,7 +1042,7 @@ priv fn end_process(mut s: Server, id: u32) needs { k.Sys } {
     s.nodes[at].pid = 0
     if pid > 0 {
         let _ = s.owners.remove(pid)
-        let _ = k.Sys.kill(pid, SIGKILL)
+        put_down(s, pid)
     }
 }
 
@@ -1006,7 +1086,7 @@ priv fn adopt(mut s: Server, a: Arrival, fork_us: u32) needs { k.Sys } {
     let at = a.node.to_u64()
     if !is_open(s, a.node) {
         dismiss(mut s, a.fd)
-        let _ = k.Sys.kill(a.pid, SIGKILL)
+        put_down(s, a.pid)
         return
     }
     end_process(mut s, a.node)
@@ -1045,7 +1125,7 @@ priv fn lose(mut s: Server, id: u32, why: str) needs { k.Sys, std.sys.Fs } {
 priv fn find_stillborn(mut s: Server, now: u64) needs { k.Sys, std.sys.Fs } {
     s.start_due = NEVER
     for p in s.leaving {
-        if now >= p.1 { let _ = k.Sys.kill(p.0, SIGKILL) } else { s.start_due = std.num.min(s.start_due, p.1) }
+        if now >= p.1 { put_down(s, p.0) } else { s.start_due = std.num.min(s.start_due, p.1) }
     }
     s.leaving = [p for p in s.leaving if now < p.1]
     // While there is no build at all, nodes wait for the first one.
@@ -1100,10 +1180,13 @@ priv fn act(mut s: Server, fd: i32) needs { k.Sys, std.sys.Fs } {
 
 /// The first message of a process: who it is.
 priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.Fs } {
-    let (pid, user) = socket.peer(fd)
+    let pid = s.peers[fd.to_u64()].pid
+    let user = s.peers[fd.to_u64()].user
     let b = m.body.view_of()
-    // Any program on this machine can find the socket. Only our own processes know the secret.
-    if user != k.Sys.getuid() || b.len() < 21 || !(b[0..16] == s.home.secret.view_of()) {
+    // Any program on this machine can find the socket. Only our own processes know the secret. If one of
+    // them has ended, macOS does not say any more whose it was, but its last words are worth hearing.
+    let ours = user == k.Sys.getuid() || (std.os.target() is .MacOs && socket.is_unknown(user))
+    if !ours || b.len() < 21 || !(b[0..16] == s.home.secret.view_of()) {
         dismiss(mut s, fd)
         return
     }
@@ -1120,8 +1203,15 @@ priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sy
         return
     }
     let a = Arrival { node: std.bytes.load_u32_le(b, 20), fd, pid, state: b[24], why: std.text.from_utf8_lossy(b[29..]) }
-    s.peers[fd.to_u64()].pid = pid
+    if pid <= 0 {
+        // It ended before we could ask who it is.
+        dismiss(mut s, fd)
+        if build == s.running && is_open(s, a.node) && s.nodes[a.node.to_u64()].state == wire.STARTING { lose(mut s, a.node, "the process of this node ended as soon as it had started") }
+        return
+    }
     s.peers[fd.to_u64()].node = a.node
+    // The template is a child of ours everywhere, and `SIGCHLD` says more.
+    if a.node != link.TEMPLATE && !s.poller.watch_pid(pid, PROC_TAG) { s.dead.push((pid, NOBODY_KNOWS)) }
     let coming = s.next.stage != Stage.Quiet && build == s.next.build
     if a.node == link.TEMPLATE && coming {
         s.peers[fd.to_u64()].kind = .Template
@@ -1134,7 +1224,7 @@ priv fn introduce(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sy
     } else {
         // Left over from a reload that was given up.
         dismiss(mut s, fd)
-        let _ = k.Sys.kill(pid, SIGKILL)
+        put_down(s, pid)
     }
 }
 
@@ -1174,22 +1264,30 @@ priv fn fell_short(mut s: Server, b: Vec<u8>) needs { k.Sys } {
 }
 
 /// Something ended: a node's process, a launch or a build. Or the user wants us to end.
-priv fn signal(mut s: Server, fd: i32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = socket.read(fd, mut raw)
-    for i in 0..(raw.len() / 128) {
-        let n = std.bytes.load_u32_le(raw, i * 128).to_i32()
-        if n == SIGINT || n == SIGTERM { s.stop = true }
-    }
+priv fn signal(mut s: Server, which: [i32]) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    for n in which { if n == SIGINT || n == SIGTERM { s.stop = true } }
     while true {
         let status: [u8; 4] = [0u8; 4]
         let pid = k.Sys.reap(-1, mut status, 1)
         if pid <= 0 { return }
         ended(mut s, pid, std.bytes.load_u32_le(status, 0))
+        let _ = s.tokens.remove(pid)
+    }
+}
+
+/// What [[signal]] does for our children, for the other processes of ours, on macOS. It waits until all
+/// events have been looked at: they may have been what a process said before it ended.
+priv fn bury(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    while !s.dead.is_empty() {
+        for (pid, status) in std.mem.take(mut s.dead) {
+            ended(mut s, pid, status)
+            let _ = s.tokens.remove(pid)
+        }
     }
 }
 
 priv fn how(status: u32) -> str {
+    if status == NOBODY_KNOWS { return "by itself, or because the system killed it" }
     if (status & 0x7f) == 0 { return "with status ${(status >> 8) & 0xff}" }
     if (status & 0x7f) == 9 { "because the system killed it, perhaps for lack of memory" } else { "with signal ${status & 0x7f}" }
 }
@@ -1217,7 +1315,7 @@ priv fn ended(mut s: Server, pid: i32, status: u32) needs { std.Unsafe, k.Sys, k
 priv fn hear_strangers(mut s: Server) needs { k.Sys, std.sys.Fs } {
     for i in 0..s.peers.len() {
         if s.peers[i].kind == Kind.NodeDoor {
-            while socket.accept(s.peers[i].fd) is .Some(new) { welcome(mut s, new, .Stranger) }
+            while socket.accept(s.peers[i].fd) is .Some(new) { let_in(mut s, new) }
         }
     }
     for i in 0..s.peers.len() {
@@ -1234,6 +1332,7 @@ priv fn no_reload() -> Reload {
         fd: -1
         pid: 0
         group: 0
+        life: -1
         changed: 0
         writing: false
         due: NEVER
@@ -1315,8 +1414,17 @@ priv fn launch(mut s: Server) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, st
     s.next.stage = .Launching
     s.next.due = std.perf.now_ns() + LAUNCH_LIMIT
     let into = std.path.join(s.stage, "${s.home.build}")
-    let pid = k.Sys.fork()
-    if pid == 0 { node.launch(s.home, s.options.app, into) }
+    let none: (i32, i32) = (-1, -1)
+    let mac = std.os.target() is .MacOs
+    let (held, life) = if mac { socket.pipe(false) } else { none }
+    let pid = if mac && held < 0 { -1 } else { k.Sys.fork() }
+    if pid == 0 {
+        // Where it looks for it; what else it has from us it closes.
+        if held >= 0 { let _ = k.Sys.duplicate(held, 3) }
+        node.launch(s.home, s.options.app, into)
+    }
+    if held >= 0 { let _ = k.Sys.close(held) }
+    s.next.life = life
     if pid < 0 {
         reload_failed(mut s, "the system allows no more processes", false)
         return
@@ -1368,7 +1476,7 @@ priv fn arrived(mut s: Server, a: Arrival) needs { k.Sys, std.sys.Fs } {
     let id = a.node
     if s.next.stage != Stage.Playing || !s.next.missing.remove(id) {
         dismiss(mut s, a.fd)
-        let _ = k.Sys.kill(a.pid, SIGKILL)
+        put_down(s, a.pid)
         return
     }
     // The first build has nothing to be worse than.
@@ -1395,8 +1503,10 @@ priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
     let old = s.running
     let old_template = s.template
     let old_group = s.group
+    let old_life = s.life
     s.running = next.build
     s.group = next.group
+    s.life = next.life
     s.template = next.fd
     s.template_pid = next.pid
     s.status.version += 1
@@ -1421,6 +1531,7 @@ priv fn commit(mut s: Server) needs { k.Sys, std.sys.Fs } {
     }
     if old_template >= 0 { dismiss(mut s, old_template) }
     if old_group > 0 { let _ = k.Sys.kill(-old_group, SIGKILL) }
+    if old_life >= 0 { let _ = k.Sys.close(old_life) }
     if old != 0 { let _ = try std.sys.Fs.remove_tree(std.path.join(s.stage, "$old")) }
     status_now(mut s)
     release(mut s)
@@ -1439,6 +1550,7 @@ priv fn abandon(mut s: Server) needs { k.Sys, std.sys.Fs } {
     let next = std.mem.replace(mut s.next, no_reload())
     if next.fd >= 0 { dismiss(mut s, next.fd) }
     if next.group > 0 { let _ = k.Sys.kill(-next.group, SIGKILL) }
+    if next.life >= 0 { let _ = k.Sys.close(next.life) }
     for a in next.arrivals { dismiss(mut s, a.fd) }
     release(mut s)
 }
@@ -1512,11 +1624,11 @@ priv fn run_shell(command: str, out: i32) needs { k.Sys } {
     let _ = k.Sys.set_group(0, 0)
     let _ = k.Sys.duplicate(out, 1)
     let _ = k.Sys.duplicate(out, 2)
-    let _ = k.Sys.signal_mask(1, signals([SIGINT, SIGTERM, SIGCHLD]), 0)
+    let _ = k.Sys.signal_mask(SIG_UNBLOCK, signals([SIGINT, SIGTERM, SIGCHLD]), 0)
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
     text.push_str("/bin/sh\0-c\0$command\0")
     // exec wants pointers, so everything goes to memory whose address we know.
-    let at = k.Sys.mmap(0, k.round_up(text.len() + 64, k.PAGE), k.PROT_RW, 0x22, -1, 0)
+    let at = k.Sys.mmap(0, k.round_up(text.len() + 64, k.PAGE), k.PROT_RW, k.MAP_ANON_PRIV, -1, 0)
     k.put_bytes(at + 32, text)
     let args: std.bytes.Bytes = std.bytes.Bytes.new()
     for p in [at + 32, at + 40, at + 43, 0] { args.push_u64_le(p) }

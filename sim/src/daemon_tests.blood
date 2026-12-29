@@ -66,6 +66,133 @@ test "signs are one more member of a tree, which nav passes over" {
     assert nav.decode_tree(json)? == t
 }
 
+test "an address begins with its family, on macOS with its length" {
+    assert socket.inet_address("127.0.0.1", 8123, false)?.into_vec() == [2u8, 0, 31, 187, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert socket.inet_address("127.0.0.1", 8123, true)?.into_vec() == [16u8, 2, 31, 187, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try socket.inet_address("localhost", 1, true)).is_err() && (try socket.inet_address("1.2.3.256", 1, false)).is_err()
+    assert socket.file_address("/a", false)?.into_vec() == [1u8, 0, 47, 97, 0]
+    assert socket.file_address("/a", true)?.into_vec() == [5u8, 1, 47, 97, 0]
+    let long = "a".repeat(103)
+    assert socket.file_address(long, true)?.view_of()[0] == 106
+    assert (try socket.file_address("${long}b", true)).is_err() && (try socket.file_address("${long}b", false)).is_ok()
+}
+
+test "a name has a short place in the file system" {
+    assert socket.local_path("bloody-1-2") == "/tmp/b-bloody-1-2.s"
+    let far = socket.local_path("/var/folders/${"x".repeat(200)}/a.sock")
+    assert far.len() < 40 && far.starts_with("/tmp/b-") && !far[7..].contains("/")
+    assert far == socket.local_path("/var/folders/${"x".repeat(200)}/a.sock") && far != socket.local_path("/var/folders/${"x".repeat(200)}/b.sock")
+}
+
+priv fn ready_for(e: socket.Event) -> u32 { if socket.readiness(e) is .Some(r) { r.what } else { 0 } }
+
+test "events of kqueue are read as those of epoll" {
+    let b = socket.kevent(7, socket.EVFILT_WRITE, socket.EV_ADD, 5, 0x1_0000_0007)
+    // EV_RECEIPT comes with every change.
+    assert b.into_vec() == [7u8, 0, 0, 0, 0, 0, 0, 0, 254, 255, 0x41, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0]
+    let e = socket.read_event(socket.kevent(7, socket.EVFILT_READ, 0, 0, 9))
+    assert e.ident == 7 && e.filter == socket.EVFILT_READ && e.tag == 9
+    assert ready_for(e) == socket.READ
+    assert ready_for(socket.Event { flags: socket.EV_EOF, ..e }) == socket.READ | socket.HANG_UP
+    assert ready_for(socket.Event { filter: socket.EVFILT_WRITE, ..e }) == socket.WRITE
+    assert ready_for(socket.Event { flags: socket.EV_ERROR, ..e }) == 0
+    let .Some(s) = socket.readiness(socket.Event { ident: 15, filter: socket.EVFILT_SIGNAL, data: 1, ..e }) else { assert false; return }
+    assert s.what == socket.SIGNAL && s.ident == 15 && s.tag == 9
+    let known = socket.Event { ident: 99, filter: socket.EVFILT_PROC, fflags: socket.NOTE_EXIT | socket.NOTE_EXITSTATUS, data: 256, ..e }
+    let .Some(p) = socket.readiness(known) else { assert false; return }
+    assert p.what == socket.PROC_EXIT && p.ident == 99 && p.data == 256
+    let .Some(q) = socket.readiness(socket.Event { fflags: socket.NOTE_EXIT, data: 0, ..known }) else { assert false; return }
+    assert q.data == -1
+}
+
+test "a poller tells who has something to read, room to write, or hung up" {
+    provide { std.sys.Host } { provide { k.Sys } {
+        let name = "bloody-test-${k.Sys.getpid()}"
+        let door = socket.listen_local(name)?
+        let p = socket.Poller.open()?
+        p.add(door, socket.READ, 1)
+        assert p.wait(0).is_empty()
+        let there = socket.connect_local(name)?
+        let first = p.wait(1000)
+        assert first.len() == 1 && first[0].tag == 1 && (first[0].what & socket.READ) != 0
+        let .Some(here) = socket.accept(door) else { assert false; return }
+        assert socket.accept(door) is .None
+        assert socket.peer(here) == (k.Sys.getpid(), k.Sys.getuid())
+        assert socket.peer_token(here).is_some() == (std.os.target() is .MacOs)
+        p.add(here, socket.READ, 2)
+        assert p.wait(0).is_empty() && !socket.wait_one(here, 0)
+        p.change(here, socket.READ | socket.WRITE, 3)
+        let room = p.wait(1000)
+        assert room.len() == 1 && room[0].tag == 3 && room[0].what == socket.WRITE
+        p.change(here, socket.READ, 4)
+        assert p.wait(0).is_empty()
+        assert socket.send_all(there, [1, 2, 3])
+        let some = p.wait(1000)
+        assert some.len() == 1 && some[0].tag == 4 && some[0].what == socket.READ
+        assert socket.wait_one(here, 0)
+        let _ = k.Sys.close(there)
+        assert (p.wait(1000)[0].what & socket.HANG_UP) != 0
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert socket.read(here, mut got) is .Some && got.into_vec() == [1u8, 2, 3]
+        let none: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert socket.read(here, mut none) is .End
+        p.drop(here)
+        assert p.wait(0).is_empty()
+        for fd in [here, door] { let _ = k.Sys.close(fd) }
+        socket.remove_local(name)
+        assert (try socket.connect_local(name)).is_err()
+    } }
+}
+
+/// What a watch tells, each path once. Not everything comes at once everywhere.
+priv fn told(mut w: watch.Watch) -> Vec<str> needs { k.Sys, std.sys.Fs } {
+    let out: Vec<str> = []
+    for _ in 0..5 {
+        if !socket.wait_one(w.fd, 50 * MS) { break }
+        for c in w.changes() { if !out.contains(c.path) { out.push(c.path.clone()) } }
+    }
+    out.sort()
+    out
+}
+
+test "a watch tells which files come, change and go" {
+    provide { std.sys.Host } { provide { k.Sys } {
+        let at = "/tmp/bloody-watch-test-${k.Sys.getpid()}"
+        std.sys.Fs.make_dir_all("$at/old")?
+        std.sys.Fs.make_dir_all("$at/.hidden")?
+        std.sys.write_text("$at/old/a", "1")?
+        let w = watch.Watch.open(true)?
+        assert w.tree(at) && !w.folder("$at/nowhere")
+        assert told(mut w).is_empty()
+        std.sys.write_text("$at/b", "1")?
+        assert told(mut w).contains("$at/b")
+        std.sys.write_text("$at/.hidden/x", "1")?
+        assert told(mut w).is_empty()
+        std.sys.Fs.make_dir_all("$at/new")?
+        assert told(mut w) == ["$at/new"]
+        std.sys.write_text("$at/new/c", "1")?
+        assert told(mut w).contains("$at/new/c")
+        // A new file under the name of an old one, twice: the new one is watched, too.
+        for _ in 0..2 {
+            std.sys.write_text("$at/.tmp", "22")?
+            std.sys.Fs.rename("$at/.tmp", "$at/old/a")?
+            assert told(mut w).contains("$at/old/a")
+        }
+        std.sys.Fs.remove("$at/old/a")?
+        assert told(mut w) == ["$at/old/a"]
+        std.sys.Fs.remove_tree("$at/new")?
+        assert told(mut w).contains("$at/new")
+        std.sys.Fs.remove_tree(at)?
+        let _ = k.Sys.close(w.fd)
+    } }
+}
+
+test "only what cannot change a phone leaves its tree as it was" {
+    for kind in [FORK, ACT, RELAUNCH, PROBE_SEED] { assert !is_harmless(kind, false) }
+    for kind in [METRICS, SHOT, EXPLORE_ACTS] { assert is_harmless(kind, false) }
+    assert is_harmless(TREE, true) && !is_harmless(TREE, false)
+}
+
 const APP: str = "fixtures/swiftui/Tasks/release/Tasks.app"
 
 /// Asks and waits for the answer.
@@ -94,7 +221,8 @@ test "phones are launched, copied, used and closed over a socket" {
         if pid == 0 { k.Sys.exit_now(run(APP, path).to_i32()) }
         let fd: i32 = -1
         for _ in 0..500 {
-            if (try socket.connect_local(path)) is .Ok(found) { fd = found; break }
+            // On macOS there is only the file.
+            if (if std.os.target() is .MacOs { try socket.connect_file(path) } else { try socket.connect_local(path) }) is .Ok(found) { fd = found; break }
             let _ = socket.wait_one(-1, 10 * MS)
         }
         assert fd >= 0
@@ -108,6 +236,11 @@ test "phones are launched, copied, used and closed over a socket" {
         // Only the copy has gone on.
         assert tree(fd, two)?.find_indices(nav.button("Save")).len() == 1
         assert tree(fd, one)?.nodes == before.nodes
+        // Asked again it says the same, until something has happened.
+        let known = asked(fd, TREE, two, "\u{1}")
+        assert asked(fd, TREE, two, "\u{1}") == known
+        let _ = asked(fd, ACT, two, nav.encode_act(nav.Act.Tap(nav.button("Cancel"))))
+        assert asked(fd, TREE, two, "\u{1}") != known
         let b = number(two)
         b.push_str(nav.encode_act(nav.Act.Tap(nav.button("Nope"))))
         let no = ask(fd, ACT, b)

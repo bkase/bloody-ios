@@ -1,4 +1,8 @@
-/// Which files change, as Linux tells it (inotify).
+/// Which files change, as Linux tells it (inotify), or macOS (kqueue).
+///
+/// macOS only says that something in a folder came or went, not what, and says nothing of what is
+/// written to the files in it. So there every file is watched by itself, and a folder that changed is
+/// compared with what was in it before.
 namespace watch
 
 const MODIFY: u32 = 0x2
@@ -29,15 +33,33 @@ pub struct Watch {
     priv folders: Map<i32, str>
     /// Whether to leave out hidden folders and those builds write to.
     priv sources: bool
+    /// On macOS, by descriptor: every folder and file that is watched; and the descriptor of each path.
+    priv seen: Map<i32, Seen>
+    priv places: Map<str, i32>
+    priv serials: u64
+}
+
+/// Something that macOS watches for us.
+priv struct Seen {
+    path: str
+    folder: bool
+    /// Tells it from an earlier one with the same descriptor.
+    serial: u64
+    /// What was in the folder.
+    names: Set<str>
+    /// Length and time of the file.
+    print: (u64, i64)
 }
 
 pub fn Watch.open(sources: bool) -> Watch needs { k.Sys } fails { std.os.Errno } {
     // IN_NONBLOCK | IN_CLOEXEC
-    Watch { fd: k.Sys.watch_open(0x8_0800)?, folders: Map.new(), sources }
+    let fd = if std.os.target() is .MacOs { socket.new_queue()? } else { k.Sys.watch_open(0x8_0800)? }
+    Watch { fd, folders: Map.new(), sources, seen: Map.new(), places: Map.new(), serials: 0 }
 }
 
 /// Watches one folder, not what is in the folders inside. False if there is no such folder.
-pub fn Watch.folder(mut w: Watch, path: str) -> bool needs { k.Sys } {
+pub fn Watch.folder(mut w: Watch, path: str) -> bool needs { k.Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return look_into(mut w, path) }
     let n = k.Sys.watch_add(w.fd, std.bytes.of_str("$path\0"), ALL | FOLDERS_ONLY)
     if n >= 0 { w.folders.insert(n, path.clone()) }
     n >= 0
@@ -47,10 +69,12 @@ pub fn Watch.folder(mut w: Watch, path: str) -> bool needs { k.Sys } {
 pub fn Watch.tree(mut w: Watch, path: str) -> bool needs { k.Sys, std.sys.Fs } {
     if !w.folder(path) { return false }
     for e in std.sys.Fs.list(path) ?? [] {
-        if e.kind is .Dir && !(w.sources && (e.name.starts_with(".") || is_output(e.name))) { let _ = w.tree(std.path.join(path, e.name)) }
+        if e.kind is .Dir && !is_left_out(w, e.name) { let _ = w.tree(std.path.join(path, e.name)) }
     }
     true
 }
+
+priv fn is_left_out(w: Watch, name: str) -> bool { w.sources && (name.starts_with(".") || is_output(name)) }
 
 priv fn is_output(name: str) -> bool {
     for o in OUTPUT {
@@ -62,6 +86,7 @@ priv fn is_output(name: str) -> bool {
 /// Everything that changed since the last call. A folder counts as changed when it goes away, and
 /// when nobody knows what happened in it.
 pub fn Watch.changes(mut w: Watch) -> Vec<Change> needs { k.Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return changes_by_queue(mut w) }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     while socket.read(w.fd, mut raw) is .Some {}
     let out: Vec<Change> = []
@@ -81,6 +106,118 @@ pub fn Watch.changes(mut w: Watch) -> Vec<Change> needs { k.Sys, std.sys.Fs } {
         let path = if end == 0 { folder } else { std.path.join(folder, std.text.from_utf8_lossy(name[0..end])) }
         if (what & IS_FOLDER) != 0 && (what & (CREATE | 0x80)) != 0 { let _ = w.tree(path) }
         out.push(Change { path, writing: (what & MODIFY) != 0 && (what & CLOSE_WRITE) == 0 })
+    }
+    out
+}
+
+// ---- macOS ----
+
+const NOTE_DELETE: u32 = 0x1
+const NOTE_WRITE: u32 = 0x2
+const NOTE_EXTEND: u32 = 0x4
+const NOTE_ATTRIB: u32 = 0x8
+const NOTE_RENAME: u32 = 0x20
+const NOTES: u32 = NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME
+
+/// Has the queue tell of a file or a folder. False if it cannot be opened.
+priv fn note(mut w: Watch, path: str, folder: bool) -> bool needs { k.Sys, std.sys.Fs } {
+    forget(mut w, path)
+    let fd = k.Sys.mac_open_evtonly("$path\0")
+    if fd < 0 { return false }
+    w.serials += 1
+    if socket.submit(w.fd, socket.kevent(fd.to_u64(), socket.EVFILT_VNODE, socket.EV_ADD | socket.EV_ENABLE | socket.EV_CLEAR, NOTES, w.serials)) != 0 {
+        let _ = k.Sys.close(fd)
+        return false
+    }
+    // Only now, so that whatever is written after this look is told.
+    let print = print_of(path)
+    w.seen.insert(fd, Seen { path: path.clone(), folder, serial: w.serials, names: Set.new(), print })
+    w.places.insert(path.clone(), fd)
+    true
+}
+
+priv fn forget(mut w: Watch, path: str) needs { k.Sys } {
+    let .Some(fd) = w.places.remove(path) else { return }
+    let _ = w.seen.remove(fd)
+    // The queue forgets it with that.
+    let _ = k.Sys.close(fd)
+}
+/// The same for everything inside, too.
+priv fn forget_tree(mut w: Watch, path: str) needs { k.Sys } {
+    let fd = w.places.get_cloned(path) ?? return
+    if w.seen.get_view(fd) is .Some(it) && !it.folder { return forget(mut w, path) }
+    let inside = "$path/"
+    for p in w.places.keys() { if p == path || p.starts_with(inside) { forget(mut w, p) } }
+}
+
+priv fn print_of(path: str) -> (u64, i64) needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(s) { (s.len, s.modified.ns) } else { (0, 0) } }
+
+/// Watches a folder and the files in it. False if there is no such folder.
+priv fn look_into(mut w: Watch, path: str) -> bool needs { k.Sys, std.sys.Fs } {
+    if (try std.sys.Fs.list(path)) is .Err(_) { return false }
+    // Of one that is watched already, only [[changes_by_queue]] may take note of what is new.
+    if w.places.contains(path) { return true }
+    if !note(mut w, path, true) { return false }
+    // From here on nothing that comes is missed.
+    let _ = compare(mut w, path)
+    true
+}
+
+/// What has come to a folder and gone from it since the last time, with whether it is a folder that came.
+/// Files that came are watched from now on, those that went no longer.
+priv fn compare(mut w: Watch, path: str) -> Vec<(str, bool)> needs { k.Sys, std.sys.Fs } {
+    let fd = w.places.get_cloned(path) ?? return []
+    let before = (w.seen.get_cloned(fd) ?? return []).names
+    let names: Set<str> = Set.new()
+    let out: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(path) ?? [] {
+        let at = std.path.join(path, e.name)
+        // Others, such as pipes, could keep us waiting. A link is there or not, that is all.
+        if e.kind is .File && !w.places.contains(at) { let _ = note(mut w, at, false) }
+        if !before.contains(e.name) { out.push((at, e.kind is .Dir)) }
+        names.insert(e.name.clone())
+    }
+    for name in before.items_view() {
+        if names.contains(name) { continue }
+        let at = std.path.join(path, name)
+        forget_tree(mut w, at)
+        out.push((at, false))
+    }
+    if w.seen.remove(fd) is .Some(old) { w.seen.insert(fd, Seen { names, ..old }) }
+    out
+}
+
+priv fn changes_by_queue(mut w: Watch) -> Vec<Change> needs { k.Sys, std.sys.Fs } {
+    let out: Vec<Change> = []
+    while true {
+        let all = socket.events(w.fd, 0)
+        if all.is_empty() { return out }
+        for e in all {
+            let fd = e.ident.to_i32()
+            let .Some(it) = w.seen.get_cloned(fd) else { continue }
+            if it.serial != e.tag { continue }
+            if (e.fflags & (NOTE_DELETE | NOTE_RENAME)) != 0 {
+                // What it was is gone. Something else may have the name by now: many programs write a
+                // new file and give it the name of the old one.
+                forget_tree(mut w, it.path)
+                if it.folder {
+                    // As when it comes to a folder that is watched.
+                    if w.places.contains(std.path.parent(it.path) ?? "") { let _ = w.tree(it.path) }
+                } else if (try std.sys.Fs.stat(it.path)) is .Ok(s) && s.kind is .File { let _ = note(mut w, it.path, false) }
+                out.push(Change { path: it.path.clone(), writing: false })
+            } else if it.folder {
+                for (path, folder) in compare(mut w, it.path) {
+                    if folder && !is_left_out(w, bundle.file_name(path)) { let _ = w.tree(path) }
+                    out.push(Change { path: path.clone(), writing: false })
+                }
+            } else {
+                let print = print_of(it.path)
+                // Another link to a file, or another owner, is told like this too, and is no change.
+                if (e.fflags & (NOTE_WRITE | NOTE_EXTEND)) == 0 && print == it.print { continue }
+                w.seen.insert(fd, Seen { print, ..it.clone() })
+                out.push(Change { path: it.path.clone(), writing: false })
+            }
+        }
     }
     out
 }

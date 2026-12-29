@@ -3,7 +3,8 @@
 /// ask for phones, do things to them and look at them, all over one socket.
 ///
 /// The socket is there under PATH twice, as a file and as a name that only this kernel knows (where the
-/// address begins with a zero byte). Only programs of the same user are answered. A frame is
+/// address begins with a zero byte); macOS has only files. Only programs of the same user are answered. A
+/// frame is
 ///
 ///     length u32, kind u8, body            all numbers little-endian; the length is that of kind and body
 ///
@@ -74,12 +75,12 @@ const PATIENCE: u64 = 60_000 * MS
 /// Nobody has a request as long as this.
 const MOST: u64 = 64 * 1024 * 1024
 
-const SIGINT: i32 = 2
-const SIGKILL: i32 = 9
-const SIGTERM: i32 = 15
-const SIGCHLD: i32 = 17
-const PDEATHSIG: i32 = 1
-const CLOSE_RANGE: i64 = 436
+const SIGCHLD: i32 = serve.SIGCHLD
+
+/// What events of the poller belong to that are not about a descriptor. No peer has such a tag.
+const SIG_TAG: u64 = 0xffff_ffff
+const PROC_TAG: u64 = 0xffff_fffe
+const PARENT_TAG: u64 = 0xffff_fffd
 
 /// What `METRICS` answers.
 @derive(Eq, Show, std.Json)
@@ -209,6 +210,8 @@ priv struct Phone {
     /// Its process, or -1 and 0 while there is none.
     fd: i32
     pid: i32
+    /// What macOS calls that, see [[socket.peer_token]].
+    token: Option<[u8; 32]>
     /// Whose copy it is, until it has said hello.
     from: Option<u32>
     job: Option<Job>
@@ -216,6 +219,8 @@ priv struct Phone {
     /// Why it is no more, if it is no more.
     gone: Option<nav.NavError>
     words: str
+    /// Its last answers to `TREE`, without and with `aside`, as long as nothing has happened to it since.
+    trees: [Option<Vec<u8>>; 2]
 }
 
 priv struct Server {
@@ -232,6 +237,9 @@ priv struct Server {
     busy: Vec<u32>
     stop: bool
     status: u8
+    /// On macOS, the end to write of a pipe whose other end all phones have, or -1: nothing is ever
+    /// written, but when it closes, because we are gone, they end.
+    life: i32
 }
 
 priv fn nobody() -> Peer { Peer { kind: Kind.Nobody, serial: 0, out: socket.Outbox.new(), blocked: false, raw: std.bytes.Bytes.new(), inbox: link.Inbox.new(), asked: false, node: 0 } }
@@ -243,53 +251,75 @@ pub fn run(app: str, path: str) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.
         return 1
     }
     let s = open(app, path) catch { std.os.Errno { code } => {
-        std.sys.Stdio.eprintln("bloody: ${if code == 98 { "something else is at $path already" } else { "cannot listen at $path (error $code)" }}")
+        std.sys.Stdio.eprintln("bloody: ${if code == socket.IN_USE { "something else is at $path already" } else { "cannot listen at $path (error $code)" }}")
         return 1
     } }
-    let pid = k.Sys.fork()
+    let none: (i32, i32) = (-1, -1)
+    let mac = std.os.target() is .MacOs
+    let (held, life) = if mac { socket.pipe(false) } else { none }
+    let pid = if mac && held < 0 { -1 } else { k.Sys.fork() }
     if pid == 0 {
+        if held >= 0 { let _ = k.Sys.duplicate(held, LIFELINE) }
         launch(s.home, app)
         crash.leave(1)
     }
+    if held >= 0 { let _ = k.Sys.close(held) }
+    s.life = life
     if pid < 0 {
         std.sys.Stdio.eprintln("bloody: ${NO_MORE}")
         s.stop = true
         s.status = 1
     }
+    if mac { end_with_parent(mut s) }
     while !s.stop {
         for r in s.poller.wait(if s.busy.is_empty() { -1 } else { 1000 }) { ready(mut s, r) }
         out_of_patience(mut s)
     }
     // Whoever still computes hears of nothing. The rest, copies nobody has heard of, end with us: see [[join]].
-    for p in s.phones { if p.pid > 0 && p.fd >= 0 { let _ = k.Sys.kill(p.pid, SIGKILL) } }
+    for p in s.phones { if p.fd >= 0 { socket.put_down(p.pid, p.token) } }
+    if s.life >= 0 { let _ = k.Sys.close(s.life) }
     let _ = try std.sys.Fs.remove(path)
+    socket.remove_local(s.home.name)
     s.status
+}
+/// Whoever started us on Linux can have us end with them (`PR_SET_PDEATHSIG`): a test that fails does not
+/// clean up. On macOS we have to look after that ourselves.
+priv fn end_with_parent(mut s: Server) needs { std.Unsafe, k.Sys, k.Call } {
+    // RTLD_DEFAULT is -2.
+    let ask = k.Sys.dlsym(0xffff_ffff_ffff_fffe, c"getppid".as_ptr())
+    if ask == 0 { return }
+    let parent = k.Call.call8(ask, 0, 0, 0, 0, 0, 0, 0, 0).to_u32().to_i32()
+    // The first process never ends. It is our parent if we were meant to stay.
+    if parent > 1 && !s.poller.watch_pid(parent, PARENT_TAG) { s.stop = true }
 }
 const NO_MORE: str = "the system allows no more processes"
 
 priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { std.os.Errno } {
     serve.more_files()
     let secret: Vec<u8> = Vec.filled(16, 0)
-    let _ = k.Sys.fill_random(mut secret, 0)
+    k.fill_random_host(mut secret)
     let name = "bloody-daemon-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
-    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, busy: [], stop: false, status: 0 }
-    // First the name that goes away with whoever has it: if that is free, nobody listens to the file, either.
-    let door = socket.listen_local(path)?
-    if (try std.sys.Fs.stat(path)) is .Ok(found) {
-        // A socket that somebody has left behind, and nothing else.
-        if (found.mode & 0xf000) != 0xc000 { fail std.os.Errno { code: 98 } }
-        let _ = try std.sys.Fs.remove(path)
+    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, busy: [], stop: false, status: 0, life: -1 }
+    if std.os.target() is .MacOs {
+        // There are only files, so whether somebody listens to this one has to be tried.
+        if (try socket.connect_file(path)) is .Ok(fd) {
+            let _ = k.Sys.close(fd)
+            fail std.os.Errno { code: socket.IN_USE }
+        }
+    } else {
+        // First the name that goes away with whoever has it: if that is free, nobody listens to the file, either.
+        welcome(mut s, socket.listen_local(path)?, .Door)
     }
-    welcome(mut s, door, .Door)
+    // A socket that somebody has left behind, and nothing else.
+    if !socket.remove_socket(path) { fail std.os.Errno { code: socket.IN_USE } }
     welcome(mut s, socket.listen_file(path)?, .Door)
     welcome(mut s, socket.listen_local(name)?, .OwnDoor)
-    let set = serve.signals([SIGINT, SIGTERM, SIGCHLD])
-    let _ = k.Sys.signal_mask(0, set, 0)
-    welcome(mut s, k.Sys.signal_file(-1, set, 0x8_0800)?, .Signals)
+    let told = serve.catch_signals(s.poller, SIG_TAG)?
+    if told >= 0 { welcome(mut s, told, .Signals) }
     s
 }
 
-priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, from, job: .None, queue: [], gone: .None, words: "" } }
+priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, token: .None, from, job: .None, queue: [], gone: .None, words: "", trees: [.None, .None] } }
 /// Adds a phone that has no process yet, and returns its number.
 priv fn add_phone(mut s: Server, from: Option<u32>) -> u32 {
     s.phones.push(new_phone(from))
@@ -328,6 +358,11 @@ priv fn flush(mut s: Server, fd: i32) needs { k.Sys } {
 }
 
 priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, std.sys.Stdio } {
+    if (r.what & socket.SIGNAL) != 0 { return signal(mut s, [r.ident.to_i32()]) }
+    if (r.what & socket.PROC_EXIT) != 0 {
+        if r.tag == PARENT_TAG { s.stop = true } else { ended(mut s, r.ident.to_i32()) }
+        return
+    }
     let fd = (r.tag & 0xffff_ffff).to_i32()
     let at = fd.to_u64()
     if at >= s.peers.len() || s.peers[at].serial.to_u64() != r.tag >> 32 { return }
@@ -337,18 +372,14 @@ priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, std.sys
             while socket.accept(fd) is .Some(new) {
                 let kind = if s.peers[at].kind == Kind.Door { Kind.Client } else { Kind.Stranger }
                 // Whoever can talk to us can have us run and write things in the name of our user.
-                if socket.peer(new).1 != k.Sys.getuid() { let _ = k.Sys.close(new) } else { welcome(mut s, new, kind) }
+                let user = socket.peer(new).1
+                // macOS does not know any more if they are gone already. One of ours may have left its
+                // last words, and shows that it is ours.
+                let ours = user == k.Sys.getuid() || (std.os.target() is .MacOs && kind == Kind.Stranger && socket.is_unknown(user))
+                if !ours { let _ = k.Sys.close(new) } else { welcome(mut s, new, kind) }
             }
         }
-        .Signals => {
-            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-            let _ = socket.read(fd, mut raw)
-            let b = raw.view_of()
-            // Each is told in 128 bytes that begin with its number.
-            for i in 0..b.len() / 128 { if std.bytes.load_u32_le(b, i * 128) != SIGCHLD.to_u32() { s.stop = true } }
-            let status: [u8; 4] = [0u8; 4]
-            while k.Sys.reap(-1, mut status, 1) > 0 {}
-        }
+        .Signals => signal(mut s, serve.signals_in(fd))
         .Client => {
             if (r.what & socket.WRITE) != 0 { flush(mut s, fd) }
             if (r.what & (socket.READ | socket.HANG_UP)) == 0 { return }
@@ -358,14 +389,40 @@ priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, std.sys
         .Stranger | .Phone => {
             if (r.what & socket.WRITE) != 0 { flush(mut s, fd) }
             if (r.what & (socket.READ | socket.HANG_UP)) == 0 { return }
-            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-            let end = socket.read(fd, mut raw) is .End
-            s.peers[at].inbox.feed(raw)
-            let serial = s.peers[at].serial
-            // One of its messages may be the reason to hang up.
-            while s.peers[at].serial == serial && s.peers[at].inbox.take() is .Some(m) { heard(mut s, fd, m) }
-            if end && s.peers[at].serial == serial { hung_up(mut s, fd) }
+            let _ = hear(mut s, fd)
         }
+    }
+}
+
+priv fn signal(mut s: Server, which: [i32]) needs { k.Sys } {
+    for n in which { if n != SIGCHLD { s.stop = true } }
+    let status: [u8; 4] = [0u8; 4]
+    while k.Sys.reap(-1, mut status, 1) > 0 {}
+}
+
+/// Takes in what a process of ours has sent. Returns whether there will be no more.
+priv fn hear(mut s: Server, fd: i32) -> bool needs { k.Sys, std.sys.Stdio } {
+    let at = fd.to_u64()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end = socket.read(fd, mut raw) is .End
+    s.peers[at].inbox.feed(raw)
+    let serial = s.peers[at].serial
+    // One of its messages may be the reason to hang up.
+    while s.peers[at].serial == serial && s.peers[at].inbox.take() is .Some(m) { heard(mut s, fd, m) }
+    if end && s.peers[at].serial == serial { hung_up(mut s, fd) }
+    end || s.peers[at].serial != serial || raw.is_empty()
+}
+
+/// On macOS: a phone's process has ended. Its connection says so, too, unless a copy that was being made
+/// still has that.
+priv fn ended(mut s: Server, pid: i32) needs { k.Sys, std.sys.Stdio } {
+    for id in 0..s.phones.len() {
+        let fd = s.phones[id].fd
+        if s.phones[id].pid != pid || fd < 0 { continue }
+        let serial = s.peers[fd.to_u64()].serial
+        while !hear(mut s, fd) {}
+        if s.peers[fd.to_u64()].serial == serial { hung_up(mut s, fd) }
+        return
     }
 }
 
@@ -415,9 +472,19 @@ priv fn obey(mut s: Server, move j: Job) needs { k.Sys } {
     if s.phones[id.to_u64()].gone.clone() is .Some(why) { return refuse(mut s, j, why) }
     j.body = std.slice.to_vec(j.body.view_of()[4..])
     if j.kind == FORK { return copy(mut s, id, move j) }
+    if j.kind == TREE && s.phones[id.to_u64()].job.is_none() && s.phones[id.to_u64()].queue.is_empty() {
+        // Nothing has happened to it, so it would say the same again.
+        if s.phones[id.to_u64()].trees[aside(j)].clone() is .Some(known) { return answer(mut s, j, OK, known) }
+    }
     s.phones[id.to_u64()].queue.push(move j)
     next(mut s, id)
 }
+/// Which of [[Phone.trees]] a `TREE` asks for.
+fn aside(j: Job) -> u64 { if j.body[0] != 0 { 1 } else { 0 } }
+/// Whether a phone is the same after a request. A `TREE` that is not answered by a copy asks the app
+/// itself, which may do anything then.
+pub fn is_harmless(kind: u8, aside: bool) -> bool { kind == METRICS || kind == SHOT || kind == EXPLORE_ACTS || (kind == TREE && aside) }
+
 /// How long the body of a request is at least.
 fn least(kind: u8) -> u64 { if kind == TREE { 5 } else if kind == METRICS { 12 } else if kind == PROBE_SEED { 8 } else { 4 } }
 
@@ -434,6 +501,7 @@ priv fn next(mut s: Server, id: u32) needs { k.Sys } {
     if s.phones[at].fd < 0 || s.phones[at].job.is_some() { return }
     let j = s.phones[at].queue.remove(0) ?? return
     j.began = std.perf.now_ns()
+    if !is_harmless(j.kind, j.kind == TREE && aside(j) == 1) { s.phones[at].trees = [.None, .None] }
     let b = inner(j.kind, j.body)
     let fd = s.phones[at].fd
     s.phones[at].job = .Some(move j)
@@ -444,6 +512,7 @@ priv fn next(mut s: Server, id: u32) needs { k.Sys } {
 /// The job that a phone had is done.
 priv fn done(mut s: Server, id: u32, kind: u8, body: [u8]) needs { k.Sys } {
     let .Some(j) = drop_job(mut s, id) else { return }
+    if j.kind == TREE && kind == OK { s.phones[id.to_u64()].trees[aside(j)] = .Some(std.slice.to_vec(body)) }
     answer(mut s, j, kind, body)
     next(mut s, id)
     go_on(mut s, j)
@@ -469,6 +538,7 @@ priv fn end(mut s: Server, id: u32, why: nav.NavError) needs { k.Sys } {
     let left: Vec<Job> = if drop_job(mut s, id) is .Some(j) { [j.clone()] } else { [] }
     for j in s.phones[at].queue { left.push(j.clone()) }
     s.phones[at].queue = []
+    s.phones[at].trees = [.None, .None]
     for j in left {
         if j.kind == FORK && j.to != TEMPLATE { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
         refuse(mut s, j, why)
@@ -483,7 +553,7 @@ priv fn out_of_patience(mut s: Server) needs { k.Sys } {
         let at = id.to_u64()
         let .Some(j) = s.phones[at].job.clone() else { continue }
         if now < j.began + PATIENCE { continue }
-        if s.phones[at].pid > 0 { let _ = k.Sys.kill(s.phones[at].pid, SIGKILL) }
+        socket.put_down(s.phones[at].pid, s.phones[at].token)
         end(mut s, id, .NotSettled("phone $id did not answer for ${PATIENCE / (1000 * MS)} seconds"))
     }
 }
@@ -553,6 +623,10 @@ priv fn arrived(mut s: Server, fd: i32, id: u32) needs { k.Sys, std.sys.Stdio } 
     dismiss(mut s, before)
     s.phones[phone].fd = fd
     s.phones[phone].pid = socket.peer(fd).0
+    s.phones[phone].token = socket.peer_token(fd)
+    s.phones[phone].trees = [.None, .None]
+    // If it is gone already, its connection will say so.
+    if s.phones[phone].pid > 0 { let _ = s.poller.watch_pid(s.phones[phone].pid, PROC_TAG) }
     if s.phones[phone].from is .Some(of) {
         s.phones[phone].from = .None
         done(mut s, of, OK, number(id))
@@ -599,13 +673,24 @@ priv struct Me {
     printed: u64
 }
 
+/// On macOS: where [[launch]] finds the end to read of the pipe that breaks when the daemon goes.
+const LIFELINE: i32 = 3
+
 /// Launches the app in this process, which the daemon has just forked off. Never returns.
 priv fn launch(h: Home, app: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     // The daemon's connections are none of our business.
-    let _ = k.Sys.syscall6(CLOSE_RANGE, 3, 0xffff_ffff, 0, 0, 0, 0)
-    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
-    // If memory runs out, the kernel should end an app before anything else on this machine.
-    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    if std.os.target() is .MacOs {
+        // The pipe tells a whole group: that must be the phones, and nobody else.
+        let _ = k.Sys.set_group(0, 0)
+        k.close_from(LIFELINE + 1)
+        let _ = k.arm_lifeline(LIFELINE)
+        let _ = k.set_nocldwait()
+    } else {
+        k.close_from(3)
+        let _ = k.arm_lifeline(-1)
+        // If memory runs out, the kernel should end an app before anything else on this machine.
+        let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    }
     let _ = bloody.boot(app, []) catch { loader.LoadError { path: at, why } => return fail_launch(h, "${bundle.file_name(at)}: $why") }
     k.w64(world.OUT_MODE, 1)
     let me = Me { id: TEMPLATE, fd: -1, errors: node.own_stderr(), inbox: link.Inbox.new(), hand: hand.empty(), early: -1, clock: 0, printed: 0 }
@@ -619,9 +704,14 @@ priv fn launch(h: Home, app: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc
     }
     let started = try start(mut me)
     if started is .Err(e) { return fail_launch(h, e.message()) }
-    let _ = k.Sys.close(snapshot.freeze().fd)
+    freeze()
     join(h, mut me, TEMPLATE)
     live(h, mut me)
+}
+priv fn freeze() needs { std.Unsafe, k.Sys } {
+    let frozen = snapshot.freeze()
+    // macOS needs no file for that.
+    if frozen.fd >= 0 { let _ = k.Sys.close(frozen.fd) }
 }
 priv fn fail_launch(h: Home, why: str) needs { k.Sys } {
     if (try socket.connect_local(h.name)) is .Ok(fd) {
@@ -643,9 +733,13 @@ priv fn start(mut me: Me) -> bool needs { std.Unsafe, k.Sys, k.Call } fails { na
     rests
 }
 
+/// For a copy, which on Linux does not have this from who it is a copy of. On macOS it has the lifeline,
+/// but not yet that nobody has to wait for its own copies.
+priv fn end_with_daemon() needs { k.Sys } { let _ = if std.os.target() is .MacOs { k.set_nocldwait() } else { k.arm_lifeline(-1) } }
+
 /// This process is a phone of its own from now on, which the daemon hears of on a new connection.
 priv fn join(h: Home, mut me: Me, id: u32) needs { std.Unsafe, k.Sys } {
-    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+    end_with_daemon()
     if me.fd >= 0 { let _ = k.Sys.close(me.fd) }
     if me.errors >= 0 { let _ = k.Sys.close(me.errors) }
     me.errors = node.own_stderr()
@@ -711,7 +805,7 @@ priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.
         METRICS => say(me, OK, std.json.encode<Metrics>(measure(me, std.bytes.load_u64_le(m.body, 0))))
         SHOT => {
             let path = std.text.from_utf8_lossy(m.body)
-            if hand.shoot(path) { say(me, OK, "") } else { say(me, ERR, refusal(.HookFailed("cannot write a picture to $path"))) }
+            if shoot(path) { say(me, OK, "") } else { say(me, ERR, refusal(.HookFailed("cannot write a picture to $path"))) }
         }
         AGAIN => {
             let pid = snapshot.split_beside()
@@ -720,6 +814,22 @@ priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.
         }
         _ => {}
     }
+}
+
+/// [[hand.shoot]] has a child draw and wants to know how it ended, which on macOS nobody hears after
+/// [[k.set_nocldwait]].
+priv fn shoot(path: str) -> bool needs { std.Unsafe, k.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if std.os.target() is .Linux { return hand.shoot(path) }
+    // A `struct sigaction` of nothing but zeros is what there was at first.
+    let act = heap.zalloc(16)
+    let _ = k.Sys.sigaction(SIGCHLD, act, 0)
+    heap.free(act)
+    let good = hand.shoot(path)
+    let _ = k.set_nocldwait()
+    // Other copies may have ended meanwhile.
+    let status: [u8; 4] = [0u8; 4]
+    while k.Sys.reap(-1, mut status, 1) > 0 {}
+    good
 }
 
 /// Does an act and answers.
@@ -766,7 +876,7 @@ priv fn keep_early(h: Home, mut me: Me) needs { std.Unsafe, k.Sys, k.Call, std.s
     if out < 0 { return forget_early(mut me) }
     let pid = snapshot.split_beside()
     if pid == 0 {
-        let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+        end_with_daemon()
         let _ = k.Sys.close(in)
         let _ = k.Sys.close(me.fd)
         me.fd = -1
@@ -808,10 +918,19 @@ priv fn ask_aside(mut me: Me, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
     // The memory of the copy would be another.
     let kb = if kind == TREE { node.private_kb() } else { 0 }
     let (ours, theirs) = socket.pair()
-    let pid = if ours < 0 { -1 } else { snapshot.split() }
+    // It must not outlive a phone that is ended because this takes too long. On macOS that takes a lifeline
+    // from the phone to its copy.
+    let none: (i32, i32) = (-1, -1)
+    let mac = std.os.target() is .MacOs
+    let (held, life) = if mac { socket.pipe(false) } else { none }
+    let pid = if ours < 0 || (mac && held < 0) { -1 } else { snapshot.split() }
     if pid == 0 {
-        // It must not outlive a phone that is ended because this takes too long.
-        let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+        if mac {
+            // In a group of its own, or all phones would end when this pipe breaks.
+            let _ = k.Sys.set_group(0, 0)
+            let _ = k.Sys.close(life)
+        }
+        let _ = k.arm_lifeline(held)
         let _ = k.Sys.close(ours)
         let _ = k.Sys.close(me.fd)
         node.heard_by(theirs, me.errors)
@@ -820,8 +939,10 @@ priv fn ask_aside(mut me: Me, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
         crash.leave(0)
     }
     let _ = k.Sys.close(theirs)
+    if held >= 0 { let _ = k.Sys.close(held) }
     if pid < 0 {
         let _ = k.Sys.close(ours)
+        if life >= 0 { let _ = k.Sys.close(life) }
         return say(me, ERR, refusal(.Protocol(NO_MORE.clone())))
     }
     let inbox = link.Inbox.new()
@@ -829,7 +950,9 @@ priv fn ask_aside(mut me: Me, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
     while !(socket.read(ours, mut raw) is .End) {}
     inbox.feed(raw)
     let _ = k.Sys.close(ours)
-    let _ = k.Sys.waitpid(pid, 0, 0)
+    if life >= 0 { let _ = k.Sys.close(life) }
+    // On macOS nobody has to, see [[k.set_nocldwait]].
+    if !mac { let _ = k.Sys.waitpid(pid, 0, 0) }
     let why: str = "the app ended when it was asked what is on its screen"
     while inbox.take() is .Some(m) {
         if m.kind == OK || m.kind == ERR { return say(me, m.kind, m.body) }
@@ -889,6 +1012,6 @@ priv fn again(h: Home, mut me: Me, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } 
     gesture.begin_life(b[20..])
     let started = try start(mut me)
     // As for the template: copies then share its memory, and are made sooner.
-    if started.is_ok() { let _ = k.Sys.close(snapshot.freeze().fd) }
+    if started.is_ok() { freeze() }
     answer_act(mut me, started)
 }
