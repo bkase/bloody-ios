@@ -1,0 +1,894 @@
+/// `bloody daemon APP --socket PATH`: phones for tests. The app is launched once, and every phone is a
+/// copy of that, or of another phone, in a process of its own. Tests are programs of their own, too: they
+/// ask for phones, do things to them and look at them, all over one socket.
+///
+/// The socket is there under PATH twice, as a file and as a name that only this kernel knows (where the
+/// address begins with a zero byte). Only programs of the same user are answered. A frame is
+///
+///     length u32, kind u8, body            all numbers little-endian; the length is that of kind and body
+///
+/// and every request gets one answer, `OK` or `ERR`, in the order of the requests of a connection. Those
+/// of different connections do not wait for each other, unless they are about the same phone. A phone
+/// lives until somebody closes it or the daemon ends, not only as long as a connection does.
+///
+///     kind             body                                     the body of its OK
+///     1  LAUNCH        anything                                 node u32
+///     2  FORK          node u32                                 the copy's node u32
+///     3  CLOSE         node u32
+///     4  ACT           node u32, nav.Act as JSON                now in ns u64, settled u8
+///     5  TREE          node u32, aside u8                       nav.SemTree as JSON, and `sometimes`
+///     6  METRICS       node u32, log mark u64                   [[Metrics]] as JSON
+///     7  SHOT          node u32, path
+///     8  RELAUNCH      node u32                                 the new node u32
+///     9  PROBE_SEED    node u32, length of name u32, name, arg
+///     10 EXPLORE_ACTS  node u32                                 Vec<nav.Act> as JSON
+///     11 QUIT
+///     128 OK
+///     129 ERR          code u8, nav.NavError as JSON
+///
+/// `nav.NavError.from_code` reads the last one. An act that relaunches the app keeps its node; `RELAUNCH`
+/// closes that and gives out a new one. Either way the clock and the log go on from where they were.
+///
+/// After every act the app gets the time to come to rest, see [[hand.finish]]. For those who want to act
+/// too early (`nav.Act.Early`), a copy of the phone is kept that has not had that time; it takes the
+/// phone's place then.
+namespace daemon
+
+pub const LAUNCH: u8 = 1
+pub const FORK: u8 = 2
+pub const CLOSE: u8 = 3
+pub const ACT: u8 = 4
+pub const TREE: u8 = 5
+pub const METRICS: u8 = 6
+pub const SHOT: u8 = 7
+pub const RELAUNCH: u8 = 8
+pub const PROBE_SEED: u8 = 9
+pub const EXPLORE_ACTS: u8 = 10
+pub const QUIT: u8 = 11
+pub const OK: u8 = 128
+pub const ERR: u8 = 129
+
+// What only the daemon and its own processes say to each other, in the frames of [[link]]. For everything
+// above they use the same kinds, without the number of the node. [[link.LOG]] has the last words of one
+// that has to give up.
+/// `secret 16 bytes, node u32`: this connection belongs to that phone from now on.
+const HELLO: u8 = 40
+/// `secret, why…`: the app could not be launched.
+const FAILED: u8 = 41
+/// What is left of a life, for the next one: [[write_kept]].
+const KEPT: u8 = 42
+/// Something could not be copied. `why…`
+const SHORT: u8 = 43
+/// `node u32`, then what `KEPT` had: launch this again.
+const AGAIN: u8 = 44
+
+/// The app as it was at launch, and as it was before that.
+const TEMPLATE: u32 = 0
+const COLD: u32 = 0xffff_ffff
+
+const MS: u64 = 1_000_000
+/// An app that computes for so long without an end is told off; a process that says nothing for so long
+/// is ended.
+const BUDGET: u64 = 20_000 * MS
+const PATIENCE: u64 = 60_000 * MS
+/// Nobody has a request as long as this.
+const MOST: u64 = 64 * 1024 * 1024
+
+const SIGINT: i32 = 2
+const SIGKILL: i32 = 9
+const SIGTERM: i32 = 15
+const SIGCHLD: i32 = 17
+const PDEATHSIG: i32 = 1
+const CLOSE_RANGE: i64 = 436
+
+/// What `METRICS` answers.
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    /// Memory that only this phone has.
+    pub private_kb: u64
+    pub now_ns: u64
+    /// Where the log ends: the mark to ask for the next part with. It goes by both names.
+    pub new_log_mark: u64
+    pub log_mark: u64
+    /// What was printed since the mark that came with the request, as far as it is still there.
+    pub log_text: str
+    /// What the app has allocated.
+    pub heap_bytes: u64
+    pub route: Option<str> = Option.None
+    pub facts: Map<str, str> = Map.new()
+    pub metrics: Map<str, f64> = Map.new()
+}
+
+/// How often something that happens sometimes was looked for, and seen.
+@derive(Eq, Show, std.Json)
+pub struct Sign { pub hits: u64, pub seen: u64 }
+
+/// [[nav.SemTree]] has no place for them, so they are one member more of its JSON object.
+pub fn with_signs(tree: str, signs: Map<str, Sign>) -> str {
+    if signs.is_empty() { return tree.clone() }
+    "${tree[..tree.len() - 1]},\"sometimes\":${std.json.encode<Map<str, Sign>>(signs)}}"
+}
+
+// ---- frames ----
+
+/// A frame as it goes over the public socket.
+pub fn frame(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5)
+    b.push_u32_le((1 + body.len()).to_u32())
+    b.push_byte(kind)
+    b.push_bytes(body)
+    b
+}
+/// Whether what has come begins with a length that no request has.
+pub fn is_nonsense(b: [u8]) -> bool {
+    if b.len() < 4 { return false }
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    n == 0 || n > MOST
+}
+/// Takes the first frame, if all of it is there.
+pub fn take(mut raw: std.bytes.Bytes) -> Option<link.Message> {
+    let b = raw.view_of()
+    if b.len() < 5 { return .None }
+    let end = 4 + std.bytes.load_u32_le(b, 0).to_u64()
+    if end < 5 || b.len() < end { return .None }
+    let m = link.Message { kind: b[4], body: std.slice.to_vec(b[5..end]) }
+    raw.consume(end)
+    .Some(m)
+}
+/// What the `OK` to an act says.
+pub fn ack(a: nav.Ack) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(a.now_ns)
+    b.push_byte(if a.settled { 1 } else { 0 })
+    b
+}
+/// The body of an `ERR`.
+pub fn refusal(e: nav.NavError) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(e.code())
+    b.push_str(nav.encode_error(e))
+    b
+}
+/// The name and what goes with it in a `PROBE_SEED`, from behind the number of the node.
+pub fn read_seed(b: [u8]) -> Option<(str, str)> {
+    if b.len() < 4 { return .None }
+    let end = 4 + std.bytes.load_u32_le(b, 0).to_u64()
+    if end > b.len() { return .None }
+    .Some((std.text.from_utf8_lossy(b[4..end]), std.text.from_utf8_lossy(b[end..])))
+}
+
+priv fn inner(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5)
+    link.message(mut b, kind, body)
+    b
+}
+priv fn number(v: u32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(v)
+    b
+}
+
+// ---- the daemon ----
+
+/// How its processes find it, and show that they belong to it.
+priv struct Home { name: str, secret: Vec<u8> }
+
+@derive(Copy, Eq)
+priv enum Kind { Nobody, Door, OwnDoor, Signals, Client, Stranger, Phone }
+
+/// Whoever is at the other end of a descriptor, which is its place in the list.
+priv struct Peer {
+    kind: Kind
+    /// Tells it from an earlier one with the same descriptor.
+    serial: u32
+    out: socket.Outbox
+    /// Waiting for room to send.
+    blocked: bool
+    /// What came and has not been looked at: of a client, and of a process of ours.
+    raw: std.bytes.Bytes
+    inbox: link.Inbox
+    /// A client waits for an answer. What else it wants has to wait, too.
+    asked: bool
+    /// The phone it is.
+    node: u32
+}
+
+/// Something that a client wants of a phone.
+priv struct Job {
+    /// Who asked: its descriptor and its serial number.
+    fd: i32
+    serial: u32
+    kind: u8
+    body: Vec<u8>
+    /// The number for the copy, or for the next life.
+    to: u32
+    began: u64
+}
+
+priv struct Phone {
+    /// Its process, or -1 and 0 while there is none.
+    fd: i32
+    pid: i32
+    /// Whose copy it is, until it has said hello.
+    from: Option<u32>
+    job: Option<Job>
+    queue: Vec<Job>
+    /// Why it is no more, if it is no more.
+    gone: Option<nav.NavError>
+    words: str
+}
+
+priv struct Server {
+    home: Home
+    app: str
+    poller: socket.Poller
+    peers: Vec<Peer>
+    serials: u32
+    /// The first is the app as it was launched. A number is never used twice.
+    phones: Vec<Phone>
+    /// The connection to the app before its launch.
+    cold: i32
+    /// Phones that somebody waits for.
+    busy: Vec<u32>
+    stop: bool
+    status: u8
+}
+
+priv fn nobody() -> Peer { Peer { kind: Kind.Nobody, serial: 0, out: socket.Outbox.new(), blocked: false, raw: std.bytes.Bytes.new(), inbox: link.Inbox.new(), asked: false, node: 0 } }
+
+/// Serves until somebody says `QUIT`, or it is interrupted. Returns the exit status.
+pub fn run(app: str, path: str) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(bundle.executable(app)) ?? false) {
+        std.sys.Stdio.eprintln("bloody: there is no app at $app")
+        return 1
+    }
+    let s = open(app, path) catch { std.os.Errno { code } => {
+        std.sys.Stdio.eprintln("bloody: ${if code == 98 { "something else is at $path already" } else { "cannot listen at $path (error $code)" }}")
+        return 1
+    } }
+    let pid = k.Sys.fork()
+    if pid == 0 {
+        launch(s.home, app)
+        crash.leave(1)
+    }
+    if pid < 0 {
+        std.sys.Stdio.eprintln("bloody: ${NO_MORE}")
+        s.stop = true
+        s.status = 1
+    }
+    while !s.stop {
+        for r in s.poller.wait(if s.busy.is_empty() { -1 } else { 1000 }) { ready(mut s, r) }
+        out_of_patience(mut s)
+    }
+    // Whoever still computes hears of nothing. The rest, copies nobody has heard of, end with us: see [[join]].
+    for p in s.phones { if p.pid > 0 && p.fd >= 0 { let _ = k.Sys.kill(p.pid, SIGKILL) } }
+    let _ = try std.sys.Fs.remove(path)
+    s.status
+}
+const NO_MORE: str = "the system allows no more processes"
+
+priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { std.os.Errno } {
+    serve.more_files()
+    let secret: Vec<u8> = Vec.filled(16, 0)
+    let _ = k.Sys.fill_random(mut secret, 0)
+    let name = "bloody-daemon-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
+    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, busy: [], stop: false, status: 0 }
+    // First the name that goes away with whoever has it: if that is free, nobody listens to the file, either.
+    let door = socket.listen_local(path)?
+    if (try std.sys.Fs.stat(path)) is .Ok(found) {
+        // A socket that somebody has left behind, and nothing else.
+        if (found.mode & 0xf000) != 0xc000 { fail std.os.Errno { code: 98 } }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    welcome(mut s, door, .Door)
+    welcome(mut s, socket.listen_file(path)?, .Door)
+    welcome(mut s, socket.listen_local(name)?, .OwnDoor)
+    let set = serve.signals([SIGINT, SIGTERM, SIGCHLD])
+    let _ = k.Sys.signal_mask(0, set, 0)
+    welcome(mut s, k.Sys.signal_file(-1, set, 0x8_0800)?, .Signals)
+    s
+}
+
+priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, from, job: .None, queue: [], gone: .None, words: "" } }
+/// Adds a phone that has no process yet, and returns its number.
+priv fn add_phone(mut s: Server, from: Option<u32>) -> u32 {
+    s.phones.push(new_phone(from))
+    (s.phones.len() - 1).to_u32()
+}
+
+priv fn welcome(mut s: Server, fd: i32, kind: Kind) needs { k.Sys } {
+    while s.peers.len() <= fd.to_u64() { s.peers.push(nobody()) }
+    s.serials += 1
+    s.peers[fd.to_u64()] = Peer { kind, serial: s.serials, ..nobody() }
+    s.poller.add(fd, socket.READ, tag(s, fd))
+}
+priv fn tag(s: Server, fd: i32) -> u64 { s.peers[fd.to_u64()].serial.to_u64() << 32 | fd.to_u64() }
+priv fn dismiss(mut s: Server, fd: i32) needs { k.Sys } {
+    if fd < 0 || s.peers[fd.to_u64()].kind == Kind.Nobody { return }
+    s.poller.drop(fd)
+    let _ = k.Sys.close(fd)
+    s.peers[fd.to_u64()] = nobody()
+}
+
+/// Sends what is to be sent, now or as soon as there is room for it.
+priv fn send(mut s: Server, fd: i32, b: [u8]) needs { k.Sys } {
+    if fd < 0 { return }
+    s.peers[fd.to_u64()].out.bytes.push_bytes(b)
+    flush(mut s, fd)
+}
+/// Somebody who is gone is noticed when there is nothing more to read.
+priv fn flush(mut s: Server, fd: i32) needs { k.Sys } {
+    let at = fd.to_u64()
+    if !s.peers[at].out.flush(fd) { s.peers[at].out = socket.Outbox.new() }
+    let left = s.peers[at].out.left() > 0
+    if left != s.peers[at].blocked {
+        s.peers[at].blocked = left
+        s.poller.change(fd, if left { socket.READ | socket.WRITE } else { socket.READ }, tag(s, fd))
+    }
+}
+
+priv fn ready(mut s: Server, r: socket.Ready) needs { std.Unsafe, k.Sys, std.sys.Stdio } {
+    let fd = (r.tag & 0xffff_ffff).to_i32()
+    let at = fd.to_u64()
+    if at >= s.peers.len() || s.peers[at].serial.to_u64() != r.tag >> 32 { return }
+    match s.peers[at].kind {
+        .Nobody => {}
+        .Door | .OwnDoor => {
+            while socket.accept(fd) is .Some(new) {
+                let kind = if s.peers[at].kind == Kind.Door { Kind.Client } else { Kind.Stranger }
+                // Whoever can talk to us can have us run and write things in the name of our user.
+                if socket.peer(new).1 != k.Sys.getuid() { let _ = k.Sys.close(new) } else { welcome(mut s, new, kind) }
+            }
+        }
+        .Signals => {
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = socket.read(fd, mut raw)
+            let b = raw.view_of()
+            // Each is told in 128 bytes that begin with its number.
+            for i in 0..b.len() / 128 { if std.bytes.load_u32_le(b, i * 128) != SIGCHLD.to_u32() { s.stop = true } }
+            let status: [u8; 4] = [0u8; 4]
+            while k.Sys.reap(-1, mut status, 1) > 0 {}
+        }
+        .Client => {
+            if (r.what & socket.WRITE) != 0 { flush(mut s, fd) }
+            if (r.what & (socket.READ | socket.HANG_UP)) == 0 { return }
+            if socket.read(fd, mut s.peers[at].raw) is .End { return dismiss(mut s, fd) }
+            listen(mut s, fd)
+        }
+        .Stranger | .Phone => {
+            if (r.what & socket.WRITE) != 0 { flush(mut s, fd) }
+            if (r.what & (socket.READ | socket.HANG_UP)) == 0 { return }
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            let end = socket.read(fd, mut raw) is .End
+            s.peers[at].inbox.feed(raw)
+            let serial = s.peers[at].serial
+            // One of its messages may be the reason to hang up.
+            while s.peers[at].serial == serial && s.peers[at].inbox.take() is .Some(m) { heard(mut s, fd, m) }
+            if end && s.peers[at].serial == serial { hung_up(mut s, fd) }
+        }
+    }
+}
+
+// ---- what clients want ----
+
+/// Looks at the next request of a client, if it is not waiting for an answer.
+priv fn listen(mut s: Server, fd: i32) needs { k.Sys } {
+    let at = fd.to_u64()
+    let serial = s.peers[at].serial
+    while s.peers[at].serial == serial && !s.peers[at].asked && !s.stop {
+        if is_nonsense(s.peers[at].raw.view_of()) { return dismiss(mut s, fd) }
+        let .Some(m) = take(mut s.peers[at].raw) else { return }
+        s.peers[at].asked = true
+        obey(mut s, Job { fd, serial, kind: m.kind, body: m.body, to: 0, began: 0 })
+    }
+}
+
+/// Answers a request. Nobody hears it if the client is gone.
+priv fn answer(mut s: Server, j: Job, kind: u8, body: [u8]) needs { k.Sys } {
+    let at = j.fd.to_u64()
+    if s.peers[at].serial != j.serial { return }
+    s.peers[at].asked = false
+    send(mut s, j.fd, frame(kind, body))
+}
+priv fn refuse(mut s: Server, j: Job, e: nav.NavError) needs { k.Sys } { answer(mut s, j, ERR, refusal(e)) }
+
+/// Does what can be done at once, and has a phone do the rest.
+priv fn obey(mut s: Server, move j: Job) needs { k.Sys } {
+    if j.kind == QUIT {
+        answer(mut s, j, OK, "")
+        s.stop = true
+        return
+    }
+    if j.kind == LAUNCH {
+        j.kind = FORK
+        return copy(mut s, TEMPLATE, move j)
+    }
+    if j.kind < FORK || j.kind > EXPLORE_ACTS { return refuse(mut s, j, .Protocol("there is no request ${j.kind}")) }
+    if j.body.len() < least(j.kind) { return refuse(mut s, j, .Protocol("request ${j.kind} is cut off")) }
+    let id = std.bytes.load_u32_le(j.body, 0)
+    if id == TEMPLATE || id.to_u64() >= s.phones.len() { return refuse(mut s, j, .Protocol("no phone $id")) }
+    if j.kind == CLOSE {
+        // Closing what is closed is no mistake: it may have ended by itself.
+        end(mut s, id, .Exited("phone $id was closed"))
+        return answer(mut s, j, OK, "")
+    }
+    if s.phones[id.to_u64()].gone.clone() is .Some(why) { return refuse(mut s, j, why) }
+    j.body = std.slice.to_vec(j.body.view_of()[4..])
+    if j.kind == FORK { return copy(mut s, id, move j) }
+    s.phones[id.to_u64()].queue.push(move j)
+    next(mut s, id)
+}
+/// How long the body of a request is at least.
+fn least(kind: u8) -> u64 { if kind == TREE { 5 } else if kind == METRICS { 12 } else if kind == PROBE_SEED { 8 } else { 4 } }
+
+priv fn copy(mut s: Server, of: u32, move j: Job) needs { k.Sys } {
+    j.to = add_phone(mut s, .Some(of))
+    j.body = number(j.to).into_vec()
+    s.phones[of.to_u64()].queue.push(move j)
+    next(mut s, of)
+}
+
+/// Gives a phone its next job, if it has none.
+priv fn next(mut s: Server, id: u32) needs { k.Sys } {
+    let at = id.to_u64()
+    if s.phones[at].fd < 0 || s.phones[at].job.is_some() { return }
+    let j = s.phones[at].queue.remove(0) ?? return
+    j.began = std.perf.now_ns()
+    let b = inner(j.kind, j.body)
+    let fd = s.phones[at].fd
+    s.phones[at].job = .Some(move j)
+    s.busy.push(id)
+    send(mut s, fd, b)
+}
+
+/// The job that a phone had is done.
+priv fn done(mut s: Server, id: u32, kind: u8, body: [u8]) needs { k.Sys } {
+    let .Some(j) = drop_job(mut s, id) else { return }
+    answer(mut s, j, kind, body)
+    next(mut s, id)
+    go_on(mut s, j)
+}
+/// A client that was answered may have asked for something else meanwhile.
+priv fn go_on(mut s: Server, j: Job) needs { k.Sys } { if s.peers[j.fd.to_u64()].serial == j.serial { listen(mut s, j.fd) } }
+
+priv fn drop_job(mut s: Server, id: u32) -> Option<Job> {
+    s.busy.retain { b => b != id }
+    let j = s.phones[id.to_u64()].job.clone()
+    s.phones[id.to_u64()].job = .None
+    j
+}
+
+/// There is no such phone any more. Whoever waits for it is told why.
+priv fn end(mut s: Server, id: u32, why: nav.NavError) needs { k.Sys } {
+    let at = id.to_u64()
+    if s.phones[at].gone.is_some() { return }
+    s.phones[at].gone = .Some(why.clone())
+    let fd = s.phones[at].fd
+    s.phones[at].fd = -1
+    dismiss(mut s, fd)
+    let left: Vec<Job> = if drop_job(mut s, id) is .Some(j) { [j.clone()] } else { [] }
+    for j in s.phones[at].queue { left.push(j.clone()) }
+    s.phones[at].queue = []
+    for j in left {
+        if j.kind == FORK && j.to != TEMPLATE { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
+        refuse(mut s, j, why)
+    }
+    for j in left { go_on(mut s, j) }
+}
+
+/// Ends phones that have not answered for too long.
+priv fn out_of_patience(mut s: Server) needs { k.Sys } {
+    let now = std.perf.now_ns()
+    for id in s.busy.clone() {
+        let at = id.to_u64()
+        let .Some(j) = s.phones[at].job.clone() else { continue }
+        if now < j.began + PATIENCE { continue }
+        if s.phones[at].pid > 0 { let _ = k.Sys.kill(s.phones[at].pid, SIGKILL) }
+        end(mut s, id, .NotSettled("phone $id did not answer for ${PATIENCE / (1000 * MS)} seconds"))
+    }
+}
+
+// ---- what phones say ----
+
+priv fn heard(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.Stdio } {
+    let at = fd.to_u64()
+    if s.peers[at].kind == Kind.Stranger {
+        if m.body.len() < 16 || m.body.view_of()[0..16] != s.home.secret.view_of() { return dismiss(mut s, fd) }
+        if m.kind == FAILED {
+            let why = std.text.from_utf8_lossy(m.body.view_of()[16..])
+            std.sys.Stdio.eprintln("bloody: ${s.app}: $why")
+            return give_up(mut s, .Crashed(why))
+        }
+        if m.kind == HELLO && m.body.len() == 20 { arrived(mut s, fd, std.bytes.load_u32_le(m.body, 16)) }
+        return
+    }
+    let id = s.peers[at].node
+    if id == COLD { return }
+    let phone = id.to_u64()
+    match m.kind {
+        OK | ERR => {
+            let .Some(j) = s.phones[phone].job.clone() else { return }
+            if m.kind == ERR || j.kind == ACT || j.kind == TREE || j.kind == METRICS || j.kind == EXPLORE_ACTS { return done(mut s, id, m.kind, m.body) }
+            if j.kind == RELAUNCH { done(mut s, id, OK, number(id)) } else { done(mut s, id, OK, "") }
+        }
+        SHORT => {
+            let why = nav.NavError.Protocol(std.text.from_utf8_lossy(m.body))
+            if s.phones[phone].job.clone() is .Some(j) && j.kind == FORK { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
+            done(mut s, id, ERR, refusal(why))
+        }
+        KEPT => {
+            // This process has done all it can. The next one begins where the app was before its launch.
+            dismiss(mut s, fd)
+            s.phones[phone].fd = -1
+            let to = id
+            if s.phones[phone].job.clone() is .Some(j) && j.kind == RELAUNCH {
+                to = add_phone(mut s, .None)
+                s.phones[to.to_u64()].job = drop_job(mut s, id)
+                s.busy.push(to)
+                end(mut s, id, .Exited("phone $id was relaunched as phone $to"))
+            }
+            let body = number(to)
+            body.push_bytes(m.body)
+            let cold = s.cold
+            send(mut s, cold, inner(AGAIN, body))
+        }
+        link.LOG => s.phones[phone].words = std.text.from_utf8_lossy(m.body)
+        _ => {}
+    }
+}
+
+/// A process says which phone it is: a new one, or the one that goes on for another.
+priv fn arrived(mut s: Server, fd: i32, id: u32) needs { k.Sys, std.sys.Stdio } {
+    let at = fd.to_u64()
+    s.peers[at].kind = Kind.Phone
+    s.peers[at].node = id
+    if id == COLD {
+        s.cold = fd
+        return
+    }
+    let phone = id.to_u64()
+    // It was closed while it came to be.
+    if s.phones[phone].gone.is_some() { return dismiss(mut s, fd) }
+    let before = s.phones[phone].fd
+    dismiss(mut s, before)
+    s.phones[phone].fd = fd
+    s.phones[phone].pid = socket.peer(fd).0
+    if s.phones[phone].from is .Some(of) {
+        s.phones[phone].from = .None
+        done(mut s, of, OK, number(id))
+    }
+    if id == TEMPLATE { std.sys.Stdio.eprintln("bloody: ${bundle.title(s.app)} is ready for tests") }
+    next(mut s, id)
+}
+
+priv fn hung_up(mut s: Server, fd: i32) needs { k.Sys, std.sys.Stdio } {
+    let id = s.peers[fd.to_u64()].node
+    if s.peers[fd.to_u64()].kind == Kind.Stranger { return dismiss(mut s, fd) }
+    let words = if id == COLD { "" } else { s.phones[id.to_u64()].words.clone() }
+    let why = nav.NavError.Crashed(if words.is_empty() { "its process ended" } else { words })
+    if id == COLD || id == TEMPLATE {
+        std.sys.Stdio.eprintln("bloody: ${s.app}: ${why.message()}")
+        return give_up(mut s, why)
+    }
+    end(mut s, id, why)
+}
+
+/// Without the app as it was launched there is nothing to do here.
+priv fn give_up(mut s: Server, why: nav.NavError) needs { k.Sys } {
+    end(mut s, TEMPLATE, why)
+    s.stop = true
+    s.status = 1
+}
+
+// ---- a phone ----
+
+/// What a process of ours knows of itself.
+priv struct Me {
+    id: u32
+    /// Its connection to the daemon, or -1.
+    fd: i32
+    /// Where to read what it wrote to stderr itself.
+    errors: i32
+    inbox: link.Inbox
+    hand: hand.Hand
+    /// Where to tell the copy that is as this phone was when its last act was only just done, or -1.
+    /// Copies of this phone can tell it, too. When nobody can any more, it ends.
+    early: i32
+    /// What to add to the app's clock and to the length of its log: they do not begin again with the app.
+    clock: u64
+    printed: u64
+}
+
+/// Launches the app in this process, which the daemon has just forked off. Never returns.
+priv fn launch(h: Home, app: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    // The daemon's connections are none of our business.
+    let _ = k.Sys.syscall6(CLOSE_RANGE, 3, 0xffff_ffff, 0, 0, 0, 0)
+    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+    // If memory runs out, the kernel should end an app before anything else on this machine.
+    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    let _ = bloody.boot(app, []) catch { loader.LoadError { path: at, why } => return fail_launch(h, "${bundle.file_name(at)}: $why") }
+    k.w64(world.OUT_MODE, 1)
+    let me = Me { id: TEMPLATE, fd: -1, errors: node.own_stderr(), inbox: link.Inbox.new(), hand: hand.empty(), early: -1, clock: 0, printed: 0 }
+    crash.guard()
+    session.create()
+    let pid = snapshot.split_beside()
+    if pid < 0 { return fail_launch(h, NO_MORE) }
+    if pid == 0 {
+        join(h, mut me, COLD)
+        live(h, mut me)
+    }
+    let started = try start(mut me)
+    if started is .Err(e) { return fail_launch(h, e.message()) }
+    let _ = k.Sys.close(snapshot.freeze().fd)
+    join(h, mut me, TEMPLATE)
+    live(h, mut me)
+}
+priv fn fail_launch(h: Home, why: str) needs { k.Sys } {
+    if (try socket.connect_local(h.name)) is .Ok(fd) {
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_bytes(h.secret)
+        body.push_str(why)
+        let _ = socket.send_all(fd, inner(FAILED, body))
+    }
+    crash.leave(1)
+}
+/// The app's first moments.
+priv fn start(mut me: Me) -> bool needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
+    sched.limit(BUDGET)
+    gesture.reach(world.BOOT)
+    let rests = hand.rest()
+    keep_complaints(mut me)
+    hand.still_there()?
+    sched.limit(0)
+    rests
+}
+
+/// This process is a phone of its own from now on, which the daemon hears of on a new connection.
+priv fn join(h: Home, mut me: Me, id: u32) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+    if me.fd >= 0 { let _ = k.Sys.close(me.fd) }
+    if me.errors >= 0 { let _ = k.Sys.close(me.errors) }
+    me.errors = node.own_stderr()
+    me.fd = socket.connect_local(h.name) catch { _ => {
+        crash.leave(1)
+        return
+    } }
+    me.id = id
+    me.inbox = link.Inbox.new()
+    node.heard_by(me.fd, me.errors)
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(h.secret)
+    body.push_u32_le(id)
+    say(me, HELLO, body)
+}
+
+priv fn say(me: Me, kind: u8, body: [u8]) needs { k.Sys } { if !socket.send_all(me.fd, inner(kind, body)) { crash.leave(0) } }
+
+/// Does what the daemon says until that hangs up. Never returns.
+priv fn live(h: Home, mut me: Me) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    while true {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        if socket.read(me.fd, mut raw) is .End { crash.leave(0) }
+        me.inbox.feed(raw)
+        while me.inbox.take() is .Some(m) { work(h, mut me, m) }
+    }
+}
+
+priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    match m.kind {
+        FORK => {
+            let pid = snapshot.split_beside()
+            if pid == 0 { join(h, mut me, std.bytes.load_u32_le(m.body, 0)) }
+            if pid < 0 { say(me, SHORT, NO_MORE) }
+        }
+        ACT => {
+            let a = try nav.decode_act(std.text.from_utf8_lossy(m.body))
+            match a {
+                .Err(e) => say(me, ERR, refusal(e))
+                .Ok(a) => {
+                    if a is .Early { .. } && me.early >= 0 {
+                        // The one that is as we were then goes on for us. The daemon hangs up when it has come.
+                        let b = number(me.id)
+                        b.push_bytes(m.body)
+                        let _ = k.Sys.write_bytes(me.early, inner(ACT, b))
+                        return
+                    }
+                    do(h, mut me, a)
+                }
+            }
+        }
+        PROBE_SEED => {
+            let .Some((name, arg)) = read_seed(m.body) else { return say(me, ERR, refusal(.Protocol("request $PROBE_SEED is cut off"))) }
+            do(h, mut me, .ProbeSeed { name, arg })
+        }
+        RELAUNCH => do(h, mut me, .Relaunch)
+        TREE => {
+            if m.body[0] != 0 { return ask_aside(mut me, TREE) }
+            let (kind, body) = look(TREE, node.private_kb())
+            say(me, kind, body)
+        }
+        EXPLORE_ACTS => ask_aside(mut me, EXPLORE_ACTS)
+        METRICS => say(me, OK, std.json.encode<Metrics>(measure(me, std.bytes.load_u64_le(m.body, 0))))
+        SHOT => {
+            let path = std.text.from_utf8_lossy(m.body)
+            if hand.shoot(path) { say(me, OK, "") } else { say(me, ERR, refusal(.HookFailed("cannot write a picture to $path"))) }
+        }
+        AGAIN => {
+            let pid = snapshot.split_beside()
+            if pid < 0 { return }
+            if pid == 0 { again(h, mut me, m.body) }
+        }
+        _ => {}
+    }
+}
+
+/// Does an act and answers.
+priv fn do(h: Home, mut me: Me, a: nav.Act) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    sched.limit(BUDGET)
+    if is_relaunch(a) is .Some(ms) {
+        gesture.settle(ms)
+        let kept = write_kept(me)
+        sched.limit(0)
+        return say(me, KEPT, kept)
+    }
+    let began = try hand.begin(mut me.hand, a)
+    if began is .Err(e) {
+        // Whoever came too early finds nothing. What was under way comes to its end all the same.
+        if a is .Early { .. } { let _ = hand.rest() }
+        return answer_act(mut me, .Err(e.clone()))
+    }
+    if hand.has_wake(a) { keep_early(h, mut me) } else if !(a is .Shot { .. }) { forget_early(mut me) }
+    // The copy may have gone on from here, much later: then this is about what it was told to do.
+    answer_act(mut me, try hand.finish(a))
+}
+priv fn answer_act(mut me: Me, r: Result<bool, nav.NavError>) needs { std.Unsafe, k.Sys } {
+    sched.limit(0)
+    keep_complaints(mut me)
+    match r {
+        .Ok(settled) => say(me, OK, ack(nav.Ack { now_ns: now(me), settled }))
+        .Err(e) => say(me, ERR, refusal(e))
+    }
+}
+/// If an act launches the app again, how long it waits before that, in milliseconds.
+pub fn is_relaunch(a: nav.Act) -> Option<u64> {
+    match a {
+        .Relaunch => .Some(0)
+        .Early { ms, act } => if is_relaunch(act) is .Some(more) { .Some(ms + more) } else { .None }
+        _ => .None
+    }
+}
+
+// ---- those who come too early ----
+
+/// Leaves a copy behind that is as the app is now, before it has come to rest, and forgets the one before.
+priv fn keep_early(h: Home, mut me: Me) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let (out, in) = socket.pipe(true)
+    if out < 0 { return forget_early(mut me) }
+    let pid = snapshot.split_beside()
+    if pid == 0 {
+        let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+        let _ = k.Sys.close(in)
+        let _ = k.Sys.close(me.fd)
+        me.fd = -1
+        node.heard_by(0, 0)
+        forget_early(mut me)
+        sched.limit(0)
+        stay(h, mut me, out)
+    }
+    let _ = k.Sys.close(out)
+    forget_early(mut me)
+    if pid > 0 { me.early = in } else { let _ = k.Sys.close(in) }
+}
+priv fn forget_early(mut me: Me) needs { k.Sys } {
+    if me.early >= 0 { let _ = k.Sys.close(me.early) }
+    me.early = -1
+}
+
+/// Waits to be needed. Every time, a copy of this one goes on as the phone that asked. Never returns.
+priv fn stay(h: Home, mut me: Me, out: i32) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let inbox = link.Inbox.new()
+    while true {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        if socket.read(out, mut raw) is .End { crash.leave(0) }
+        inbox.feed(raw)
+        while inbox.take() is .Some(m) {
+            if snapshot.split_beside() != 0 { continue }
+            let _ = k.Sys.close(out)
+            join(h, mut me, std.bytes.load_u32_le(m.body, 0))
+            if (try nav.decode_act(std.text.from_utf8_lossy(m.body.view_of()[4..]))) is .Ok(a) { do(h, mut me, a) }
+            live(h, mut me)
+        }
+    }
+}
+
+// ---- looking ----
+
+/// Has a copy answer, so that whatever the app does when it is asked is undone.
+priv fn ask_aside(mut me: Me, kind: u8) needs { std.Unsafe, k.Sys, k.Call } {
+    // The memory of the copy would be another.
+    let kb = if kind == TREE { node.private_kb() } else { 0 }
+    let (ours, theirs) = socket.pair()
+    let pid = if ours < 0 { -1 } else { snapshot.split() }
+    if pid == 0 {
+        // It must not outlive a phone that is ended because this takes too long.
+        let _ = k.Sys.prctl(PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)
+        let _ = k.Sys.close(ours)
+        let _ = k.Sys.close(me.fd)
+        node.heard_by(theirs, me.errors)
+        let (kind, body) = look(kind, kb)
+        let _ = socket.send_all(theirs, inner(kind, body))
+        crash.leave(0)
+    }
+    let _ = k.Sys.close(theirs)
+    if pid < 0 {
+        let _ = k.Sys.close(ours)
+        return say(me, ERR, refusal(.Protocol(NO_MORE.clone())))
+    }
+    let inbox = link.Inbox.new()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !(socket.read(ours, mut raw) is .End) {}
+    inbox.feed(raw)
+    let _ = k.Sys.close(ours)
+    let _ = k.Sys.waitpid(pid, 0, 0)
+    let why: str = "the app ended when it was asked what is on its screen"
+    while inbox.take() is .Some(m) {
+        if m.kind == OK || m.kind == ERR { return say(me, m.kind, m.body) }
+        if m.kind == link.LOG { why = std.text.from_utf8_lossy(m.body) }
+    }
+    say(me, ERR, refusal(.HookFailed(why)))
+}
+
+/// The answer to a `TREE` or an `EXPLORE_ACTS`.
+priv fn look(kind: u8, private_kb: u64) -> (u8, Vec<u8>) needs { std.Unsafe, k.Sys, k.Call } {
+    if (try hand.still_there()) is .Err(e) { return (ERR, refusal(e).into_vec()) }
+    if kind == EXPLORE_ACTS { return (OK, std.bytes.of_str(std.json.encode<Vec<nav.Act>>(explore.candidates()))) }
+    let t = semtree.to_nav_tree()
+    t.metrics.insert("private_kb", private_kb.to_f64())
+    t.metrics.insert("heap_bytes", heap.in_use().1.to_f64())
+    let signs: Map<str, Sign> = Map.new()
+    for (name, m) in probe.sometimes() { signs.insert(name.clone(), Sign { hits: m.hits, seen: m.seen }) }
+    (OK, std.bytes.of_str(with_signs(nav.encode_tree(t), signs)))
+}
+
+/// Works for an app that has ended, too: its last words are in the log.
+priv fn measure(me: Me, mark: u64) -> Metrics needs { std.Unsafe, k.Sys } {
+    let end = me.printed + k.r64(world.OUT_LEN)
+    let from = std.num.clamp(mark, me.printed, end) - me.printed
+    let out = Metrics { private_kb: node.private_kb(), now_ns: now(me), new_log_mark: end, log_mark: end, log_text: libsystem.output(from), heap_bytes: heap.in_use().1, route: probe.route() }
+    for (key, value) in probe.facts() { out.facts.insert(key.clone(), value.clone()) }
+    for (key, value) in probe.metrics() { if value == value && value.abs() <= 1.0e300 { out.metrics.insert(key.clone(), value) } }
+    out
+}
+priv fn now(me: Me) -> u64 needs { std.Unsafe } { me.clock + sched.now() }
+
+/// What the simulator itself has to say of what the app does belongs into its log.
+priv fn keep_complaints(mut me: Me) needs { std.Unsafe, k.Sys } {
+    let text = node.read_errors(me.errors)
+    if !text.is_empty() { libsystem.emit_bytes(2, std.bytes.of_str(text)) }
+}
+
+// ---- the next life ----
+
+/// The app goes to the background and saves what it has to save: `clock u64, printed u64`, then what
+/// [[gesture.begin_life]] wants.
+priv fn write_kept(me: Me) -> std.bytes.Bytes needs { std.Unsafe, k.Sys, k.Call } {
+    // Of one that ended in the middle of our own work nothing can be asked.
+    let kept = if crash.in_our_code() { [] } else { gesture.end_life() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u64_le(now(me) - world.BOOT)
+    b.push_u64_le(me.printed + k.r64(world.OUT_LEN))
+    b.push_bytes(kept)
+    b
+}
+
+/// The app begins again as another phone, with what it has kept. `b` is the body of an `AGAIN`.
+priv fn again(h: Home, mut me: Me, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
+    join(h, mut me, std.bytes.load_u32_le(b, 0))
+    me.clock = std.bytes.load_u64_le(b, 4)
+    me.printed = std.bytes.load_u64_le(b, 12)
+    gesture.begin_life(b[20..])
+    let started = try start(mut me)
+    // As for the template: copies then share its memory, and are made sooner.
+    if started.is_ok() { let _ = k.Sys.close(snapshot.freeze().fd) }
+    answer_act(mut me, started)
+}

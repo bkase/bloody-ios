@@ -1,0 +1,123 @@
+namespace daemon
+
+test "a frame is a length, a kind and a body" {
+    let f = frame(ACT, [7, 8, 9])
+    // The kind counts.
+    assert frame(ACT, [7, 8, 9]).into_vec() == [4u8, 0, 0, 0, ACT, 7, 8, 9]
+    assert frame(QUIT, []).into_vec() == [1u8, 0, 0, 0, QUIT]
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in f.view_of() {
+        assert take(mut raw) is .None
+        raw.push_byte(b)
+    }
+    raw.push_bytes(frame(QUIT, []))
+    raw.push_byte(1)
+    let .Some(first) = take(mut raw) else { assert false; return }
+    assert first.kind == ACT && first.body == [7u8, 8, 9]
+    let .Some(second) = take(mut raw) else { assert false; return }
+    assert second.kind == QUIT && second.body.is_empty()
+    assert take(mut raw) is .None && raw.len() == 1
+}
+
+test "no request is empty, or endless" {
+    assert is_nonsense([0, 0, 0, 0]) && is_nonsense([255, 255, 255, 255])
+    assert !is_nonsense([1, 0, 0, 0]) && !is_nonsense([255, 255]) && !is_nonsense([])
+}
+
+test "what an act says is the time and whether all is quiet" {
+    assert ack(nav.Ack { now_ns: 258, settled: true }).into_vec() == [2u8, 1, 0, 0, 0, 0, 0, 0, 1]
+    assert ack(nav.Ack { now_ns: 0, settled: false }).into_vec() == [0u8, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "a refusal is read back by nav, with its number in front" {
+    let all: [nav.NavError] = [
+        .NotFound { at: "\"Save\"", near: "button \"Cancel\"" }, .Ambiguous { at: "any row", count: 4 }, .Protocol("no phone 9"), .HookFailed("no seed is called q")
+        nav.NavError.from_code(3, "3"), nav.NavError.from_code(4, "it fell"), nav.NavError.from_code(5, "it left")
+    ]
+    let codes: Vec<u8> = []
+    for e in all {
+        let b = refusal(e).into_vec()
+        codes.push(b[0])
+        assert nav.NavError.from_code(b[0], std.text.from_utf8_lossy(b[1..])) == e
+    }
+    assert codes == [1u8, 2, 6, 7, 3, 4, 5]
+}
+
+test "a seed has a name, and what it is told" {
+    assert read_seed([2, 0, 0, 0, 103, 111, 55]) == Option.Some(("go", "7"))
+    assert read_seed([0, 0, 0, 0]) == Option.Some(("", ""))
+    assert read_seed([2, 0, 0, 0, 103]) is .None && read_seed([2, 0]) is .None && read_seed([255, 255, 255, 255, 1]) is .None
+}
+
+test "launching again may be told too early" {
+    assert is_relaunch(.Relaunch) == Option.Some(0u64)
+    assert is_relaunch(nav.Act.Early { ms: 5, act: nav.Act.Early { ms: 7, act: nav.Act.Relaunch } }) == Option.Some(12u64)
+    assert is_relaunch(.Back) is .None && is_relaunch(nav.Act.Early { ms: 5, act: nav.Act.Back }) is .None
+}
+
+test "signs are one more member of a tree, which nav passes over" {
+    let t = nav.SemTree.new()
+    t.route = .Some("home")
+    let signs: Map<str, Sign> = Map.new()
+    assert with_signs(nav.encode_tree(t), signs) == nav.encode_tree(t)
+    signs.insert("a \"sale\"", Sign { hits: 1, seen: 3 })
+    let json = with_signs(nav.encode_tree(t), signs)
+    assert json.ends_with(",\"sometimes\":{\"a \\\"sale\\\"\":{\"hits\":1,\"seen\":3}}}")
+    assert nav.decode_tree(json)? == t
+}
+
+const APP: str = "fixtures/swiftui/Tasks/release/Tasks.app"
+
+/// Asks and waits for the answer.
+priv fn ask(fd: i32, kind: u8, body: [u8]) -> link.Message needs { k.Sys, std.test.Asserts } {
+    assert socket.send_all(fd, frame(kind, body))
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if take(mut raw) is .Some(m) { return m }
+        assert socket.wait_one(fd, 60_000 * MS)
+        assert !(socket.read(fd, mut raw) is .End)
+    }
+}
+priv fn asked(fd: i32, kind: u8, node: u32, more: str = "") -> Vec<u8> needs { k.Sys, std.test.Asserts } {
+    let b = number(node)
+    b.push_str(more)
+    let m = ask(fd, kind, b)
+    assert m.kind == OK
+    m.body.clone()
+}
+priv fn tree(fd: i32, node: u32) -> nav.SemTree needs { k.Sys, std.test.Asserts } fails { nav.NavError } { nav.decode_tree(std.text.from_utf8_lossy(asked(fd, TREE, node, "\u{1}")))? }
+
+test "phones are launched, copied, used and closed over a socket" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        let path = "/tmp/bloody-daemon-test-${k.Sys.getpid()}.sock"
+        let pid = k.Sys.fork()
+        if pid == 0 { k.Sys.exit_now(run(APP, path).to_i32()) }
+        let fd: i32 = -1
+        for _ in 0..500 {
+            if (try socket.connect_local(path)) is .Ok(found) { fd = found; break }
+            let _ = socket.wait_one(-1, 10 * MS)
+        }
+        assert fd >= 0
+        let one = std.bytes.load_u32_le(ask(fd, LAUNCH, [0]).body, 0)
+        let two = std.bytes.load_u32_le(asked(fd, FORK, one), 0)
+        assert one != two
+        let before = tree(fd, one)?
+        assert before.find_indices(nav.button("Add")).len() == 1
+        let said = asked(fd, ACT, two, nav.encode_act(nav.Act.Tap(nav.button("Add"))))
+        assert said.len() == 9 && said[8] == 1
+        // Only the copy has gone on.
+        assert tree(fd, two)?.find_indices(nav.button("Save")).len() == 1
+        assert tree(fd, one)?.nodes == before.nodes
+        let b = number(two)
+        b.push_str(nav.encode_act(nav.Act.Tap(nav.button("Nope"))))
+        let no = ask(fd, ACT, b)
+        assert no.kind == ERR && no.body[0] == 1
+        let _ = asked(fd, CLOSE, two)
+        assert ask(fd, TREE, [two.to_u8(), 0, 0, 0, 1]).kind == ERR
+        assert ask(fd, QUIT, []).kind == OK
+        let status: [u8; 4] = [0u8; 4]
+        assert k.Sys.reap(pid, mut status, 0) == pid && std.bytes.load_u32_le(status, 0) == 0
+        assert !(std.sys.Fs.exists(path) ?? true)
+        let _ = k.Sys.close(fd)
+    } }
+}
