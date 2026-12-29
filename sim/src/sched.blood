@@ -153,6 +153,13 @@ const LATE: u64 = 1000
 priv fn pick() -> u64 needs { std.Unsafe } {
     let n = k.r64(world.NTHREADS)
     let cur = k.r64(world.CUR)
+    // The host has been here in between, which must not change whose turn it is.
+    let was = k.r64(world.INTERRUPTED)
+    if was != 0 {
+        k.w64(world.INTERRUPTED, 0)
+        cur = was & ~1
+        if (was & 1) != 0 && k.r64(cur + STATE) == READY { return cur }
+    }
     let from = if cur == 0 { 0 } else { number(cur) + 1 }
     for i in 0..n {
         let t = thread((from + i) % n)
@@ -191,19 +198,34 @@ priv fn overdue() -> bool needs { std.Unsafe } {
 pub fn reschedule() needs { std.Unsafe, k.Call } {
     if visiting() { return }
     // Threads that only hand the CPU to each other never meet the timer, so look now and then.
-    let host = k.r64(world.EXITED) != 0 || (k.r64(world.SWITCHES) % 64 == 0 && overdue())
-    hand_over(if host { 0 } else { pick() })
+    if k.r64(world.EXITED) == 0 && k.r64(world.SWITCHES) % 64 == 0 && overdue() { return interrupt(k.r64(world.CUR)) }
+    hand_over(if k.r64(world.EXITED) != 0 { 0 } else { pick() })
 }
 
-/// The timer took the CPU from the running thread. The host gets it if it is waiting.
+/// The timer went off while the running thread was busy. The host gets the CPU if it is waiting, and the
+/// thread goes on afterwards as if nothing had been. Another thread only gets it once this one has had
+/// so much time that it must be waiting for the other: when that is depends on the machine, so a run in
+/// which it happens to a thread that only computes may not be repeatable.
 pub fn preempted() needs { std.Unsafe, k.Call } {
     if visiting() { return }
-    hand_over(if k.r64(world.EXITED) != 0 || overdue() { 0 } else { pick() })
+    if k.r64(world.EXITED) != 0 { return hand_over(0) }
+    let ticks = k.r64(world.TICKED) + 1
+    let enough = ticks >= k.r64(world.TICKS)
+    k.w64(world.TICKED, if enough { 0 } else { ticks })
+    if overdue() { interrupt(k.r64(world.CUR) | (if enough { 0 } else { 1 })) } else if enough { hand_over(pick()) }
+}
+
+/// Gives the CPU to the host, and remembers whose turn it was.
+priv fn interrupt(whose: u64) needs { std.Unsafe, k.Call } {
+    k.w64(world.INTERRUPTED, whose)
+    hand_over(0)
 }
 
 priv fn hand_over(next: u64) needs { std.Unsafe, k.Call } {
     let me = k.r64(world.CUR)
     if next == me { return }
+    // Most turns end before the timer has ever gone off: that page then stays shared among all copies.
+    if next != 0 && k.r64(world.TICKED) != 0 { k.w64(world.TICKED, 0) }
     k.w64(world.CUR, next)
     k.w64(world.SWITCHES, k.r64(world.SWITCHES) + 1)
     let sp = if next == 0 { k.r64(world.HOST_SP) } else { k.r64(next + SP_AT) }
@@ -303,7 +325,10 @@ priv fn run_threads(until: u64) -> bool needs { std.Unsafe, k.Call } {
 
 /// Moves the clock to `t` while some threads are busy, and gives the sleepers whose time has come
 /// their turn among them. Time normally waits for busy threads; this is for when it cannot.
-pub fn pass_time(t: u64) needs { std.Unsafe } {
+///
+/// A thread that says so itself, as `Task.yield` does, also lets the others have their turn: a loop that
+/// yields until somebody else has done something must not wait for the timer, which is never twice the same.
+pub fn pass_time(t: u64) needs { std.Unsafe, k.Call } {
     k.w64(world.CLOCK, std.num.max(k.r64(world.CLOCK), t))
     for i in 0..k.r64(world.NTHREADS) {
         let o = thread(i)
@@ -312,6 +337,7 @@ pub fn pass_time(t: u64) needs { std.Unsafe } {
             k.w64(o + TIMED_OUT, 1)
         }
     }
+    reschedule()
 }
 
 /// Ends the app; the host's `run` returns.
@@ -348,10 +374,40 @@ const SIGNAL_STACK: u64 = 0x1_0000
 /// SA_SIGINFO | SA_ONSTACK | SA_RESTART | SA_NODEFER
 const TIMER_FLAGS: u32 = 0x5800_0004
 
+/// How often the timer goes off, in milliseconds.
+const TICK: u64 = 10
+/// How long a thread may compute without giving anybody else a turn, in milliseconds: far longer than
+/// apps do, so that runs repeat. For runs that must be the same on a slow and busy machine too, longer
+/// still; only a thread that spins until another does something ever meets that.
+const PATIENCE: u64 = 250
+const MOST_PATIENCE: u64 = 2000
+
+/// After how many ticks a busy thread has to stand back, if `BLOODY_PREEMPT_MS` and
+/// `BLOODY_DETERMINISTIC` are set to these. The first of them has the last word.
+pub fn patience(ms: Option<str>, deterministic: Option<str>) -> u64 {
+    let usual = if deterministic is .Some("1") { MOST_PATIENCE } else { PATIENCE }
+    let wanted = if ms is .Some(s) { std.num.parse_u64(s) ?? usual } else { usual }
+    std.num.clamp(wanted, TICK, 3_600_000) / TICK
+}
+
+/// A variable of the host's environment. New processes come here too, far from anybody who has [[std.sys.Env]].
+priv fn setting(name: str) -> Option<str> needs { std.Unsafe, k.Sys } {
+    let at = libsystem.host_function("environ")
+    if at == 0 || k.r64(at) == 0 { return .None }
+    let row = k.r64(at)
+    while k.r64(row) != 0 {
+        let s = k.cstr(k.r64(row))
+        if s.starts_with("$name=") { return .Some(s[(name.len() + 1)..].clone()) }
+        row += 8
+    }
+    .None
+}
+
 /// Starts the timer that takes the CPU from a thread that never gives it up, such as one spinning
-/// on a flag another thread sets. It counts only CPU time, so a waiting app is never woken by it.
-/// A fork does not inherit it: call this in every new process.
+/// on a flag another thread sets, and gives it to a host that is waiting. It counts only CPU time, so a
+/// waiting app is never woken by it. A fork does not inherit it: call this in every new process.
 pub fn start_timer() needs { std.Unsafe, k.Sys } {
+    if k.r64(world.TICKS) == 0 { k.w64(world.TICKS, patience(setting("BLOODY_PREEMPT_MS"), setting("BLOODY_DETERMINISTIC"))) }
     let at = heap.zalloc(256)
     // The handler gets its own stack: it must not write below the app's stack pointer.
     let stack = world.STUBS + world.STUBS_BYTES
@@ -367,8 +423,8 @@ pub fn start_timer() needs { std.Unsafe, k.Sys } {
     k.w32(at + 136, TIMER_FLAGS)
     let _ = k.Sys.sigaction(SIGVTALRM, at, 0)
     let _ = k.Sys.memset(at, 0, 160)
-    k.w64(at + 8, 10_000)
-    k.w64(at + 24, 10_000)
+    k.w64(at + 8, TICK * 1000)
+    k.w64(at + 24, TICK * 1000)
     let _ = k.Sys.setitimer(1, at, 0)
     heap.free(at)
 }
