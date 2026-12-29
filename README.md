@@ -6,7 +6,7 @@
 
 **Run a compiled iOS app on Linux or macOS (arm64). Fork it 3,000 times. See every copy on one infinite canvas.**
 
-[Try it](#try-it) · [What runs](#what-runs) · [How it works](#how-it-works) · [Limits](#limits) · [Docs](#docs)
+[Try it](#try-it) · [What runs](#what-runs) · [Compatibility & limits](#compatibility--limits) · [How it works](#how-it-works) · [Docs](#docs)
 
 </div>
 
@@ -80,8 +80,47 @@ that everything in them works: features that need a server, an account or specia
 
 ## Try it
 
-You need **Linux on arm64** or **macOS on Apple Silicon (arm64)** (the code of the apps is not translated)
-and Blood. This was built with Blood 0.0.22; Blood is young, and other versions may not compile it.
+You need **Linux on arm64** or **macOS on Apple Silicon (arm64)**: the code of the apps is not translated.
+
+### Prebuilt binaries
+
+No Blood install is required.
+
+**Homebrew**
+
+```sh
+brew install bkase/tap/bloody-ios
+bloody serve MyApp.app
+```
+
+**Tarball.** Take `bloody-ios-VERSION-macos-arm64.tar.gz` or `bloody-ios-VERSION-linux-arm64.tar.gz` (Linux needs
+glibc 2.38 or newer, e.g. Ubuntu 24.04+) and `SHA256SUMS.txt` from [Releases](https://github.com/bkase/bloody-ios/releases):
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+tar -xzf bloody-ios-*-arm64.tar.gz
+./bloody-ios-*-arm64/bloody serve MyApp.app
+```
+
+Keep `web` and `fonts` next to `bloody`; it looks for them there. A link to it from your `PATH` is fine.
+
+**Docker**, on an arm64 machine. The image is built from this repository and brings a test app along:
+
+```sh
+git clone --depth 1 https://github.com/bkase/bloody-ios && cd bloody-ios
+docker build -t bloody-ios .
+docker run --rm --init -p 127.0.0.1:8123:8123 bloody-ios
+
+# or with an app of yours
+docker run --rm --init -p 127.0.0.1:8123:8123 -v "$PWD/MyApp.app:/MyApp.app:ro" \
+    bloody-ios serve --listen 0.0.0.0 /MyApp.app
+```
+
+Then open http://localhost:8123. Whoever reaches the port controls the app, so keep it on 127.0.0.1.
+
+### Build from source
+
+This was built with Blood 0.0.22; Blood is young, and other versions may not compile it.
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
@@ -94,6 +133,11 @@ sh web/build.sh                                        # the canvas
 
 ./build/bloody serve fixtures/swiftui/Tasks/release/Tasks.app
 ```
+
+The examples below use `./build/bloody` and the test apps of a clone. With a prebuilt binary, write `bloody` instead, and
+set `BLOODY_BIN` to its path for tests.
+
+### On the canvas
 
 Open the address it prints. Tap in the phone, press `F` to fork it, `E` to let it explore itself, `I` to
 inspect and `?` for the rest. To run an app of yours, build it with `xcodebuild -sdk iphonesimulator`, copy
@@ -219,30 +263,43 @@ flowchart LR
 - **It is all Blood**: simulator, renderer and canvas, apart from a small JavaScript shim for the browser and
   helper scripts for tests.
 
+**Why Blood?** It has no global variables and no garbage collector, so all state of a phone lies at fixed addresses that
+`fork()` shares copy-on-write, at about 90 µs a copy, and its effects and layers are what [`nav`](nav) is built from.
+The prebuilt binaries need no Blood toolchain to run.
+
 | Folder | What is in it |
 |---|---|
 | [`sim`](sim) | The simulator: loader, runtimes, frameworks, server, explorer, daemon for tests |
 | [`nav`](nav), [`nav_sim`](nav_sim), [`nav_ui`](nav_ui), [`examples`](examples) | The language for tests, and the phones it drives |
 | [`draw`](draw) | Fonts, display lists and turning them into pixels |
 | [`viewer`](viewer), [`web`](web) | The canvas and its page |
-| [`fixtures`](fixtures) | Test apps with their source, compiled, and what they do on Apple's simulator |
+| [`fixtures`](fixtures) | Test apps with their source, some of them compiled, and what they should print |
 
-## Limits
+## Compatibility & Limits
 
-- This is a prototype. Hundreds of rarely used system functions are missing.
-- Apps from the App Store are encrypted and do not run.
-- The phone has no internet: requests fail as they do offline.
-- Web views show text, boxes and pictures and run scripts, but they are no browser. Pages that need modules,
-  workers, canvas or WebAssembly stay empty.
-- There is one phone, 402 by 874 points, with iOS 18's looks. Its letters are Inter, not San Francisco, and
-  its symbols are drawn here, so it does not match an iPhone pixel for pixel.
+This is a prototype. "Runs" means as far as apps have needed it, not that all of a framework is there.
+
+| | Runs today | Current limits |
+|---|---|---|
+| **Languages** | Swift, Objective-C, C, C++, Rust, React Native | arm64 only |
+| **Builds** | Release and debug builds for the simulator; `.ipa` files that are not encrypted | Encrypted apps from the App Store are refused |
+| **UI** | SwiftUI, UIKit, Swift Charts | One phone, 402 by 874 points, with iOS 18's looks; no iPad or other sizes |
+| **Letters and symbols** | Text is laid out with the widths of iOS | Drawn with Inter, not San Francisco, and symbols of our own: no match pixel for pixel |
+| **System and data** | Foundation, SwiftData, Core Data, SQLite | Hundreds of rarely used system functions are missing |
+| **Graphics and models** | Metal, Core ML | Only what apps have needed so far |
+| **Web views** | Pages with scripts, modules, workers, canvas, WebGL and WebAssembly, in an engine of our own | It is smaller than a real browser's, and pages from the internet do not load |
+| **Extensions** | Widgets and app extensions, each as a phone of its own | They do not share an app group with their app |
+| **Network** | An app can talk to a server inside itself | No internet: requests fail as they do offline. Services that need an account, such as CloudKit, refuse |
+
+It is for tests before a merge and for feedback while you or an agent work. Signing, final QA on a real iPhone and
+App Store submission still need Apple's tools.
 
 ## Tests
 
 ```sh
 blood test                               # unit tests
-sh fixtures/swift/check.sh Name...       # Swift apps, compared with Apple's simulator; no names: all
-sh fixtures/guests/check.sh              # Objective-C and C apps
+blood test nav_examples                  # whole apps, driven with nav
+sh fixtures/guests/check.sh              # Objective-C, C and C++ apps; needs LLVM 20 in ~/.local/llvm-20
 python3 -I fixtures/serve_test.py        # the server, as a browser uses it
 ```
 
@@ -254,11 +311,18 @@ python3 -I fixtures/serve_test.py        # the server, as a browser uses it
 
 ## Provenance & License
 
-This repository contains zero Apple source code, SDK headers, binaries, fonts, or SF Symbol artwork outlines.
-Every runtime, framework, and icon in `bloody-ios` is independently implemented from scratch in Blood, guided
-by public APIs and black-box behavioral and metric tests.
+This repository contains no Apple source code, SDK headers, frameworks, simulator runtimes, fonts or SF Symbols
+outlines. Every runtime, framework and icon is written from scratch, guided by public documentation, open
+specifications and measurements of behavior. [CLEAN_ROOM.md](CLEAN_ROOM.md) says exactly what is here, what is not and how
+compatibility is reached; [CONTRIBUTING.md](CONTRIBUTING.md) has the rules for contributions.
 
 [Apache 2.0](LICENSE) covers everything written here. See [NOTICE](NOTICE) for third-party open data and font
 attributions (SCOWL, Unicode 16.0, and the open fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts)),
 and [SECURITY.md](SECURITY.md) for guidance on sandboxing untrusted apps.
 iOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
+
+## Managed CI & Design Partners
+
+Everything here is Apache 2.0 and stays so. If your mobile team or your agent or RL pipeline spends too much on Mac CI and
+you want to pilot managed exploration on Linux arm64, deterministic replays or priority coverage of a framework, run
+`bloody missing YourApp.app` and [open an issue](https://github.com/bkase/bloody-ios/issues) with what it lists, or reach out.
