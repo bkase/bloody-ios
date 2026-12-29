@@ -4,6 +4,9 @@
 /// every page either side writes. Freezing first writes the app's memory into one in-memory file
 /// and maps that file back at the same addresses. Then `fork()` has nothing to copy, all forks
 /// share the file's pages, and each pays only for the pages it changes.
+///
+/// macOS copies nothing of plain memory before somebody writes to it, page tables included, so
+/// there the memory stays where it is.
 namespace snapshot
 
 priv struct Region {
@@ -12,12 +15,13 @@ priv struct Region {
 }
 
 pub struct Frozen {
+    /// The file, for the caller to close; -1 on macOS, which needs none.
     pub fd: i32
     pub pages: u64
 }
 
 priv fn zero_page(at: u64) -> bool needs { std.Unsafe } {
-    for i in 0..512u64 {
+    for i in 0..k.PAGE / 8 {
         if k.r64(at + i * 8) != 0 { return false }
     }
     true
@@ -47,6 +51,10 @@ priv fn regions() -> Vec<Region> needs { std.Unsafe } {
 pub fn freeze() -> Frozen needs { std.Unsafe, k.Sys } {
     objc.note_plain()
     heap.seal()
+    if std.os.target() is .MacOs {
+        drop_old_stacks()
+        return Frozen { fd: -1, pages: 0 }
+    }
     let fd = k.Sys.memfd_create(c"bloody-frozen", 1)
     if fd < 0 { k.die("cannot create the frozen image") }
     let off: u64 = 0
@@ -82,7 +90,7 @@ priv fn drop_old_stacks() needs { std.Unsafe, k.Sys } {
         if k.r64(t + sched.STATE) == sched.UNUSED { continue }
         let lo = k.r64(t + sched.STACK_LO)
         let sp = k.r64(t + sched.SP_AT) / k.PAGE * k.PAGE
-        if sp > lo { let _ = k.Sys.madvise(lo, sp - lo, 4) }
+        if sp > lo { k.free_pages(lo, sp - lo) }
     }
 }
 
@@ -91,7 +99,27 @@ priv fn drop_old_stacks() needs { std.Unsafe, k.Sys } {
 pub fn tidy() needs { std.Unsafe, k.Sys } {
     heap.tidy()
     drop_old_stacks()
-    let _ = k.Sys.malloc_trim(0)
+    k.malloc_trim_host()
+}
+
+/// Memory only this process has, in KB: what a copy costs.
+pub fn private_kb() -> u64 needs { std.Unsafe, k.Sys } {
+    if std.os.target() is .MacOs {
+        // Only what is in use: to ask about all that is set aside takes a thousand times as long.
+        let kb: u64 = 0
+        for r in regions() { if r.to > r.from { kb += k.copied_kb(r.from, r.to - r.from) } }
+        return kb
+    }
+    let path = heap.alloc(32)
+    k.put_cstr(path, "/proc/self/smaps_rollup")
+    let fd = k.open_cstr(path, 0, 0)
+    heap.free(path)
+    if fd < 0 { return 0 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = socket.read(fd, mut b)
+    let _ = k.Sys.close(fd)
+    let text = std.text.from_utf8_lossy(b)
+    farm.proc_kb(text, "Private_Dirty:") + farm.proc_kb(text, "Private_Clean:")
 }
 
 /// Splits the running app in two. Returns 0 in the new copy, its process id in the old one.
@@ -105,13 +133,19 @@ pub fn split() -> i32 needs { std.Unsafe, k.Sys } {
 
 /// Like [[split]], but the new process is a sibling, not a child: whoever started the first copy
 /// is the parent of them all, and learns how each of them ended.
+///
+/// macOS has no such thing: there it is a child, and the system clears it away when it ends.
 pub fn split_beside() -> i32 needs { std.Unsafe, k.Sys } {
     foundation.copy_mapped()
     // CLONE_PARENT | SIGCHLD. There is one Linux thread, so libc has nothing to prepare.
-    let pid = k.Sys.syscall6(CLONE, 0x8011, 0, 0, 0, 0, 0)
+    let pid = if std.os.target() is .MacOs { k.Sys.fork() } else { k.Sys.syscall6(CLONE, 0x8011, 0, 0, 0, 0, 0).to_i32() }
     foundation.part_mapped(pid == 0)
-    if pid == 0 { sched.start_timer() }
-    pid.to_i32()
+    if pid == 0 {
+        // `fork` does not pass this on, and the copy may have copies of its own.
+        if std.os.target() is .MacOs { let _ = k.set_nocldwait() }
+        sched.start_timer()
+    }
+    pid
 }
 
 const CLONE: i64 = 220

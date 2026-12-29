@@ -26,7 +26,6 @@ priv fn taps_of(job: Job, i: u64) -> u64 {
 
 /// Shared by the parent and every copy: a command word, then 64 bytes per copy.
 const ROW: u64 = 64
-const FUTEX: i64 = 98
 
 const ROUND: u64 = 0
 const COUNT: u64 = 8
@@ -133,7 +132,7 @@ priv fn copy(shared: u64, i: u64, job: Job) needs { std.Unsafe, k.Sys, k.Call, s
         .Screen { tap, expect } => tap_screen(row, 1, tap, expect, taps)
         .Play { acts } => {
             // All of it takes long, and nobody begins before all are there.
-            while k.r32(row + TURN) == 0 { let _ = k.Sys.syscall6(FUTEX, row + TURN, 0, 0, 0, 0, 0) }
+            while k.r32(row + TURN) == 0 { k.futex_wait(row + TURN, 0) }
             let count = if play(acts) { looks() } else { world.FOREVER }
             snapshot.tidy()
             k.w64(row + COUNT, count)
@@ -145,7 +144,7 @@ priv fn copy(shared: u64, i: u64, job: Job) needs { std.Unsafe, k.Sys, k.Call, s
         let now = k.r32(shared)
         if now == seen {
             // Sleeps in the kernel until the parent changes the word: no CPU while waiting.
-            let _ = k.Sys.syscall6(FUTEX, shared, 0, seen.to_u64(), 0, 0, 0)
+            k.futex_wait(shared, seen)
             continue
         }
         seen = now
@@ -167,7 +166,7 @@ priv fn copy(shared: u64, i: u64, job: Job) needs { std.Unsafe, k.Sys, k.Call, s
 /// Tells all copies something, by a word that they wait for.
 priv fn command(at: u64, word: u32) needs { std.Unsafe, k.Sys } {
     k.w32(at, word)
-    let _ = k.Sys.syscall6(FUTEX, at, 1, 0x7fff_ffff, 0, 0, 0)
+    k.futex_wake_all(at)
 }
 
 /// In the row of a copy that plays acts: 1 when it may begin.
@@ -175,7 +174,8 @@ const TURN: u64 = 56
 
 /// How many copies play at a time. All of them are there, but more than the processors can take would
 /// only stand around half done, and a copy needs several times more memory while it plays than after.
-priv fn turns() -> u64 needs { std.sys.Fs } {
+priv fn turns() -> u64 needs { k.Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return std.num.max(k.sysctl_u64("hw.logicalcpu"), 1) * 2 }
     let count: u64 = 0
     for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").lines() { if line.starts_with("processor") { count += 1 } }
     std.num.max(count, 1) * 2
@@ -229,14 +229,38 @@ pub fn proc_kb(text: str, name: str) -> u64 {
     0
 }
 
-/// CPU milliseconds a process has used so far.
-priv fn cpu_ms(pid: i32) -> u64 needs { std.sys.Fs } {
+/// Memory this machine could still give, in KB.
+priv fn available_kb() -> u64 needs { k.Sys } { if k.host_mem_kb() is .Some((free, _)) { free } else { 0 } }
+
+/// What a copy has of its own, and the page tables for it, in KB. macOS counts both together, and
+/// some of what the copies share as well.
+priv fn cost_kb(pid: i32) -> (u64, u64) needs { k.Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return if k.proc_rusage(pid) is .Some((kb, _)) { (kb, 0) } else { (0, 0) } }
+    let roll = std.sys.Fs.read_text("/proc/$pid/smaps_rollup") ?? ""
+    let tables = proc_kb(std.sys.Fs.read_text("/proc/$pid/status") ?? "", "VmPTE:")
+    (proc_kb(roll, "Private_Dirty:") + proc_kb(roll, "Private_Clean:"), tables)
+}
+
+/// How many of `n` copies the system lets one user have. Says so if that is fewer.
+priv fn allowed(n: u64) -> u64 needs { k.Sys, std.sys.Stdio } {
+    let most = k.sysctl_u64("kern.maxprocperuid")
+    // Linux has no such number, see `limits.blood`.
+    if most == 0 { return n }
+    let room = if most > limits.SPARE_PROCESSES { most - limits.SPARE_PROCESSES } else { 0 }
+    if n <= room { return n }
+    std.sys.Stdio.eprintln("bloody: only $room of $n copies: the system allows a user $most processes (kern.maxprocperuid)")
+    room
+}
+
+/// CPU nanoseconds a process has used so far; on macOS only for its own code.
+priv fn cpu_ns(pid: i32) -> u64 needs { k.Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { return if k.proc_rusage(pid) is .Some((_, ns)) { ns } else { 0 } }
     let text = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return 0 }
     let after = text.find(") ") ?? 0
     let rest = text[(after + 2)..].clone()
     let words = rest.split(" ")
     if words.len() < 13 { return 0 }
-    ((std.num.parse_u64(words[11]) ?? 0) + (std.num.parse_u64(words[12]) ?? 0)) * 10
+    ((std.num.parse_u64(words[11]) ?? 0) + (std.num.parse_u64(words[12]) ?? 0)) * 10_000_000
 }
 
 priv struct Check {
@@ -249,9 +273,11 @@ priv fn check(mut c: Check, ok: bool, what: str) {
     if !ok { c.ok = false }
 }
 
-/// Runs `n` copies of the app at once and checks both the answers and the cost.
-pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+/// Runs `wanted` copies of the app at once, or as many as there may be, and checks both the answers
+/// and the cost.
+pub fn stress(wanted: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let c = Check { ok: true, lines: [] }
+    let n = allowed(wanted)
     k.w64(world.OUT_MODE, 1)
     let _ = drive("", 100_000_000)
     let start = Shown { count: 0, ticks: [], live: 0 }
@@ -279,7 +305,7 @@ pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.s
     let bytes = (n + 1) * ROW
     let shared = k.Sys.mmap(0, bytes, k.PROT_RW, k.MAP_SHARED_ANON, -1, 0)
     let _ = k.Sys.memset(shared, 0, bytes)
-    let before = proc_kb(std.sys.Fs.read_text("/proc/meminfo") ?? "", "MemAvailable:")
+    let before = available_kb()
     let pids: Vec<i32> = Vec.with_capacity(n)
     let t2 = std.perf.now_ns()
     for i in 0..n {
@@ -294,7 +320,7 @@ pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.s
     let finished = if job is .Play(_) { play_all(shared, pids.len(), most) } else { all_done(shared, pids.len(), 1) }
     let t4 = std.perf.now_ns()
     check(mut c, finished, "every copy played its own input")
-    let after = proc_kb(std.sys.Fs.read_text("/proc/meminfo") ?? "", "MemAvailable:")
+    let after = available_kb()
 
     let wrong: u64 = 0
     // What a copy shows before it taps; if all play the same, what the first one shows.
@@ -324,9 +350,9 @@ pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.s
     for i in 0..sample {
         // One further each time: at equal distances they might all have the same number of taps.
         let pid = pids[(i * pids.len() / sample + i) % pids.len()]
-        let roll = std.sys.Fs.read_text("/proc/$pid/smaps_rollup") ?? ""
-        private += proc_kb(roll, "Private_Dirty:") + proc_kb(roll, "Private_Clean:")
-        tables += proc_kb(std.sys.Fs.read_text("/proc/$pid/status") ?? "", "VmPTE:")
+        let (own, for_tables) = cost_kb(pid)
+        private += own
+        tables += for_tables
     }
     if sample > 0 {
         private /= sample
@@ -335,10 +361,12 @@ pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.s
     let real = if before > after { (before - after) / std.num.max(pids.len(), 1) } else { 0 }
 
     let busy: u64 = 0
-    for p in pids { busy += cpu_ms(p) }
+    for p in pids { busy += cpu_ns(p) }
     let _ = k.Sys.usleep(1_000_000)
     let still: u64 = 0
-    for p in pids { still += cpu_ms(p) }
+    for p in pids { still += cpu_ns(p) }
+    // One that has ended meanwhile may count for nothing now.
+    let idle_ms = if still > busy { (still - busy) / 1_000_000 } else { 0 }
 
     let t5 = std.perf.now_ns()
     command(shared, 1)
@@ -357,8 +385,8 @@ pub fn stress(n: u64, job: Job) -> bool needs { std.Unsafe, k.Sys, k.Call, std.s
     let per = (t3 - t2) / 1000 / std.num.max(pids.len(), 1)
     check(mut c, per <= MAX_FORK_US, "$per us per fork (limit $MAX_FORK_US)")
     check(mut c, private + tables <= MAX_PRIVATE_KB, "$private KB private + $tables KB page tables per copy (limit $MAX_PRIVATE_KB); the machine lost $real KB per copy")
-    check(mut c, still - busy <= MAX_IDLE_CPU_MS, "${still - busy} ms of CPU in one second for all waiting copies together (limit $MAX_IDLE_CPU_MS)")
-    c.lines.push("     froze ${frozen.pages * 4} KB in ${(t1 - t0) / 1000} us; all copies started in ${(t3 - t2) / 1_000_000} ms and answered ${(t4 - t3) / 1_000_000} ms later")
+    check(mut c, idle_ms <= MAX_IDLE_CPU_MS, "$idle_ms ms of CPU in one second for all waiting copies together (limit $MAX_IDLE_CPU_MS)")
+    c.lines.push("     froze ${frozen.pages * (k.PAGE / 1024)} KB in ${(t1 - t0) / 1000} us; all copies started in ${(t3 - t2) / 1_000_000} ms and answered ${(t4 - t3) / 1_000_000} ms later")
     if job is .Play(_) { c.lines.push("     $most played at a time, the others waited for their turn or were done") }
     for l in c.lines { std.sys.Stdio.eprintln(l) }
     c.ok

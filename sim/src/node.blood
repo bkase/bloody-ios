@@ -83,9 +83,8 @@ const STUCK: u64 = 50
 
 const NO_MORE: str = "the system allows no more processes"
 
-const PDEATHSIG: i32 = 1
-const SIGKILL: u64 = 9
-const CLOSE_RANGE: i64 = 436
+/// On macOS: where the server leaves the end to read of a pipe that breaks when it goes.
+const LIFELINE: i32 = 3
 
 // ---- launch ----
 
@@ -95,10 +94,18 @@ pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, s
     // Every process of this build is in one group, so that all of them can be ended at once.
     let _ = k.Sys.set_group(0, 0)
     // The server's connections are none of our business.
-    let _ = k.Sys.syscall6(CLOSE_RANGE, 3, 0xffff_ffff, 0, 0, 0, 0)
-    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL, 0, 0, 0)
-    // If memory runs out, the kernel should end an app before anything else on this machine.
-    let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    if std.os.target() is .MacOs {
+        k.close_from(LIFELINE + 1)
+        // For the whole group, so every copy ends with the server too.
+        let _ = k.arm_lifeline(LIFELINE)
+        // The nodes are children of this process here, and nobody waits for them.
+        let _ = k.set_nocldwait()
+    } else {
+        k.close_from(3)
+        let _ = k.arm_lifeline(-1)
+        // If memory runs out, the kernel should end an app before anything else on this machine.
+        let _ = try std.sys.Fs.write("/proc/self/oom_score_adj", std.bytes.of_str("500"))
+    }
     let path = bundle.stage(app, into) catch {
         bundle.Broken { why, unfinished } => {
             give_up(h, unfinished, why)
@@ -124,7 +131,8 @@ pub fn launch(h: Home, app: str, into: str) needs { std.Unsafe, k.Sys, k.Call, s
         give_up(h, false, "the app crashed while launching\n${libsystem.output(0)}${read_errors(errors)}${crash.describe()}")
         return
     }
-    let _ = k.Sys.close(snapshot.freeze().fd)
+    let frozen = snapshot.freeze()
+    if frozen.fd >= 0 { let _ = k.Sys.close(frozen.fd) }
     let me = Life {
         id: link.TEMPLATE
         fd: -1
@@ -291,7 +299,8 @@ priv fn tail(text: str) -> str {
 
 /// Becomes node `id`: opens a socket of its own to the server and introduces itself there.
 priv fn join(h: Home, mut me: Life, id: u32, fork_us: u64, why: str) needs { std.Unsafe, k.Sys } {
-    let _ = k.Sys.prctl(PDEATHSIG, SIGKILL, 0, 0, 0)
+    // What a fork does not inherit: on macOS it has the lifeline already.
+    let _ = if std.os.target() is .MacOs { k.set_nocldwait() } else { k.arm_lifeline(-1) }
     if me.fd >= 0 { let _ = k.Sys.close(me.fd) }
     let _ = k.Sys.close(me.errors)
     me.errors = own_stderr()
@@ -554,18 +563,7 @@ priv fn send_state(mut me: Life) needs { std.Unsafe, k.Sys } {
 }
 
 /// Memory only this process has: what the node costs.
-pub fn private_kb() -> u64 needs { std.Unsafe, k.Sys } {
-    let path = heap.alloc(32)
-    k.put_cstr(path, "/proc/self/smaps_rollup")
-    let fd = k.Sys.open(path, 0, 0)
-    heap.free(path)
-    if fd < 0 { return 0 }
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = socket.read(fd, mut b)
-    let _ = k.Sys.close(fd)
-    let text = std.text.from_utf8_lossy(b)
-    farm.proc_kb(text, "Private_Dirty:") + farm.proc_kb(text, "Private_Clean:")
-}
+pub fn private_kb() -> u64 needs { std.Unsafe, k.Sys } { snapshot.private_kb() }
 
 /// How long there is nothing to do, in nanoseconds: until the app's next deadline, or until our
 /// memory is worth another look. Forever if the app is idle.
@@ -630,11 +628,7 @@ priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call,
             }
             link.TRY => try_out(h, mut me, std.bytes.load_u32_le(m.body, 0), m.body[4] != 0, std.text.from_utf8_lossy(m.body.view_of()[5..]))
             link.SHOOT => {
-                // A process of its own draws it: the room that takes, many times what this one needs, goes with it.
-                let pid = k.Sys.fork()
-                if pid <= 0 { let _ = gesture.shoot(std.text.from_utf8_lossy(m.body)) }
-                if pid == 0 { crash.leave(0) }
-                if pid > 0 { let _ = k.Sys.waitpid(pid, 0, 0) }
+                shoot(std.text.from_utf8_lossy(m.body))
                 say(me, link.SHOT, "")
             }
             link.LEAVE => crash.leave(0)
@@ -642,6 +636,43 @@ priv fn listen(h: Home, mut me: Life) -> bool needs { std.Unsafe, k.Sys, k.Call,
         }
     }
     true
+}
+
+/// Writes a picture of the screen, and returns when it is there. A process of its own draws it: the room
+/// that takes, many times what this one needs, goes with it.
+priv fn shoot(path: str) needs { std.Unsafe, k.Sys, std.sys.Fs, std.sys.Stdio } {
+    // On macOS nobody can wait for a child of ours (see `k.set_nocldwait`), but its end of a pipe
+    // closes when it is done, however it ends.
+    let (out, in) = socket.pipe(true)
+    let pid = if out < 0 { -1 } else { k.Sys.fork() }
+    if pid <= 0 {
+        if pid == 0 { let _ = k.Sys.close(out) }
+        let _ = gesture.shoot(path)
+        if pid == 0 {
+            let _ = k.Sys.close(in)
+            crash.leave(0)
+        }
+    }
+    if out < 0 { return }
+    let _ = k.Sys.close(in)
+    if pid > 0 {
+        until_closed(out)
+        if std.os.target() is .Linux { let _ = k.Sys.waitpid(pid, 0, 0) }
+    }
+    let _ = k.Sys.close(out)
+}
+
+/// Waits until nobody can write to a pipe any more.
+priv fn until_closed(fd: i32) needs { k.Sys } {
+    let byte: [u8; 1] = [0u8; 1]
+    while true {
+        let n = k.Sys.receive(fd, mut byte) catch { std.os.Errno { code } => {
+            // EINTR
+            if code == 4 { continue }
+            return
+        } }
+        if n == 0 { return }
+    }
 }
 
 /// Makes `count` copies of this node, numbered from `first`. Returns in all of them.
