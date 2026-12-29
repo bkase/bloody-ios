@@ -1,0 +1,601 @@
+namespace nav_sim
+
+// A daemon in memory, behind `Host`. Its app is a counter: `add` counts, `quit` ends it, and what
+// was counted is kept over a relaunch while the screen is not.
+
+@derive(Copy)
+struct Counter { count: u64, open: bool, now_ns: u64, dead: bool }
+
+/// What a test sees of the daemon, also after the connection has ended.
+struct Machine {
+    /// Kinds of all requests, in order.
+    asked: Vec<u8>
+    nodes: Map<u32, Counter>
+    next: u32
+    /// Bytes on their way to the client.
+    out: Vec<u8>
+    probes: Vec<u8>
+    spawned: Vec<str>
+    unlinked: Vec<str>
+    /// How often a connection is refused before one is taken.
+    refuse: u64
+    slept_ms: u64
+    running: bool
+    closed: u64
+    /// Sent instead of the next answer.
+    instead: Option<Vec<u8>>
+    /// Hangs up at the next request.
+    hang_up: bool
+}
+
+service Desk {
+    fn socket_opened() -> i32
+    fn connect() -> bool
+    fn send(b: [u8]) -> bool
+    fn receive(mut into: std.bytes.Bytes) -> Got
+    fn note(what: str, s: str)
+    fn sleep(ms: u32)
+    fn running() -> bool
+    fn set_refuse(n: u64)
+    fn set_instead(b: Vec<u8>)
+    fn hang_up()
+    fn asked() -> Vec<u8>
+    fn nodes() -> Vec<u32>
+    fn probes() -> Vec<u8>
+    fn spawned() -> Vec<str>
+    fn unlinked() -> Vec<str>
+    fn slept_ms() -> u64
+    fn closed() -> u64
+}
+
+fn new_machine() -> std.sync.Shared<std.sync.Mutex<Machine>> {
+    std.sync.Shared.new_mutex<Machine>(Machine { asked: [], nodes: Map.new(), next: 100, out: [], probes: [], spawned: [], unlinked: [], refuse: 0, slept_ms: 0, running: true, closed: 0, instead: .None, hang_up: false })
+}
+
+layer Desk.Memory: Desk {
+    let m: std.sync.Shared<std.sync.Mutex<Machine>> = new_machine()
+    fn socket_opened() -> i32 { 7 }
+    fn connect() -> bool { m.with_mutex { mut m => if m.refuse > 0 { m.refuse -= 1; false } else { m.running } } }
+    fn send(b: [u8]) -> bool { m.with_mutex { mut m => m.take(b) } }
+    fn receive(mut into: std.bytes.Bytes) -> Got {
+        // In small parts, as a socket may do.
+        let part = m.with_mutex { mut m => {
+            let n = std.num.min(m.out.len(), 3)
+            let part = m.out[..n].to_vec()
+            m.out = m.out[n..].to_vec()
+            part
+        } }
+        into.push_bytes(part)
+        if part.is_empty() { .End } else { .Some }
+    }
+    fn note(what: str, s: str) {
+        m.with_mutex { mut m =>
+            if what == "spawn" { m.spawned.push(s.clone()) }
+            if what == "unlink" { m.unlinked.push(s.clone()) }
+            if what == "close" { m.closed += 1 }
+            if what == "kill" { m.running = false }
+        }
+    }
+    fn sleep(ms: u32) { m.with_mutex { mut m => m.slept_ms += ms.to_u64() } }
+    fn running() -> bool { m.with_mutex { mut m => m.running } }
+    fn set_refuse(n: u64) { m.with_mutex { mut m => m.refuse = n } }
+    fn set_instead(b: Vec<u8>) { m.with_mutex { mut m => m.instead = .Some(b.clone()) } }
+    fn hang_up() { m.with_mutex { mut m => m.hang_up = true } }
+    fn asked() -> Vec<u8> { m.with_mutex { mut m => m.asked.clone() } }
+    fn nodes() -> Vec<u32> { m.with_mutex { mut m => m.nodes.keys_view().to_vec() } }
+    fn probes() -> Vec<u8> { m.with_mutex { mut m => m.probes.clone() } }
+    fn spawned() -> Vec<str> { m.with_mutex { mut m => m.spawned.clone() } }
+    fn unlinked() -> Vec<str> { m.with_mutex { mut m => m.unlinked.clone() } }
+    fn slept_ms() -> u64 { m.with_mutex { mut m => m.slept_ms } }
+    fn closed() -> u64 { m.with_mutex { mut m => m.closed } }
+}
+
+layer Host.Desk: Host needs { Desk } {
+    fn pid() -> i32 { 42 }
+    fn socket() -> i32 { Desk.socket_opened() }
+    fn connect(fd: i32, path: str) -> bool { Desk.connect() }
+    fn send(fd: i32, from: [u8]) -> bool { Desk.send(from) }
+    fn receive(fd: i32, mut into: std.bytes.Bytes, ms: i32) -> Got { Desk.receive(mut into) }
+    fn close(fd: i32) { Desk.note("close", "") }
+    fn spawn(args: Vec<str>) -> i32 { Desk.note("spawn", std.text.join(args, " ")); 900 }
+    fn ended(pid: i32) -> bool { !Desk.running() }
+    fn kill(pid: i32) { Desk.note("kill", "") }
+    fn unlink(path: str) { Desk.note("unlink", path) }
+    fn sleep(ms: u32) { Desk.sleep(ms) }
+}
+
+fn failure(code: u8, why: str) -> (u8, Vec<u8>) {
+    let b: Vec<u8> = [code]
+    b.append_copy(std.bytes.of_str(why))
+    (ERR, move b)
+}
+
+fn Machine.take(mut m: Machine, b: [u8]) -> bool {
+    if m.hang_up || !m.running { return false }
+    let .Ok(.Some(f)) = try unframe(b) else { return false }
+    let (kind, body) = f.clone()
+    m.asked.push(kind)
+    if m.instead is .Some(raw) {
+        m.out = raw.clone()
+        m.instead = .None
+        return true
+    }
+    let (status, said) = m.reply(kind, body)
+    m.out = frame(status, said).into_vec()
+    true
+}
+
+fn Machine.add(mut m: Machine, c: Counter) -> Vec<u8> {
+    let id = m.next
+    m.next += 1
+    m.nodes.insert(id, c)
+    node_body(id).into_vec()
+}
+
+fn Machine.reply(mut m: Machine, kind: u8, body: Vec<u8>) -> (u8, Vec<u8>) {
+    if kind == LAUNCH { return (OK, m.add(Counter { count: 0, open: false, now_ns: 5, dead: false })) }
+    if kind == QUIT { m.running = false; m.nodes.clear(); return (OK, []) }
+    let id = std.bytes.load_u32_le(body, 0)
+    let rest = body[4..].to_vec()
+    let .Some(c) = m.nodes.lookup(id) else { return failure(6, "no node $id") }
+    if kind == CLOSE { let _ = m.nodes.remove(id); return if c.dead { failure(4, "it was dead") } else { (OK, []) } }
+    if c.dead { return failure(4, "index out of range") }
+    if kind == FORK { return (OK, m.add(c)) }
+    if kind == RELAUNCH { let _ = m.nodes.remove(id); return (OK, m.add(Counter { open: false, now_ns: c.now_ns + 1000, ..c })) }
+    if kind == TREE {
+        m.probes.push(rest[0])
+        let t = nav.SemTree.new().with_route(if c.open { "More" } else { "Home" }).with(nav.SemNode.new(.Button, "Add").with_id("add"))
+            .with_fact("open", "${c.open}").with_metric("count", c.count.to_f64())
+        // A member that a tree does not have, as the probe writes it.
+        let json = nav.encode_tree(t)
+        return (OK, std.bytes.of_str("${json[..json.len() - 1]},\"sometimes\":{\"sync\":{\"hits\":${c.count},\"seen\":9}}}"))
+    }
+    if kind == METRICS {
+        let all = "one\ntwo\n"
+        let mark = std.num.min(std.bytes.load_u64_le(rest, 0), all.len())
+        let r = Metrics { private_kb: 321, now_ns: c.now_ns, new_log_mark: all.len(), log_text: all[mark..].clone(), heap_bytes: 654, route: .None }
+        return (OK, std.bytes.of_str(std.json.encode(r)))
+    }
+    if kind == EXPLORE_ACTS { return (OK, std.bytes.of_str(std.json.encode<Vec<nav.Act>>([.Tap(nav.id("add")), .Back]))) }
+    if kind == PROBE_SEED {
+        let n = std.bytes.load_u32_le(rest, 0).to_u64()
+        let name = std.text.from_utf8_lossy(rest[4..4 + n])
+        if name != "count" { return failure(7, "no seed is called $name") }
+        m.nodes.insert(id, Counter { count: std.num.parse_u64(std.text.from_utf8_lossy(rest[4 + n..])) ?? 0, now_ns: c.now_ns + 7, ..c })
+        return (OK, [])
+    }
+    if kind == SHOT { return if rest.is_empty() { failure(6, "no path") } else { (OK, []) } }
+    let .Ok(a) = try nav.decode_act(std.text.from_utf8_lossy(rest)) else { return failure(6, "what act is that?") }
+    let next = Counter { now_ns: c.now_ns + 500, ..c }
+    if a == nav.Act.Tap(nav.id("add")) { next.count += 1 }
+    else if a == nav.Act.Tap(nav.id("more")) { next.open = true }
+    else if a == nav.Act.Tap(nav.id("quit")) { next.dead = true }
+    else {
+        m.nodes.insert(id, next)
+        return failure(1, nav.encode_error(.NotFound { at: a.describe(), near: "add" }))
+    }
+    m.nodes.insert(id, next)
+    if next.dead { return failure(4, "index out of range") }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(next.now_ns)
+    b.push_byte(1)
+    (OK, b.into_vec())
+}
+
+// Frames.
+
+test "a frame is a length, a kind and a body" {
+    assert frame(ACT, "ab").into_vec() == [3u8, 0, 0, 0, 4, 97, 98]
+    assert frame(QUIT, []).into_vec() == [1u8, 0, 0, 0, 11]
+    assert unframe(frame(OK, "xyz"))? == Option.Some((OK, std.bytes.of_str("xyz")))
+    // Until all of it is there it is none.
+    let whole = frame(OK, "xyz").into_vec()
+    for n in 0..whole.len() { assert unframe(whole[..n])?.is_none() }
+    assert (try unframe([0u8, 0, 0, 0])) is .Err(.Protocol { .. })
+    assert (try unframe([255u8, 255, 255, 255, 128])) is .Err(.Protocol { .. })
+}
+
+test "every code of an error is a failure of its own" {
+    for code in 1u8..=7u8 {
+        let e = (try answer(ERR, failure(code, "why").1.clone())).err() ?? nav.NavError.Unmet("nothing")
+        assert e.code() == code && e.message().contains("why")
+    }
+    assert (try answer(ERR, failure(99, "why").1.clone())) is .Err(.Protocol { .. })
+    assert (try answer(ERR, [])) is .Err(.Protocol { .. })
+    assert (try answer(5, [])) is .Err(.Protocol { .. })
+    // What the daemon encodes keeps its parts.
+    let e = nav.NavError.Ambiguous { at: "any row", count: 9 }
+    assert (try answer(ERR, failure(2, nav.encode_error(e)).1.clone())).err() == Option.Some(e)
+    assert answer(OK, [1u8])? == [1u8]
+}
+
+test "requests say what the protocol says" {
+    provide { Desk.Memory, Host.Desk } {
+        let c = Client.connect("/tmp/x.sock")?
+        let n = c.launch()?
+        assert n == 100
+        let two = c.fork_node(n)?
+        assert two == 101
+        assert c.act(two, .Tap(nav.id("add")))? == nav.Ack { now_ns: 505, settled: true }
+        assert c.tree(two, false)?.metric("count") == Option.Some(1.0)
+        assert c.tree(n, true)?.metric("count") == Option.Some(0.0)
+        assert Desk.probes() == [0u8, 1]
+        let m = c.metrics(two, 4)?
+        assert m.private_kb == 321 && m.now_ns == 505 && m.log_text == "two\n" && m.new_log_mark == 8
+        c.shot(n, "a.png")?
+        c.probe_seed(n, "count", "41")?
+        assert c.tree(n, true)?.metric("count") == Option.Some(41.0)
+        assert c.explore_acts(n)? == [nav.Act.Tap(nav.id("add")), nav.Act.Back]
+        let new = c.relaunch(n)?
+        assert new == 102 && (try c.tree(n, true)) is .Err(.Protocol { .. })
+        c.close_node(new)?
+        c.quit()?
+        assert Desk.asked() == [LAUNCH, FORK, ACT, TREE, TREE, METRICS, SHOT, PROBE_SEED, TREE, EXPLORE_ACTS, RELAUNCH, TREE, CLOSE, QUIT]
+    }
+}
+
+test "a connection that has lost its place is not used again" {
+    provide { Desk.Memory, Host.Desk } {
+        let c = Client.connect("/tmp/x.sock")?
+        // An answer and a half.
+        let raw = frame(OK, [1u8, 0, 0, 0, 0]).into_vec()
+        raw.push(9)
+        Desk.set_instead(raw)
+        assert (try c.launch()) is .Err(.Protocol { .. })
+        assert (try c.launch()) is .Err(.Protocol { .. })
+        assert Desk.asked() == [LAUNCH]
+        // It hangs up in the middle of a frame.
+        let d = Client.connect("/tmp/x.sock")?
+        Desk.set_instead([9u8, 0, 0, 0, 128, 1])
+        assert (try d.launch()) is .Err(.Protocol { .. })
+        let e = Client.connect("/tmp/x.sock")?
+        Desk.hang_up()
+        assert (try e.launch()) is .Err(.Protocol { .. })
+    }
+}
+
+// The process.
+
+test "a daemon is started, waited for, and ended" {
+    provide { std.sys.Env.Empty, Desk.Memory, Host.Desk } {
+        Desk.set_refuse(3)
+        provide { Daemon("Tasks.app") } {
+            assert Desk.spawned() == ["build/bloody daemon Tasks.app --socket /tmp/bloody-nav-42-7.sock"]
+            assert Desk.slept_ms() == 30
+            assert nav.Phone.tree()?.route() == "Home"
+        }
+        assert Desk.asked() == [LAUNCH, TREE, QUIT]
+        assert !Desk.running() && Desk.closed() == 1
+        assert Desk.unlinked() == ["/tmp/bloody-nav-42-7.sock", "/tmp/bloody-nav-42-7.sock"]
+    }
+}
+
+test "one that never answers is given up and killed" {
+    provide { Desk.Memory, Host.Desk } {
+        Desk.set_refuse(1_000_000)
+        assert (try Client.start("b", "Tasks.app", "/tmp")) is .Err(.Protocol { .. })
+        assert Desk.slept_ms() == START_MS.to_u64() && !Desk.running() && Desk.closed() == 1
+    }
+}
+
+test "one that ends at once is not waited for" {
+    provide { Desk.Memory, Host.Desk } {
+        Desk.note("kill", "")
+        assert (try Client.start("nope", "Tasks.app", "/tmp")) is .Err(.Protocol { .. })
+        assert Desk.slept_ms() == 0
+    }
+}
+
+fn settings(pairs: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty() }
+
+test "the environment says which daemon" {
+    provide { std.sys.Env.Fixed(settings([("BLOODY_BIN", "/opt/bloody"), ("TMPDIR", "/var/t")])), Desk.Memory, Host.Desk } {
+        provide { Daemon("A.app") } { let _ = nav.Phone.current() }
+        assert Desk.spawned() == ["/opt/bloody daemon A.app --socket /var/t/bloody-nav-42-7.sock"]
+    }
+    provide { std.sys.Env.Fixed(settings([("BLOODY_DAEMON", "/tmp/shared.sock")])), Desk.Memory, Host.Desk } {
+        provide { Daemon("A.app") } { let _ = nav.Phone.fork()? }
+        // It is not ours: our phones are closed, and it goes on.
+        assert Desk.spawned().is_empty() && Desk.running() && Desk.nodes().is_empty()
+        assert Desk.asked() == [LAUNCH, FORK, CLOSE, CLOSE]
+    }
+}
+
+// Phones.
+
+test "a handle stays the same phone over a relaunch" {
+    provide { Desk.Memory, Host.Desk, Daemon.At("/tmp/x.sock") } {
+        let one = nav.Phone.current()
+        assert Desk.nodes() == [100u32]
+        nav.tap(nav.id("add"))?
+        nav.tap(nav.id("more"))?
+        assert nav.Phone.now_ns() == 1005
+        let two = nav.Phone.fork()?
+        assert nav.Phone.current() == one && two != one
+        nav.relaunch()?
+        // The node is another, the handle and what the app has kept are not.
+        assert Desk.nodes() == [101u32, 102] && nav.Phone.current() == one
+        assert nav.Phone.tree()?.route() == "Home"
+        assert nav.Phone.metric("count")? == Option.Some(1.0)
+        assert nav.Phone.now_ns() == 2005
+        // The fork does not know of it.
+        nav.Phone.switch_to(two)?
+        assert nav.Phone.tree()?.route() == "More" && nav.Phone.now_ns() == 1005
+        nav.tap(nav.id("add"))?
+        nav.Phone.switch_to(one)?
+        assert nav.Phone.metric("count")? == Option.Some(1.0)
+        nav.relaunch()?
+        assert nav.Phone.metric("count")? == Option.Some(1.0)
+        nav.Phone.close(two)?
+        assert Desk.nodes() == [103u32]
+    }
+}
+
+test "what a phone says of handles it does not have" {
+    provide { Desk.Memory, Host.Desk, Daemon.At("/tmp/x.sock") } {
+        let one = nav.Phone.current()
+        let two = nav.Phone.fork()?
+        assert (try nav.Phone.close(one)) is .Err(.Protocol { .. })
+        nav.Phone.switch_to(two)?
+        nav.Phone.close(one)?
+        assert (try nav.Phone.close(one)) is .Err(.Protocol { .. })
+        assert (try nav.Phone.switch_to(one)) is .Err(.Protocol { .. })
+        // A handle is never given twice.
+        assert nav.Phone.fork()? != one
+    }
+}
+
+test "looking is done on a probe fork" {
+    provide { Desk.Memory, Host.Desk, Daemon.At("/tmp/x.sock") } {
+        nav.tap(nav.id("add"))?
+        assert nav.Phone.fact("open")? == Option.Some("false") && nav.Phone.fact("nope")? == Option<str>.None
+        assert nav.Phone.metric("private_kb")? == Option.Some(321.0) && nav.Phone.metric("heap_bytes")? == Option.Some(654.0)
+        assert nav.Phone.metric("sometimes.sync")? == Option.Some(1.0) && nav.Phone.metric("nope")? == Option<f64>.None
+        for p in Desk.probes() { assert p == 1 }
+        let end = nav.Phone.logs_since(nav.LOG_END)?
+        assert end == nav.LogChunk { mark: 8, text: "" }
+        assert nav.Phone.logs_since(4)?.text == "two\n"
+    }
+}
+
+test "an act that fails keeps its failure, and time goes on" {
+    provide { Desk.Memory, Host.Desk, Daemon.At("/tmp/x.sock") } {
+        assert (try nav.tap(nav.id("nope"))).err() == Option.Some(nav.NavError.NotFound { at: "tap #nope", near: "add" })
+        assert nav.Phone.now_ns() == 505
+        nav.probe_seed("count", "12")?
+        assert nav.Phone.metric("count")? == Option.Some(12.0) && nav.Phone.now_ns() == 512
+        assert (try nav.probe_seed("nope")) is .Err(.HookFailed { .. })
+        nav.shot("a.png")?
+        // A phone whose app has crashed can still be closed, and the others go on.
+        let home = nav.Phone.current()
+        let two = nav.Phone.fork()?
+        nav.Phone.switch_to(two)?
+        assert (try nav.tap(nav.id("quit"))).err() == Option.Some(nav.NavError.Crashed("index out of range"))
+        assert nav.Phone.now_ns() == 512
+        nav.Phone.switch_to(home)?
+        nav.Phone.close(two)?
+        nav.tap(nav.id("add"))?
+        assert nav.Phone.metric("count")? == Option.Some(13.0)
+    }
+}
+
+// Exploring.
+
+fn tree(nodes: [nav.SemNode]) -> nav.SemTree {
+    let t = nav.SemTree.new()
+    for n in nodes { t.nodes.push(n.clone()) }
+    t
+}
+fn button(name: str) -> nav.SemNode { nav.SemNode.new(.Button, name) }
+fn tap(name: str) -> nav.Act { nav.Act.Tap(nav.button(name)) }
+fn numbers(k: str, v: f64) -> Map<str, f64> { let m: Map<str, f64> = Map.new(); m.insert(k.clone(), v); m }
+
+/// A home, settings with a crash and a page that says NaN, an editor, and a sheet without a way out.
+fn shop() -> nav.FakeApp {
+    let a = nav.FakeApp.new()
+    a.screen("Home", tree([button("Settings"), button("New"), button("Offer")]))
+    a.screen("Settings", tree([button("Reset"), button("Stats")]))
+    a.screen("Stats", tree([nav.SemNode.new(.Text, "Total").with_value("NaN")]))
+    a.screen("Edit", tree([nav.SemNode.new(.Field, "Title"), button("Save")]))
+    a.screen("Offer", tree([button("Buy")]))
+    a.tap("Home", "Settings", "Settings")
+    a.tap("Home", "New", "Edit")
+    a.tap("Home", "Offer", "Offer")
+    a.tap("Settings", "Stats", "Stats")
+    a.rule(nav.FakeRule { crash: "index out of range", ..nav.FakeRule.new("Settings", "tap", "Reset", "") })
+    a.rule(nav.FakeRule.new("Offer", "back", "", "Offer"))
+    a.tap("Edit", "Save", "<back>")
+    a.rule(nav.FakeRule { metrics: numbers("typed", 1.0), ..nav.FakeRule.new("Edit", "type", "Title", "") })
+    a
+}
+
+test "exploring finds every place, way, crash and trap" {
+    provide { nav.Phone.Fake(shop()), nav.RouteKey.ByRoute, nav.InputOracle.Dictionary, nav.Invariant.NoErrors } {
+        let x = explore(ExploreOpts { sometimes: [nav.tl.Spec.new("pays", nav.tl.shows(nav.button("Buy"))), nav.tl.Spec.new("flies", nav.tl.route_is("Sky"))] }, .None)?
+        assert x.finished && x.tried < 200
+        for place in ["Home", "Settings", "Stats", "Edit", "Offer", "crash: index out of range"] { assert x.graph.node_of(place).is_some() }
+        // Whoever comes back is an arrival, and the way back is an edge.
+        let settings = x.graph.node_of("Settings") ?? 0
+        assert x.graph.shortest_path(settings, 0) == Option.Some([nav.Act.Back])
+        assert x.graph.softlocks() == [nav.Softlock { keys: ["Offer"], path: [tap("Offer")] }]
+        assert nav.tl.check_graph(nav.tl.Spec.new("home", nav.tl.always_can(nav.tl.route_is("Home"))), x.graph)?.truth == nav.Truth.False
+        assert x.graph.never() == ["flies"]
+        // Typing takes a phone whose field has the keyboard, which has the same key as one without.
+        assert x.graph.links()[x.graph.node_of("Edit") ?? 0].find_index({ l => l.act is .TypeText { .. } }).is_some()
+        assert [v.law.clone() for v in x.broken].contains("the app goes on")
+        let nan = x.broken.find_index({ v => v.law == "invariant" }) ?? 99
+        assert x.broken[nan].trace == [tap("Settings"), tap("Stats")] && x.broken[nan].why.contains("NaN")
+        assert (try x.assert_ok()) is .Err(.Violated { .. })
+        // The phone itself stayed where it was, and the others are gone.
+        assert nav.Phone.current() == nav.PhoneHandle { node: 0 } && nav.Phone.now_ns() == 0
+        for n in 1u32..=x.tried.to_u32() { assert (try nav.Phone.switch_to(nav.PhoneHandle { node: n })) is .Err(_) }
+        // The graph alone tells of what is broken.
+        let g = explore_app(ExploreOpts {})?
+        assert g == explore_app(ExploreOpts {})?
+        assert [s.clone() for s in g.sites.keys_view() if s.starts_with(BROKEN)].len() == 2
+    }
+}
+
+test "limits are kept, and few phones find as much as many" {
+    provide { nav.Phone.Fake(shop()), nav.RouteKey.ByRoute, nav.InputOracle.Dictionary, nav.Invariant.NoErrors } {
+        let short = explore(ExploreOpts { tries: 4 }, .None)?
+        assert short.tried == 4 && !short.finished
+        let near = explore(ExploreOpts { depth: 1 }, .None)?
+        assert near.finished && near.graph.node_of("Settings").is_some() && near.graph.node_of("Stats").is_none()
+        let all = explore(ExploreOpts {}, .None)?
+        let few = explore(ExploreOpts { live: 1 }, .None)?
+        assert few.finished && nav.diff_graphs(all.graph, few.graph).is_empty()
+        // Nearly nothing is new after a while.
+        let bored = explore(ExploreOpts { novelty: 0.5, confirm: 5 }, .None)?
+        assert !bored.finished && bored.tried + 1 >= ENOUGH
+    }
+}
+
+/// "Edit" has one key, but `Save` leads back to where one came from.
+fn two_edits() -> nav.FakeApp {
+    let a = nav.FakeApp.new()
+    a.screen("Home", tree([button("A"), button("B")]))
+    a.screen("A", tree([button("Edit")]))
+    a.screen("B", tree([button("Edit")]))
+    a.screen("Edit", tree([button("Save")]))
+    a.tap("Home", "A", "A")
+    a.tap("Home", "B", "B")
+    a.tap("A", "Edit", "Edit")
+    a.tap("B", "Edit", "Edit")
+    a.tap("Edit", "Save", "<back>")
+    a
+}
+
+test "two states behind one key become two places" {
+    provide { nav.Phone.Fake(two_edits()), nav.RouteKey.ByRoute, nav.InputOracle.Dictionary, nav.Invariant.NoErrors } {
+        let g = explore_app(ExploreOpts {})?
+        let one = g.node_of("Edit") ?? 0
+        let two = g.node_of("Edit~2") ?? 0
+        assert one != 0 && two != 0
+        let links = g.links()
+        let to = [g.nodes[l.to].key.clone() for l in links[one] if l.act == tap("Save")]
+        to.append_cloned([g.nodes[l.to].key.clone() for l in links[two] if l.act == tap("Save")])
+        to.sort()
+        assert to == ["A", "B"]
+        // Only that place was two; those before it were not.
+        assert g.nodes.len() == 5
+        // Without a second look nobody can know.
+        assert explore_app(ExploreOpts { confirm: 0 })?.node_of("Edit~2").is_none()
+    }
+}
+
+/// `More` uses memory and stays where it is. Beside it are many rooms with nothing in them.
+fn leaky() -> nav.FakeApp {
+    let a = nav.FakeApp.new()
+    a.screen("Start", tree([button("Rooms"), button("Work")]))
+    a.screen("Work", tree([button("More")]).with_metric("memory", 0.0))
+    a.tap("Start", "Work", "Work")
+    a.rule(nav.FakeRule { metrics: numbers("memory", 10.0), ..nav.FakeRule.new("Work", "tap", "More", "") })
+    a.rule(nav.FakeRule { metrics: numbers("memory", 0.0), ..nav.FakeRule.new("Start", "tap", "Rooms", "Room 0") })
+    for i in 0..30 {
+        a.screen("Room $i", tree([button("On"), button("Up"), button("Down")]))
+        a.tap("Room $i", "On", "Room ${(i + 1) % 30}")
+        a.tap("Room $i", "Up", "Room ${(i + 7) % 30}")
+        a.tap("Room $i", "Down", "Room ${(i + 11) % 30}")
+    }
+    a
+}
+
+test "a law about a number leads to where it is nearly broken" {
+    let law = nav.tl.Spec.new("little memory", nav.tl.always(nav.tl.has_metric("memory").implies(nav.tl.metric("memory", .Lt, 55.0))))
+    provide { nav.Phone.Fake(leaky()), nav.RouteKey.ByRoute, nav.InputOracle.Dictionary, nav.Invariant.NoErrors } {
+        // Seven acts lead there. All the rooms are as near to breaking it as the work is at first.
+        let opts = ExploreOpts { tries: 25 }
+        let x = explore(opts, .Some(law.clone()))?
+        assert x.broken.len() == 1 && x.broken[0].law == "little memory"
+        assert x.broken[0].trace == [tap("Work"), tap("More"), tap("More"), tap("More"), tap("More"), tap("More"), tap("More")]
+        let g = explore_with_spec(law, opts)?
+        let work = g.node_of("Work") ?? 0
+        assert g.nodes[work].margin == Option.Some(-5.0)
+        assert g.sites.keys_view().to_vec().find_index({ s => s.starts_with("broken: little memory") }).is_some()
+        // Without the law there is no more reason to work than to walk through rooms.
+        let plain = explore(opts, .None)?
+        assert [1u8 for e in x.graph.edges if e.act == tap("More")].len() >= 6
+        assert [1u8 for e in plain.graph.edges if e.act == tap("More")].len() <= 2
+        // A watermark is for whoever only knows what is more. The most that eight acts can do is
+        // found although longer ways to less are found first.
+        let far = explore(ExploreOpts { prefer: "memory", tries: 1000, depth: 8 }, .None)?
+        assert far.finished && far.graph.nodes[far.graph.node_of("Work") ?? 0].best == Option.Some(70.0)
+        // What one run cannot show is no law to explore with.
+        assert (try explore_with_spec(nav.tl.Spec.new("x", nav.tl.always_can(nav.tl.route_is("Start"))), opts)) is .Err(.Protocol { .. })
+        assert nav.Phone.current() == nav.PhoneHandle { node: 0 }
+    }
+}
+
+test "lists are scrolled and one row is swiped" {
+    let t = tree([nav.SemNode.new(.List, "").with_frame(0.0, 100.0, 400.0, 800.0), nav.SemNode.new(.Row, "a").with_frame(0.0, 100.0, 400.0, 50.0), nav.SemNode.new(.Row, "b").with_frame(0.0, 150.0, 400.0, 50.0)])
+    provide { nav.InputOracle.Dictionary } {
+        let drags = [a.clone() for a in what_to_do(t, ExploreOpts {}) if a is .Drag { .. }]
+        assert drags.len() == 3
+        assert drags[0] == nav.Act.Drag { from: nav.point(200.0, 700.0), to: nav.point(200.0, 300.0), ms: 300 }
+        assert what_to_do(t, ExploreOpts { gestures: false }) == nav.candidates(t)
+    }
+}
+
+test "a daemon can be explored like any phone" {
+    provide { Desk.Memory, Host.Desk, Daemon.At("/tmp/x.sock"), nav.RouteKey.ByRoute, nav.InputOracle.Dictionary, nav.Invariant.NoErrors } {
+        let x = explore(ExploreOpts { depth: 2 }, .None)?
+        assert x.finished && x.graph.nodes.len() == 1
+        // `sync` was hit on every phone that counted, and not again on those forked from them.
+        assert (x.graph.sites.lookup("sync") ?? 0) > 0
+        assert Desk.nodes().len() == 1
+    }
+}
+
+// Holes.
+
+test "ways are searched for once, kept, and never mended in silence" {
+    provide { std.sys.MemFs, nav.RouteKey.ByRoute, nav.InputOracle.Dictionary } {
+        let holes = [Hole { name: "stats", at: nav.label("Total") }]
+        let limit: Option<nav.SearchLimit> = .Some(nav.SearchLimit {})
+        provide { nav.Phone.Fake(shop()) } {
+            assert (try run_angelic_search("t.lock", .None, holes)) is .Err(.Unresolved { .. })
+            assert run_angelic_search("t.lock", limit, holes)? == LockReport { added: ["stats"] }
+            nav.expect_route("Stats")?
+        }
+        let kept = std.sys.Fs.read_text("t.lock")?
+        assert read_lock("t.lock")?.entries[0].acts == [tap("Settings"), tap("Stats")]
+        // Known ways need no search.
+        provide { nav.Phone.Fake(shop()) } {
+            assert run_angelic_search("t.lock", .None, holes)? == LockReport {}
+            nav.expect_route("Stats")?
+        }
+        // The next build calls it something else.
+        let b = shop()
+        b.screen("Home", tree([button("Options"), button("New")]))
+        b.tap("Home", "Options", "Settings")
+        provide { nav.Phone.Fake(b) } {
+            let e = try run_angelic_search("t.lock", limit, holes)
+            assert e is .Err(.Unresolved { why, .. }) && why.contains("+ do") && why.contains("t.lock.proposed")
+            nav.expect_route("Home")?
+        }
+        assert std.sys.Fs.read_text("t.lock")? == kept
+        assert read_lock("t.lock.proposed")?.entries[0].acts == [tap("Options"), tap("Stats")]
+    }
+}
+
+test "a test can have its lockfile as a layer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, nav.RouteKey.ByRoute, nav.InputOracle.Dictionary } {
+        provide { nav.Phone.Fake(shop()), Lock("t.lock", .Some(nav.SearchLimit {})) } {
+            nav.reach("editor", nav.field("Title"))?
+            // It is written before the test is over.
+            assert read_lock("t.lock")?.lookup("editor").is_some()
+            nav.back()?
+            nav.somehow("offer", "the offer", { t => t.route() == "Offer" })?
+        }
+        assert read_lock("t.lock")?.entries.len() == 2
+        provide { nav.Phone.Fake(shop()), Lock("t.lock", .None) } {
+            nav.reach("editor", nav.field("Title"))?
+            assert (try nav.reach("else", nav.id("else"))) is .Err(.Unresolved { .. })
+        }
+        std.sys.write_text("bad.lock", "hello")?
+        assert (try read_lock("bad.lock")) is .Err(.Protocol { .. })
+    }
+    provide { std.sys.Env.Fixed(settings([("CI", "true")])) } { assert limit_here(nav.SearchLimit {}).is_none() }
+    provide { std.sys.Env.Empty } { assert limit_here(nav.SearchLimit {}).is_some() }
+}

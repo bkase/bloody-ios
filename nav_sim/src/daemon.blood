@@ -1,0 +1,149 @@
+/// [[nav.Phone]] over `bloody daemon`.
+///
+///     test "adds a task" {
+///         provide { std.sys.Host, nav_sim.Live, nav_sim.Daemon("Tasks.app") } { nav.tap(nav.button("Add"))? }
+///     }
+///
+/// Only a test or a `main` may provide `Live`, and its package says `allow_ffi: true` where it
+/// names `nav_sim` in `deps`.
+namespace nav_sim
+
+/// Where a phone lives in the daemon.
+@derive(Copy, Eq, Show)
+struct Place {
+    node: u32
+    /// The last time we heard of.
+    now_ns: u64
+    /// Something has happened since then that did not say when it was over.
+    stale: bool
+}
+
+/// The phones of one connection. A handle is a number of ours, and stays the same when `Relaunch`
+/// gives the phone a new node.
+struct Phones { client: Client, places: Map<nav.PhoneHandle, Place>, current: nav.PhoneHandle, next: u32 }
+
+fn Phones.new(move client: Client) -> Phones needs { Host } fails { nav.NavError } {
+    let p = Phones { client: move client, places: Map.new(), current: nav.PhoneHandle { node: 0 }, next: 1 }
+    let node = p.client.launch() catch { e => { p.client.finish(); fail e } }
+    p.places.insert(p.current, Place { node, now_ns: 0, stale: true })
+    p
+}
+
+/// `current` always has a place: it cannot be closed.
+fn Phones.here(p: Phones) -> Place { p.places.lookup(p.current) ?? Place { node: 0, now_ns: 0, stale: false } }
+fn Phones.put(mut p: Phones, at: Place) { p.places.insert(p.current, at) }
+
+/// The time, asked for only if we do not know it. A phone that cannot say has the last one we heard of.
+fn Phones.now(mut p: Phones) -> u64 needs { Host } {
+    let at = p.here()
+    if !at.stale { return at.now_ns }
+    let .Ok(m) = try p.client.metrics(at.node, nav.LOG_END) else { return at.now_ns }
+    p.put(Place { now_ns: m.now_ns, stale: false, ..at })
+    m.now_ns
+}
+
+fn Phones.act(mut p: Phones, a: nav.Act) -> nav.Ack needs { Host } fails { nav.NavError } {
+    let at = p.here()
+    // Time can pass in an act that fails, too.
+    p.put(Place { stale: true, ..at })
+    match a {
+        .Relaunch => p.put(Place { node: p.client.relaunch(at.node)?, stale: true, ..at })
+        .Shot { path } => p.client.shot(at.node, path)?
+        .ProbeSeed { name, arg } => p.client.probe_seed(at.node, name, arg)?
+        _ => {
+            let ack = p.client.act(at.node, a)?
+            p.put(Place { now_ns: ack.now_ns, stale: false, ..at })
+            return ack
+        }
+    }
+    nav.Ack { now_ns: p.now() }
+}
+
+fn Phones.tree(mut p: Phones) -> nav.SemTree needs { Host } fails { nav.NavError } { p.client.tree(p.here().node, true)? }
+
+/// What the app reports, and what the daemon knows of its process: `private_kb` and `heap_bytes`.
+fn Phones.metric(mut p: Phones, key: str) -> Option<f64> needs { Host } fails { nav.NavError } {
+    let said = p.tree()?.metric(key)
+    if said.is_some() || (key != "private_kb" && key != "heap_bytes") { return said }
+    let m = p.client.metrics(p.here().node, nav.LOG_END)?
+    .Some(if key == "private_kb" { m.private_kb.to_f64() } else { m.heap_bytes.to_f64() })
+}
+
+fn Phones.logs(mut p: Phones, mark: u64) -> nav.LogChunk needs { Host } fails { nav.NavError } {
+    let m = p.client.metrics(p.here().node, mark)?
+    nav.LogChunk { mark: m.new_log_mark, text: m.log_text.clone() }
+}
+
+fn Phones.fork(mut p: Phones) -> nav.PhoneHandle needs { Host } fails { nav.NavError } {
+    let at = p.here()
+    let node = p.client.fork_node(at.node)?
+    let h = nav.PhoneHandle { node: p.next }
+    p.next += 1
+    p.places.insert(h, Place { node, ..at })
+    h
+}
+
+fn Phones.switch_to(mut p: Phones, h: nav.PhoneHandle) fails { nav.NavError } {
+    if !p.places.contains(h) { fail nav.NavError.Protocol("no phone ${h.node}") }
+    p.current = h
+}
+
+fn Phones.close(mut p: Phones, h: nav.PhoneHandle) needs { Host } fails { nav.NavError } {
+    if h == p.current { fail nav.NavError.Protocol("phone ${h.node} is the current one") }
+    let .Some(at) = p.places.remove(h) else { fail nav.NavError.Protocol("no phone ${h.node}") }
+    match try p.client.close_node(at.node) {
+        .Ok(_) => ()
+        // One whose app has ended is as closed as it gets.
+        .Err(e) => if !(e is .Crashed { .. } | .Exited { .. }) { fail e.clone() }
+    }
+}
+
+/// A daemon that is not ours goes on, but without our phones.
+fn Phones.finish(mut p: Phones) needs { Host } {
+    if p.client.pid == 0 { for at in p.places.values() { let _ = try p.client.close_node(at.node) } }
+    p.client.finish()
+}
+
+fn hold(move p: Phones) -> std.sync.Shared<std.sync.Mutex<Phones>> { std.sync.Shared.new_mutex<Phones>(move p) }
+
+fn open_app(app: str) -> std.sync.Shared<std.sync.Mutex<Phones>> needs { Host, std.sys.Env } fails { nav.NavError } {
+    hold(Phones.new(Client.open(app)?)?)
+}
+fn open_at(path: str) -> std.sync.Shared<std.sync.Mutex<Phones>> needs { Host } fails { nav.NavError } {
+    hold(Phones.new(Client.connect(path)?)?)
+}
+fn let_go(phones: std.sync.Shared<std.sync.Mutex<Phones>>) needs { Host } { phones.with_mutex { mut p => p.finish() } }
+
+/// A phone that runs `app`, in a daemon that is started for it and ends with it. `BLOODY_BIN` is
+/// the program, `build/bloody` if it is not set. If `BLOODY_DAEMON` is set, the daemon behind that
+/// socket is used, whatever app it runs, and goes on afterwards.
+pub layer Daemon(app: str): nav.Phone needs { Host, std.sys.Env } fails { nav.NavError } {
+    let phones: std.sync.Shared<std.sync.Mutex<Phones>> = open_app(app)?
+    defer let_go(phones)
+    fn act(a: nav.Act) -> nav.Ack fails { nav.NavError } { phones.with_mutex { mut p => p.act(a)? } }
+    fn tree() -> nav.SemTree fails { nav.NavError } { phones.with_mutex { mut p => p.tree()? } }
+    fn now_ns() -> u64 { phones.with_mutex { mut p => p.now() } }
+    fn fact(key: str) -> Option<str> fails { nav.NavError } { phones.with_mutex { mut p => p.tree()?.fact(key) } }
+    fn metric(key: str) -> Option<f64> fails { nav.NavError } { phones.with_mutex { mut p => p.metric(key)? } }
+    fn logs_since(mark: u64) -> nav.LogChunk fails { nav.NavError } { phones.with_mutex { mut p => p.logs(mark)? } }
+    fn fork() -> nav.PhoneHandle fails { nav.NavError } { phones.with_mutex { mut p => p.fork()? } }
+    fn current() -> nav.PhoneHandle { phones.with_mutex { mut p => p.current } }
+    fn switch_to(h: nav.PhoneHandle) fails { nav.NavError } { phones.with_mutex { mut p => p.switch_to(h)? } }
+    fn close(h: nav.PhoneHandle) fails { nav.NavError } { phones.with_mutex { mut p => p.close(h)? } }
+}
+
+/// A new phone in the daemon that listens at `socket_path`, which goes on afterwards.
+pub layer Daemon.At(socket_path: str): nav.Phone needs { Host } fails { nav.NavError } {
+    let phones: std.sync.Shared<std.sync.Mutex<Phones>> = open_at(socket_path)?
+    defer let_go(phones)
+    fn act(a: nav.Act) -> nav.Ack fails { nav.NavError } { phones.with_mutex { mut p => p.act(a)? } }
+    fn tree() -> nav.SemTree fails { nav.NavError } { phones.with_mutex { mut p => p.tree()? } }
+    fn now_ns() -> u64 { phones.with_mutex { mut p => p.now() } }
+    fn fact(key: str) -> Option<str> fails { nav.NavError } { phones.with_mutex { mut p => p.tree()?.fact(key) } }
+    fn metric(key: str) -> Option<f64> fails { nav.NavError } { phones.with_mutex { mut p => p.metric(key)? } }
+    fn logs_since(mark: u64) -> nav.LogChunk fails { nav.NavError } { phones.with_mutex { mut p => p.logs(mark)? } }
+    fn fork() -> nav.PhoneHandle fails { nav.NavError } { phones.with_mutex { mut p => p.fork()? } }
+    fn current() -> nav.PhoneHandle { phones.with_mutex { mut p => p.current } }
+    fn switch_to(h: nav.PhoneHandle) fails { nav.NavError } { phones.with_mutex { mut p => p.switch_to(h)? } }
+    fn close(h: nav.PhoneHandle) fails { nav.NavError } { phones.with_mutex { mut p => p.close(h)? } }
+}

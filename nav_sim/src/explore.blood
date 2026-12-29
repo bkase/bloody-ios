@@ -1,0 +1,430 @@
+/// Goes everywhere in an app and writes it down as a [[nav.AppGraph]] (Go-Explore): keep a phone at
+/// every place worth going back to, fork it, do one thing nobody has done there, look, repeat.
+///
+/// It only needs a [[nav.Phone]] that forks, so it runs on a daemon and on `nav.Phone.Fake` alike.
+namespace nav_sim
+
+pub struct ExploreOpts {
+    /// The most acts that are tried.
+    pub tries: u64 = 500
+    /// The most acts in a row.
+    pub depth: u64 = 12
+    /// The most phones kept waiting. Others are brought back by doing again what led to them.
+    pub live: u64 = 200
+    /// Whether to scroll what scrolls, and to swipe rows.
+    pub gestures: bool = true
+    /// A metric of which more is better: a phone with more of it than any before at its place is
+    /// worth going on from, although the place is known. Empty for none.
+    pub prefer: str = ""
+    /// What ought to happen some time. Each is judged by one screen; see `AppGraph.never`.
+    pub sometimes: Vec<nav.tl.Spec> = []
+    /// How many more phones try everything at a place that is known. This is what shows that two
+    /// states hide behind one key, so that `AppGraph.split` can tell them apart.
+    pub confirm: u64 = 1
+    /// Stops once the next try is less likely than this to find a new place (`AppGraph.novelty`).
+    pub novelty: f64 = 0.0
+}
+
+/// A graph, and what the way to it has shown.
+@derive(Eq, Show, std.Json)
+pub struct Explored {
+    pub graph: nav.AppGraph
+    /// Each crash, broken invariant and broken law once, with what to do to see it.
+    pub broken: Vec<nav.Verdict>
+    pub tried: u64
+    /// Whether nothing was left to try within `depth`.
+    pub finished: bool
+}
+
+/// Fails with everything that is broken, if anything is.
+pub fn Explored.assert_ok(x: Explored) fails { nav.NavError } {
+    if !x.broken.is_empty() { fail nav.NavError.Violated(std.text.join([v.message() for v in x.broken], "\n")) }
+}
+
+/// What the site of something broken starts with in `AppGraph.sites`, so that a graph alone tells of it.
+pub const BROKEN: str = "broken: "
+
+/// Fewer arrivals than this say nothing about how likely a new place is.
+const ENOUGH: u64 = 30
+
+/// A phone to go on from.
+struct Head {
+    arrival: u64
+    /// From the start to here.
+    way: Vec<nav.Act>
+    /// None if it had to go; see `ExploreOpts.live`.
+    phone: Option<nav.PhoneHandle>
+    watch: Option<nav.tl.Monitor>
+    /// How near the law is to being broken here.
+    margin: Option<f64>
+    todo: Vec<nav.Act>
+    /// It has a better number than any phone at its place had before.
+    better: bool
+    /// Only here to confirm what is known; everything else goes first.
+    again: bool
+    /// Of the signposts that the app reports itself.
+    hits: Map<str, f64>
+}
+
+struct Explorer {
+    graph: nav.AppGraph
+    heads: Vec<Head>
+    broken: Vec<nav.Verdict>
+    /// Every phone that is ours to close.
+    phones: Vec<nav.PhoneHandle>
+    /// Places that some phone went on from. One that was only reached at the end of `depth` is as
+    /// good as new to a phone that comes there sooner.
+    begun: Set<u64>
+    /// By place, the best numbers so far and in how many acts each was reached.
+    margins: Map<u64, Vec<Best>>
+    prefers: Map<u64, Vec<Best>>
+    /// By place, how many heads are there to confirm it.
+    confirming: Map<u64, u64>
+    tried: u64
+    finished: bool
+}
+
+/// A number at a place, of which more is better.
+@derive(Copy)
+struct Best { value: f64, acts: u64 }
+
+@derive(Copy, Eq)
+enum Rank {
+    /// Another phone had as much in as few acts.
+    Beaten
+    /// Less than another, but sooner, so that it can still go further.
+    Sooner
+    Record
+}
+
+/// Takes in a number, and tells how it compares to those before.
+fn rank(mut all: Map<u64, Vec<Best>>, node: u64, b: Best) -> Rank {
+    let had = all.lookup(node) ?? []
+    let top = true
+    for h in had {
+        if h.value >= b.value && h.acts <= b.acts { return .Beaten }
+        if h.value >= b.value { top = false }
+    }
+    had.retain { h => h.value > b.value || h.acts < b.acts }
+    had.push(b)
+    all.insert(node, move had)
+    if top { .Record } else { .Sooner }
+}
+
+/// What can be seen of a phone after an act.
+struct Seen { tree: nav.SemTree, now_ns: u64, logs: str }
+
+/// Everything there is to find in the app from the current phone on, which itself stays as it is.
+/// What is broken is in the graph as a site that begins with [[BROKEN]], and crashes are places;
+/// [[explore]] has both with the way there.
+pub fn explore_app(opts: ExploreOpts) -> nav.AppGraph needs { nav.Phone, nav.RouteKey, nav.InputOracle, nav.Invariant } fails { nav.NavError } {
+    explore(opts, .None)?.graph.clone()
+}
+
+/// The same, but goes on from where `spec` is nearest to being broken. For laws about
+/// numbers: `always(metric("private_kb", .Lt, 50000.0))` leads to where the most memory is used.
+pub fn explore_with_spec(spec: nav.tl.Spec, opts: ExploreOpts) -> nav.AppGraph needs { nav.Phone, nav.RouteKey, nav.InputOracle, nav.Invariant } fails { nav.NavError } {
+    explore(opts, .Some(spec.clone()))?.graph.clone()
+}
+
+pub fn explore(opts: ExploreOpts, spec: Option<nav.tl.Spec>) -> Explored needs { nav.Phone, nav.RouteKey, nav.InputOracle, nav.Invariant } fails { nav.NavError } {
+    let home = nav.Phone.current()
+    let x = Explorer { graph: nav.AppGraph.new(), heads: [], broken: [], phones: [], begun: Set.new(), margins: Map.new(), prefers: Map.new(), confirming: Map.new(), tried: 0, finished: false }
+    errdefer let_all_go(home, x.phones)
+    let watch: Option<nav.tl.Monitor> = .None
+    if spec is .Some(s) { watch = .Some(nav.tl.Monitor.new(s)?) }
+    for s in opts.sometimes { let _ = nav.tl.Monitor.new(s)? }
+    x.run(opts, home, watch)?
+    nav.Phone.switch_to(home)?
+    for h in x.phones { nav.Phone.close(h)? }
+    tell_apart(mut x.graph)
+    Explored { graph: x.graph.clone(), broken: x.broken.clone(), tried: x.tried, finished: x.finished }
+}
+
+fn let_all_go(home: nav.PhoneHandle, phones: Vec<nav.PhoneHandle>) needs { nav.Phone } {
+    let _ = try nav.Phone.switch_to(home)
+    for h in phones { let _ = try nav.Phone.close(h) }
+}
+
+fn Explorer.run(mut x: Explorer, opts: ExploreOpts, home: nav.PhoneHandle, watch: Option<nav.tl.Monitor>) needs { nav.Phone, nav.RouteKey, nav.InputOracle, nav.Invariant } fails { nav.NavError } {
+    let first = Seen { tree: nav.Phone.tree()?, now_ns: nav.Phone.now_ns(), logs: "" }
+    let start = nav.Phone.fork()?
+    x.phones.push(start)
+    if !x.arrive(opts, first, start, .None, .None, watch, []) { x.drop_phone(home, start)? }
+    while x.tried < opts.tries {
+        if x.graph.homes.len() >= ENOUGH && x.graph.novelty() < opts.novelty { return }
+        let .Some(i) = x.next() else { x.finished = true; return }
+        let act = x.heads[i].todo.remove(0) ?? nav.Act.Back
+        if x.ready(home, i)? is .Some(from) {
+            x.tried += 1
+            x.try_act(opts, home, i, from, act)?
+        } else { x.heads[i].todo.clear() }
+        if x.heads[i].todo.is_empty() {
+            if x.heads[i].phone is .Some(h) { x.drop_phone(home, h)? }
+            let _ = try x.heads.remove(i)
+        }
+        x.make_room(opts, home)?
+    }
+}
+
+fn Explorer.drop_phone(mut x: Explorer, home: nav.PhoneHandle, h: nav.PhoneHandle) needs { nav.Phone } fails { nav.NavError } {
+    nav.Phone.switch_to(home)?
+    nav.Phone.close(h)?
+    x.phones.retain { p => p != h }
+}
+
+/// The phone of a head, made again if it had to go. None if what led there no longer does.
+fn Explorer.ready(mut x: Explorer, home: nav.PhoneHandle, i: u64) -> Option<nav.PhoneHandle> needs { nav.Phone, nav.RouteKey } fails { nav.NavError } {
+    if x.heads[i].phone is .Some(h) { return .Some(h) }
+    nav.Phone.switch_to(home)?
+    let h = nav.Phone.fork()?
+    x.phones.push(h)
+    nav.Phone.switch_to(h)?
+    let same = true
+    for a in x.heads[i].way {
+        if (try nav.Phone.act(a)) is .Err(e) {
+            if e is .Protocol { .. } { fail e.clone() }
+            same = false
+            break
+        }
+    }
+    if same { same = nav.RouteKey.key(nav.Phone.tree()?) == x.graph.nodes[x.graph.homes[x.heads[i].arrival]].base }
+    if !same {
+        x.drop_phone(home, h)?
+        return .None
+    }
+    x.heads[i].phone = .Some(h)
+    .Some(h)
+}
+
+/// Lets go of the phones that will be needed last.
+fn Explorer.make_room(mut x: Explorer, opts: ExploreOpts, home: nav.PhoneHandle) needs { nav.Phone } fails { nav.NavError } {
+    let live: u64 = 0
+    for h in x.heads { if h.phone.is_some() { live += 1 } }
+    if live <= std.num.max(opts.live, 1) { return }
+    let scores = x.graph.scores()
+    while live > std.num.max(opts.live, 1) {
+        let last: Option<u64> = .None
+        for i in 0..x.heads.len() {
+            if x.heads[i].phone.is_some() && (last is .None || x.before(scores, last ?? 0, i)) { last = .Some(i) }
+        }
+        let .Some(i) = last else { return }
+        if x.heads[i].phone is .Some(h) { x.drop_phone(home, h)? }
+        x.heads[i].phone = .None
+        live -= 1
+    }
+}
+
+/// With a law, every so many tries go to who has waited longest. Many places can be equally near to
+/// breaking it, and the way to the one that will may begin further back.
+const FAIR: u64 = 4
+
+/// The head to go on from.
+fn Explorer.next(mut x: Explorer) -> Option<u64> {
+    let scores = x.graph.scores()
+    let best: Option<u64> = .None
+    if x.tried % FAIR == FAIR - 1 {
+        for i in 0..x.heads.len() { if best is .None && x.heads[i].margin.is_some() && !x.heads[i].again { best = .Some(i) } }
+    }
+    if best is .None { for i in 0..x.heads.len() { if best is .None || x.before(scores, i, best ?? 0) { best = .Some(i) } } }
+    if best is .Some(i) {
+        let at = x.graph.homes[x.heads[i].arrival]
+        x.graph.nodes[at].picked += 1
+    }
+    best
+}
+
+/// What a record is worth, beside `AppGraph.scores`: as much as a new place. The graph itself sees
+/// nothing to gain at a place where everything was tried once, whatever the numbers were then.
+const RECORD: f64 = 2.0
+
+/// Whether head `a` goes before head `b`: what is new before what is to be confirmed, then where
+/// the law has the least margin, then where the graph has the most to gain, then the shorter way.
+fn Explorer.before(x: Explorer, scores: Vec<f64>, a: u64, b: u64) -> bool {
+    let p = x.heads[a]
+    let q = x.heads[b]
+    if p.again != q.again { return q.again }
+    let m = p.margin ?? nav.tl.SURE
+    let n = q.margin ?? nav.tl.SURE
+    if m != n { return m < n }
+    let s = scores[x.graph.homes[p.arrival]] + (if p.better { RECORD } else { 0.0 })
+    let t = scores[x.graph.homes[q.arrival]] + (if q.better { RECORD } else { 0.0 })
+    if s != t { return s > t }
+    p.way.len() < q.way.len()
+}
+
+/// Does `act` on a copy of the phone of head `i`.
+fn Explorer.try_act(mut x: Explorer, opts: ExploreOpts, home: nav.PhoneHandle, i: u64, from: nav.PhoneHandle, act: nav.Act) needs { nav.Phone, nav.RouteKey, nav.InputOracle, nav.Invariant } fails { nav.NavError } {
+    let arrival = x.heads[i].arrival
+    let way = x.heads[i].way.clone()
+    way.push(act.clone())
+    nav.Phone.switch_to(from)?
+    let h = nav.Phone.fork()?
+    x.phones.push(h)
+    nav.Phone.switch_to(h)?
+    let mark = nav.Phone.logs_since(nav.LOG_END)?.mark
+    let wrong: Vec<str> = []
+    let seen = try { do_and_look(act, mark, mut wrong)? } catch { e => {
+        match e {
+            .Crashed { why } | .Exited { why } => {
+                let to = x.graph.crash(arrival, act, why)
+                x.tell("the app goes on", why, x.graph.homes[to], way, nav.Phone.now_ns())
+            }
+            // It cannot be done here, which leaves one where one is.
+            .NotFound { .. } | .Ambiguous { .. } | .HookFailed { .. } => x.graph.connect(arrival, act, arrival)
+            _ => fail e
+        }
+        x.drop_phone(home, h)?
+        return
+    } }
+    let watch = x.heads[i].watch.clone()
+    if !x.arrive(opts, seen, h, .Some(i), .Some(act.clone()), watch, wrong) { x.drop_phone(home, h)? }
+}
+
+/// `wrong` gets what a layer around the phone, such as `nav.Phone.Monitor`, has against it.
+fn do_and_look(act: nav.Act, mark: u64, mut wrong: Vec<str>) -> Seen needs { nav.Phone } fails { nav.NavError } {
+    if (try nav.Phone.act(act)) is .Err(e) {
+        match e {
+            .Violated { why } => wrong.push(why.clone())
+            // It was done, and the app is still busy with it.
+            .NotSettled { .. } => ()
+            _ => fail e.clone()
+        }
+    }
+    Seen { tree: nav.Phone.tree()?, now_ns: nav.Phone.now_ns(), logs: nav.Phone.logs_since(mark)?.text }
+}
+
+/// Phone `h` has come from head `from` by `act`, or is the first. True if it is kept as a head.
+fn Explorer.arrive(mut x: Explorer, opts: ExploreOpts, seen: Seen, h: nav.PhoneHandle, from: Option<u64>, act: Option<nav.Act>, watch: Option<nav.tl.Monitor>, wrong: Vec<str>) -> bool needs { nav.RouteKey, nav.InputOracle, nav.Invariant } {
+    let t = seen.tree
+    let way: Vec<nav.Act> = if from is .Some(i) { x.heads[i].way.clone() } else { [] }
+    if act is .Some(a) { way.push(a.clone()) }
+    let key = nav.RouteKey.key(t)
+    let acts = what_to_do(t, opts)
+
+    // What was known of this place before.
+    let known = x.graph.node_of(key)
+    let old_acts: Vec<nav.Act> = if known is .Some(n) { x.graph.nodes[n].acts.clone() } else { [] }
+
+    let arrival = x.graph.visit(key, t, acts)
+    let node = x.graph.homes[arrival]
+    if from is .Some(i) { if act is .Some(a) { x.graph.connect(x.heads[i].arrival, a, arrival) } }
+
+    let o = nav.tl.Obs { tree: t.clone(), now_ns: seen.now_ns, logs: seen.logs.clone(), act: act.clone(), twin: .None }
+    let hits = x.signposts(opts, o, node, from)
+    for why in wrong { x.tell("the layers around the phone", why, node, way, seen.now_ns) }
+    for why in nav.Invariant.broken(t, seen.logs) { x.tell("invariant", why, node, way, seen.now_ns) }
+
+    let goes_on = wrong.is_empty()
+    let margin: Option<f64> = .None
+    let now: Option<nav.tl.Monitor> = .None
+    if watch is .Some(w) {
+        let m = w.clone()
+        if m.step(o) == nav.Truth.False {
+            // Nothing that comes after can mend it.
+            goes_on = false
+            let v = m.verdict()
+            x.tell(v.law, v.why, node, way, v.at_ns)
+        }
+        margin = m.margin()
+        if margin is .Some(r) { x.graph.steer(node, r) }
+        now = .Some(move m)
+    }
+    let liked: Option<f64> = if opts.prefer.is_empty() { .None } else { t.metric(opts.prefer) }
+    if liked is .Some(v) { x.graph.prefer(node, v) }
+
+    if !goes_on || way.len() >= opts.depth { return false }
+    let fresh = x.begun.insert(node)
+    let ranks: Vec<Rank> = []
+    if margin is .Some(r) { ranks.push(rank(mut x.margins, node, Best { value: -r, acts: way.len() })) }
+    if liked is .Some(v) { ranks.push(rank(mut x.prefers, node, Best { value: v, acts: way.len() })) }
+    let better = !fresh && ranks.contains(.Record)
+    let again = false
+    let todo: Vec<nav.Act> = if fresh || better || ranks.contains(.Sooner) { acts.clone() } else { [a.clone() for a in acts if !old_acts.contains(a)] }
+    if todo.is_empty() {
+        let others = x.confirming.lookup(node) ?? 0
+        if others >= opts.confirm { return false }
+        x.confirming.insert(node, others + 1)
+        again = true
+        todo = acts.clone()
+    }
+    if todo.is_empty() { return false }
+    x.heads.push(Head { arrival, way: move way, phone: .Some(h), watch: move now, margin, todo: move todo, better, again, hits: move hits })
+    true
+}
+
+/// Splits places that are two, as `AppGraph.split_all` does. An arrival from which nothing was tried
+/// fits either half, and `split` leaves it in the first. Here it goes where others went that came
+/// from the same place by the same act; else that place would seem to be two as well.
+fn tell_apart(mut g: nav.AppGraph) {
+    loop {
+        let any = false
+        for n in 0..g.nodes.len() {
+            if !g.ambiguous(n) { continue }
+            let halves = g.split(n)
+            if halves.is_empty() { continue }
+            any = true
+            halves.push(n)
+            let tried: Set<u64> = Set.new()
+            for e in g.edges { tried.insert(e.from) }
+            // Where those went from which something was tried, by where they came from.
+            let went: Map<(u64, nav.Act), u64> = Map.new()
+            for e in g.edges { if tried.contains(e.to) && halves.contains(g.homes[e.to]) { went.insert((g.homes[e.from], e.act.clone()), g.homes[e.to]) } }
+            for i in 0..g.edges.len() {
+                let to = g.edges[i].to
+                if tried.contains(to) || !halves.contains(g.homes[to]) { continue }
+                if went.lookup((g.homes[g.edges[i].from], g.edges[i].act.clone())) is .Some(half) { g.homes[to] = half }
+            }
+        }
+        if !any { return }
+    }
+}
+
+/// Counts the signposts that were hit here. Gives back how often the app says its own were, so that
+/// one that was hit before a fork is not counted again on every phone after it.
+fn Explorer.signposts(mut x: Explorer, opts: ExploreOpts, o: nav.tl.Obs, node: u64, from: Option<u64>) -> Map<str, f64> {
+    for s in opts.sometimes {
+        // `explore` has made sure that each can be watched.
+        if (try nav.tl.Monitor.new(s)) is .Ok(m) {
+            let one = m.clone()
+            let _ = x.graph.sometimes(s.name, node, one.step(o) == nav.Truth.True)
+        }
+    }
+    let hits: Map<str, f64> = Map.new()
+    for (k, v) in o.tree.metrics.entries() {
+        if !k.starts_with(SOMETIMES) { continue }
+        let before = if from is .Some(i) { x.heads[i].hits.lookup(k) ?? 0.0 } else { 0.0 }
+        let _ = x.graph.sometimes(k[SOMETIMES.len()..].clone(), node, v > before)
+        hits.insert(k.clone(), v)
+    }
+    hits
+}
+
+/// Something is broken. The first way to it is kept; heads with short ways tend to go first.
+fn Explorer.tell(mut x: Explorer, law: str, why: str, node: u64, way: Vec<nav.Act>, at_ns: u64) {
+    let _ = x.graph.sometimes("$BROKEN$law: $why", node, true)
+    for v in x.broken { if v.law == law && v.why == why { return } }
+    x.broken.push(nav.Verdict { at_ns, trace: way.clone(), ..nav.Verdict.new(law, .False, why) })
+}
+
+/// All that a person could do on this screen, with their fingers too.
+fn what_to_do(t: nav.SemTree, opts: ExploreOpts) -> Vec<nav.Act> needs { nav.InputOracle } {
+    let out = nav.candidates(t)
+    if !opts.gestures { return out }
+    let swiped = false
+    for n in t.nodes {
+        let f = n.frame
+        if f.w <= 0.0 || f.h <= 0.0 || !n.enabled { continue }
+        if n.role is .List | .WebView {
+            let high = nav.point(f.mid_x(), f.y + f.h * 0.25)
+            let low = nav.point(f.mid_x(), f.y + f.h * 0.75)
+            out.push(.Drag { from: low.clone(), to: high.clone(), ms: 300 })
+            out.push(.Drag { from: high, to: low, ms: 300 })
+        } else if n.role == nav.Role.Row && !swiped {
+            // Rows are alike; one of them shows what is behind.
+            swiped = true
+            out.push(.Drag { from: nav.point(f.x + f.w * 0.8, f.mid_y()), to: nav.point(f.x + f.w * 0.2, f.mid_y()), ms: 200 })
+        }
+    }
+    out
+}

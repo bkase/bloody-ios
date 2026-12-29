@@ -1,0 +1,398 @@
+/// The other end of `bloody daemon`: frames over a Unix socket, and the daemon's process if we
+/// started it. The protocol is in `docs/NAVIGATION_DSL.md`, section 3.
+///
+/// Everything here goes through [[Host]], so tests can put a daemon in memory behind it.
+namespace nav_sim
+
+pub extern service Posix {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: [u8]) -> i32 fails { std.os.Errno } = "connect"
+    fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(@ptr mut fds: [u8], n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn fork() -> i32 = "fork"
+    fn execv(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "execv"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+    fn waitpid(pid: i32, @ptr mut status: [u8], options: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn getpid() -> i32 = "getpid"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn exit_now(code: i32) = "_exit"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Got {
+    Some
+    /// The other side is gone.
+    End
+    /// Nothing came in time.
+    Late
+}
+
+/// What a client needs from the machine.
+pub service Host {
+    fn pid() -> i32
+    /// A socket that is not connected yet, or a negative number.
+    fn socket() -> i32
+    fn connect(fd: i32, path: str) -> bool
+    /// All of it. False if the other side is gone.
+    fn send(fd: i32, from: [u8]) -> bool
+    /// Appends what is there, and waits up to `ms` until something is.
+    fn receive(fd: i32, mut into: std.bytes.Bytes, ms: i32) -> Got
+    fn close(fd: i32)
+    /// Starts a program, which ends with us. The first of `args` is its path. Negative if it cannot be.
+    fn spawn(args: Vec<str>) -> i32
+    /// Whether our child has ended; it is gone for good then.
+    fn ended(pid: i32) -> bool
+    fn kill(pid: i32)
+    fn unlink(path: str)
+    fn sleep(ms: u32)
+}
+
+const UNIX: i32 = 1
+/// SOCK_STREAM | SOCK_CLOEXEC. The daemon must not hold our end, or it would never see us go.
+const STREAM: i32 = 0x8_0001
+/// MSG_NOSIGNAL: a daemon that is gone is an answer, not a reason to die.
+const NO_SIGNAL: i32 = 0x4000
+const EINTR: i32 = 4
+/// The most bytes a socket's path can have: `sun_path` less its NUL.
+const PATH_MAX: u64 = 107
+
+/// The machine itself, for the `provide` of a test or a `main`.
+pub layer Live = { Posix, Host.Live }
+
+pub layer Host.Live: Host needs { Posix } {
+    fn pid() -> i32 { Posix.getpid() }
+    fn socket() -> i32 { Posix.socket(UNIX, STREAM, 0) }
+    fn connect(fd: i32, path: str) -> bool {
+        let at = std.bytes.Bytes.new()
+        at.push_u16_le(UNIX.to_u16())
+        at.push_str(path)
+        at.push_byte(0)
+        (try Posix.connect(fd, at)).is_ok()
+    }
+    fn send(fd: i32, from: [u8]) -> bool {
+        let at: u64 = 0
+        while at < from.len() {
+            match try Posix.send(fd, from[at..], NO_SIGNAL) {
+                .Ok(n) => at += n.to_u64()
+                .Err(e) => if e.code != EINTR { return false }
+            }
+        }
+        true
+    }
+    fn receive(fd: i32, mut into: std.bytes.Bytes, ms: i32) -> Got {
+        // struct pollfd, waiting for POLLIN.
+        let wait = std.bytes.Bytes.new()
+        wait.push_u32_le(fd.to_u32())
+        wait.push_u32_le(1)
+        loop {
+            match try Posix.poll(mut wait.slice_mut(0, 8), 1, ms) {
+                .Ok(n) => if n == 0 { return .Late } else { break }
+                .Err(e) => if e.code != EINTR { return .End }
+            }
+        }
+        let from = into.len()
+        into.resize(from + 65536, 0)
+        let n: i64 = 0
+        loop {
+            match try Posix.read(fd, mut into.slice_mut(from, from + 65536)) {
+                .Ok(got) => { n = got; break }
+                .Err(e) => if e.code != EINTR { break }
+            }
+        }
+        into.truncate(from + n.to_u64())
+        if n == 0 { .End } else { .Some }
+    }
+    fn close(fd: i32) { let _ = Posix.close(fd) }
+    fn spawn(args: Vec<str>) -> i32 { spawn(args) ?? -1 }
+    fn ended(pid: i32) -> bool {
+        let status: [u8; 4] = [0u8; 4]
+        // WNOHANG. An error means that there is no such child, or no longer.
+        Posix.waitpid(pid, mut status, 1) != 0
+    }
+    fn kill(pid: i32) { let _ = Posix.kill(pid, 9) }
+    fn unlink(path: str) {
+        provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(path)) is .Ok(p) { let _ = Posix.unlink(p) } }
+    }
+    fn sleep(ms: u32) { let _ = Posix.usleep(ms * 1000) }
+}
+
+fn spawn(args: Vec<str>) -> i32 needs { Posix } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(args[0])?
+        let all: Vec<u64> = []
+        for a in args { all.push(std.ffi.CStr.from_str(a)?.as_ptr()) }
+        all.push(0)
+        let pid = Posix.fork()
+        if pid == 0 {
+            // Only plain calls from here on. PR_SET_PDEATHSIG, SIGTERM: a test whose `assert` fails
+            // ends without cleaning up, and must not leave a daemon behind.
+            let _ = Posix.prctl(1, 15, 0, 0, 0)
+            let _ = Posix.execv(path, all)
+            Posix.exit_now(127)
+        }
+        pid
+    }
+}
+
+// Frames.
+
+const LAUNCH: u8 = 1
+const FORK: u8 = 2
+const CLOSE: u8 = 3
+const ACT: u8 = 4
+const TREE: u8 = 5
+const METRICS: u8 = 6
+const SHOT: u8 = 7
+const RELAUNCH: u8 = 8
+const PROBE_SEED: u8 = 9
+const EXPLORE_ACTS: u8 = 10
+const QUIT: u8 = 11
+const OK: u8 = 128
+const ERR: u8 = 129
+
+/// The longest answer that is believed. A length above it means that we are not where we think.
+const FRAME_MAX: u64 = 256 * 1024 * 1024
+
+fn frame(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(5 + body.len())
+    out.push_u32_le((1 + body.len()).to_u32())
+    out.push_byte(kind)
+    out.push_bytes(body)
+    out
+}
+
+/// Kind and body of the frame at the start of `b`, or none if it is not all there yet.
+fn unframe(b: [u8]) -> Option<(u8, Vec<u8>)> fails { nav.NavError } {
+    if b.len() < 4 { return .None }
+    let len = std.bytes.load_u32_le(b, 0).to_u64()
+    if len == 0 || len > FRAME_MAX { fail nav.NavError.Protocol("a frame of $len bytes") }
+    if b.len() < 4 + len { return .None }
+    .Some((b[4], b[5..4 + len].to_vec()))
+}
+
+/// The body of an `OK`, or the failure an `ERR` tells of.
+fn answer(kind: u8, move body: Vec<u8>) -> Vec<u8> fails { nav.NavError } {
+    if kind == OK { return body }
+    if kind != ERR { fail nav.NavError.Protocol("an answer of kind $kind") }
+    if body.is_empty() { fail nav.NavError.Protocol("an error without a code") }
+    fail nav.NavError.from_code(body[0], std.text.from_utf8_lossy(body[1..]))
+}
+
+fn text_of(body: [u8]) -> str fails { nav.NavError } {
+    try { std.text.from_utf8_slice(body)? } catch { std.Malformed { at } => fail nav.NavError.Protocol("not UTF-8 at byte $at") }
+}
+
+fn u32_of(body: [u8]) -> u32 fails { nav.NavError } {
+    if body.len() < 4 { fail nav.NavError.Protocol("an answer of ${body.len()} bytes where a node should be") }
+    std.bytes.load_u32_le(body, 0)
+}
+
+fn node_body(node: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(node)
+    b
+}
+
+/// What `METRICS` answers, as a JSON object. What is missing keeps its default.
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    pub private_kb: u64 = 0
+    pub now_ns: u64 = 0
+    pub new_log_mark: u64 = 0
+    pub log_text: str = ""
+    pub heap_bytes: u64 = 0
+    pub route: Option<str> = Option.None
+    pub facts: Map<str, str> = Map.new()
+    pub metrics: Map<str, f64> = Map.new()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+struct Mark { hits: u64 = 0, seen: u64 = 0 }
+/// `Probe.sometimes` has no place of its own in a [[nav.SemTree]].
+@derive(Eq, Show, std.Json)
+struct Marks { sometimes: Map<str, Mark> = Map.new() }
+
+/// The hits of the signpost `sync` are the metric `sometimes.sync`.
+pub const SOMETIMES: str = "sometimes."
+
+fn tree_of(json: str) -> nav.SemTree fails { nav.NavError } {
+    let t = nav.decode_tree(json)?
+    if (try std.json.decode<Marks>(json)) is .Ok(m) {
+        for (name, mark) in m.sometimes.entries() { t.metrics.insert("$SOMETIMES$name", mark.hits.to_f64()) }
+    }
+    t
+}
+
+// The connection.
+
+/// How long a daemon may take until it can be connected to.
+const START_MS: u32 = 10_000
+/// How long one answer may take. An hour of a phone's time can be a lot to do.
+const ANSWER_MS: i32 = 300_000
+/// How long a daemon may take to quit before it is killed.
+const QUIT_MS: u32 = 5_000
+
+/// One connection to a daemon. One request at a time.
+@derive(Show)
+pub struct Client {
+    fd: i32
+    /// The daemon's process if it is ours, else 0.
+    pid: i32
+    path: str
+    /// Why this connection is of no use any more, or empty.
+    lost: str
+}
+
+/// To a daemon that runs already. It goes on when we are done.
+pub fn Client.connect(path: str) -> Client needs { Host } fails { nav.NavError } {
+    let fd = Host.socket()
+    if fd < 0 { fail nav.NavError.Protocol("no socket to be had") }
+    if path.len() > PATH_MAX || !Host.connect(fd, path) {
+        Host.close(fd)
+        fail nav.NavError.Protocol("no daemon at $path")
+    }
+    Client { fd, pid: 0, path: path.clone(), lost: "" }
+}
+
+/// Starts `bin` as the daemon of `app`, and waits until it is there.
+pub fn Client.start(bin: str, app: str, folder: str) -> Client needs { Host } fails { nav.NavError } {
+    let fd = Host.socket()
+    if fd < 0 { fail nav.NavError.Protocol("no socket to be had") }
+    // While the socket is open nobody else in this process has its number.
+    let name = "bloody-nav-${Host.pid()}-$fd.sock"
+    let path = std.path.join(folder, name)
+    if path.len() > PATH_MAX { path = "/tmp/$name" }
+    Host.unlink(path)
+    let pid = Host.spawn([bin.clone(), "daemon", app.clone(), "--socket", path.clone()])
+    if pid <= 0 {
+        Host.close(fd)
+        fail nav.NavError.Protocol("cannot start $bin")
+    }
+    let waited: u32 = 0
+    while !Host.connect(fd, path) {
+        let ended = Host.ended(pid)
+        if ended || waited >= START_MS {
+            Host.close(fd)
+            if !ended { put_down(pid) }
+            Host.unlink(path)
+            fail nav.NavError.Protocol(if ended { "$bin daemon $app ended before it could be reached; is BLOODY_BIN right?" } else { "$bin daemon $app was not there after $START_MS ms" })
+        }
+        Host.sleep(10)
+        waited += 10
+    }
+    Client { fd, pid, path, lost: "" }
+}
+
+/// By what the environment says: `BLOODY_DAEMON` is the socket of a daemon that runs already, and
+/// `BLOODY_BIN` the program to start one with.
+pub fn Client.open(app: str) -> Client needs { Host, std.sys.Env } fails { nav.NavError } {
+    if std.sys.Env.var_non_empty("BLOODY_DAEMON") is .Some(path) { return Client.connect(path)? }
+    Client.start(std.sys.Env.var_non_empty("BLOODY_BIN") ?? "build/bloody", app, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp")?
+}
+
+fn put_down(pid: i32) needs { Host } {
+    Host.kill(pid)
+    while !Host.ended(pid) { Host.sleep(1) }
+}
+
+/// Ends the connection, and the daemon too if it is ours.
+pub fn Client.finish(mut c: Client) needs { Host } {
+    if c.fd < 0 { return }
+    if c.pid > 0 && c.lost.is_empty() { let _ = try c.quit() }
+    Host.close(c.fd)
+    c.fd = -1
+    c.lost = "closed"
+    if c.pid <= 0 { return }
+    let waited: u32 = 0
+    while !Host.ended(c.pid) {
+        if waited >= QUIT_MS { put_down(c.pid); break }
+        Host.sleep(5)
+        waited += 5
+    }
+    Host.unlink(c.path)
+}
+
+/// After this nobody knows which answer belongs to which request.
+fn Client.lose(mut c: Client, why: str) -> nav.NavError {
+    c.lost = why.clone()
+    nav.NavError.Protocol("the daemon at ${c.path}: $why")
+}
+
+fn Client.request(mut c: Client, kind: u8, body: [u8]) -> Vec<u8> needs { Host } fails { nav.NavError } {
+    if !c.lost.is_empty() { fail nav.NavError.Protocol("the daemon at ${c.path}: ${c.lost}") }
+    if !Host.send(c.fd, frame(kind, body)) { fail c.lose("it is gone") }
+    let got = std.bytes.Bytes.new()
+    loop {
+        match try unframe(got) {
+            .Ok(.Some(f)) => {
+                let (status, rest) = f.clone()
+                if got.len() != 5 + rest.len() || (status != OK && status != ERR) { fail c.lose("an answer that makes no sense") }
+                return answer(status, move rest)?
+            }
+            .Ok(.None) => ()
+            .Err(e) => fail c.lose(e.message())
+        }
+        match Host.receive(c.fd, mut got, ANSWER_MS) {
+            .Some => ()
+            .End => fail c.lose("it is gone")
+            .Late => fail c.lose("no answer after $ANSWER_MS ms")
+        }
+    }
+}
+
+// What it can be asked. A node is one process that runs the app.
+
+pub fn Client.launch(mut c: Client) -> u32 needs { Host } fails { nav.NavError } { u32_of(c.request(LAUNCH, [0u8])?)? }
+pub fn Client.fork_node(mut c: Client, node: u32) -> u32 needs { Host } fails { nav.NavError } { u32_of(c.request(FORK, node_body(node))?)? }
+pub fn Client.close_node(mut c: Client, node: u32) needs { Host } fails { nav.NavError } { let _ = c.request(CLOSE, node_body(node))? }
+
+pub fn Client.act(mut c: Client, node: u32, a: nav.Act) -> nav.Ack needs { Host } fails { nav.NavError } {
+    let b = node_body(node)
+    b.push_str(nav.encode_act(a))
+    let r = c.request(ACT, b)?
+    if r.len() < 9 { fail nav.NavError.Protocol("${r.len()} bytes in answer to an act") }
+    nav.Ack { now_ns: std.bytes.load_u64_le(r, 0), settled: r[8] != 0 }
+}
+
+/// With `probe_fork` a throwaway copy is asked, so that looking changes nothing.
+pub fn Client.tree(mut c: Client, node: u32, probe_fork: bool) -> nav.SemTree needs { Host } fails { nav.NavError } {
+    let b = node_body(node)
+    b.push_byte(if probe_fork { 1 } else { 0 })
+    tree_of(text_of(c.request(TREE, b)?)?)?
+}
+
+pub fn Client.metrics(mut c: Client, node: u32, log_mark: u64) -> Metrics needs { Host } fails { nav.NavError } {
+    let b = node_body(node)
+    b.push_u64_le(log_mark)
+    let s = text_of(c.request(METRICS, b)?)?
+    try { std.json.decode<Metrics>(s)? } catch { e => fail nav.NavError.Protocol("metrics: ${e.format()}") }
+}
+
+/// The daemon writes the file, so a relative path starts where the daemon was started.
+pub fn Client.shot(mut c: Client, node: u32, path: str) needs { Host } fails { nav.NavError } {
+    let b = node_body(node)
+    b.push_str(path)
+    let _ = c.request(SHOT, b)?
+}
+
+/// Ends the app and starts it with what it has kept. Gives back the node it is in now.
+pub fn Client.relaunch(mut c: Client, node: u32) -> u32 needs { Host } fails { nav.NavError } { u32_of(c.request(RELAUNCH, node_body(node))?)? }
+
+pub fn Client.probe_seed(mut c: Client, node: u32, name: str, arg: str) needs { Host } fails { nav.NavError } {
+    let b = node_body(node)
+    b.push_u32_le(name.len().to_u32())
+    b.push_str(name)
+    b.push_str(arg)
+    let _ = c.request(PROBE_SEED, b)?
+}
+
+pub fn Client.explore_acts(mut c: Client, node: u32) -> Vec<nav.Act> needs { Host } fails { nav.NavError } {
+    let s = text_of(c.request(EXPLORE_ACTS, node_body(node))?)?
+    try { std.json.decode<Vec<nav.Act>>(s)? } catch { e => fail nav.NavError.Protocol("acts: ${e.format()}") }
+}
+
+pub fn Client.quit(mut c: Client) needs { Host } fails { nav.NavError } { let _ = c.request(QUIT, [])? }
