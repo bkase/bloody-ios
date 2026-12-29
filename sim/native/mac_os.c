@@ -399,7 +399,7 @@ int bloody_mac_arm_lifeline(int read_fd) {
     sigemptyset(&set);
     sigaddset(&set, SIGIO);
     if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0) return -1;
-    if (fcntl(read_fd, F_SETOWN, getpid()) < 0) return -1;
+    if (fcntl(read_fd, F_SETOWN, -getpgrp()) < 0) return -1;
     int flags = fcntl(read_fd, F_GETFL);
     if (flags < 0 || fcntl(read_fd, F_SETFL, flags | O_ASYNC | O_NONBLOCK) < 0) return -1;
     // It may have happened before there was anybody to tell.
