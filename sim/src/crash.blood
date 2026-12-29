@@ -20,7 +20,10 @@ const LANDING_BYTES: u64 = 512
 /// Where the actions are that were there before ours, if only the app wants to hear of faults and
 /// nobody keeps the pieces: [[listen]].
 const BEFORE: u64 = WORDS + 120
-const ACTION_BYTES: u64 = 160
+/// Each of them is a `struct sigaction` of the host's, and behind it 1 once it is filled in.
+const ACTION_BYTES: u64 = if std.os.target() is .MacOs { 24 } else { 160 }
+const ACTION_FLAGS: u64 = if std.os.target() is .MacOs { 12 } else { 136 }
+const ACTION_KNOWN: u64 = ACTION_BYTES - 8
 /// Room behind the landing for where the app was when it last got a signal of its own; see [[hand_over]].
 const HANDED_BYTES: u64 = 32
 /// Where a handler of the app's returns to: nowhere.
@@ -29,19 +32,26 @@ const NOWHERE: u64 = 0xbad0
 const SIGILL: u64 = 4
 const SIGTRAP: u64 = 5
 const SIGABRT: u64 = 6
-const SIGBUS: u64 = 7
+const SIGBUS: u64 = if std.os.target() is .MacOs { 10 } else { 7 }
 const SIGFPE: u64 = 8
 const SIGSEGV: u64 = 11
-const SIGSYS: u64 = 31
-const CAUGHT: [u64; 7] = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS]
+const SIGSYS: u64 = if std.os.target() is .MacOs { 12 } else { 31 }
+/// Besides these SIGSYS on Linux, see [[catch_exits]].
+const CAUGHT: [u64; 6] = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV]
 
 /// SA_SIGINFO | SA_ONSTACK | SA_NODEFER
-const FLAGS: u32 = 0x4800_0004
+const FLAGS: u32 = if std.os.target() is .MacOs { 0x51 } else { 0x4800_0004 }
 
-// Where Linux puts the interrupted registers in what it hands a signal handler.
-const REGS: u64 = 184
-const REG_SP: u64 = 432
-const REG_PC: u64 = 440
+/// The interrupted registers in what the host hands a signal handler: x0 to x30, the stack pointer, the
+/// program counter, 8 bytes each. Linux has them right there, macOS behind a pointer and what the fault
+/// was.
+priv fn regs_base(context: u64) -> u64 needs { std.Unsafe } { if std.os.target() is .MacOs { k.r64(context + 48) + 16 } else { context + 184 } }
+const REG_FP: u64 = 29 * 8
+const REG_LR: u64 = 30 * 8
+const REG_SP: u64 = 31 * 8
+const REG_PC: u64 = 32 * 8
+/// Where a `siginfo_t` says which address could not be used.
+const INFO_ADDRESS: u64 = if std.os.target() is .MacOs { 24 } else { 16 }
 
 const EXIT: i64 = 93
 const EXIT_GROUP: u32 = 94
@@ -50,12 +60,43 @@ const EXIT_GROUP: u32 = 94
 pub fn guard() needs { std.Unsafe, k.Sys } {
     if k.r64(BEFORE) != 0 { k.w64(BEFORE, 0) }
     k.w64(LANDING, world.statics(LANDING_BYTES + HANDED_BYTES) + LANDING_BYTES - 16)
-    let at = heap.zalloc(160)
-    k.w64(at, k.Sys.a_crash().raw())
-    k.w32(at + 136, FLAGS)
-    for s in CAUGHT { let _ = k.Sys.sigaction(s.to_i32(), at, 0) }
-    heap.free(at)
+    for s in CAUGHT { catch_signal(s, 0) }
+    if std.os.target() is .Linux { catch_signal(SIGSYS, 0) }
     catch_exits()
+}
+
+/// Has [[h_crash]] run at this signal of the host's. What there was before goes to `old`, if not 0.
+priv fn catch_signal(signal: u64, old: u64) needs { std.Unsafe, k.Sys } {
+    let at = heap.zalloc(ACTION_BYTES)
+    k.w64(at, k.Sys.a_crash().raw())
+    k.w32(at + ACTION_FLAGS, FLAGS)
+    let _ = k.Sys.sigaction(signal.to_i32(), at, old)
+    heap.free(at)
+}
+
+/// Makes room for what was there before ours, if nobody catches anything yet.
+priv fn start_listening() needs { std.Unsafe, k.Sys } {
+    if k.r64(LANDING) != 0 { return }
+    k.w64(LANDING, world.statics(LANDING_BYTES + HANDED_BYTES) + LANDING_BYTES - 16)
+    k.w64(BEFORE, world.statics(12 * ACTION_BYTES))
+}
+
+/// On a Mac a preempted thread goes on by way of a trap, `stubs.PREEMPT_TRAP`, so somebody has to catch
+/// those whenever the timer runs, also where nobody guards against crashes. Any other trap then still
+/// goes to whoever was there before. Nothing to do on Linux.
+pub fn install_preempt_trap() needs { std.Unsafe, k.Sys } {
+    if std.os.target() is .MacOs {
+        start_listening()
+        let was = heap.zalloc(ACTION_BYTES)
+        catch_signal(SIGTRAP, was)
+        // It may be ours already: from `guard`, from `listen`, or from the process we are a copy of.
+        if k.r64(BEFORE) != 0 && k.r64(was) != k.Sys.a_crash().raw() {
+            let old = k.r64(BEFORE) + SIGTRAP * ACTION_BYTES
+            let _ = k.Sys.memcpy(old, was, ACTION_KNOWN)
+            k.w64(old + ACTION_KNOWN, 1)
+        }
+        heap.free(was)
+    }
 }
 
 /// The app has a handler for signal `n` of Darwin's. If that is a fault, it is told about it even
@@ -63,26 +104,21 @@ pub fn guard() needs { std.Unsafe, k.Sys } {
 pub fn listen(n: u64) needs { std.Unsafe, k.Sys } {
     let signal = if n == 10 { SIGBUS } else { n }
     if !matters(signal) || k.r64(LANDING) != 0 && k.r64(BEFORE) == 0 { return }
-    if k.r64(LANDING) == 0 {
-        k.w64(LANDING, world.statics(LANDING_BYTES + HANDED_BYTES) + LANDING_BYTES - 16)
-        k.w64(BEFORE, world.statics(12 * ACTION_BYTES))
-    }
+    start_listening()
     let old = k.r64(BEFORE) + signal * ACTION_BYTES
-    if k.r64(old + 152) != 0 { return }
-    let at = heap.zalloc(ACTION_BYTES)
-    k.w64(at, k.Sys.a_crash().raw())
-    k.w32(at + 136, FLAGS)
-    let _ = k.Sys.sigaction(signal.to_i32(), at, old)
-    k.w64(old + 152, 1)
-    heap.free(at)
+    if k.r64(old + ACTION_KNOWN) != 0 { return }
+    catch_signal(signal, old)
+    k.w64(old + ACTION_KNOWN, 1)
 }
 /// Is it one of the faults that an app can hear of?
 priv fn matters(signal: u64) -> bool { signal == SIGILL || signal == SIGTRAP || signal == SIGBUS || signal == SIGFPE || signal == SIGSEGV }
 
 /// Our own code gives up by leaving the process: a trap such as an index out of bounds, or
 /// `k.die`. Has the kernel turn that call into a signal, so it is handled like any other crash.
-/// Where the kernel does not offer this, such a fault still ends the process.
+/// Where the kernel does not offer this, such a fault still ends the process. macOS does not; there
+/// `k.die` aborts instead if somebody catches that.
 priv fn catch_exits() needs { std.Unsafe, k.Sys } {
+    if std.os.target() is .MacOs { return }
     let _ = k.Sys.prctl(38, 1, 0, 0, 0)
     let code: [u64; 4] = [
         // Load the call's number; is it exit_group? Then trap; otherwise allow.
@@ -103,37 +139,47 @@ priv fn catch_exits() needs { std.Unsafe, k.Sys } {
 priv fn instruction(code: u64, yes: u64, no: u64, operand: u32) -> u64 { code | yes << 16 | no << 24 | operand.to_u64() << 32 }
 
 /// Really ends this process.
-pub fn leave(status: i32) needs { k.Sys } { let _ = k.Sys.syscall6(EXIT, status.to_u32().to_u64(), 0, 0, 0, 0, 0) }
+pub fn leave(status: i32) needs { k.Sys } { if std.os.target() is .MacOs { k.Sys.exit_now(status) } else { let _ = k.Sys.syscall6(EXIT, status.to_u32().to_u64(), 0, 0, 0, 0, 0) } }
 
 /// The signal handler. It has a stack of its own.
 @c_fn("h_crash")
 pub fn h_crash(signal: u64, info: u64, context: u64) {
     provide { std.Unsafe } { provide { k.Sys } {
+        let regs = regs_base(context)
+        if std.os.target() is .MacOs {
+            if signal == SIGTRAP && k.r64(regs + REG_PC) == stubs.PREEMPT_TRAP {
+                // No crash at all: a preempted thread has its registers back and goes on where it was.
+                let sp = k.r64(regs + REG_SP)
+                k.w64(regs + REG_PC, k.r64(sp + stubs.SAVED_PC.to_u64()))
+                k.w64(regs + REG_SP, sp + stubs.SAVED.to_u64())
+                return
+            }
+        }
         // Linux describes a caught exit as a system call: its argument is still in x0.
-        let detail = if signal == SIGSYS { k.r64(context + REGS) } else { k.r64(info + 16) }
+        let detail = if signal == SIGSYS { k.r64(regs) } else { k.r64(info + INFO_ADDRESS) }
         if k.r64(BEFORE) != 0 {
-            if !sched.visiting() && hand_over(signal, detail, context) { return }
+            if !sched.visiting() && hand_over(signal, detail, regs) { return }
             // As if we had never been there: it happens again, for whoever was there before.
-            if k.r64(context + REG_PC) == NOWHERE {
+            if k.r64(regs + REG_PC) == NOWHERE {
                 let saved = k.r64(LANDING) + 16
-                k.w64(context + REG_PC, k.r64(saved))
-                k.w64(context + REGS + 30 * 8, k.r64(saved + 8))
-                k.w64(context + REGS + 29 * 8, k.r64(saved + 16))
+                k.w64(regs + REG_PC, k.r64(saved))
+                k.w64(regs + REG_LR, k.r64(saved + 8))
+                k.w64(regs + REG_FP, k.r64(saved + 16))
             }
             let _ = k.Sys.sigaction(signal.to_i32(), k.r64(BEFORE) + signal * ACTION_BYTES, 0)
             return
         }
         if sched.visiting() {
             // Not on a stack of the app's: there is nowhere to go back to.
-            node.last_words("${name(signal, detail, k.r64(world.CUR) == 0 || k.r64(world.IN_HOST) != 0)}\n  at ${own_calls(context)}")
+            node.last_words("${name(signal, detail, k.r64(world.CUR) == 0 || k.r64(world.IN_HOST) != 0)}\n  at ${own_calls(regs)}")
             leave(if signal == SIGSYS { detail.to_i32() } else { 128 + signal.to_i32() })
         }
-        if hand_over(signal, detail, context) { return }
+        if hand_over(signal, detail, regs) { return }
         k.w64(SIGNAL, signal)
         k.w64(DETAIL, detail)
-        k.w64(PC, k.r64(context + REG_PC))
-        k.w64(LR, k.r64(context + REGS + 30 * 8))
-        k.w64(FP, k.r64(context + REGS + 29 * 8))
+        k.w64(PC, k.r64(regs + REG_PC))
+        k.w64(LR, k.r64(regs + REG_LR))
+        k.w64(FP, k.r64(regs + REG_FP))
         if k.r64(PC) == NOWHERE {
             // The handler of the app's returned: then it is what that was about.
             for i in 0..3u64 { k.w64(PC + i * 8, k.r64(k.r64(LANDING) + 16 + i * 8)) }
@@ -145,29 +191,29 @@ pub fn h_crash(signal: u64, info: u64, context: u64) {
         k.w64(world.EXIT_CODE, 128 + signal)
         // Return from the signal into the code that switches back to the host, as if the app's
         // thread had parked itself. It never runs again.
-        k.w64(context + REG_PC, stubs.SWITCH)
-        k.w64(context + REG_SP, k.r64(LANDING))
-        k.w64(context + REGS, k.r64(LANDING))
-        k.w64(context + REGS + 8, k.r64(world.HOST_SP))
+        k.w64(regs + REG_PC, stubs.SWITCH)
+        k.w64(regs + REG_SP, k.r64(LANDING))
+        k.w64(regs, k.r64(LANDING))
+        k.w64(regs + 8, k.r64(world.HOST_SP))
     } }
 }
 
 /// An app may have a handler for what it does wrong, usually to try out what the CPU can do and to
 /// jump out of the handler if it cannot. True if that runs next, as if it was called from where
 /// the fault is.
-priv fn hand_over(signal: u64, detail: u64, context: u64) -> bool needs { std.Unsafe, k.Sys } {
+priv fn hand_over(signal: u64, detail: u64, regs: u64) -> bool needs { std.Unsafe, k.Sys } {
     if k.r64(world.IN_HOST) != 0 || k.r64(world.SIGNALS) == 0 || !matters(signal) { return false }
     let number = if signal == SIGBUS { 10u64 } else { signal }
     let action = k.r64(world.SIGNALS) + number * 16
     let handler = k.r64(action)
-    let (sp, pc) = (k.r64(context + REG_SP), k.r64(context + REG_PC))
+    let (sp, pc) = (k.r64(regs + REG_SP), k.r64(regs + REG_PC))
     // One who overran the stack has no room for a handler.
     if handler <= signals.IGNORE || pc == NOWHERE || detail < sp + 65536 && sp < detail + 65536 { return false }
     if (k.r32(action + 12) & 4) != 0 { k.w64(action, signals.DEFAULT) }
     let saved = k.r64(LANDING) + 16
     k.w64(saved, pc)
-    k.w64(saved + 8, k.r64(context + REGS + 30 * 8))
-    k.w64(saved + 16, k.r64(context + REGS + 29 * 8))
+    k.w64(saved + 8, k.r64(regs + REG_LR))
+    k.w64(saved + 16, k.r64(regs + REG_FP))
     k.w64(saved + 24, detail)
     // `siginfo_t`, `ucontext_t` and `mcontext_t`, below what the function may still have there.
     let about = (sp - 128 - 1024) & ~15u64
@@ -178,25 +224,25 @@ priv fn hand_over(signal: u64, detail: u64, context: u64) -> bool needs { std.Un
     k.w64(whole + 40, 816)
     k.w64(whole + 48, registers)
     k.w64(registers, detail)
-    for i in 0..31u64 { k.w64(registers + 16 + i * 8, k.r64(context + REGS + i * 8)) }
+    for i in 0..31u64 { k.w64(registers + 16 + i * 8, k.r64(regs + i * 8)) }
     k.w64(registers + 16 + 31 * 8, sp)
     k.w64(registers + 16 + 32 * 8, pc)
-    k.w64(context + REGS, number)
-    k.w64(context + REGS + 8, about)
-    k.w64(context + REGS + 16, whole)
-    k.w64(context + REGS + 30 * 8, NOWHERE)
-    k.w64(context + REG_SP, about)
-    k.w64(context + REG_PC, handler)
+    k.w64(regs, number)
+    k.w64(regs + 8, about)
+    k.w64(regs + 16, whole)
+    k.w64(regs + REG_LR, NOWHERE)
+    k.w64(regs + REG_SP, about)
+    k.w64(regs + REG_PC, handler)
     true
 }
 
 /// Where our own code was, as distances from the handler: a build with symbols has names for them.
 /// The stack is a big one of the system's, and good: whoever overran it does not get here.
-priv fn own_calls(context: u64) -> str needs { std.Unsafe, k.Sys } {
+priv fn own_calls(regs: u64) -> str needs { std.Unsafe, k.Sys } {
     let handler = k.Sys.a_crash().raw()
-    let out = "${distance(k.r64(context + REG_PC), handler)} ${distance(k.r64(context + REGS + 30 * 8), handler)}"
-    let fp = k.r64(context + REGS + 29 * 8)
-    let sp = k.r64(context + REG_SP)
+    let out = "${distance(k.r64(regs + REG_PC), handler)} ${distance(k.r64(regs + REG_LR), handler)}"
+    let fp = k.r64(regs + REG_FP)
+    let sp = k.r64(regs + REG_SP)
     for _ in 0..16u64 {
         // Only what lies on this stack above where it stands, so that this cannot fail in turn.
         if fp < sp || fp > sp + 65536 || fp % 8 != 0 { break }
@@ -216,11 +262,12 @@ pub fn happened() -> bool needs { std.Unsafe } { k.r64(SIGNAL) != 0 }
 pub fn in_our_code() -> bool needs { std.Unsafe } { happened() && k.r64(OURS) != 0 }
 
 priv fn name(signal: u64, detail: u64, ours: bool) -> str {
-    if signal == SIGSEGV && (detail == sched.WAITED || detail == sched.ENDED) {
+    // On a Mac a page that nobody may touch is a bus error.
+    if (signal == SIGSEGV || signal == SIGBUS) && (detail == sched.WAITED || detail == sched.ENDED) {
         return "the app ${if detail == sched.WAITED { "waited for another thread" } else { "ended itself" }} where it was only asked what is on its screen"
     }
     let what = match signal {
-        SIGSEGV | SIGBUS => "used memory at ${hex(detail)} that is not there"
+        s if s == SIGSEGV || s == SIGBUS => "used memory at ${hex(detail)} that is not there"
         SIGILL | SIGTRAP => "hit an instruction that stops the program"
         SIGFPE => "did impossible arithmetic"
         SIGABRT => "aborted"

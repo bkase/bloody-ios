@@ -24,11 +24,18 @@ const REG_BYTES: u64 = 20
 pub const PREEMPT: u64 = world.STUBS + 0xc00
 /// Like `RELEASE`, but changes only x16 and x17 even when it runs a destructor.
 pub const RELEASE_KEEP: u64 = world.STUBS + 0xd80
-/// One stub per function number.
-pub const IMPORTS: u64 = world.STUBS + 0x1000
+/// The `brk` that ends `PREEMPT` on a Mac: the handler of the trap sends the thread back to where the
+/// timer interrupted it, see [[crash.h_crash]]. It is the last word before what follows `PREEMPT`.
+pub const PREEMPT_TRAP: u64 = RELEASE_KEEP - 4
+/// One stub per function number. They start on a page of their own, so that [[open]] never takes the
+/// right to run from the code above.
+pub const IMPORTS: u64 = world.STUBS + k.PAGE
 pub const NUMBERS: u64 = 0x5_0000
 /// `invoke(record)`: calls the app with every argument register, and keeps every result.
-pub const INVOKE: u64 = IMPORTS + NUMBERS * 8 + 0x1000
+///
+/// On a Mac it follows the imports at once: the next page would leave Swift too little room behind
+/// `END`, see [[swift.code]].
+pub const INVOKE: u64 = IMPORTS + NUMBERS * 8 + (if std.os.target() is .MacOs { 0 } else { 0x1000 })
 
 /// What `RETAIN`, `RELEASE` and `RELEASE_KEEP` do with an object the compiler put on the stack.
 const RETAIN_LOCAL: u64 = INVOKE + 0x100
@@ -384,8 +391,11 @@ priv fn jump(back: bool) -> a64.Code {
     c
 }
 
-// Offsets into the signal frame Linux hands a handler.
+// Where a signal handler finds the program counter. Linux has the registers in the `ucontext_t` itself,
+// macOS a pointer to them.
 const UC_PC: u32 = 440
+const UC_MCONTEXT: u32 = 48
+const MC_PC: u32 = 272
 
 /// The record: what to call, x0–x7, d0–d7, room for x0, x1 and d0–d3 of the answer, then x8 and
 /// room for what was thrown.
@@ -452,6 +462,9 @@ priv fn call() -> a64.Code {
 /// giving anyone else a turn, send it to `PREEMPT` instead of back where it was.
 priv fn alarm() -> a64.Code {
     let c = a64.Code.at(ALARM)
+    let mac = std.os.target() is .MacOs
+    // The register that points at what holds the program counter, and how far on it is.
+    let (from, pc) = if mac { (12u32, MC_PC) } else { (2u32, UC_PC) }
     c.load(9, world.BASE)
     c.put(a64.ldr(10, 9, (world.SWITCHES - world.BASE).to_u32()))
     c.put(a64.ldr(11, 9, (world.LAST_SWITCHES - world.BASE).to_u32()))
@@ -463,21 +476,24 @@ priv fn alarm() -> a64.Code {
     c.put(a64.cbz(10, 8))
     c.put(a64.ret())
     // Only from inside the app's images: never halfway through a stub or a libc copy.
-    c.put(a64.ldr(10, 2, UC_PC))
+    if mac { c.put(a64.ldr(12, 2, UC_MCONTEXT)) }
+    c.put(a64.ldr(10, from, pc))
     c.put(a64.lsr(11, 10, 32))
     c.put(a64.cmp_imm(11, (world.IMAGES >> 32).to_u32()))
     c.put(a64.b_cond(a64.EQ, 8))
     c.put(a64.ret())
     c.put(a64.str_(10, 9, (world.PREEMPT_PC - world.BASE).to_u32()))
     c.load(10, PREEMPT)
-    c.put(a64.str_(10, 2, UC_PC))
+    c.put(a64.str_(10, from, pc))
     c.put(a64.ret())
     c
 }
 
 /// Room for every register plus the 128 bytes Apple's ABI lets a function use under its stack
 /// pointer.
-const SAVED: u32 = 128 + 800
+pub const SAVED: u32 = 128 + 800
+/// Where in it `PREEMPT` keeps the address to go back to.
+pub const SAVED_PC: u32 = 784
 
 /// Every register the app can see except x18, which Apple reserves and no app touches.
 priv fn save_all(mut c: a64.Code, load: bool) {
@@ -511,19 +527,35 @@ priv fn save_all(mut c: a64.Code, load: bool) {
 
 /// Runs in the app's context with every register live: saves them, yields, and goes back to
 /// where the timer interrupted it.
+///
+/// That last jump needs a register that is not the app's. On Linux it is x18, but macOS clears that one
+/// whenever the kernel returns to us. There a trap does it: its handler can set the program counter and
+/// the stack pointer together, and no register is needed.
 priv fn preempt(yield_number: u64) -> a64.Code {
     let c = a64.Code.at(PREEMPT)
     c.put(a64.sub_imm(a64.SP, a64.SP, SAVED))
     save_all(mut c, false)
     c.load(9, world.BASE)
     c.put(a64.ldr(10, 9, (world.PREEMPT_PC - world.BASE).to_u32()))
-    c.put(a64.str_(10, a64.SP, 784))
+    c.put(a64.str_(10, a64.SP, SAVED_PC))
     c.load(17, yield_number)
     c.put(a64.bl(GATE.to_i64() - c.here().to_i64()))
-    c.put(a64.ldr(18, a64.SP, 784))
+    if std.os.target() is .MacOs {
+        save_all(mut c, true)
+        c.jump(PREEMPT_TRAP)
+        return c
+    }
+    c.put(a64.ldr(18, a64.SP, SAVED_PC))
     save_all(mut c, true)
     c.put(a64.add_imm(a64.SP, a64.SP, SAVED))
     c.put(a64.br(18))
+    c
+}
+
+/// `brk #0`
+priv fn preempt_trap() -> a64.Code {
+    let c = a64.Code.at(PREEMPT_TRAP)
+    c.put(0xd420_0000)
     c
 }
 
@@ -557,9 +589,13 @@ priv fn write_imports(from: u64, to: u64) needs { std.Unsafe } {
 /// Writes the imports of one more library, once, before anything runs.
 pub fn open(library: u64) needs { std.Unsafe, k.Sys } {
     let at = import(library * 1024)
-    let _ = k.Sys.mprotect(at, 1024 * 8, k.PROT_RW)
+    // On a Mac two libraries share a page.
+    let from = at / k.PAGE * k.PAGE
+    let bytes = k.round_up(at + 1024 * 8, k.PAGE) - from
+    k.mprotect_checked(from, bytes, k.PROT_RW)
     write_imports(library * 1024, (library + 1) * 1024)
-    let _ = k.Sys.mprotect(at, 1024 * 8, k.PROT_RX)
+    k.mprotect_checked(from, bytes, k.PROT_RX)
+    k.icache_invalidate(at, 1024 * 8)
 }
 
 /// `used` lists the first and the end of each row of libraries that have functions.
@@ -575,7 +611,8 @@ pub fn create(host: u64, n: Numbers, used: [(u64, u64)]) needs { std.Unsafe, k.S
     write(counter(RELEASE, n.release_last, false, false, RELEASE_LOCAL), TLV_GET)
     write(tlv_get(), ALARM)
     write(alarm(), RETAIN_REG)
-    write(preempt(n.yield_now), RELEASE_KEEP)
+    write(preempt(n.yield_now), PREEMPT_TRAP)
+    if std.os.target() is .MacOs { write(preempt_trap(), RELEASE_KEEP) }
     write(counter(RELEASE_KEEP, n.release_last, false, true, RELEASE_KEEP_LOCAL), IMPORTS)
     write(invoke(INVOKE), RETAIN_LOCAL)
     write(local_counter(RETAIN_LOCAL, 0, true, false), RELEASE_LOCAL)
@@ -617,5 +654,6 @@ pub fn create(host: u64, n: Numbers, used: [(u64, u64)]) needs { std.Unsafe, k.S
             write_imports(from, std.num.clamp(part.1 * 1024, above * 0x1_0000, (above + 1) * 0x1_0000))
         }
     }
-    let _ = k.Sys.mprotect(world.STUBS, world.STUBS_BYTES, k.PROT_RX)
+    k.mprotect_checked(world.STUBS, world.STUBS_BYTES, k.PROT_RX)
+    k.icache_invalidate(world.STUBS, world.STUBS_BYTES)
 }
