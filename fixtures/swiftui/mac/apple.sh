@@ -1,13 +1,13 @@
 #!/bin/bash
-# Plays a script on an app in Apple's simulator and writes down what it shows.
-#   apple.sh NAME.app NAME.script OUT
+# Plays a list of steps (see README.md) on an app in Apple's simulator and writes down what it shows.
+#   apple.sh NAME.app STEPS.txt OUT
 #   apple.sh run NAME.app OUT     only runs the app, for up to 20 s: OUT/apple.txt gets what it
 #                                 printed, OUT/apple.png the screen at the end
 #                                 BLOODY_SECONDS=60 lets it run longer, BLOODY_PAUSE=60 takes
 #                                 hardly any pictures meanwhile, for apps that measure time
 #   apple.sh prepare              only builds the player and boots the simulator
-# OUT gets NAME.png and NAME.json for each shot, app.log and result.json. Exits 1 if the script
-# could not be played at all; script lines that failed are in result.json and on stdout.
+# OUT gets NAME.png and NAME.json for each shot, app.log and result.json. Exits 1 if the steps
+# could not be played at all; those that failed are in result.json and on stdout.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 here=$(cd "$(dirname "$0")" && pwd)

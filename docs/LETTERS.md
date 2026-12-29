@@ -37,8 +37,8 @@ decide which size and number something means.
   (`cuts.blood`), named fonts are the most alike of these, wider or narrower.
 - `strokes.blood` says how heavy ours are drawn, so that their strokes are as thick as Apple's.
 - The text styles and the twelve sizes of Dynamic Type are in `swiftui_fonts.blood` (`size_of`, `line_of`).
-  `typeset.text_size()` is the size the phone has; `textsize accessibility1` in a script changes it while the
-  app runs: views, traits and observers of UIKit hear of it, and SwiftUI begins with it.
+  `typeset.text_size()` is the size the phone has; `nav.text_size("accessibility1")` in a test changes it while
+  the app runs: views, traits and observers of UIKit hear of it, and SwiftUI begins with it.
 
 ## Fonts of the app
 

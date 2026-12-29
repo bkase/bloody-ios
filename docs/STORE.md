@@ -91,11 +91,17 @@ archive; `coredata_archive.blood` lists the keys.
 
 ```sh
 sh fixtures/swift/check.sh StoTrips StoBooks StoCoreD   # tests called Sto... are about this
-printf 'run 500\ntap Add\nleave\nagain\nexpect one\n' | ./build/bloody script APP
+python3 fixtures/swift/leaks.py StoTrips                # what is never freed
 ```
 
-`again` ends the app and starts it anew with the files, defaults and keychain it left; `leave` and
-`return` take it to the home screen and back. `memory` in a script shows what is never freed.
+In a test with [`nav`](NAVIGATION_DSL.md), `nav.relaunch()` ends the app and starts it anew with the files,
+defaults and keychain it left; `nav.leave()` and `nav.return_app()` take it to the home screen and back:
+
+```
+nav.tap(nav.button("Add"))?
+nav.relaunch()?
+nav.expect(nav.text("one"))?
+```
 
 ## What is not there
 

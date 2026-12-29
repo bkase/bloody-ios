@@ -31,12 +31,12 @@ One end-to-end test of the Tasks app, played in 3,000 live copies at once:
 
 | | |
 |---|---|
-| Start all 3,000 copies | 238 ms, 79 µs per fork |
-| All of them done | 3.39 s later, 40 playing at a time |
-| Work done | 99,000 steps and 39,000 checks, 0 wrong |
+| Start all 3,000 copies | 276 ms, 92 µs per fork |
+| All of them done | 4.37 s later, 40 playing at a time |
+| Work done | 60,000 acts, and 3,000 screens compared at the end, 0 wrong |
 | Memory | about 1.4 MB per copy |
 
-<sub>Measured on an NVIDIA GB10 (arm64, 128 GB), limited to 8 cores. The command is [below](#test-in-thousands-of-copies).</sub>
+<sub>Measured on an NVIDIA GB10 (arm64, 128 GB), limited to 8 cores. The command is [below](#play-it-in-thousands-of-copies).</sub>
 
 ## Hot reload that keeps its place
 
@@ -75,7 +75,7 @@ These are open-source apps as their authors published them:
 They belong to their authors and are not part of this repository.
 </sub></p>
 
-Of 46 such apps we tried, 45 get through a short script of taps without ending early. That is not a promise
+Of 46 such apps we tried, 45 get through a short series of taps without ending early. That is not a promise
 that everything in them works: features that need a server, an account or special hardware do not.
 
 ## Try it
@@ -103,25 +103,77 @@ the `.app` over and give its path instead.
 > **An app runs with your rights.** This is no sandbox: the app's code runs natively in a process of yours.
 > Run apps you do not trust inside one, such as `bwrap --unshare-all`.
 
-### Test in thousands of copies
+### Write tests that fork
+
+Tests are written in Blood with [`nav`](nav). A test asks `bloody daemon` for a phone, says what to do and what
+must hold, and forks the phone where things can go two ways:
+
+```rust
+test "a task is added" {
+    provide { std.sys.Host, nav_sim.Live, nav_sim.Daemon("fixtures/swiftui/Tasks/release/Tasks.app"), nav.Choice.Fixed([]) } {
+        nav.tap(nav.button("Finish Buy milk"))?
+        nav.expect(nav.text("2 finished, 100 minutes left"))?
+        nav.tap(nav.button("Add"))?
+        nav.type_text("Feed the cat")?
+
+        nav.branch("somebody changes their mind") {      // in a fork: this phone stays where it is
+            nav.tap(nav.button("Cancel"))?
+            nav.expect_gone(nav.text("Feed the cat"))?
+        }?
+        nav.tap(nav.button("Save"))?
+        nav.expect(nav.text("2 finished, 115 minutes left"))?
+    }
+}
+```
+
+**Laws** hold all the time, not only where a test looks. Twins do the same with a disruption after each step,
+and must end up on the same screen:
+
+```rust
+test "a new task is in the list, whatever comes between" {
+    let saved = nav.tl.did("tap button \"Save\"")
+    let law = nav.tl.Spec.new("what is saved is listed", nav.tl.leads_to_within(saved, nav.tl.shows(nav.text("Feed the cat")), 1000))
+    provide {
+        std.sys.Host, nav_sim.Live, nav_sim.Daemon("fixtures/swiftui/Tasks/release/Tasks.app")
+        nav.Monitors.Of([law]), nav.Phone.Monitor, nav.Twist.Of(.None), nav.Phone.Adverse
+    } {
+        nav.unmoved_by([.LeaveAndReturn, .TextSizeAndBack]) {
+            nav.tap(nav.button("Add"))?
+            nav.type_text("Feed the cat")?
+            nav.tap(nav.button("Save"))?
+        }?
+        for v in nav.Monitors.finish(nav.Phone.current()) { v.assert_ok()? }
+    }
+}
+```
+
+There are also laws about everything that could happen (`nav.tl.always_can`: home is never out of reach), laws
+about numbers that say by how much they hold, and `nav.reach`, which finds the way to a screen by itself and
+writes it to a lockfile. Time is virtual, so nothing waits for an animation.
+
+| Package | What it does |
+|---|---|
+| [`nav`](nav) | The language: what is on the screen, what to do, laws, graphs. No FFI. |
+| [`nav_sim`](nav_sim) | Phones of `bloody daemon`, for compiled apps; an explorer; lockfiles |
+| [`nav_ui`](nav_ui) | The same for apps written with Blood's own UI, inside the test's process |
+| [`examples`](examples) | Astral Observatory, an app of the last kind, with tests that use all of the above |
+
+```sh
+blood test nav_examples
+```
+
+A package of yours needs `nav` and `nav_sim` in its `deps`, the latter with `allow_ffi: true`, as in
+[`examples/package.blood`](examples/package.blood). Tests start `build/bloody`, or what `BLOODY_BIN` names.
+[NAVIGATION_DSL.md](docs/NAVIGATION_DSL.md) has the whole design.
+
+### Play it in thousands of copies
 
 ```sh
 T=fixtures/swiftui/Tasks
-./build/bloody script $T/release/Tasks.app $T/Quick.script              # play a test once
-./build/bloody stress $T/release/Tasks.app 3000 play $T/Quick.script    # in 3,000 copies
+./build/bloody stress $T/release/Tasks.app 3000 play $T/acts.json
 ```
 
-A test is a list of plain lines:
-
-```
-tap Finish Buy milk
-expect 2 finished, 100 minutes left
-tap Add
-type Feed the cat
-```
-
-All commands are at the top of [`script.blood`](sim/src/script.blood). Time is virtual, so nothing waits for
-an animation.
+Every copy does all of the acts, a JSON list of `nav.Act`, and all must end up with the same screen.
 
 ### Find every screen
 
@@ -129,8 +181,8 @@ an animation.
 ./build/bloody explore $T/release/Tasks.app --screens 200 --out screens
 ```
 
-Each copy tries one thing there is to do on a screen. You get a picture of every new screen, and a script
-that leads there.
+Each copy tries one thing there is to do on a screen. You get a picture of every new screen, a test in Blood that
+leads there (`001.blood`), and `graph.json`: all screens and what leads from one to another.
 
 ### Reload while you edit
 
@@ -168,7 +220,8 @@ flowchart LR
 
 | Folder | What is in it |
 |---|---|
-| [`sim`](sim) | The simulator: loader, runtimes, frameworks, server, explorer |
+| [`sim`](sim) | The simulator: loader, runtimes, frameworks, server, explorer, daemon for tests |
+| [`nav`](nav), [`nav_sim`](nav_sim), [`nav_ui`](nav_ui), [`examples`](examples) | The language for tests, and the phones it drives |
 | [`draw`](draw) | Fonts, display lists and turning them into pixels |
 | [`viewer`](viewer), [`web`](web) | The canvas and its page |
 | [`fixtures`](fixtures) | Test apps with their source, compiled, and what they do on Apple's simulator |
@@ -194,7 +247,8 @@ python3 -I fixtures/serve_test.py        # the server, as a browser uses it
 
 ## Docs
 
-[Architecture](docs/ARCHITECTURE.md) · [SwiftUI](docs/SWIFTUI.md) · [Charts](docs/CHARTS.md) ·
+[Architecture](docs/ARCHITECTURE.md) · [Tests: navigation and temporal logic](docs/NAVIGATION_DSL.md) ·
+[SwiftUI](docs/SWIFTUI.md) · [Charts](docs/CHARTS.md) ·
 [Letters and fonts](docs/LETTERS.md) · [Databases](docs/STORE.md) · [Protocol of the canvas](docs/PROTOCOL.md)
 
 ## License

@@ -661,9 +661,9 @@ the update. `fixtures/swift/CoreOrder.swift` prints all of this on Apple's side.
 build/bloody missing APP         names the app imports that we do not have
 build/bloody tables              checks all rows of MAKERS
 BLOODY_STRICT=1 build/bloody …   stops with the name at the first thing that is not there
-build/bloody script APP FILE     drives an app: tap, drag, type, expect, tree, shot (script.blood)
+build/bloody daemon APP --socket PATH   phones for tests, which are written with nav (NAVIGATION_DSL.md)
 sh fixtures/swift/check.sh       runs the probes and compares with what Apple printed
-python3 fixtures/swiftui/compare.py Tasks     plays an app's script and compares places and pictures
+python3 fixtures/swiftui/compare.py Tasks     uses an app and compares places and pictures
 ```
 
 `xcrun swift-demangle` or `~/.local/llvm-20/bin/llvm-cxxfilt` do not know Swift's rules on Linux;
@@ -673,8 +673,8 @@ a function there.
 
 **Probes** (`fixtures/swift/Core*.swift`) are small apps that print what happens; Apple's simulator
 has printed the `.expected` files. To learn how something behaves, write one, compare, and keep it.
-`CoreFrames.swift` shows how to print the frames of any layout, `CoreMoves` has a script that looks at
-places on the way of an animation (`at`, `size`).
+`CoreFrames.swift` shows how to print the frames of any layout, `CoreMoves` is for looking at
+places on the way of an animation (`nav.expect_at`, `nav.expect_size`).
 
 Every probe runs as a release and as a debug build (`NameDbg.app`), which go through different
 functions of ours and must print the same.
@@ -891,7 +891,7 @@ without that (`draw.numbers_of_both`). `Way` says how two drawings that cannot b
 other. A fade that is overtaken by the next one is not drawn inside of it: `draw.overtaken` keeps the
 drawings side by side, each with its share, and forgets those that nobody sees any more. Whatever you
 keep for a movement that can be interrupted for ever has to end like that; an app left alone for ten
-minutes shows it (script: `run 60000`, `list A`, `memory`, `run 540000`, `list B`, `memory`).
+minutes shows it: compare `nav.Phone.metric("heap_bytes")` after `nav.advance(60000)` and after nine minutes more.
 
 **Coming and going.** Nodes tell `swiftui.passing` who arrives, departs and returns. A departing view
 stays a node with an item, out of the layout, until its transition is over, and is the same view
@@ -938,8 +938,8 @@ asked besides. A gesture that may still be recognized makes those behind it wait
 wanted to say is said, or never, when it is decided. A long press that has begun to count keeps
 taps behind it away; a button behind a gesture acts, but does not look pressed; a scroll view takes the
 finger after 10 points unless a drag inside has it. Recognizers are pure trees over
-`swiftui.recognizers.Input` and can be tested without an app. Two fingers of a `pinch` or `rotate` in a
-script, or the wheel with ctrl in the viewer, move at the same time; `events.moves_too` keeps them one
+`swiftui.recognizers.Input` and can be tested without an app. Two fingers of a `nav.pinch` or `nav.rotate` in a
+test, or the wheel with ctrl in the viewer, move at the same time; `events.moves_too` keeps them one
 step.
 
 **Drags between views** are made on the page: what is dragged is a picture of the view that follows the
@@ -969,7 +969,7 @@ needed. A gap opens before the row that is under the finger; that row's number i
 | controllers of UIKit's that an app pushes there, as screens of the stack | `swiftui.foreign` |
 | titles that are bindings: the menu's "Rename", `RenameButton`, the field for the title | `swiftui.renaming` |
 | in which order things hear `onDisappear` that lie behind others when all of it goes | `swiftui.farewell` |
-| links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `open URL` in a script |
+| links into the app, `userActivity`, `onContinueUserActivity` | `swiftui.activities`, for delegates `uikit_links`; `nav.open_url` in a test |
 
 A stack's node holds *entries*, one object for each screen that is on it. `swiftui.pages.entry(page)`
 is that of a page, and `word(e, …)` a number in it. A page is evaluated when its screen first shows
@@ -1095,7 +1095,7 @@ What other parts use of it:
   thing to whoever looks for it: all that the style has made of it goes by its texts.
 - `layer.set_seen(l, rect)` says that only a part of a layer, or more than it, shows something: a symbol
   is smaller than its line, a button in a `ControlGroup` is as large as its cell, a circle's stroke
-  reaches beyond it. `layer.seen(l)` is what scripts, `tree` and taps by name go by, as Apple's
+  reaches beyond it. `layer.seen(l)` is what the tree of a test (`semtree.blood`) and taps by name go by, as Apple's
   accessibility frames do; `layer.extent(l)` is all there is to see in a layer and what is in it.
 - `swiftui.shapes.painted_in(…)`: the rectangle a gradient in a shape goes by. One that is trimmed
   counts as a whole, or every progress ring would have its colors elsewhere.
@@ -1131,7 +1131,7 @@ What other parts use of it:
 - `swiftui.styles.is_on_material(env)`: is there a material behind this? Gray plates of buttons are white there.
 - `uikit.alignment_insets(view)`: constraints and stack views line up what a view says it is, not its frame
   (`alignmentRectInsets`): a slider's 0 2 1 2, segments' 0 0 1 0, a switch's 0 0 0 2, and the app's own.
-- Whoever asks the app or SwiftUI for something while the app waits, as a script does between two taps, does
+- Whoever asks the app or SwiftUI for something while the app waits, as a test does between two taps, does
   so between `sched.enter_main()` and `sched.leave_main()`: code of the app may run, and it wants a thread.
 - `swiftui.colors.ground(level, env)` is `.background` on a level, 0 for a page. `swiftui.groupboxes.depth(env)` says
   in how many boxes a view is: each makes `.background` one level more. `swiftui.styles.chosen_background(env, r)` is

@@ -1397,6 +1397,27 @@ def test_first_launch_fails(folder):
     s.stop()
 
 
+def test_explore_writes_tests(folder):
+    out = os.path.join(folder, "screens")
+    said = subprocess.run([BLOODY, "explore", TAP, "--screens", "20", "--out", out], timeout=60, capture_output=True, text=True,
+                          env={**os.environ, "TMPDIR": folder})
+    check(said.returncode == 0, f"the explorer comes to an end: {said.stderr}")
+    files = sorted(os.listdir(out))
+    tests = [f for f in files if f.endswith(".blood")]
+    graph = json.load(open(os.path.join(out, "graph.json")))
+    check(tests and tests[0] == "000.blood" and all(re.fullmatch(r"\d{3}\.blood", f) for f in tests), f"tests are called NNN.blood: {files}")
+    check([n["file"] + ".blood" for n in graph["nodes"]] == tests, "each screen of the graph has a test")
+    check(set(files) - set(tests) <= {"graph.json", "screens.json"} | {f[:3] + ".png" for f in tests}, f"nothing else is written: {files}")
+    ids = {n["node"] for n in graph["nodes"]}
+    check(graph["root"] in ids and all(e["from"] in ids and e["to"] in ids for e in graph["edges"]), "edges lie between screens of the graph")
+    # Each screen but the first has one edge by which it was found. What is more leads back to one seen before.
+    check(len(graph["edges"]) >= len(ids), f"edges to screens seen before are kept: {graph['edges']}")
+    for f in tests:
+        text = open(os.path.join(out, f)).read()
+        check(f"pub fn way_{f[:3]}() needs {{ nav.Phone }}" in text and "nav_sim.Daemon(" in text, f"{f} is a test with nav: {text}")
+    print(f"    {len(tests)} tests, {len(graph['edges'])} edges")
+
+
 def main():
     tests = [(n, t) for n, t in globals().items() if n.startswith("test_")]
     if sys.argv[1:]:
