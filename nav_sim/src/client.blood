@@ -10,9 +10,13 @@ pub extern service Posix {
     fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
     fn close(fd: i32) -> i32 = "close"
+    /// `...`: C declares it variadic, and macOS on arm64 takes such arguments from the stack.
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn setsockopt(fd: i32, level: i32, name: i32, value: [u8]) -> i32 = "setsockopt"
     fn poll(@ptr mut fds: [u8], n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn fork() -> i32 = "fork"
     fn execv(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "execv"
+    @target(os = "linux")
     fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
     fn waitpid(pid: i32, @ptr mut status: [u8], options: i32) -> i32 = "waitpid"
     fn kill(pid: i32, signal: i32) -> i32 = "kill"
@@ -52,31 +56,78 @@ pub service Host {
 }
 
 const UNIX: i32 = 1
-/// SOCK_STREAM | SOCK_CLOEXEC. The daemon must not hold our end, or it would never see us go.
-const STREAM: i32 = 0x8_0001
-/// MSG_NOSIGNAL: a daemon that is gone is an answer, not a reason to die.
+const STREAM: i32 = 1
+/// SOCK_CLOEXEC, on Linux.
+const STREAM_CLOEXEC: i32 = 0x8_0000
+/// MSG_NOSIGNAL, on Linux.
 const NO_SIGNAL: i32 = 0x4000
+const F_SETFD: i32 = 2
+const FD_CLOEXEC: i32 = 1
+/// SOL_SOCKET and SO_NOSIGPIPE of macOS.
+const MAC_SOCKET: i32 = 0xffff
+const MAC_NO_SIGPIPE: i32 = 0x1022
 const EINTR: i32 = 4
+
 /// The most bytes a socket's path can have: `sun_path` less its NUL.
-const PATH_MAX: u64 = 107
+fn path_max(macos: bool) -> u64 { if macos { 103 } else { 107 } }
+
+/// A `struct sockaddr_un` that is as long as it has to be. macOS has a byte for its length before
+/// the family, which is a byte there. The path has at most [[path_max]] bytes.
+fn unix_address(path: str, macos: bool) -> std.bytes.Bytes {
+    let at = std.bytes.Bytes.new()
+    if macos {
+        at.push_byte((2 + path.len() + 1).to_u8())
+        at.push_byte(UNIX.to_u8())
+    } else {
+        at.push_u16_le(UNIX.to_u16())
+    }
+    at.push_str(path)
+    at.push_byte(0)
+    at
+}
+
+/// The longest path that we make ourselves, which fits everywhere.
+const OWN_PATH_MAX: u64 = 96
+
+/// Where a daemon of ours listens: in `folder`, or in `/tmp` if that would be too long. `TMPDIR`
+/// on macOS has some 50 bytes.
+fn own_path(folder: str, pid: i32, fd: i32) -> str {
+    let path = std.path.join(folder, "bloody-nav-$pid-$fd.sock")
+    if path.len() > OWN_PATH_MAX { "/tmp/bd-$pid-$fd.s" } else { path }
+}
+
+/// A socket that a child does not inherit, since a daemon that holds our end would never see us
+/// go, and that does not end us with SIGPIPE: a daemon that is gone is an answer, not a reason to
+/// die. Linux says the latter with each `send`.
+fn new_socket() -> i32 needs { Posix } {
+    if std.os.target() is .MacOs {
+        let fd = Posix.socket(UNIX, STREAM, 0)
+        if fd < 0 { return fd }
+        let on: [u8; 4] = [1u8, 0, 0, 0]
+        if Posix.fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || Posix.setsockopt(fd, MAC_SOCKET, MAC_NO_SIGPIPE, on) < 0 {
+            let _ = Posix.close(fd)
+            return -1
+        }
+        fd
+    } else {
+        Posix.socket(UNIX, STREAM | STREAM_CLOEXEC, 0)
+    }
+}
 
 /// The machine itself, for the `provide` of a test or a `main`.
 pub layer Live = { Posix, Host.Live }
 
 pub layer Host.Live: Host needs { Posix } {
     fn pid() -> i32 { Posix.getpid() }
-    fn socket() -> i32 { Posix.socket(UNIX, STREAM, 0) }
+    fn socket() -> i32 { new_socket() }
     fn connect(fd: i32, path: str) -> bool {
-        let at = std.bytes.Bytes.new()
-        at.push_u16_le(UNIX.to_u16())
-        at.push_str(path)
-        at.push_byte(0)
-        (try Posix.connect(fd, at)).is_ok()
+        (try Posix.connect(fd, unix_address(path, std.os.target() is .MacOs))).is_ok()
     }
     fn send(fd: i32, from: [u8]) -> bool {
+        let flags = if std.os.target() is .MacOs { 0 } else { NO_SIGNAL }
         let at: u64 = 0
         while at < from.len() {
-            match try Posix.send(fd, from[at..], NO_SIGNAL) {
+            match try Posix.send(fd, from[at..], flags) {
                 .Ok(n) => at += n.to_u64()
                 .Err(e) => if e.code != EINTR { return false }
             }
@@ -129,8 +180,8 @@ fn spawn(args: Vec<str>) -> i32 needs { Posix } fails { std.Malformed } {
         let pid = Posix.fork()
         if pid == 0 {
             // Only plain calls from here on. PR_SET_PDEATHSIG, SIGTERM: a test whose `assert` fails
-            // ends without cleaning up, and must not leave a daemon behind.
-            let _ = Posix.prctl(1, 15, 0, 0, 0)
+            // ends without cleaning up, and must not leave a daemon behind. macOS has no such thing.
+            if std.os.target() is .Linux { let _ = Posix.prctl(1, 15, 0, 0, 0) }
             let _ = Posix.execv(path, all)
             Posix.exit_now(127)
         }
@@ -251,7 +302,7 @@ pub struct Client {
 pub fn Client.connect(path: str) -> Client needs { Host } fails { nav.NavError } {
     let fd = Host.socket()
     if fd < 0 { fail nav.NavError.Protocol("no socket to be had") }
-    if path.len() > PATH_MAX || !Host.connect(fd, path) {
+    if path.len() > path_max(std.os.target() is .MacOs) || !Host.connect(fd, path) {
         Host.close(fd)
         fail nav.NavError.Protocol("no daemon at $path")
     }
@@ -263,9 +314,7 @@ pub fn Client.start(bin: str, app: str, folder: str) -> Client needs { Host } fa
     let fd = Host.socket()
     if fd < 0 { fail nav.NavError.Protocol("no socket to be had") }
     // While the socket is open nobody else in this process has its number.
-    let name = "bloody-nav-${Host.pid()}-$fd.sock"
-    let path = std.path.join(folder, name)
-    if path.len() > PATH_MAX { path = "/tmp/$name" }
+    let path = own_path(folder, Host.pid(), fd)
     Host.unlink(path)
     let pid = Host.spawn([bin.clone(), "daemon", app.clone(), "--socket", path.clone()])
     if pid <= 0 {
