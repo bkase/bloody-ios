@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icon.svg" width="72" height="72" alt="">
+<img src="assets/avatar.png" width="160" height="160" alt="A vampire bat whose body and wings are phones">
 
 # bloody-ios
 
