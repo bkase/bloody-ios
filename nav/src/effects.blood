@@ -1,0 +1,428 @@
+namespace nav
+
+// What a test needs from the world, and the layers that go around a phone. A layer that wraps
+// `Phone` says only what it does otherwise; `..` hands on the rest.
+//
+//     provide { nav_sim.Daemon("Tasks.app"), nav.Monitors.Of(laws), nav.Phone.Monitor, nav.Choice.Fixed([]) } { .. }
+
+/// When an act was over, and whether the app had come to rest by then.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Ack { pub now_ns: u64, pub settled: bool = true }
+
+/// Part of the log, and the mark to ask for the next part with.
+@derive(Eq, Show, std.Json)
+pub struct LogChunk { pub mark: u64, pub text: str }
+
+/// Asks for no part of the log, only for the mark at its end.
+pub const LOG_END: u64 = 0xffff_ffff_ffff_ffff
+
+/// The phones. Everything but `switch_to`, `close` and `current` is about the current one.
+///
+/// A handle is good until `close`, also after `Relaunch`: a phone may get a new process, but it
+/// stays the same phone.
+pub service Phone {
+    fn act(a: Act) -> Ack fails { NavError }
+    fn tree() -> SemTree fails { NavError }
+    fn now_ns() -> u64
+    fn fact(key: str) -> Option<str> fails { NavError }
+    fn metric(key: str) -> Option<f64> fails { NavError }
+    fn logs_since(mark: u64) -> LogChunk fails { NavError }
+    /// A second phone that is as this one is now. The current phone stays the current one.
+    fn fork() -> PhoneHandle fails { NavError }
+    fn current() -> PhoneHandle
+    fn switch_to(h: PhoneHandle) fails { NavError }
+    /// Not the current one: `switch_to` another first.
+    fn close(h: PhoneHandle) fails { NavError }
+}
+
+/// One choice that was made: `took` of `n`, at `site`.
+@derive(Eq, Show, std.Json)
+pub struct Pick { pub n: u64, pub took: u64, pub site: str }
+
+/// Where a test can go one way or another. What was picked can be replayed.
+pub service Choice {
+    /// Below `n`, which is at least 1.
+    fn pick(n: u64, site: str) -> u64
+    fn path() -> Vec<u64>
+    fn picks() -> Vec<Pick>
+    /// Notes in words where the test is.
+    fn mark_step(name: str)
+    fn steps() -> Vec<str>
+}
+
+/// Which screens are the same place.
+pub service RouteKey { fn key(t: SemTree) -> str }
+
+/// What to type into a field, the most telling first.
+pub service InputOracle { fn inputs(field: SemNode) -> Vec<str> }
+
+/// What must never be seen: `logs` is what the last act wrote. Gives back what is wrong.
+pub service Invariant { fn broken(t: SemTree, logs: str) -> Vec<str> }
+
+pub bundle Nav = { Phone, Choice }
+
+// Traced.
+
+@derive(Eq, Show, std.Json)
+pub struct TraceEntry { pub phone: PhoneHandle, pub act: Act, pub at_ns: u64, pub error: Option<str> }
+
+/// What was done to which phone.
+pub service Trace {
+    fn note(e: TraceEntry)
+    fn forked(from: PhoneHandle, to: PhoneHandle)
+    /// Everything, in the order it happened.
+    fn entries() -> Vec<TraceEntry>
+    /// What brought this phone to where it is, with what was done before it was forked.
+    fn acts(h: PhoneHandle) -> Vec<Act>
+}
+
+struct Traces { entries: Vec<TraceEntry>, acts: Map<PhoneHandle, Vec<Act>> }
+
+fn new_traces() -> std.sync.Shared<std.sync.Mutex<Traces>> { std.sync.Shared.new_mutex<Traces>(Traces { entries: [], acts: Map.new() }) }
+
+pub layer Trace.Memory: Trace {
+    let all: std.sync.Shared<std.sync.Mutex<Traces>> = new_traces()
+    fn note(e: TraceEntry) {
+        all.with_mutex { mut t =>
+            if e.error.is_none() { t.acts.push_entry(e.phone, e.act.clone()) }
+            t.entries.push(e.clone())
+        }
+    }
+    fn forked(from: PhoneHandle, to: PhoneHandle) {
+        all.with_mutex { mut t =>
+            let before = t.acts.lookup(from) ?? []
+            t.acts.insert(to, before)
+        }
+    }
+    fn entries() -> Vec<TraceEntry> { all.with_mutex { mut t => t.entries.clone() } }
+    fn acts(h: PhoneHandle) -> Vec<Act> { all.with_mutex { mut t => t.acts.lookup(h) ?? [] } }
+}
+
+/// Writes down every act, those that failed too.
+pub layer Phone.Traced: Phone needs { Phone, Trace } {
+    fn act(a: Act) -> Ack fails { NavError } {
+        let h = Phone.current()
+        let ack = try { Phone.act(a)? } catch {
+            e => {
+                Trace.note(TraceEntry { phone: h, act: a.clone(), at_ns: Phone.now_ns(), error: .Some(e.message()) })
+                fail e
+            }
+        }
+        Trace.note(TraceEntry { phone: h, act: a.clone(), at_ns: ack.now_ns, error: .None })
+        ack
+    }
+    fn fork() -> PhoneHandle fails { NavError } {
+        let to = Phone.fork()?
+        Trace.forked(Phone.current(), to)
+        to
+    }
+    ..
+}
+
+// Monitor.
+
+/// The laws of a test, each watched on every phone on its own.
+pub service Monitors {
+    fn knows(h: PhoneHandle) -> bool
+    /// The next step of this phone. Gives back the laws it broke.
+    fn observe(h: PhoneHandle, o: nav.tl.Obs) -> Vec<Verdict>
+    fn forked(from: PhoneHandle, to: PhoneHandle)
+    fn closed(h: PhoneHandle)
+    /// How the laws stand on this phone, with more to come.
+    fn verdicts(h: PhoneHandle) -> Vec<Verdict>
+    /// How they are if this phone stops here.
+    fn finish(h: PhoneHandle) -> Vec<Verdict>
+}
+
+struct Watch { fresh: Vec<nav.tl.Monitor>, phones: Map<PhoneHandle, Vec<nav.tl.Monitor>> }
+
+fn new_watch(laws: [nav.tl.Spec]) -> std.sync.Shared<std.sync.Mutex<Watch>> fails { NavError } {
+    let fresh: Vec<nav.tl.Monitor> = []
+    for law in laws { fresh.push(nav.tl.Monitor.new(law)?) }
+    std.sync.Shared.new_mutex<Watch>(Watch { fresh, phones: Map.new() })
+}
+
+fn Watch.observe(mut w: Watch, h: PhoneHandle, o: nav.tl.Obs) -> Vec<Verdict> {
+    let all = w.phones.remove(h) ?? w.fresh.clone()
+    let broken: Vec<Verdict> = []
+    for m in mut all {
+        let before = m.truth()
+        if m.step(o) == Truth.False && before != Truth.False { broken.push(m.verdict()) }
+    }
+    w.phones.insert(h, move all)
+    broken
+}
+
+/// Fails to start when one of the laws cannot be watched on one run.
+pub layer Monitors.Of(laws: [nav.tl.Spec]): Monitors fails { NavError } {
+    let all: std.sync.Shared<std.sync.Mutex<Watch>> = new_watch(laws)?
+    fn knows(h: PhoneHandle) -> bool { all.with_mutex { mut w => w.phones.contains(h) } }
+    fn observe(h: PhoneHandle, o: nav.tl.Obs) -> Vec<Verdict> { all.with_mutex { mut w => w.observe(h, o) } }
+    fn forked(from: PhoneHandle, to: PhoneHandle) {
+        all.with_mutex { mut w => if w.phones.lookup(from) is .Some(m) { w.phones.insert(to, m.clone()) } }
+    }
+    fn closed(h: PhoneHandle) { all.with_mutex { mut w => { let _ = w.phones.remove(h) } } }
+    fn verdicts(h: PhoneHandle) -> Vec<Verdict> { all.with_mutex { mut w => [m.verdict() for m in w.phones.lookup(h) ?? w.fresh.clone()] } }
+    fn finish(h: PhoneHandle) -> Vec<Verdict> { all.with_mutex { mut w => [m.finish() for m in w.phones.lookup(h) ?? w.fresh.clone()] } }
+}
+
+/// The longest that a phone runs without anyone looking, when laws are watched.
+pub const LOOK_EVERY_MS: u64 = 100
+
+fn look(act: Option<Act>, mark: u64) needs { Phone, Monitors } fails { NavError } {
+    let o = nav.tl.Obs { tree: Phone.tree()?, now_ns: Phone.now_ns(), logs: Phone.logs_since(mark)?.text, act: act.clone(), twin: .None }
+    let broken = Monitors.observe(Phone.current(), o)
+    if !broken.is_empty() { fail NavError.Violated(std.text.join([v.message() for v in broken], "\n")) }
+}
+
+/// Watches the laws of `Monitors`: the act that breaks one fails. A long `Advance` is done in small
+/// parts, so that a law with a deadline does not miss what came and went.
+pub layer Phone.Monitor: Phone needs { Phone, Monitors } {
+    fn act(a: Act) -> Ack fails { NavError } {
+        if !Monitors.knows(Phone.current()) { look(.None, LOG_END)? }
+        let left: u64 = if a is .Advance { ms } { ms } else { 0 }
+        while left > LOOK_EVERY_MS {
+            let mark = Phone.logs_since(LOG_END)?.mark
+            let part = Act.Advance(LOOK_EVERY_MS)
+            let _ = Phone.act(part)?
+            look(.Some(part), mark)?
+            left -= LOOK_EVERY_MS
+        }
+        let last = if a is .Advance { .. } { Act.Advance(left) } else { a.clone() }
+        let mark = Phone.logs_since(LOG_END)?.mark
+        let ack = Phone.act(last)?
+        look(.Some(last), mark)?
+        ack
+    }
+    fn fork() -> PhoneHandle fails { NavError } {
+        if !Monitors.knows(Phone.current()) { look(.None, LOG_END)? }
+        let to = Phone.fork()?
+        Monitors.forked(Phone.current(), to)
+        to
+    }
+    fn close(h: PhoneHandle) fails { NavError } {
+        Phone.close(h)?
+        Monitors.closed(h)
+    }
+    ..
+}
+
+/// Asks `Invariant` after every act, and fails when something is wrong.
+pub layer Phone.Guarded: Phone needs { Phone, Invariant } {
+    fn act(a: Act) -> Ack fails { NavError } {
+        let mark = Phone.logs_since(LOG_END)?.mark
+        let ack = Phone.act(a)?
+        let wrong = Invariant.broken(Phone.tree()?, Phone.logs_since(mark)?.text)
+        if !wrong.is_empty() { fail NavError.Violated("after ${a.describe()}: ${std.text.join(wrong, "; ")}") }
+        ack
+    }
+    ..
+}
+
+// Adverse.
+
+/// What the phone has to put up with at the moment. `with_twin` turns it on for one of its two phones.
+pub service Twist {
+    fn current() -> Option<Disruption>
+    fn set(d: Option<Disruption>)
+    /// `Phone.Adverse` says that it did something to an act.
+    fn note()
+    fn noted() -> u64
+}
+
+@derive(Copy)
+struct Twisting { now: Option<Disruption>, noted: u64 }
+
+fn new_twist(d: Option<Disruption>) -> std.sync.Shared<std.sync.Mutex<Twisting>> { std.sync.Shared.new_mutex<Twisting>(Twisting { now: d, noted: 0 }) }
+
+/// Starts with `d`, or with nothing. A phone that has it hard all through a test: `Twist.Of(.Some(.NetworkBlip))`.
+pub layer Twist.Of(d: Option<Disruption>): Twist {
+    let state: std.sync.Shared<std.sync.Mutex<Twisting>> = new_twist(d)
+    fn current() -> Option<Disruption> { state.with_mutex { mut t => t.now } }
+    fn set(d: Option<Disruption>) { state.with_mutex { mut t => t.now = d } }
+    fn note() { state.with_mutex { mut t => t.noted += 1 } }
+    fn noted() -> u64 { state.with_mutex { mut t => t.noted } }
+}
+
+/// Does every act the hard way (`Disruption.twist`) while `Twist` asks for it.
+pub layer Phone.Adverse: Phone needs { Phone, Twist } {
+    fn act(a: Act) -> Ack fails { NavError } {
+        let .Some(d) = Twist.current() else { return Phone.act(a)? }
+        Twist.note()
+        let ack = Ack { now_ns: Phone.now_ns() }
+        for x in d.twist(a) { ack = Phone.act(x)? }
+        ack
+    }
+    ..
+}
+
+// Linted.
+
+/// What is wrong with a screen for whoever cannot see it well or hit it well.
+pub service Lints {
+    fn add(lints: Vec<str>)
+    /// Each once, in the order they were found.
+    fn all() -> Vec<str>
+}
+
+fn new_lines() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+
+pub layer Lints.Memory: Lints {
+    let found: std.sync.Shared<std.sync.Mutex<Vec<str>>> = new_lines()
+    fn add(lints: Vec<str>) { found.with_mutex { mut f => for l in lints { if !f.contains(l) { f.push(l.clone()) } } } }
+    fn all() -> Vec<str> { found.with_mutex { mut f => f.clone() } }
+}
+
+/// Looks every screen over. Finds are kept in `Lints` and fail nothing.
+pub layer Phone.Linted: Phone needs { Phone, Lints } {
+    fn act(a: Act) -> Ack fails { NavError } {
+        let ack = Phone.act(a)?
+        Lints.add(lint_tree(Phone.tree()?))
+        ack
+    }
+    ..
+}
+
+/// The least that a finger hits well, in points.
+pub const FINGER: f64 = 44.0
+
+pub fn lint_tree(t: SemTree) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = t.route()
+    let ids: Set<str> = Set.new()
+    for n in t.nodes {
+        if !n.id.is_empty() && !ids.insert(n.id.clone()) { out.push("$at: more than one #${n.id}") }
+        if !n.role.is_interactive() || !n.enabled { continue }
+        if n.label.is_empty() && !(n.role.is_field() && !n.hint.is_empty()) { out.push("$at: ${n.line()} has no label") }
+        // A frame of nothing is one that nobody told.
+        if n.frame.w > 0.0 && (n.frame.w < FINGER || n.frame.h < FINGER) {
+            out.push("$at: ${n.line()} is only ${n.frame.w} by ${n.frame.h} points")
+        }
+    }
+    out
+}
+
+// Choices.
+
+struct Picks { path: Vec<u64>, picks: Vec<Pick>, steps: Vec<str> }
+
+fn new_picks(path: [u64]) -> std.sync.Shared<std.sync.Mutex<Picks>> { std.sync.Shared.new_mutex<Picks>(Picks { path: path.to_vec(), picks: [], steps: [] }) }
+
+/// Picks what `path` says, and the first after its end.
+pub layer Choice.Fixed(path: [u64]): Choice {
+    let state: std.sync.Shared<std.sync.Mutex<Picks>> = new_picks(path)
+    fn pick(n: u64, site: str) -> u64 {
+        state.with_mutex { mut s =>
+            let want = if s.picks.len() < s.path.len() { s.path[s.picks.len()] } else { 0 }
+            let took = std.num.min(want, std.num.max(n, 1) - 1)
+            s.picks.push(Pick { n, took, site: site.clone() })
+            took
+        }
+    }
+    fn path() -> Vec<u64> { state.with_mutex { mut s => [p.took for p in s.picks] } }
+    fn picks() -> Vec<Pick> { state.with_mutex { mut s => s.picks.clone() } }
+    fn mark_step(name: str) { state.with_mutex { mut s => s.steps.push(name.clone()) } }
+    fn steps() -> Vec<str> { state.with_mutex { mut s => s.steps.clone() } }
+}
+
+/// The path to try after the one that made `picks`; none when all were tried. For all ways through a test:
+///
+///     let path: Option<Vec<u64>> = .Some([])
+///     while path is .Some(p) {
+///         provide { app, nav.Choice.Fixed(p) } { test()?; path = nav.next_path(nav.Choice.picks()) }
+///     }
+pub fn next_path(picks: Vec<Pick>) -> Option<Vec<u64>> {
+    let i = picks.len()
+    while i > 0 {
+        i -= 1
+        if picks[i].took + 1 < picks[i].n {
+            let path = [picks[j].took for j in 0..i]
+            path.push(picks[i].took + 1)
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+// Places.
+
+/// By what the app calls it, or by its shape if it says nothing.
+pub layer RouteKey.ByRoute: RouteKey { fn key(t: SemTree) -> str { if t.route().is_empty() { shape_of(t) } else { t.route() } } }
+
+/// By what is there, whatever the app calls it.
+pub layer RouteKey.Shape: RouteKey { fn key(t: SemTree) -> str { shape_of(t) } }
+
+/// The name of the first heading, and a number for what is on the screen. Text that comes from data
+/// does not count: not values, nor labels of rows and texts, nor how many like ones follow each other.
+pub fn shape_of(t: SemTree) -> str {
+    let title = t.route()
+    let seen = ""
+    let last = ""
+    for n in t.nodes {
+        if title.is_empty() && n.role == Role.Heading { title = n.label.clone() }
+        let s = n.role.name().clone()
+        s.push("#${n.id}")
+        if n.role is .Heading | .Button | .Tab | .Dialog | .Field | .SecureField { s.push(":${n.label}") }
+        if n.selected { s.push("*") }
+        if !n.enabled { s.push("-") }
+        s.push("\n")
+        if s != last { seen.push(s) }
+        last = s
+    }
+    "$title@${hex(fnv(seen))}"
+}
+
+fn fnv(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn hex(n: u64) -> str {
+    let v: Vec<u8> = []
+    v.push_hex(n, 16, .Lower)
+    v.to_str() ?? ""
+}
+
+// Input.
+
+/// What breaks fields: something that fits the field, nothing, a lot, and text that is not Latin.
+pub layer InputOracle.Dictionary: InputOracle { fn inputs(field: SemNode) -> Vec<str> { dictionary(field) } }
+
+pub fn dictionary(field: SemNode) -> Vec<str> {
+    let about = std.text.lower("${field.id} ${field.label} ${field.hint}")
+    let fits = if about.contains("mail") { "ada@example.com" }
+        else if about.contains("phone") || about.contains("tel") { "+1 555 0100" }
+        else if about.contains("url") || about.contains("link") || about.contains("website") { "https://example.com/a?b=c" }
+        else if about.contains("date") || about.contains("birth") { "2024-02-29" }
+        else if about.contains("price") || about.contains("amount") || about.contains("count") || about.contains("number") || about.contains("age") { "42" }
+        else if about.contains("zip") || about.contains("postal") { "94110" }
+        else if about.contains("name") { "Ada Lovelace" }
+        else if field.role == Role.SecureField { "Correct-Horse-7" }
+        else { "Buy milk" }
+    let long = ""
+    for _ in 0..30 { long.push("long words ") }
+    [fits, "", long, "👩‍👩‍👧‍👦🇫🇷é", "مرحبا بالعالم", "-1"]
+}
+
+// Invariants.
+
+/// Nothing in the log or on the screen that a program says only by mistake.
+pub layer Invariant.NoErrors: Invariant { fn broken(t: SemTree, logs: str) -> Vec<str> { errors_in(t, logs) } }
+
+pub fn errors_in(t: SemTree, logs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in logs.lines() {
+        let l = std.text.lower(line)
+        for sign in ["fatal", "error:", "exception", "assertion", "unsatisfiable constraints"] {
+            if l.contains(sign) { out.push("logged: $line"); break }
+        }
+    }
+    for n in t.nodes {
+        for said in [n.label.clone(), n.value.clone()] {
+            if said == "NaN" || said == "nil" || said == "null" || said == "undefined" || said.contains("Optional(") { out.push("shows ${n.line()}") }
+        }
+        if n.role == Role.Dialog && std.text.lower(n.label).contains("error") { out.push("shows ${n.line()}") }
+    }
+    out
+}

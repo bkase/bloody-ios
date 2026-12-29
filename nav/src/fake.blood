@@ -1,0 +1,290 @@
+namespace nav
+
+// An app that is a table: screens, and rules that say which act leads where. It lives in memory and
+// has no process, for tests of the DSL, the laws and the search themselves.
+
+/// What an act does in a `FakeApp`. Several can answer one act; the first does.
+@derive(Eq, Show, std.Json)
+pub struct FakeRule {
+    /// Name of the screen it is for, or empty for all.
+    pub from: str = ""
+    /// `tap`, `activate`, `drag`, `type`, `back`, `leave`, `return`: see `Act.verb`.
+    pub act: str
+    /// Identifier or label of the node, or what the act names (a URL, a key); empty for any.
+    pub on: str = ""
+    /// The screen it leads to; empty to stay, `<back>` for the one before.
+    pub to: str = ""
+    pub facts: Map<str, str> = Map.new()
+    /// Is added to the metric.
+    pub metrics: Map<str, f64> = Map.new()
+    pub log: str = ""
+    /// The app ends, with this message.
+    pub crash: str = ""
+    /// How long it takes until any of this happens.
+    pub after_ms: u64 = 0
+}
+
+pub fn FakeRule.new(from: str, act: str, on: str, to: str) -> FakeRule { FakeRule { from: from.clone(), act: act.clone(), on: on.clone(), to: to.clone() } }
+
+@derive(Eq, Show, std.Json)
+pub struct FakeApp {
+    /// The first is where it starts.
+    pub screens: Map<str, SemTree> = Map.new()
+    pub rules: Vec<FakeRule> = []
+}
+
+pub fn FakeApp.new() -> FakeApp { FakeApp {} }
+/// The screen is its own route unless `tree` has one.
+pub fn FakeApp.screen(mut a: FakeApp, name: str, tree: SemTree) { a.screens.insert(name.clone(), tree.clone()) }
+pub fn FakeApp.rule(mut a: FakeApp, r: FakeRule) { a.rules.push(r.clone()) }
+/// Tapping `on` leads from one screen to another.
+pub fn FakeApp.tap(mut a: FakeApp, from: str, on: str, to: str) { a.rules.push(FakeRule.new(from, "tap", on, to)) }
+
+/// The word a `FakeRule` knows an act by.
+pub fn Act.verb(a: Act) -> str {
+    match a {
+        .Tap { .. } => "tap"
+        .DoubleTap { .. } => "double_tap"
+        .Activate { .. } => "activate"
+        .CustomAction { .. } => "custom_action"
+        .Drag { .. } => "drag"
+        .Hold { .. } => "hold"
+        .Lift => "lift"
+        .Pinch { .. } => "pinch"
+        .Rotate { .. } => "rotate"
+        .TypeText { .. } => "type"
+        .Key { .. } => "key"
+        .Back => "back"
+        .Advance { .. } => "advance"
+        .OpenUrl { .. } => "open_url"
+        .Network { .. } => "network"
+        .Location { .. } => "location"
+        .Permission { .. } => "permission"
+        .TextSize { .. } => "text_size"
+        .Leave => "leave"
+        .ReturnApp => "return"
+        .Relaunch => "relaunch"
+        .Shot { .. } => "shot"
+        .ProbeSeed { .. } => "seed"
+        .Early { act, .. } => act.verb()
+    }
+}
+
+/// How long a person takes before the next touch. Whatever the last one set off is mostly over then.
+pub const PERSON_MS: u64 = 500
+
+struct FakePhone {
+    screen: str
+    before: Vec<str>
+    facts: Map<str, str>
+    metrics: Map<str, f64>
+    /// What was typed, by screen and field.
+    typed: Map<str, str>
+    focus: Option<str>
+    now_ns: u64
+    logs: str
+    /// What is still to happen, and when.
+    coming: Vec<(u64, FakeRule)>
+    crashed: Option<str>
+}
+
+struct FakeWorld { app: FakeApp, phones: Map<PhoneHandle, FakePhone>, current: PhoneHandle, next: u32 }
+
+fn FakePhone.new(app: FakeApp) -> FakePhone {
+    let keys = app.screens.keys_view()
+    FakePhone { screen: if keys.len() > 0 { keys[0].clone() } else { "" }, before: [], facts: Map.new(), metrics: Map.new(), typed: Map.new(), focus: .None, now_ns: 0, logs: "", coming: [], crashed: .None }
+}
+
+fn new_world(app: FakeApp) -> std.sync.Shared<std.sync.Mutex<FakeWorld>> {
+    let first = PhoneHandle { node: 0 }
+    let phones: Map<PhoneHandle, FakePhone> = Map.new()
+    phones.insert(first, FakePhone.new(app))
+    std.sync.Shared.new_mutex<FakeWorld>(FakeWorld { app: app.clone(), phones, current: first, next: 1 })
+}
+
+fn node_name(n: SemNode) -> str { if n.id.is_empty() { n.label.clone() } else { n.id.clone() } }
+
+fn FakePhone.tree(p: FakePhone, app: FakeApp) -> SemTree {
+    let t = app.screens.lookup(p.screen) ?? SemTree.new()
+    if t.route.is_none() { t.route = .Some(p.screen.clone()) }
+    for i in 0..t.nodes.len() {
+        if !t.nodes[i].role.is_field() { continue }
+        let name = "${p.screen}/${node_name(t.nodes[i])}"
+        if p.typed.lookup(name) is .Some(v) { t.nodes[i].value = v.clone() }
+        t.nodes[i].focused = p.focus is .Some(f) && f == name
+    }
+    for (k, v) in p.facts.entries() { t.facts.insert(k.clone(), v.clone()) }
+    for (k, v) in p.metrics.entries() { t.metrics.insert(k.clone(), v) }
+    t
+}
+
+fn FakePhone.answer(p: FakePhone, app: FakeApp, act: str, names: Vec<str>) -> Option<FakeRule> {
+    for r in app.rules {
+        if r.act == act && (r.from.is_empty() || r.from == p.screen) && (r.on.is_empty() || names.contains(r.on)) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+fn FakePhone.obey(mut p: FakePhone, r: FakeRule) {
+    if r.after_ms > 0 { p.coming.push((p.now_ns + r.after_ms * 1000000, FakeRule { after_ms: 0, ..r.clone() })) } else { p.happen(r) }
+}
+
+fn FakePhone.happen(mut p: FakePhone, r: FakeRule) {
+    for (k, v) in r.facts.entries() { p.facts.insert(k.clone(), v.clone()) }
+    for (k, v) in r.metrics.entries() { p.metrics.insert(k.clone(), (p.metrics.lookup(k) ?? 0.0) + v) }
+    if !r.log.is_empty() { p.logs.push("${r.log}\n") }
+    if !r.crash.is_empty() { p.crashed = .Some(r.crash.clone()) }
+    if r.to == "<back>" { p.go_back() }
+    else if !r.to.is_empty() && r.to != p.screen {
+        p.before.push(p.screen.clone())
+        p.screen = r.to.clone()
+        p.focus = .None
+    }
+}
+
+fn FakePhone.go_back(mut p: FakePhone) {
+    p.screen = p.before.pop() ?? p.screen.clone()
+    p.focus = .None
+}
+
+fn FakePhone.pass(mut p: FakePhone, ms: u64) {
+    let until = p.now_ns + ms * 1000000
+    loop {
+        // The next thing to happen, in the order of time.
+        let next: Option<u64> = .None
+        for i in 0..p.coming.len() {
+            if p.coming[i].0 <= until && (next is .None || p.coming[i].0 < p.coming[next ?? 0].0) { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        let (at, r) = p.coming.remove(i) ?? (until, FakeRule { act: "" })
+        p.now_ns = std.num.max(p.now_ns, at)
+        p.happen(r)
+    }
+    p.now_ns = until
+}
+
+/// Does what the first rule for any of these says; true if there is one.
+fn FakePhone.try_rule(mut p: FakePhone, app: FakeApp, act: str, names: Vec<str>) -> bool {
+    let .Some(r) = p.answer(app, act, names) else { return false }
+    p.obey(r)
+    true
+}
+
+fn FakePhone.touch(mut p: FakePhone, app: FakeApp, on: Locator, act: str) fails { NavError } {
+    let t = p.tree(app)
+    let n = t.find(on)?
+    if !n.enabled { return }
+    if n.role.is_field() && act != "drag" { p.focus = .Some("${p.screen}/${node_name(n)}") }
+    let names: Vec<str> = [n.id.clone(), n.label.clone()]
+    if p.try_rule(app, act, names) { return }
+    if act == "activate" { let _ = p.try_rule(app, "tap", names) }
+    if act == "double_tap" {
+        let _ = p.try_rule(app, "tap", names)
+        // The second tap hits whatever is there now.
+        if p.crashed.is_none() && p.tree(app).has(on) { let _ = p.try_rule(app, "tap", names) }
+    }
+}
+
+fn FakePhone.act(mut p: FakePhone, app: FakeApp, a: Act, wait_ms: u64) fails { NavError } {
+    if p.crashed is .Some(why) { fail NavError.Crashed(why.clone()) }
+    let verb = a.verb()
+    match a {
+        .Early { ms, act } => { p.act(app, act, ms)?; return }
+        .Advance { ms } => p.pass(ms)
+        .Tap { on } | .DoubleTap { on } | .Activate { on } | .Pinch { on, .. } | .Rotate { on, .. } => { p.pass(wait_ms); p.touch(app, on, verb)? }
+        .CustomAction { on, name } => {
+            p.pass(wait_ms)
+            let n = p.tree(app).find(on)?
+            if !n.actions.contains(name) { fail NavError.NotFound { at: "$name on ${on.describe()}", near: std.text.join(n.actions, ", ") } }
+            let _ = p.try_rule(app, verb, [name.clone()])
+        }
+        .Drag { from, to, ms } | .Hold { from, to, ms } => {
+            p.pass(wait_ms)
+            let _ = p.tree(app).find(to)?
+            p.pass(ms)
+            p.touch(app, from, verb)?
+        }
+        .TypeText { text } => {
+            p.pass(wait_ms)
+            let .Some(f) = p.focus.clone() else { fail NavError.NotFound { at: "a field with the keyboard", near: "" } }
+            p.typed.insert(f.clone(), "${p.typed.lookup(f) ?? ""}$text")
+            let _ = p.try_rule(app, verb, [f[p.screen.len() + 1..].clone()])
+        }
+        .Back => {
+            p.pass(wait_ms)
+            if !p.try_rule(app, verb, []) { p.go_back() }
+        }
+        .Relaunch => {
+            let fresh = FakePhone.new(app)
+            fresh.now_ns = p.now_ns
+            fresh.logs = p.logs.clone()
+            p = fresh
+            let _ = p.try_rule(app, verb, [])
+        }
+        .ProbeSeed { name, .. } => { if !p.try_rule(app, verb, [name.clone()]) { fail NavError.HookFailed("no seed is called $name") } }
+        .Key { key } => { p.pass(wait_ms); let _ = p.try_rule(app, verb, [key.clone()]) }
+        .OpenUrl { url } => { let _ = p.try_rule(app, verb, [url.clone()]) }
+        .Network { on } => { let _ = p.try_rule(app, verb, [if on { "on" } else { "off" }]) }
+        .Permission { name, .. } => { let _ = p.try_rule(app, verb, [name.clone()]) }
+        .TextSize { size } => { let _ = p.try_rule(app, verb, [size.clone()]) }
+        .Lift | .Leave | .ReturnApp | .Location { .. } | .Shot { .. } => { let _ = p.try_rule(app, verb, []) }
+    }
+    if p.crashed is .Some(why) { fail NavError.Crashed(why.clone()) }
+}
+
+fn FakeWorld.act(mut w: FakeWorld, a: Act) -> Ack fails { NavError } {
+    let p = w.here()
+    // What happened before it failed stays.
+    let done = try p.act(w.app, a, PERSON_MS)
+    let ack = Ack { now_ns: p.now_ns, settled: p.coming.is_empty() }
+    w.phones.insert(w.current, move p)
+    if done is .Err(e) { fail e.clone() }
+    ack
+}
+
+fn act_in(world: std.sync.Shared<std.sync.Mutex<FakeWorld>>, a: Act) -> Ack fails { NavError } {
+    world.with_mutex { mut w => w.act(a)? }
+}
+
+/// The phone that runs `app`.
+pub layer Phone.Fake(app: view FakeApp): Phone {
+    let world: std.sync.Shared<std.sync.Mutex<FakeWorld>> = new_world(app)
+    fn act(a: Act) -> Ack fails { NavError } {
+        act_in(world, a)?
+    }
+    fn tree() -> SemTree { world.with_mutex { mut w => w.here().tree(w.app) } }
+    fn now_ns() -> u64 { world.with_mutex { mut w => w.here().now_ns } }
+    fn fact(key: str) -> Option<str> { world.with_mutex { mut w => w.here().tree(w.app).fact(key) } }
+    fn metric(key: str) -> Option<f64> { world.with_mutex { mut w => w.here().tree(w.app).metric(key) } }
+    fn logs_since(mark: u64) -> LogChunk {
+        world.with_mutex { mut w =>
+            let all = w.here().logs
+            LogChunk { mark: all.len(), text: all[std.num.min(mark, all.len())..].clone() }
+        }
+    }
+    fn fork() -> PhoneHandle {
+        world.with_mutex { mut w =>
+            let to = PhoneHandle { node: w.next }
+            w.next += 1
+            let twin = w.here()
+            w.phones.insert(to, move twin)
+            to
+        }
+    }
+    fn current() -> PhoneHandle { world.with_mutex { mut w => w.current } }
+    fn switch_to(h: PhoneHandle) fails { NavError } {
+        world.with_mutex { mut w =>
+            if !w.phones.contains(h) { fail NavError.Protocol("no phone ${h.node}") }
+            w.current = h
+        }
+    }
+    fn close(h: PhoneHandle) fails { NavError } {
+        world.with_mutex { mut w =>
+            if h == w.current { fail NavError.Protocol("phone ${h.node} is the current one") }
+            if w.phones.remove(h).is_none() { fail NavError.Protocol("no phone ${h.node}") }
+        }
+    }
+}
+
+/// A copy of the current phone, which is always there: `close` does not take it.
+fn FakeWorld.here(w: FakeWorld) -> FakePhone { w.phones.lookup(w.current) ?? FakePhone.new(w.app) }
