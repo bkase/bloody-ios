@@ -4,7 +4,7 @@
 
 The app's machine code runs directly on the CPU. We load its Mach-O files, and point each imported
 symbol at our own implementation with Apple's binary interface. There is no emulator and no
-interpreter. Needs an arm64 Linux host.
+interpreter. Runs on arm64 Linux and arm64 macOS (Apple Silicon) hosts.
 
 ## Packages
 

@@ -4,7 +4,7 @@
 
 # bloody-ios
 
-**Run a compiled iOS app on Linux. Fork it 3,000 times. See every copy on one infinite canvas.**
+**Run a compiled iOS app on Linux or macOS (arm64). Fork it 3,000 times. See every copy on one infinite canvas.**
 
 [Try it](#try-it) · [What runs](#what-runs) · [How it works](#how-it-works) · [Limits](#limits) · [Docs](#docs)
 
@@ -14,10 +14,10 @@
 
 <p align="center"><sub>One app exploring itself. Every phone is a live process you can tap in, inspect and fork again.</sub></p>
 
-bloody-ios runs the app that `xcodebuild` made, unmodified. Its arm64 machine code runs natively on the
-CPU. Everything it calls (libSystem, the Objective-C and Swift runtimes, Foundation, UIKit, SwiftUI and
-more) is written from scratch here, in [Blood](https://github.com/anomalyco/blood). There is no Mac, no
-Xcode and no Apple code at run time.
+bloody-ios runs the app that `xcodebuild` made, unmodified, on **Linux (arm64)** or **macOS (Apple Silicon)**.
+Its arm64 machine code runs natively on the CPU. Everything it calls (libSystem, the Objective-C and Swift
+runtimes, Foundation, UIKit, SwiftUI and more) is written from scratch here, in
+[Blood](https://github.com/anomalyco/blood). No Mac, no Xcode and no Apple code are needed at run time.
 
 We saw the [Peach](https://peachsim.com/why) announcement and wanted to know how far we could get by
 building the idea ourselves. This is an independent project with no connection to Peach or Apple.
@@ -80,14 +80,14 @@ that everything in them works: features that need a server, an account or specia
 
 ## Try it
 
-You need **Linux on arm64** (the code of the apps is not translated) and Blood. This was built with Blood
-0.0.22; Blood is young, and other versions may not compile it.
+You need **Linux on arm64** or **macOS on Apple Silicon (arm64)** (the code of the apps is not translated)
+and Blood. This was built with Blood 0.0.22; Blood is young, and other versions may not compile it.
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-git clone https://github.com/bkase/bloody-ios && cd bloody-ios
+git clone --depth 1 https://github.com/bkase/bloody-ios && cd bloody-ios
 blood pkg fetch
 blood build bloody.main -o build/bloody --lto thin     # a few minutes
 sh web/build.sh                                        # the canvas
@@ -252,7 +252,13 @@ python3 -I fixtures/serve_test.py        # the server, as a browser uses it
 [SwiftUI](docs/SWIFTUI.md) · [Charts](docs/CHARTS.md) ·
 [Letters and fonts](docs/LETTERS.md) · [Databases](docs/STORE.md) · [Protocol of the canvas](docs/PROTOCOL.md)
 
-## License
+## Provenance & License
 
-[Apache 2.0](LICENSE), for everything written here. The fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts) have their own licenses beside them.
+This repository contains zero Apple source code, SDK headers, binaries, fonts, or SF Symbol artwork outlines.
+Every runtime, framework, and icon in `bloody-ios` is independently implemented from scratch in Blood, guided
+by public APIs and black-box behavioral and metric tests.
+
+[Apache 2.0](LICENSE) covers everything written here. See [NOTICE](NOTICE) for third-party open data and font
+attributions (SCOWL, Unicode 16.0, and the open fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts)),
+and [SECURITY.md](SECURITY.md) for guidance on sandboxing untrusted apps.
 iOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
