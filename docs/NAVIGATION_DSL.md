@@ -1,0 +1,125 @@
+# Blood Navigation & Temporal Logic DSL (`nav`)
+
+> **Say where you want to be and what must hold; the phones find the way, and then try to ruin it.**
+
+This document specifies the replacement of the legacy line-oriented `.script` text DSL (`sim/src/script.blood`, `bloody script`, `*.script`) with an embedded **Blood 0.0.22** navigation, exploration, and temporal-verification DSL powered by Blood's effect system (`service` / `layer` / `bundle` / `provide`), ~90 µs copy-on-write `fork()` snapshots, virtual time, native `pkg/ui` (`ui.ios.Surface<Msg>`) support, and a fast-compile daemon boundary.
+
+---
+
+## 1. Core Architectural Decisions
+
+1. **Fast-compile daemon boundary, not `libbloody.so` in-process.**
+   `sim/` is ~1,200 Blood files (~484k lines), pins guest memory to fixed virtual addresses (`world.BASE`), installs `SIGVTALRM` + crash signal handlers, and assumes single-threaded `split_beside()`. Instead:
+   - `sim/` builds once (`blood build bloody.main -o build/bloody --lto thin`) and runs as `bloody daemon APP --socket PATH` (or `bloody serve` with a control socket), holding a frozen template process per app build (~91 µs forks).
+   - User tests live in small Blood packages depending only on `nav` + `nav_sim` (or `nav_ui`), compiling as `--dev` executables in ~150 ms without ever touching `sim/`.
+   - App crashes never crash the test runner, and one test can hold **multiple live phones** simultaneously.
+
+2. **Phones as first-class handles + single-`act` Blood effect stack.**
+   - `Phone` is an ordinary Blood `service` (never an `extern service`, so wrapping layers work with `..` forwarding).
+   - All state-changing actions pass through one `act(a: Act)` operation (modeled on `anomalyco/opencode-drive`), keeping queries separate and making wrapping layers (`Phone.Traced`, `Phone.Monitor`, `Phone.Adverse`, `Phone.Linted`, `Phone.Recorded`) one-method overrides.
+   - `Phone.fork()` / `Phone.switch_to(h)` expose phones as explicit handles so tests can compare two live worlds side-by-side (adverse twins, `Tap` vs `Activate`, locales, Tier A vs Tier B differential checks, Glamorous Toolkit composable examples).
+
+3. **Three separate hook channels (never overload VoiceOver actions for debug backdoors).**
+   - **Observe (Unified Semantic Tree):** merges SwiftUI layers (carrying `accessibilityValue`, `accessibilityTraits`, `accessibilityHint`, `accessibilityCustomActions`—not just label/ident), UIKit views, `UIView.accessibilityElements` (`UIAccessibilityElement` frames converted to screen space), WebView DOM, and Blood `pkg/ui` `UiA11yNode`s.
+   - **Act (`Tap` vs `Activate`):** `Tap` delivers a real hit-tested touch; `Activate` invokes `accessibilityActivate`. Comparing both catches hit-testing and occlusion bugs automatically.
+   - **Deep App Hooks (`dlsym("bloody_probe_v1")`):** one C symbol answered by `bloody` (`sim/src/libsystem.blood`) and `NULL` on real iPhones. Reachable from Swift, ObjC, Rust, React Native, Flutter, and Blood `pkg/ui` for `.probeRoute(...)`, `Probe.fact(...)` (evaluated inside a throwaway ~90 µs **probe fork** so inspection is side-effect free), `Probe.metric(...)`, `Probe.sometimes(...)`, and `#if DEBUG` `Probe.seed(...)`.
+
+4. **Native Blood `pkg/ui` (`ui.ios.Surface<Msg>`) support in two tiers.**
+   - **Tier A (`nav_ui` — pure in-process Blood):** drives `ui.Scene` / `ui.ios.Surface<Msg>` directly via `ui.Window.headless`, `ui.FakeShell`, `ui.OutlineText`, and `ui.ios.route`, projecting `ui.engine.Sem` / `ui.ios.visible` into `nav.SemTree` and feeding `pkg/ui/inspect/audit.blood` layout warnings directly into `nav` metrics (`layout.overlap_px`, `layout.clip_violations`, `layout.text_overflow`). Zero Mach-O, zero Xcode, instant `blood test`.
+   - **Tier B (compiled Blood `pkg/ui` `.app` in `bloody-ios`):** walks `BloodSurface.accessibilityElements` (universal path that also unlocks Flutter & custom Metal views) and supports optional `blood_ui_*` simulator fast-path hooks. Running identical `nav` flows across Tier A and Tier B gives a differential oracle.
+
+5. **Four-layer Temporal Logic DSL (`nav.tl`) built for agents & search.**
+   - Formulas are pure, Arena-indexed Blood data ASTs (zero stored closures, serializable over the daemon socket, fork-safe):
+     1. **ptMTL + LTL3 (Past + Future Metric LTL over finite traces):** `always`, `eventually`, `within`, `next`, `until`, `weak_until`, `release`, `leads_to`, `leads_to_within`, `once`, `once_within`, `historically`, `since`, `prev`. Evaluates online via O(1) past-time registers + Brzozowski formula progression with 3-valued verdicts (`.True`, `.False`, `.Pending`).
+     2. **Branching-Time CTL over the recorded fork graph:** `ag`, `af`, `eg`, `ef`, `au`, `eu`, `always_can` (`AG EF`). Runs in O(|V|+|E|) fixed-point labeling over `AppGraph` (with cross-edges recorded!), honestly reporting `.Pending` when untried edges remain vs `.False` on confirmed trap SCCs.
+     3. **STL Quantitative Robustness ($\rho \in \mathbb{R}$):** numeric `MetricCmp` atoms produce signed margins combined with `min`/`max`/`-ρ` semantics; Go-Explore prioritizes cells with lowest robustness $-\rho$ to climb toward tight-margin violations before crashes happen.
+     4. **HyperLTL over Forked Twin Pairs:** `forall_twins` (Adverse Twins: `.LeaveAndReturn`, `.TextSizeAndBack`, `.NetworkBlip`, `.ActEarly(ms)`, `.DoubleTap`) and `forall_actions(.TapVsActivate)`.
+
+6. **Angelic tests with holes + Go-Explore declared-cell archive + Graph Explorer.**
+   - **Angelic holes:** `reach` / `somehow` let fork search fill missing navigation paths, caching resolved steps in a lockfile (CI replays with zero search; broken paths diff for approval and never silently self-heal).
+   - **Go-Explore archive:** declared cell keys (`RouteKey`), `prefer` watermarks, `sometimes` signposts, text input dictionary (empty, long, emoji, RTL, negative, realistic values), L# / APE apartness cell splitting, STADS Good-Turing novelty estimate (`seen_once / tries`), and build-to-build route graph diffs (`diff_graphs`, Mermaid export).
+
+7. **Complete removal of the legacy text `.script` DSL.**
+   - Delete `sim/src/script.blood`, `sim/src/script_tests.blood`, `bloody script`, and all `*.script` files across `fixtures/`.
+   - Extract pure gesture/screenshot helpers (`moves`, `along`, `shoot`, `point`) into `sim/src/gesture.blood`.
+   - Migrate `serve_explore.blood` to emit `.blood` DSL tests and record cross-edges.
+   - Migrate `farm.blood`, `fixtures/swift/check.sh`, `fixtures/swiftui/compare.py`, `fixtures/swift/leaks.py`, `README.md`, and `docs/ARCHITECTURE.md`.
+
+---
+
+## 2. Workspace & Package Layout
+
+```
+workspace.blood: ["sim", "draw", "viewer", "viewer/page", "nav", "nav_sim", "nav_ui", "examples"]
+```
+
+| Package | Caps / Deps | Role |
+|---|---|---|
+| `nav/` | `caps: []` (pure Blood, zero FFI) | Core types (`SemNode`, `SemTree`, `Locator`, `Act`, `NavError`, `Verdict`), effect services (`Phone`, `Choice`, `RouteKey`, `InputOracle`, `Invariant`), wrapping layers, DSL combinators (`branch`, `unmoved_by`, `reach`, `somehow`, `Lockfile`, Blood codegen), `nav.tl` 4-layer temporal logic AST + Brzozowski/ptMTL/STL/CTL/Hyper evaluators, `AppGraph` + Go-Explore + L# apartness + STADS + Mermaid + graph diff. |
+| `nav_sim/` | `deps: [nav]` + Unix socket FFI | Thin client for `bloody daemon` over Unix domain socket (`nav_sim.Daemon`), multi-phone handle multiplexing, explorer driver, probe-fork query support, optional `BLOODY_CANVAS` attachment. |
+| `nav_ui/` | `deps: [nav, ui]` | Native Tier A Blood `pkg/ui` backend (`ui.ios.Surface<Msg>` + `ui.Window.headless` + `ui.FakeShell` + `ui.OutlineText`), projecting `ui.engine.Sem` to `nav.SemTree` and `ui.audit_frame_panes` to `nav` layout metrics. |
+| `examples/` | `deps: [nav, nav_sim, nav_ui, ui]` | Runnable end-to-end test projects: `Tasks.app`, `Settings.app`, `Weather.app`, `Tiles.app`, `Shapes.app`, plus a native Blood `pkg/ui` `BloodTasksApp` tested via Tier A with shared navigation & temporal logic specs. |
+| `sim/` | Prebuilt runtime (`build/bloody`) | Engine fixes (`sched.blood`, `session.blood` v2, `swiftui_modifiers.blood`, `semtree.blood`, `probe.blood`, `daemon.blood`, `gesture.blood`), upgraded graph `explore.blood`/`serve_explore.blood`, legacy `script.blood` removed. |
+
+---
+
+## 3. Daemon Control Wire Protocol (`bloody daemon APP --socket PATH`)
+
+Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length + `u8` kind + payload; JSON or compact little-endian binary):
+
+| Kind | Direction | Name | Payload / Semantics |
+|---|---|---|---|
+| `1` | Client → Daemon | `LAUNCH` | `flags u8` → forks frozen template, returns `OK(node_id u32)`. |
+| `2` | Client → Daemon | `FORK` | `node_id u32` → forks `node_id` (~91 µs CoW), returns `OK(child_id u32)`. |
+| `3` | Client → Daemon | `CLOSE` | `node_id u32` → closes process, returns `OK`. |
+| `4` | Client → Daemon | `ACT` | `node_id u32, act_json…` → executes structured `Act` (resolving semantic `Locator` inside the node, advancing virtual time, logging to Session Log v2), returns `OK(now_ns u64, settled u8)` or `ERR(code u8, msg…)`. |
+| `5` | Client → Daemon | `TREE` | `node_id u32, probe_fork u8` → extracts unified `SemTree` JSON (in a throwaway ~90 µs probe fork when `probe_fork == 1` so getter side effects are discarded), including `route`, `facts`, and `metrics`. |
+| `6` | Client → Daemon | `METRICS` | `node_id u32, log_mark u64` → returns `private_kb`, `now_ns`, `new_log_mark`, `log_text`, `heap_bytes`, `route`, `facts`, `metrics`. |
+| `7` | Client → Daemon | `SHOT` | `node_id u32, path…` → renders PNG (+ `.frames` if no `.png` suffix) in a child fork. |
+| `8` | Client → Daemon | `RELAUNCH` | `node_id u32` → saves persisted state (`end_life`), starts fresh launch with `begin_life`, returns `OK(new_node_id u32)`. |
+| `9` | Client → Daemon | `PROBE_SEED` | `node_id u32, name_len u32, name…, arg…` → invokes registered `bloody_probe_v1` seed callback inside `node_id`. |
+| `10` | Client → Daemon | `EXPLORE_ACTS` | `node_id u32` → returns candidate semantic `Act`s discovered by `semtree` + `ui.pressed` + `accessibilityElements` + keyboard state. |
+| `11` | Client → Daemon | `QUIT` | Cleanly shuts down daemon and all child phone processes. |
+| `128` | Daemon → Client | `OK` | `body…` |
+| `129` | Daemon → Client | `ERR` | `code u8` (`1=NotFound, 2=Ambiguous, 3=NotSettled, 4=Crashed, 5=Exited, 6=Protocol, 7=HookFailed`) + UTF-8 message. |
+
+---
+
+## 4. Probe Symbol ABI (`bloody_probe_v1`)
+
+`dlsym(RTLD_DEFAULT, "bloody_probe_v1")` returns a pointer to a static table of function pointers inside `bloody` (and `NULL` on real iOS devices / Xcode Simulator):
+
+```c
+typedef struct BloodyProbeV1 {
+    uint32_t version;                                           // 1
+    void (*set_route)(const char *route, const char *params);   // current route identity
+    void (*set_fact)(const char *key, const char *value);       // key/value fact
+    void (*set_metric)(const char *key, double value);          // numeric STL metric
+    void (*mark_sometimes)(const char *name, int32_t hit);      // Antithesis signpost
+    void (*register_seed)(const char *name, void (*fn)(const char *arg)); // #if DEBUG seed hook
+} BloodyProbeV1;
+```
+
+All probe state lives in guest memory (`world.blood` slot), so forks inherit routes, facts, metrics, and registered seeds with zero cross-contamination.
+
+---
+
+## 5. Session Log v2 (`sim/src/session.blood`)
+
+Each recorded session entry preserves:
+- Virtual timestamp (`at_ns`),
+- Low-level event (`TOUCH_DOWN/MOVE/UP`, `KEY`, `SCROLL`) **plus** optional semantic intent metadata (locator kind/text) and environment events (`ENV_NETWORK`, `ENV_LOCATION`, `ENV_PERMISSION`, `ENV_TEXTSIZE`, `ENV_OPEN_URL`, `ENV_FOREGROUND`, `ENV_DARK`).
+- On hot reload, `session.plan()` builds the shared prefix tree and replays both semantic intents and environment changes so layout shifts do not break replay.
+
+---
+
+## 6. Verification Plan
+
+1. **Pure unit tests (`blood test`):**
+   - `nav`: ptMTL past+future progression, LTL3 3-valued verdicts, STL quantitative robustness, CTL `AG EF` / `AF` / `EU` softlock detection, HyperLTL twins, lockfile diffing, Go-Explore cell archive, L# apartness splitting, STADS estimate, Mermaid & graph diff, Blood DSL codegen.
+   - `sim`: existing unit tests + new tests for `semtree`, `session` v2, `probe`, `explore` cross-edge graph, `gesture`.
+   - `nav_ui`: native Tier A tests against a real Blood `pkg/ui` `ui.ios.Surface<Msg>` app (`BloodTasksApp`) exercising navigation, temporal logic specs, and `audit.blood` layout robustness.
+2. **Live end-to-end tests against real compiled `.app` fixtures:**
+   - Build `build/bloody` and run `examples/` (`Tasks.app`, `Settings.app`, `Weather.app`, `Tiles.app`, `Shapes.app`) over `bloody daemon`, verifying navigation flows, ptMTL/CTL/STL/HyperLTL laws, Adverse Twins, Angelic `reach` + lockfile, and Go-Explore graph output.
+   - Verify `bloody explore` emits `.blood` files (no `.script` files) and records cross-edges.
+   - Verify zero remaining `sim/src/script.blood`, `bloody script`, or `*.script` files in the repository, and verify `fixtures/serve_test.py` passes.
