@@ -156,10 +156,11 @@ writes it to a lockfile. Time is virtual, so nothing waits for an animation.
 | [`nav`](nav) | The language: what is on the screen, what to do, laws, graphs. No FFI. |
 | [`nav_sim`](nav_sim) | Phones of `bloody daemon`, for compiled apps; an explorer; lockfiles |
 | [`nav_ui`](nav_ui) | The same for apps written with Blood's own UI, inside the test's process |
-| [`examples`](examples) | Astral Observatory, an app of the last kind, with tests that use all of the above |
+| [`examples`](examples) | Live E2E, temporal logic, Adverse Twin, Angelic hole & Go-Explore suites for `Tasks`, `Settings`, `Weather`, `Tiles`, `Shapes`, plus **Astral Observatory** (a native Blood `pkg/ui` iOS app) |
 
 ```sh
-blood test nav_examples
+blood test nav_examples          # runs all compiled iOS app + Blood pkg/ui suites
+blood run nav_examples.main      # runs the live Tasks + Astral Observatory CLI showcase
 ```
 
 A package of yours needs `nav` and `nav_sim` in its `deps`, the latter with `allow_ffi: true`, as in
