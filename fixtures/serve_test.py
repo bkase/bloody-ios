@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Tests `bloody serve` from the outside, as a browser would use it: real HTTP, a real WebSocket,
-real app processes. Only the Python standard library.
+real app processes. Only the Python standard library. On Linux and on macOS.
 
     sh fixtures/guests/build.sh tap
     python3 -I fixtures/serve_test.py              all tests
     python3 -I fixtures/serve_test.py reload fork  those with these words in their names
 """
 
-import base64, collections, hashlib, json, os, random, re, resource, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import base64, collections, ctypes, hashlib, json, os, random, re, resource, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOODY = os.path.join(REPO, "build/bloody")
 TAP = os.path.join(REPO, "build/guests/tap")
+DARWIN = sys.platform == "darwin"
 
 RUNNING, EXITED, STARTING, CRASHED = 1, 2, 3, 4
 NOBODY = 0xFFFFFFFF
@@ -22,9 +23,69 @@ class Failure(Exception):
     pass
 
 
+class Skip(Exception):
+    """This machine has no way to test that."""
+
+
 def check(ok, what):
     if not ok:
         raise Failure(what)
+
+
+# ---- processes, as the system knows them ----
+
+def children_of(server):
+    """The launcher and the nodes of a server."""
+    if DARWIN:
+        # There a node is a child of the one it is a copy of, and of nobody we know when that has ended.
+        # But all of them still have the command line of the server.
+        mine = f"{BLOODY} serve {server.app} "
+        rows = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", check=True).stdout
+        found = [row.strip().partition(" ") for row in rows.splitlines()]
+        return [int(pid) for pid, _, command in found if command.lstrip().startswith(mine) and int(pid) != server.process.pid]
+    with open(f"/proc/{server.process.pid}/task/{server.process.pid}/children") as f:
+        return [int(p) for p in f.read().split()]
+
+
+def is_there(pid):
+    if DARWIN:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False  # Somebody else's has the number of one of ours that is gone.
+        return True
+    return os.path.exists(f"/proc/{pid}")
+
+
+def darwin_usage(pid):
+    """CPU time in nanoseconds and memory in bytes of a process, or None if it is gone."""
+    lib = ctypes.CDLL(None)
+    # A `struct rusage_info_v0`: 16 bytes, then numbers. The first two are times, the eighth is the footprint.
+    info = (ctypes.c_uint64 * 12)()
+    if lib.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(0), info) != 0:
+        return None
+    base = (ctypes.c_uint32 * 2)()
+    lib.mach_timebase_info(base)
+    return (info[2] + info[3]) * base[0] // base[1], info[9]
+
+
+def cpu_ns(pid):
+    """0 for one that is gone."""
+    if DARWIN:
+        return (darwin_usage(pid) or (0, 0))[0]
+    try:
+        return int(open(f"/proc/{pid}/schedstat").read().split()[0])
+    except FileNotFoundError:
+        return 0
+
+
+def listens_at(server):
+    """The one address where a server listens to its port."""
+    if DARWIN:
+        rows = subprocess.run(["lsof", "-nP", "-a", "-p", str(server.process.pid), f"-iTCP:{server.port}", "-sTCP:LISTEN", "-Fn"],
+                              capture_output=True, text=True).stdout.splitlines()
+        return " ".join(row[1:] for row in rows if row.startswith("n"))
+    return subprocess.run(["ss", "-Hltn", f"sport = :{server.port}"], capture_output=True, text=True).stdout.split()[3]
 
 
 # ---- pictures ----
@@ -390,18 +451,11 @@ class Server:
         os.set_blocking(self.process.stderr.fileno(), False)
 
     def children(self):
-        with open(f"/proc/{self.process.pid}/task/{self.process.pid}/children") as f:
-            return [int(p) for p in f.read().split()]
+        return children_of(self)
 
     def cpu(self):
         """CPU time of the server and all its processes, in seconds."""
-        total = 0
-        for p in [self.process.pid, *self.children()]:
-            try:
-                total += int(open(f"/proc/{p}/schedstat").read().split()[0])
-            except FileNotFoundError:
-                pass
-        return total / 1e9
+        return sum(cpu_ns(p) for p in [self.process.pid, *self.children()]) / 1e9
 
     def abandon(self):
         """For when a test failed: says what the server said, and ends it."""
@@ -418,7 +472,7 @@ class Server:
         self.process.send_signal(signal.SIGTERM)
         check(self.process.wait(10) == 0, "the server ends when asked")
         end = time.monotonic() + 5
-        while left := [p for p in children if os.path.exists(f"/proc/{p}")]:
+        while left := [p for p in children if is_there(p)]:
             check(time.monotonic() < end, f"no process stays behind: {len(left)}")
             time.sleep(0.01)
         check(not [f for f in os.listdir(self.folder) if f.startswith("bloody-")], "the server removes its copies of the app")
@@ -471,6 +525,8 @@ def test_static_files(folder):
     check(request(s.port, "/")[2] == files["index.html"][1], "/ is index.html")
     status, headers, body = request(s.port, "/index.html", method="HEAD")
     check((status, headers["content-length"], body) == (200, "20", b""), "HEAD has no body")
+    status, headers, body = request(s.port, "/none", method="HEAD")
+    check((status, body) == (404, b"") and int(headers["content-length"]) > 0, "nor has one for what is not there")
 
     open(os.path.join(folder, "secret"), "w").write("secret")
     os.symlink(os.path.join(folder, "secret"), os.path.join(s.web, "link"))
@@ -510,8 +566,8 @@ def test_strangers_are_refused(folder):
     check(request(s.port, "/", host="evil.example")[0] == 403, "an unknown host gets no file")
     for host in [f"127.0.0.1:{s.port}", f"localhost:{s.port}", f"[::1]:{s.port}"]:
         check(" 101 " in Canvas(s.port, host=host).status_line, f"{host} is accepted")
-    listening = subprocess.run(["ss", "-Hltn", f"sport = :{s.port}"], capture_output=True, text=True).stdout.split()
-    check(listening[3] == f"127.0.0.1:{s.port}", f"it listens on this machine only: {listening}")
+    listening = listens_at(s)
+    check(listening == f"127.0.0.1:{s.port}", f"it listens on this machine only: {listening}")
     s.stop()
 
 
@@ -814,6 +870,8 @@ def test_hanging_app(folder):
 
 def test_no_more_processes(folder):
     """The system refuses to make as many copies as asked for."""
+    if DARWIN:
+        raise Skip("macOS cannot limit the processes of another process (prlimit)")
     mine = sum(os.stat(f"/proc/{p}").st_uid == os.getuid() for p in os.listdir("/proc") if p.isdigit() and os.path.exists(f"/proc/{p}"))
     s = Server(folder)
     c = Canvas(s.port)
@@ -1009,6 +1067,8 @@ def test_slow_browser(folder):
 
 
 def server_memory(s):
+    if DARWIN:
+        return darwin_usage(s.process.pid)[1] // 1024
     return int(re.search(r"RssAnon:\s+(\d+)", open(f"/proc/{s.process.pid}/status").read())[1])
 
 
@@ -1213,11 +1273,15 @@ def test_reload_waits_for_slow_writes(folder):
     c.tap(0)
     c.shows(0, "Taps: 1")
     data = open(new, "rb").read()
+    step = len(data) // 10 + 1
     with open(s.app, "wb", buffering=0) as f:
-        for i in range(0, len(data), len(data) // 10 + 1):
-            f.write(data[i:i + len(data) // 10 + 1])
+        for i in range(0, len(data), step):
+            f.write(data[i:i + step])
             c.quiet(0.06)
-            check(c.text(0) == "Taps: 1" and c.status["error"] == "", "half a file is not loaded")
+            # macOS does not say that a file is still open for writing, so there it may be loaded as soon as all
+            # of it is there.
+            whole = DARWIN and i + step >= len(data)
+            check((whole or c.text(0) == "Taps: 1") and c.status["error"] == "", "half a file is not loaded")
     c.shows(0, "Count: 1")
     # And one that is closed in between, as a copy over a network may be.
     data = open(TAP, "rb").read()
@@ -1422,7 +1486,7 @@ def main():
     tests = [(n, t) for n, t in globals().items() if n.startswith("test_")]
     if sys.argv[1:]:
         tests = [(n, t) for n, t in tests if any(w in n for w in sys.argv[1:])]
-    failed = []
+    failed, skipped = [], []
     for name, test in tests:
         print(name[5:].replace("_", " "), flush=True)
         folder = tempfile.mkdtemp(prefix="serve-test-")
@@ -1430,6 +1494,9 @@ def main():
         try:
             test(folder)
             print(f"    ok, {time.monotonic() - began:.1f} s", flush=True)
+        except Skip as e:
+            skipped.append(name)
+            print(f"    skipped: {e}", flush=True)
         except Exception as e:
             failed.append(name)
             print(f"    FAILED: {type(e).__name__}: {e}", flush=True)
@@ -1440,7 +1507,7 @@ def main():
             for s in list(Server.running):
                 s.abandon()
             shutil.rmtree(folder, ignore_errors=True)
-    print(f"{len(tests) - len(failed)} passed, {len(failed)} failed" + (": " + ", ".join(failed) if failed else ""))
+    print(f"{len(tests) - len(failed) - len(skipped)} passed, {len(failed)} failed" + (": " + ", ".join(failed) if failed else "") + (f", {len(skipped)} skipped" if skipped else ""))
     sys.exit(1 if failed else 0)
 
 

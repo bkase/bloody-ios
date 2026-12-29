@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds test apps as real iOS-simulator binaries, on Linux, with LLVM's compiler and linker.
+# Builds test apps as real iOS-simulator binaries, on Linux or macOS, with LLVM's compiler and linker.
 # There is no Apple SDK here: headers in sdk/ declare just what the tests use, and the library to
 # link against is written by the simulator itself, from the list of what it implements.
 #
@@ -9,6 +9,13 @@
 set -eu
 cd "$(dirname "$0")"
 llvm="$HOME/.local/llvm-20"
+if [ "$(uname)" = Darwin ] && [ ! -d "$llvm" ]; then
+    # Homebrew's, which has the linker in a package of its own. For C and Objective-C, Apple's compiler will do, and
+    # the linker that comes with Rust.
+    llvm=$(brew --prefix llvm 2>/dev/null || true)
+    for d in "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld; do if [ -x "$d/ld64.lld" ]; then PATH="$PATH:$d"; fi; done
+    PATH="$(brew --prefix lld 2>/dev/null || true)/bin:$PATH"
+fi
 PATH="$llvm/bin:$PATH"
 out=../../build/guests
 mkdir -p "$out/sdk/usr/lib"

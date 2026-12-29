@@ -201,6 +201,19 @@ uint64_t bloody_mac_sysctl_u64(const char *name) {
     return size == sizeof wide ? wide : 0;
 }
 
+// How many processes this user has, or 0 if nobody says. Without a buffer the answer would be the room
+// that the processes of all users need, and some more, so they have to be listed.
+uint64_t bloody_mac_uid_procs(void) {
+    uint32_t user = (uint32_t)getuid();
+    int room = proc_listpids(PROC_UID_ONLY, user, NULL, 0);
+    if (room <= 0) return 0;
+    pid_t *all = malloc((size_t)room);
+    if (all == NULL) return 0;
+    int bytes = proc_listpids(PROC_UID_ONLY, user, all, room);
+    free(all);
+    return bytes > 0 ? (uint64_t)bytes / sizeof(pid_t) : 0;
+}
+
 int bloody_mac_host_mem_kb(uint64_t *avail_kb, uint64_t *total_kb) {
     uint64_t total = bloody_mac_sysctl_u64("hw.memsize");
     if (total == 0) return -1;
