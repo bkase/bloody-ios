@@ -30,11 +30,19 @@ those names that give those answers. What they should do comes from:
 
 - **Public documentation**, including the Human Interface Guidelines for text sizes and system colors.
 - **Open specifications and source**: Swift's [ABI documents](https://github.com/swiftlang/swift/tree/main/docs/ABI)
-  and runtime, LLVM's file formats, [lzfse](https://github.com/lzfse/lzfse), Unicode. Files that follow one of these
+  and runtime, LLVM's file formats, [lzfse](https://github.com/lzfse/lzfse), Unicode, and Apple's public open-source
+  Darwin repositories (`xnu`, `Libc`, `dyld`, `libpthread`, published under APSL) consulted as ABI and syscall
+  references for the macOS arm64 host port (without copying APSL source code). Files that follow one of these
   name it in their comments.
-- **Probes**: small apps of ours that call public iOS APIs on Apple's simulator, on a Mac, and print what comes
-  back: advance widths, bounding boxes, spacing, order of callbacks, Objective-C type encodings. Pictures of our own
-  apps are measured in the same way. Our implementation is then written to give the same results.
+- **Probes**: small apps of ours run on Apple's simulator, on a Mac, that print what comes back: advance widths,
+  bounding boxes, spacing, order of callbacks, and Objective-C type encodings via public iOS APIs. Pictures of our own
+  apps are measured in the same way. Two earlier areas went beyond purely public API calls during development:
+  - **Nib decoding (`sim/src/nib*.blood`):** early test apps introspected Objective-C method names on 18 UIKit classes
+    (including `UINibDecoder`, skipping `_`-prefixed names) and logged the keys `UINibDecoder` requested and the
+    setters called while loading our own test nibs.
+  - **System symbol names (`sim/src/symbol_sizes.blood`):** the list of 8,596 public symbol names was read from the
+    simulator runtime's `CoreGlyphs.bundle` name lists (excluding private symbols), then verified and measured via
+    `UIImage(systemName:)`. No artwork or vector outlines were read or copied.
 - **Apps themselves**: which symbols they import, and what they do with the answers.
 
 The results that end up here are numbers, names and behavior. That includes tables you may come across: widths of
