@@ -197,5 +197,7 @@ python3 -I fixtures/serve_test.py        # the server, as a browser uses it
 [Architecture](docs/ARCHITECTURE.md) · [SwiftUI](docs/SWIFTUI.md) · [Charts](docs/CHARTS.md) ·
 [Letters and fonts](docs/LETTERS.md) · [Databases](docs/STORE.md) · [Protocol of the canvas](docs/PROTOCOL.md)
 
-The fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts) have their own licences beside them.
+## License
+
+[Apache 2.0](LICENSE), for everything written here. The fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts) have their own licenses beside them.
 iOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
