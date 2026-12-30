@@ -705,7 +705,8 @@ Mistakes that cost time:
 - Shaders: a view with more than 48 drawings goes through a `colorEffect` as one; a `visualEffect` takes one
   shader, which gets its colors as in light mode and works before the effect's other filters; a pattern in letters
   starts up to 3 points from where Apple's does; `Shader.compile(as:)` is missing.
-- Accessibility: labels and identifiers name layers, everything else is accepted and forgotten.
+- Accessibility: names, values, hints, traits, actions, what is hidden and what stands for a view go into the
+  tree; the buttons of `accessibilityActions { }` are accepted and forgotten.
 - Order: siblings that disappear together, several `task`s that start together, and the bodies of
   views on whose size nothing depends can run in another order than Apple's.
 - Navigation, bars and tabs: the phone is a compact one, so a split view is always a stack, its
@@ -1159,6 +1160,11 @@ What other parts use of it:
   picture in the icon of a `Label` that has a background is as large as that.
 - `swiftui.spacing.Edge.symbol`: a picture in a stack is as far from what is below it as it reaches below its line
   (`symbols.less_air` takes away what grows with the letters); `spacing.NONE` where there is none.
+- `accessibilityRepresentation` draws what stands for a view into a layer that is `layer.HIDDEN` and `layer.HEARD`:
+  nobody sees or touches it, but the tree has it, with all names from modifiers around it. The view itself is seen and
+  touched and not heard of (`swiftui.spoken.is_replaced`). A walk through layers for somebody who listens asks
+  `layer.is_unspoken(l)`, one through items `swiftui.modifiers.heard_inside(i)`. One element is as large as the view,
+  several stay as large as they are.
 - `swiftui.screen.silence(l)` takes all names off a layer and what is in it; `cells.only_name(l)` is the name of
   the only thing in there that has one.
 
