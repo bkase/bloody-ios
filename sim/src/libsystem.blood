@@ -25,7 +25,7 @@ pub enum Fn {
     PthreadCondDestroy, PthreadCondWait, PthreadCondTimedwait, PthreadCondTimedwaitRel,
     PthreadCondSignal, PthreadCondBroadcast, PthreadRwlockInit, PthreadRwlockDestroy,
     PthreadRwlockRdlock, PthreadRwlockWrlock, PthreadRwlockUnlock, PthreadRwlockTryRdlock, PthreadRwlockTryWrlock, PthreadOnce, PthreadKeyCreate,
-    PthreadKeyDelete, PthreadGetspecific, PthreadSetspecific, UnfairLock, UnfairUnlock,
+    PthreadKeyDelete, PthreadGetspecific, PthreadSetspecific, UnfairLock, UnfairUnlock, UlockWait, UlockWake,
     UnfairTrylock, SemaphoreCreate, SemaphoreWait, SemaphoreSignal, DispatchRelease,
     DispatchRetain, DispatchTime, DispatchOnce, DispatchOnceF, AvailabilityCheck, DyldImageCount,
     DyldImageHeader, DyldImageName, DyldImageSlide, Dlsym, Dlopen, Dlclose, DlopenHeader, SectionData, Dladdr, Dlerror,
@@ -41,7 +41,7 @@ priv struct Entry {
 }
 
 /// Names as the linker spells them; an empty one is only reached by number.
-const TABLE: [Entry; 206] = [
+const TABLE: [Entry; 208] = [
     Entry { name: "", run: .YieldNow }
     Entry { name: "", run: .Startup }
     Entry { name: "", run: .Exited }
@@ -169,6 +169,8 @@ const TABLE: [Entry; 206] = [
     Entry { name: "_pthread_setspecific", run: .PthreadSetspecific }
     Entry { name: "_os_unfair_lock_lock", run: .UnfairLock }
     Entry { name: "_os_unfair_lock_unlock", run: .UnfairUnlock }
+    Entry { name: "___ulock_wait", run: .UlockWait }
+    Entry { name: "___ulock_wake", run: .UlockWake }
     Entry { name: "_os_unfair_lock_trylock", run: .UnfairTrylock }
     Entry { name: "_dispatch_semaphore_create", run: .SemaphoreCreate }
     Entry { name: "_dispatch_semaphore_wait", run: .SemaphoreWait }
@@ -410,6 +412,48 @@ priv fn no_memory(f: frame.Frame) needs { std.Unsafe } {
 priv fn fail_with(f: frame.Frame, code: u32) needs { std.Unsafe } {
     k.w32(sched.current() + sched.ERRNO, code)
     f.ret(world.FOREVER)
+}
+
+// Waiting until a word changes, which the C++ library and others build their locks of. The lowest byte of
+// the operation says what the word is; the rest are flags.
+const ULOCK_WAKE_ALL: u64 = 0x100
+const ULOCK_WAKE_THREAD: u64 = 0x200
+const ULOCK_NO_ERRNO: u64 = 0x100_0000
+
+/// How many bytes the word of an operation has: 0 if there is no such operation.
+pub fn ulock_bytes(op: u64) -> u64 {
+    match op & 0xff {
+        1 | 2 | 3 => 4
+        4 | 5 | 6 => 8
+        _ => 0
+    }
+}
+/// Can an operation be done at an address?
+pub fn ulock_suits(op: u64, at: u64) -> bool { ulock_bytes(op) != 0 && at != 0 && at % ulock_bytes(op) == 0 }
+/// Is the word still what whoever wants to wait believes? Of a short one only its own bytes count.
+pub fn ulock_same(op: u64, word: u64, value: u64) -> bool { if ulock_bytes(op) == 4 { word & 0xffff_ffff == value & 0xffff_ffff } else { word == value } }
+/// What a failure returns, and whether it is also in `errno`.
+pub fn ulock_result(op: u64, code: u32) -> (i64, bool) { if code == 0 { (0, false) } else if op & ULOCK_NO_ERRNO != 0 { (-code.to_i64(), false) } else { (-1, true) } }
+
+priv fn ulock_answer(f: frame.Frame, code: u32) needs { std.Unsafe } {
+    let (out, noted) = ulock_result(f.x(0), code)
+    if noted { k.w32(sched.current() + sched.ERRNO, code) }
+    f.ret(out.to_u64())
+}
+
+/// Waits at `at` while the word there is `value`, for `most` microseconds or, with 0, for ever.
+priv fn ulock_wait(op: u64, at: u64, value: u64, most: u64) -> u32 needs { std.Unsafe, k.Call } {
+    if !ulock_suits(op, at) { return EINVAL.to_u32() }
+    let word = if ulock_bytes(op) == 4 { k.r32(at).to_u64() } else { k.r64(at) }
+    if !ulock_same(op, word, value) { return 0 }
+    if sched.block(at, if most == 0 { world.FOREVER } else { sched.now() + most * 1000 }) { 0 } else { ETIMEDOUT.to_u32() }
+}
+
+priv fn ulock_wake(op: u64, at: u64, thread: u64) -> u32 needs { std.Unsafe } {
+    let (all, one) = (op & ULOCK_WAKE_ALL != 0, op & ULOCK_WAKE_THREAD != 0)
+    if !ulock_suits(op, at) || all && one { return EINVAL.to_u32() }
+    if one && thread == 0 { return ESRCH }
+    if sched.wake(at, if all { world.FOREVER } else { 1 }) == 0 { ENOENT } else { 0 }
 }
 
 /// The app sends itself signal `n`; 0 only asks whether it could.
@@ -1124,6 +1168,9 @@ pub fn call(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call } {
             k.w32(f.x(0), 0)
             let _ = sched.wake(f.x(0), 1)
         }
+
+        .UlockWait => ulock_answer(f, ulock_wait(f.x(0), f.x(1), f.x(2), f.x(3) & 0xffff_ffff))
+        .UlockWake => ulock_answer(f, ulock_wake(f.x(0), f.x(1), f.x(2)))
 
         // A semaphore is an object whose count is right after its class.
         .SemaphoreCreate => {
