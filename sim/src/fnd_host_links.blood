@@ -1,0 +1,148 @@
+/// Connections with servers of the machine the simulator runs on, such as the one a developer has started
+/// for the app. There are none unless `BLOODY_HOST_LOOPBACK=1`, and never with any address but 127.0.0.1.
+///
+/// Only [[reach]] makes them, for what an `NSURLSession` loads. For its loader such a connection is a socket like
+/// those within the app: what arrives lies in the socket's channel. The sockets of the app itself stay
+/// among themselves.
+///
+/// The app never waits for a descriptor: while its threads wait, the host moves the bytes
+/// ([[pump_host_links]]). The app's clock, which else jumps to whatever comes next, then goes no
+/// faster than the real one ([[sched.wait_for_servers]]), or everything would seem to take too long.
+///
+/// A copy of the app has none of them: two could not talk over one connection. It closes its descriptors right
+/// after the `fork()`, of which the server notices nothing as long as the original has its own, and finds
+/// that the network has let go of it.
+namespace foundation
+
+/// So much may wait to be read before the server has to wait.
+const LINK_ROOM: u64 = 0x40_0000
+/// How long a server may take to let somebody in, in milliseconds.
+const LET_IN: i32 = 2000
+
+pub fn has_host_links() -> bool needs { std.Unsafe } { k.r64(world.HOST_LINKS) != 0 }
+
+/// Is there no network, for an app that could reach this machine else? To it that is a server like any other.
+priv fn is_out_of_reach() -> bool needs { std.Unsafe } { k.r64(world.HOST_LOOPBACK) != 0 && !kits.phone.is_online() }
+
+/// Is that what this machine is called? Others are refused, also those that would lead here.
+pub fn is_host_name(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    name == "localhost" || name == "127.0.0.1"
+}
+
+/// A socket that is connected with a server of this machine's; 0 if there is none, or it is not allowed.
+priv fn reach_host(url: u64, port: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(world.HOST_LOOPBACK) == 0 || is_out_of_reach() || !is_host_name(parse_url(url_text(url)).host ?? "") || port == 0 || port > 65_535 { return 0 }
+    let fd = socket.connect_home(port.to_u16(), LET_IN) catch { _ => return 0 }
+    let h = new_socket(INET, BY_STREAM, 6)
+    let b = slot(h, 3)
+    k.w64(b + SO_HOST, fd.to_u32().to_u64() + 1)
+    k.w64(b + SO_UNSENT, new_mutable_data(0))
+    k.w64(b + SO_STATE, JOINED)
+    k.w64(world.HOST_LINKS, k.r64(world.HOST_LINKS) + 1)
+    h
+}
+
+priv fn link_fd(b: u64) -> i32 needs { std.Unsafe } { (k.r64(b + SO_HOST) - 1).to_i32() }
+
+/// Closes the descriptor of a socket. What the app has not read yet stays, and [[close_socket]] does the rest.
+priv fn drop_link(b: u64) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.close(link_fd(b))
+    k.w64(b + SO_HOST, 0)
+    k.w64(world.HOST_LINKS, k.r64(world.HOST_LINKS) - 1)
+}
+
+/// The same, and whoever waits for the server learns that nothing will come any more.
+priv fn lose_link(b: u64) needs { std.Unsafe, k.Sys } {
+    drop_link(b)
+    put(channel_of(b), 2, 1)
+    link_news(channel_of(b))
+}
+/// No listener of the app's can be on such a channel, so there are only threads to wake.
+priv fn link_news(channel: u64) needs { std.Unsafe } {
+    put(channel, 4, slot(channel, 4) + 1)
+    let _ = sched.wake(channel, world.FOREVER)
+    something_changed()
+}
+
+/// Ends all connections: the network is gone, or this is a copy of the app that had them.
+pub fn cut_host_links() needs { std.Unsafe, k.Sys } {
+    if !has_host_links() { return }
+    let b = single(SOCKETS)
+    while b != 0 {
+        if k.r64(b + SO_HOST) != 0 { lose_link(b) }
+        b = k.r64(b + SO_NEXT)
+    }
+}
+
+/// Sends as much of what is to be sent as goes now.
+priv fn flush_link(b: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    while k.r64(b + SO_HOST) != 0 {
+        let d = k.r64(b + SO_UNSENT)
+        if slot(d, 1) == 0 { return }
+        let .Some(n) = socket.send_some(link_fd(b), k.bytes(slot(d, 2), std.num.min(slot(d, 1), 0x4_0000))) else { return lose_link(b) }
+        if n == 0 { return }
+        splice_data(d, 0, n, 0, 0)
+    }
+}
+
+/// Takes all of it: what does not go at once goes when there is room.
+priv fn send_out(b: u64, at: u64, n: u64) -> Result<u64, u64> needs { std.Unsafe, k.Sys, k.Call } {
+    let d = k.r64(b + SO_UNSENT)
+    splice_data(d, slot(d, 1), 0, at, n)
+    flush_link(b)
+    .Ok(n)
+}
+
+/// Moves what can be moved between servers and app, without waiting. True if there is news for the app. For the
+/// host, while the app is parked.
+pub fn pump_host_links() -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let any = false
+    let b = single(SOCKETS)
+    while b != 0 {
+        flush_link(b)
+        let c = channel_of(b)
+        while k.r64(b + SO_HOST) != 0 && unread(b) < LINK_ROOM {
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            match socket.read(link_fd(b), mut got) {
+                .Some => {
+                    let at = heap.alloc(got.len())
+                    k.put_bytes(at, got)
+                    splice_data(slot(c, 1), slot(slot(c, 1), 1), 0, at, got.len())
+                    heap.free(at)
+                    link_news(c)
+                }
+                .Nothing => break
+                .End => lose_link(b)
+            }
+            any = true
+        }
+        b = k.r64(b + SO_NEXT)
+    }
+    any
+}
+
+/// Sleeps until a server has something to say or takes more, `fd` has something to read (none if it is below
+/// zero), or `ns` nanoseconds are over. True if it was `fd`.
+pub fn wait_with_host_links(fd: i32, ns: u64) -> bool needs { std.Unsafe, k.Sys } {
+    // Of `struct pollfd`, which [[bloody.readable]] explains. The kernel overlooks one below zero.
+    let at = heap.alloc((k.r64(world.HOST_LINKS) + 1) * 8)
+    k.w32(at, fd.to_u32())
+    k.w32(at + 4, socket.READ)
+    let n: u64 = 1
+    let b = single(SOCKETS)
+    while b != 0 {
+        if k.r64(b + SO_HOST) != 0 {
+            // One that is full would wake us again and again when its server hangs up.
+            let what = (if unread(b) < LINK_ROOM { socket.READ } else { 0 }) | (if slot(k.r64(b + SO_UNSENT), 1) != 0 { socket.WRITE } else { 0 })
+            k.w32(at + n * 8, if what == 0 { 0xffff_ffff } else { link_fd(b).to_u32() })
+            k.w32(at + n * 8 + 4, what)
+            n += 1
+        }
+        b = k.r64(b + SO_NEXT)
+    }
+    let ms = if ns == world.FOREVER { -1 } else { std.num.min(ns.saturating_add(999_999) / 1_000_000, 0x7fff_ffff).to_i32() }
+    let ready = k.Sys.poll(at, n, ms) > 0 && k.r32(at + 4) >> 16 != 0
+    heap.free(at)
+    ready
+}

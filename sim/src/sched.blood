@@ -179,6 +179,8 @@ priv fn pick() -> u64 needs { std.Unsafe } {
         }
     }
     if best == 0 || when > k.r64(world.UNTIL) { return 0 }
+    // Servers outside of the app need real time to answer: then the host lets the clock go on.
+    if k.r64(world.HOST_LINKS) != 0 && when > k.r64(world.CLOCK) && k.r64(world.UNPACED) == 0 { return 0 }
     k.w64(world.CLOCK, std.num.max(k.r64(world.CLOCK), when.saturating_add(LATE)))
     k.w64(best + STATE, READY)
     k.w64(best + TIMED_OUT, 1)
@@ -294,11 +296,11 @@ pub fn finish(result: u64) needs { std.Unsafe, k.Sys, k.Call } {
 
 /// Called by the host. Runs the app until virtual time `until`, or until it exits.
 /// Afterwards every thread is parked, so the process can be forked or frozen.
-pub fn run(until: u64) needs { std.Unsafe, k.Call } { let _ = run_threads(until) }
+pub fn run(until: u64) needs { std.Unsafe, k.Sys, k.Call } { let _ = run_threads(until) }
 
 /// Like [[run]], but comes back after about `budget` real nanoseconds even if some threads are
 /// still busy: then it returns false and time stands where it was. Call it again to go on.
-pub fn run_for(until: u64, budget: u64) -> bool needs { std.Unsafe, k.Call } {
+pub fn run_for(until: u64, budget: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
     k.w64(HOST_BY, std.perf.now_ns() + budget)
     let done = run_threads(until)
     k.w64(HOST_BY, 0)
@@ -307,12 +309,48 @@ pub fn run_for(until: u64, budget: u64) -> bool needs { std.Unsafe, k.Call } {
 
 /// From now on [[run]], too, comes back after so many real nanoseconds, whatever the app does; 0 takes that
 /// back. For a host that calls what calls [[run]], and must not wait forever for an app that never rests.
-pub fn limit(budget: u64) needs { std.Unsafe } { k.w64(HOST_BY, if budget == 0 { 0 } else { std.perf.now_ns() + budget }) }
+pub fn limit(budget: u64) needs { std.Unsafe } {
+    k.w64(HOST_BY, if budget == 0 { 0 } else { std.perf.now_ns() + budget })
+    k.w64(MAY_WAIT, if budget == 0 { 0 } else { MOST_WAITING })
+}
+/// While [[limit]] holds: how long the app's clock may still wait for servers, and 1 once that is over.
+/// Such waiting is not the app's fault, so it is no part of the budget.
+const MAY_WAIT: u64 = world.BASE + 0x2_1f38
+const MOST_WAITING: u64 = 30_000_000_000
 /// Is that time over?
 pub fn ran_out() -> bool needs { std.Unsafe } { overdue() }
 
-priv fn run_threads(until: u64) -> bool needs { std.Unsafe, k.Call } {
+/// Every thread waits, and the app is connected with servers of this machine's. Lets time pass as fast as it
+/// really does, until one of them says something or somebody's time has come. False if there is nothing to
+/// wait for before `until`.
+priv fn wait_for_servers(until: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if foundation.pump_host_links() { return true }
+    let then = std.num.min(next_deadline(), until)
+    let clock = now()
+    if k.r64(world.UNPACED) != 0 || then == world.FOREVER || then <= clock { return false }
+    let left = k.r64(MAY_WAIT)
+    if left == 1 {
+        k.w64(world.CLOCK, then)
+        return true
+    }
+    let t0 = std.perf.now_ns()
+    let ns = then - clock
+    let by = k.r64(HOST_BY)
+    if left != 0 { ns = std.num.min(ns, left) } else if by != 0 { ns = std.num.min(ns, by.saturating_sub(t0)) }
+    let _ = foundation.wait_with_host_links(-1, ns)
+    let took = std.perf.now_ns() - t0
+    k.w64(world.CLOCK, std.num.min(clock + took, then))
+    if left != 0 {
+        k.w64(MAY_WAIT, std.num.max(left.saturating_sub(took), 1))
+        k.w64(HOST_BY, by + took)
+    }
+    let _ = foundation.pump_host_links()
+    true
+}
+
+priv fn run_threads(until: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
     k.w64(world.UNTIL, until)
+    if k.r64(world.HOST_LINKS) != 0 { let _ = foundation.pump_host_links() }
     let done = true
     while k.r64(world.EXITED) == 0 {
         if overdue() {
@@ -320,7 +358,10 @@ priv fn run_threads(until: u64) -> bool needs { std.Unsafe, k.Call } {
             break
         }
         let next = pick()
-        if next == 0 { break }
+        if next == 0 {
+            if k.r64(world.HOST_LINKS) != 0 && wait_for_servers(until) { continue }
+            break
+        }
         k.w64(world.CUR, next)
         k.Call.switch_to(stubs.SWITCH, world.HOST_SP, k.r64(next + SP_AT))
     }

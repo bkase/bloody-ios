@@ -1,0 +1,404 @@
+/// Web sockets, the client's half of RFC 6455: `NSURLSessionWebSocketTask`. Its server is one within the app or,
+/// if that is allowed, one of this machine's ([[reach]]); without one it ends like any other task. What frames
+/// look like is in [[websocket]].
+///
+/// A thread of a queue is with the task from the handshake to the end ([[run_socket]]): it sends what
+/// is to be sent and hands on what arrives. Methods only leave something for it and never wait. When and with
+/// what the app is told of an end is as macOS does it, seen with a small app of our own.
+///
+///     a task                +128 who waits for a message, see `NOTES`   +136 longest message   +144 how it was closed
+///                           +160 the words below; and with it, as associated objects:
+///     __messages            that nobody has asked for yet
+///     __frames              to be sent, each with the block to call then or `NO`
+///     __pings               the number of a ping, and the block that waits for its pong
+///     __why                 the error for whoever wants something after the end
+///     __queue               where the app is told if the session has no queue
+namespace foundation
+
+/// How far it is, and how many pings there were.
+const S_STATE: u64 = 20
+const S_PINGS: u64 = 21
+
+/// No server was found so far.
+const S_NEW: u64 = 0
+const S_OPENING: u64 = 1
+const S_OPEN: u64 = 2
+/// The app has closed it: what is in `__frames` still goes.
+const S_CLOSING: u64 = 3
+/// It ended by itself, or the app closed it properly.
+const S_OVER: u64 = 4
+
+const NO_CONNECTION: u64 = 57
+const CONNECTION_ABORTED: u64 = 53
+const MESSAGE_TOO_LONG: u64 = 40
+const PROTOCOL_BROKEN: u64 = 100
+const BAD_ANSWER: i64 = -1011
+
+/// How long a server gets to say goodbye, too, before the connection ends.
+const GOODBYE: u64 = 1_000_000_000
+
+// ---- telling the app ----
+
+// Something to tell the app: a block and its two arguments, or a task and what its delegate is to hear.
+const N_WHAT: u64 = 0
+const N_WHO: u64 = 8
+const N_FIRST: u64 = 16
+const N_SECOND: u64 = 24
+const N_BYTES: u64 = 32
+const FOR_BLOCK: u64 = 0
+const IT_OPENED: u64 = 1
+const IT_CLOSED: u64 = 2
+
+/// Who hears of it: the task's own delegate if that wants to, else the session's.
+priv fn socket_delegate(t: u64, what: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { if slot(t, 6) != 0 && objc.answers(slot(t, 6), what) { slot(t, 6) } else { slot(slot(t, 1), 2) } }
+
+/// The queue on which everything about a task is told, one after the other.
+priv fn socket_queue(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let queue = slot(slot(t, 1), 3)
+    if queue != 0 && queue == single(MAIN_OPERATIONS) { return dispatch.main_queue() }
+    if queue != 0 && slot(queue, 3) != 0 { return slot(queue, 3) }
+    let own = objc.associated(t, objc.sel("__queue"))
+    if own != 0 { return own }
+    let q = dispatch.new_queue(0, 0)
+    objc.set_associated(t, objc.sel("__queue"), q, 1)
+    objc.release(q)
+    q
+}
+
+/// Tells later: a method must be over before the block it was given is called.
+priv fn tell_later(t: u64, what: u64, who: u64, first: u64, second: u64) needs { std.Unsafe, k.Sys, k.Call } { dispatch.async_function(socket_queue(t), stubs.import(loading_number(.SocketNews)), news(what, who, first, second)) }
+priv fn news(what: u64, who: u64, first: u64, second: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let n = heap.alloc(N_BYTES)
+    k.w64(n + N_WHAT, what)
+    k.w64(n + N_WHO, objc.retain(who))
+    k.w64(n + N_FIRST, if what == IT_CLOSED { first } else { objc.retain(first) })
+    k.w64(n + N_SECOND, objc.retain(second))
+    n
+}
+priv fn tell_news(n: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let (what, who, first, second) = (k.r64(n + N_WHAT), k.r64(n + N_WHO), k.r64(n + N_FIRST), k.r64(n + N_SECOND))
+    heap.free(n)
+    if what == FOR_BLOCK { let _ = guest.call(k.r64(who + 16), who, first, second, 0) } else {
+        let told = objc.sel(if what == IT_OPENED { "URLSession:webSocketTask:didOpenWithProtocol:" } else { "URLSession:webSocketTask:didCloseWithCode:reason:" })
+        let delegate = socket_delegate(who, told)
+        if objc.answers(delegate, told) { let _ = guest.call8(stubs.MSG_SEND, [delegate, told, slot(who, 1), who, first, second, 0, 0]) }
+    }
+    objc.release(who)
+    if what != IT_CLOSED { objc.release(first) }
+    objc.release(second)
+}
+
+// ---- what the app asks for ----
+
+/// One of the lists above.
+priv fn socket_list(t: u64, name: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let have = objc.associated(t, objc.sel(name))
+    if have != 0 { return have }
+    let a = new_mutable_array(2)
+    objc.set_associated(t, objc.sel(name), a, 1)
+    objc.release(a)
+    a
+}
+priv fn posix_error(code: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { objc.autorelease(new_error("NSPOSIXErrorDomain", code.to_i64(), 0, "")) }
+priv fn why_over(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let why = objc.associated(t, objc.sel("__why"))
+    if why != 0 { why } else { posix_error(NO_CONNECTION) }
+}
+priv fn is_socket_over(t: u64) -> bool needs { std.Unsafe } { slot(t, T_STATE) == T_COMPLETED || slot(t, S_STATE) >= S_CLOSING }
+
+/// Has somebody waiting for a message told what became of it, or remembers him until it is known.
+priv fn receive_message(t: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if block == 0 { return }
+    let kept = objc_api.block_copy(block)
+    let messages = socket_list(t, "__messages")
+    if slot(messages, 1) != 0 {
+        tell_later(t, FOR_BLOCK, kept, items(messages)[0], 0)
+        splice_array(messages, 0, 1, [])
+    } else if is_socket_over(t) { tell_later(t, FOR_BLOCK, kept, 0, why_over(t)) } else {
+        if slot(t, T_BODY) == 0 { put(t, T_BODY, new_mutable_array(2)) }
+        push(slot(t, T_BODY), kept)
+    }
+    objc_api.block_release(kept)
+}
+
+/// Leaves a frame for the task's thread. The block, if there is one, is called when it has been sent.
+priv fn leave_frame(t: u64, kind: u8, body: [u8], block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let r = world.random()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    websocket.masked_frame(mut out, kind, body, [(r & 0xff).to_u8(), (r >> 8 & 0xff).to_u8(), (r >> 16 & 0xff).to_u8(), (r >> 24 & 0xff).to_u8()])
+    let d = new_mutable_data(out.len())
+    k.put_bytes(slot(d, 2), out)
+    let frames = socket_list(t, "__frames")
+    push(frames, d)
+    objc.release(d)
+    push(frames, if block == 0 { boolean(false) } else { block })
+    something_changed()
+}
+
+priv fn send_message(t: u64, message: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let kept = if block == 0 { 0 } else { objc_api.block_copy(block) }
+    if is_socket_over(t) { if kept != 0 { tell_later(t, FOR_BLOCK, kept, why_over(t), 0) } } else if slot(message, 3) != 0 { leave_frame(t, websocket.TEXT, std.bytes.of_str(text(slot(message, 2))), kept) } else { leave_frame(t, websocket.BINARY, data_bytes(slot(message, 1)), kept) }
+    if kept != 0 { objc_api.block_release(kept) }
+}
+
+/// The pong brings back the number that the ping has.
+priv fn send_ping(t: u64, block: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if block == 0 { return }
+    let kept = objc_api.block_copy(block)
+    if is_socket_over(t) { tell_later(t, FOR_BLOCK, kept, why_over(t), 0) } else {
+        let number = slot(t, S_PINGS)
+        put(t, S_PINGS, number + 1)
+        let pings = socket_list(t, "__pings")
+        push(pings, objc.autorelease(new_int(number.to_i64())))
+        push(pings, kept)
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_u32_be((number & 0xffff_ffff).to_u32())
+        leave_frame(t, websocket.PING, b, 0)
+    }
+    objc_api.block_release(kept)
+}
+
+/// `-cancelWithCloseCode:reason:`
+priv fn close_web_socket(t: u64, code: u64, reason: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, S_STATE) >= S_CLOSING { return }
+    put(t, 18, code)
+    objc.set_associated(t, objc.sel("closeReason"), if reason == 0 { 0 } else { objc.autorelease(copy_of(reason)) }, 1)
+    if slot(t, S_STATE) != S_OPEN { return cancel_task(t) }
+    let said = data_bytes(reason)
+    // As much of a reason as a frame of this kind has room for.
+    leave_frame(t, websocket.CLOSE, close_body(code.to_u16(), said[..std.num.min(said.len(), 123)]), 0)
+    put(t, S_STATE, S_CLOSING)
+}
+priv fn close_body(code: u16, reason: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // No number, no body.
+    if code != 0 && code != websocket.NO_REASON {
+        b.push_u16_be(code)
+        b.push_bytes(reason)
+    }
+    b.into_vec()
+}
+
+// ---- the connection ----
+
+/// Everybody who still waits hears why there will be nothing: later, or `now` if this is the turn of the task itself.
+priv fn end_waiting(t: u64, e: u64, of_pings: u64, now: bool) needs { std.Unsafe, k.Sys, k.Call } {
+    let (waiting, frames, pings) = (items(slot(t, T_BODY)), items(socket_list(t, "__frames")), items(socket_list(t, "__pings")))
+    let all: Vec<(u64, u64, u64)> = [(block, 0, e) for block in waiting]
+    for i in 0..(frames.len() / 2) { if frames[i * 2 + 1] != boolean(false) { all.push((frames[i * 2 + 1], e, 0)) } }
+    for i in 0..(pings.len() / 2) { all.push((pings[i * 2 + 1], of_pings, 0)) }
+    for (block, first, second) in all { if now { tell_news(news(FOR_BLOCK, block, first, second)) } else { tell_later(t, FOR_BLOCK, block, first, second) } }
+    keep(t, T_BODY, 0)
+    for name in ["__frames", "__pings"] { objc.set_associated(t, objc.sel(name), 0, 1) }
+}
+/// The task of a socket is over. If it has never had a server, those who wait learn it before the delegate.
+priv fn end_socket(t: u64) needs { std.Unsafe, k.Sys, k.Call } { end_waiting(t, slot(t, 4), slot(t, 4), true) }
+
+/// Ends the task's connection: who waits, or asks later, gets `why`, and the task the error `e`.
+priv fn socket_ends(t: u64, why: u64, e: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    objc.set_associated(t, objc.sel("__why"), why, 1)
+    keep(t, 4, e)
+    put(t, S_STATE, S_OVER)
+    end_waiting(t, why, why, false)
+}
+/// The same after a goodbye from the one or the other side, of which the delegate hears.
+priv fn socket_closes(t: u64, why: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    socket_ends(t, why, 0)
+    tell_later(t, IT_CLOSED, t, slot(t, 18), objc.associated(t, objc.sel("closeReason")))
+}
+
+/// Sends of the frames what the connection takes. False if it is gone.
+priv fn send_frames(t: u64, h: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let frames = socket_list(t, "__frames")
+    while slot(frames, 1) != 0 {
+        let both = items(frames)
+        let d = both[0]
+        match socket_send(h, slot(d, 2), slot(d, 1), AT_ONCE, .None) {
+            .Ok(n) => if n < slot(d, 1) {
+                splice_data(d, 0, n, 0, 0)
+                return true
+            }
+            .Err(e) => return e == NOT_YET
+        }
+        if both[1] != boolean(false) { tell_later(t, FOR_BLOCK, both[1], 0, 0) }
+        splice_array(frames, 0, 2, [])
+    }
+    true
+}
+
+/// A message has arrived.
+priv fn hand_message(t: u64, word: u64, content: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let m = new(SOCKET_MESSAGE)
+    put(m, word, content)
+    put(m, 3, word - 1)
+    let waiting = slot(t, T_BODY)
+    if waiting != 0 && slot(waiting, 1) != 0 {
+        tell_later(t, FOR_BLOCK, items(waiting)[0], m, 0)
+        splice_array(waiting, 0, 1, [])
+    } else { push(socket_list(t, "__messages"), m) }
+    objc.release(m)
+}
+
+/// Breaks off, and tells the server why.
+priv fn give_up_socket(t: u64, h: u64, code: u16, e: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    leave_frame(t, websocket.CLOSE, close_body(code, []), 0)
+    let _ = send_frames(t, h)
+    socket_ends(t, e, e)
+}
+
+/// What the server has sent. False when that was the end.
+priv fn hear_server(t: u64, h: u64, mut r: websocket.Reader) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    while true {
+        // The app may change this at any time. Nothing means there is no limit.
+        r.most = if slot(t, 17) == 0 { world.FOREVER >> 1 } else { slot(t, 17) }
+        match r.next() {
+            .More => return true
+            .Message(b) => hand_message(t, 1, new_data(b))
+            .Text(b) => {
+                let .Ok(s) = try std.text.from_utf8(b) else {
+                    give_up_socket(t, h, 1007, posix_error(PROTOCOL_BROKEN))
+                    return false
+                }
+                hand_message(t, 2, new_string(s))
+            }
+            .Ping(b) => leave_frame(t, websocket.PONG, b, 0)
+            .Pong(b) => {
+                if b.len() != 4 { continue }
+                let number = std.bytes.load_u32_be(b, 0).to_u64()
+                let pings = socket_list(t, "__pings")
+                // A server need not answer every one of many: the last one stands for those before it.
+                let known = false
+                let all = items(pings)
+                for i in 0..(all.len() / 2) { if guest.tell(all[i * 2], "integerValue", []) == number { known = true } }
+                while known && slot(pings, 1) != 0 {
+                    let first = items(pings)
+                    known = guest.tell(first[0], "integerValue", []) != number
+                    tell_later(t, FOR_BLOCK, first[1], 0, 0)
+                    splice_array(pings, 0, 2, [])
+                }
+            }
+            .Bye(code, reason) => {
+                // If the app was first, this is the answer.
+                if slot(t, S_STATE) != S_CLOSING {
+                    put(t, 18, code.to_u64())
+                    objc.set_associated(t, objc.sel("closeReason"), objc.autorelease(new_data(reason)), 1)
+                    leave_frame(t, websocket.CLOSE, close_body(code, reason), 0)
+                }
+                let _ = send_frames(t, h)
+                socket_closes(t, if slot(t, S_STATE) == S_CLOSING { cancelled_error(t) } else { posix_error(NO_CONNECTION) })
+                return false
+            }
+            .Broken(code) => {
+                give_up_socket(t, h, code, posix_error(if code == websocket.TOO_BIG { MESSAGE_TOO_LONG } else { PROTOCOL_BROKEN }))
+                return false
+            }
+            .Closed => return false
+        }
+    }
+    true
+}
+priv fn cancelled_error(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { objc.autorelease(load_error(slot(current_request(t), 1), CANCELLED_ERROR, "cancelled")) }
+
+/// Asks the server to speak WebSocket. Afterwards the socket is open or the task over; answers what came after the head.
+priv fn shake_hands(t: u64, h: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let request = current_request(t)
+    let url = slot(request, 1)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2u64 { raw.push_u64_le(world.random()) }
+    let key = std.enc.base64_str(raw, .Standard)
+    let b = http_request(t, request, key)
+    let at = heap.alloc(b.len())
+    k.put_bytes(at, b)
+    let _ = socket_send(h, at, b.len(), 0, .None)
+    heap.free(at)
+    let seconds = k.rf64(request + 40)
+    let deadline = if seconds > 0.0 && seconds < 1.0e6 { sched.now() + (seconds * 1.0e9).to_u64() } else { world.FOREVER }
+    let got: Vec<u8> = []
+    while true {
+        while is_dry_socket(h) {
+            if !sched.block(slot(h, 1), deadline) {
+                let e = objc.autorelease(load_error(url, TIMED_OUT, "The request timed out."))
+                socket_ends(t, e, e)
+                return []
+            }
+        }
+        let part = if slot(h, 3) == 0 { [] } else { take_arrived(h) }
+        if part.is_empty() {
+            let e = objc.autorelease(load_error(url, LOST, "The network connection was lost."))
+            // Of one that was stopped [[finish_task]] says so.
+            if slot(t, T_STATE) != T_CANCELING { socket_ends(t, e, e) }
+            return []
+        }
+        got.push_bytes(part)
+        let a = read_answer(got) ?? continue
+        keep(t, 5, http_response(url, a))
+        if !websocket.agrees(a.status, a.head("upgrade") ?? "", a.head("connection") ?? "", a.head("sec-websocket-accept") ?? "", key) {
+            let e = objc.autorelease(load_error(url, BAD_ANSWER, "There was a bad response from the server."))
+            socket_ends(t, e, e)
+            return []
+        }
+        put(t, S_STATE, S_OPEN)
+        let chosen = a.head("sec-websocket-protocol")
+        tell_later(t, IT_OPENED, t, if chosen is .Some(p) { string(p) } else { 0 }, 0)
+        return got[a.length..].to_vec()
+    }
+    []
+}
+
+/// All of a task's life, from the moment on it is on its way.
+priv fn run_socket(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let url = slot(current_request(t), 1)
+    let h: u64 = if http_target(url, "ws") is .Some(to) { reach(url, to) } else { 0 }
+    if h == 0 { return hand_over(t) }
+    // Whoever stops the task closes the socket.
+    objc.set_associated(t, objc.sel("__socket"), h, 1)
+    put(t, S_STATE, S_OPENING)
+    let r = websocket.Reader.of_server(0)
+    r.feed(shake_hands(t, h))
+    while slot(t, S_STATE) == S_OPEN || slot(t, S_STATE) == S_CLOSING {
+        // This thread is here for long, and what it lets go of must not wait for that.
+        let pool = objc.pool_push()
+        socket_turn(t, h, mut r)
+        objc.pool_pop(pool)
+        if slot(t, T_STATE) == T_CANCELING && slot(h, 3) == 0 { break }
+    }
+    let said_goodbye = slot(t, S_STATE) == S_OVER && slot(t, 18) != 0
+    if slot(t, S_STATE) != S_OVER {
+        // Stopped in the middle.
+        end_waiting(t, posix_error(NO_CONNECTION), posix_error(CONNECTION_ABORTED), false)
+    }
+    objc.set_associated(t, objc.sel("__socket"), 0, 1)
+    hand_over(t)
+    // Who hangs up at once may take back what the server has not read yet.
+    let deadline = sched.now() + GOODBYE
+    while said_goodbye && slot(h, 3) != 0 && !is_over(slot(h, 1)) {
+        let _ = take_arrived(h)
+        if !sched.block(slot(h, 1), deadline) { break }
+    }
+    close_handle(h)
+    objc.release(h)
+}
+
+/// Sends, listens, or waits until there is something to do.
+priv fn socket_turn(t: u64, h: u64, mut r: websocket.Reader) needs { std.Unsafe, k.Sys, k.Call } {
+    // First what came with the handshake.
+    if !hear_server(t, h, mut r) || slot(h, 3) == 0 { return }
+    let lost = !send_frames(t, h)
+    if slot(t, S_STATE) == S_CLOSING && slot(socket_list(t, "__frames"), 1) == 0 {
+        socket_closes(t, cancelled_error(t))
+        return
+    }
+    if !is_dry_socket(h) {
+        let b = take_arrived(h)
+        if !b.is_empty() {
+            r.feed(b)
+            return
+        }
+        lost = true
+    }
+    if lost {
+        let e = posix_error(NO_CONNECTION)
+        return socket_ends(t, e, e)
+    }
+    let _ = wait_for_change(world.FOREVER)
+}

@@ -3,10 +3,11 @@
 namespace websocket
 
 const CONTINUATION: u8 = 0
-const BINARY: u8 = 2
-const CLOSE: u8 = 8
-const PING: u8 = 9
-const PONG: u8 = 10
+pub const TEXT: u8 = 1
+pub const BINARY: u8 = 2
+pub const CLOSE: u8 = 8
+pub const PING: u8 = 9
+pub const PONG: u8 = 10
 
 /// The browser only ever sends short commands.
 const MAX_MESSAGE: u64 = 1u64 << 20
@@ -14,23 +15,46 @@ const MAX_MESSAGE: u64 = 1u64 << 20
 pub const PROTOCOL_ERROR: u16 = 1002
 pub const WRONG_KIND: u16 = 1003
 pub const TOO_BIG: u16 = 1009
+/// What a side that is told no reason takes for one. It never goes over the wire.
+pub const NO_REASON: u16 = 1005
 
 /// The `Sec-WebSocket-Accept` that proves we speak WebSocket.
 pub fn accept_key(key: str) -> str { std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard) }
 
+/// Is this the answer of a server that will speak WebSocket with whoever sent `key`?
+pub fn agrees(status: u64, upgrade: str, connection: str, accept: str, key: str) -> bool {
+    let named = false
+    for word in connection.split(",") { if std.text.ascii_lower_str("${std.text.trim(word)}") == "upgrade" { named = true } }
+    status == 101 && named && std.text.ascii_lower_str(upgrade) == "websocket" && accept == accept_key(key)
+}
+
+/// The beginning of an unfragmented frame, in which `mask` is 0x80 if a key follows.
+priv fn head(mut out: std.bytes.Bytes, kind: u8, n: u64, mask: u8) {
+    out.push_byte(0x80 | kind)
+    if n < 126 {
+        out.push_byte(mask | n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(mask | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(mask | 127)
+        out.push_u64_be(n)
+    }
+}
+
 /// Adds one unfragmented frame. A server's frames are not masked.
 priv fn frame(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
-    out.push_byte(0x80 | kind)
-    if body.len() < 126 {
-        out.push_byte(body.len().to_u8())
-    } else if body.len() < 65536 {
-        out.push_byte(126)
-        out.push_u16_be(body.len().to_u16())
-    } else {
-        out.push_byte(127)
-        out.push_u64_be(body.len())
-    }
+    head(mut out, kind, body.len(), 0)
     out.push_bytes(body)
+}
+
+/// Adds one unfragmented frame as a client has to send it: masked.
+pub fn masked_frame(mut out: std.bytes.Bytes, kind: u8, body: [u8], key: [u8; 4]) {
+    head(mut out, kind, body.len(), 0x80)
+    out.push_bytes(key)
+    let hidden: Vec<u8> = Vec.with_capacity(body.len())
+    for i in 0..body.len() { hidden.push(body[i] ^ key[i & 3]) }
+    out.push_bytes(hidden)
 }
 
 pub fn binary(mut out: std.bytes.Bytes, body: [u8]) { frame(mut out, BINARY, body) }
@@ -43,11 +67,15 @@ pub enum Event {
     /// Nothing complete yet.
     More
     Message(Vec<u8>)
+    /// The same as text. Only a server sends us any.
+    Text(Vec<u8>)
     /// Must be answered with [[pong]] and the same bytes.
     Ping(Vec<u8>)
     Pong(Vec<u8>)
     /// The other side is done; answer with [[close]] and hang up.
     Closed
+    /// The same from a server, with its number and its reason.
+    Bye(u16, Vec<u8>)
     /// The other side broke the rules; the number says how, for [[close]].
     Broken(u16)
 }
@@ -57,9 +85,18 @@ pub struct Reader {
     priv raw: std.bytes.Bytes
     priv message: Vec<u8>
     priv open: bool
+    /// The message in pieces is text.
+    priv text: bool
+    /// The other side is a server: it sends text too, and masks nothing.
+    priv server: bool
+    /// The longest message there may be.
+    pub most: u64
 }
 
-pub fn Reader.new() -> Reader { Reader { raw: std.bytes.Bytes.new(), message: [], open: false } }
+/// For what a browser sends.
+pub fn Reader.new() -> Reader { Reader { raw: std.bytes.Bytes.new(), message: [], open: false, text: false, server: false, most: MAX_MESSAGE } }
+/// For what a server sends.
+pub fn Reader.of_server(most: u64) -> Reader { Reader { raw: std.bytes.Bytes.new(), message: [], open: false, text: false, server: true, most } }
 
 pub fn Reader.feed(mut r: Reader, b: [u8]) { r.raw.push_bytes(b) }
 
@@ -70,8 +107,8 @@ pub fn Reader.next(mut r: Reader) -> Event {
         if b.len() < 2 { return .More }
         let last = (b[0] & 0x80) != 0
         let kind = b[0] & 15
-        // Reserved bits belong to extensions, and we agreed to none. Browsers must mask.
-        if (b[0] & 0x70) != 0 || (b[1] & 0x80) == 0 { return .Broken(PROTOCOL_ERROR) }
+        // Reserved bits belong to extensions, and we agreed to none. Browsers must mask, servers must not.
+        if (b[0] & 0x70) != 0 || ((b[1] & 0x80) == 0) != r.server { return .Broken(PROTOCOL_ERROR) }
         let n = (b[1] & 0x7f).to_u64()
         let at: u64 = 2
         if n == 126 {
@@ -85,23 +122,29 @@ pub fn Reader.next(mut r: Reader) -> Event {
         }
         let control = kind >= 8
         if control && (n > 125 || !last) { return .Broken(PROTOCOL_ERROR) }
-        if n > MAX_MESSAGE || r.message.len() + n > MAX_MESSAGE { return .Broken(TOO_BIG) }
-        if b.len() < at + 4 + n { return .More }
+        if !control && (n > r.most || r.message.len() + n > r.most) { return .Broken(TOO_BIG) }
+        let from = if r.server { at } else { at + 4 }
+        if b.len() < from + n { return .More }
         let body: Vec<u8> = Vec.with_capacity(n)
-        for i in 0..n { body.push(b[at + 4 + i] ^ b[at + (i & 3)]) }
-        r.raw.consume(at + 4 + n)
+        if r.server { body.push_bytes(b[from..(from + n)]) } else { for i in 0..n { body.push(b[from + i] ^ b[at + (i & 3)]) } }
+        r.raw.consume(from + n)
         if control {
             if kind == PING { return .Ping(move body) }
-            if kind == CLOSE { return .Closed }
+            if kind == CLOSE {
+                if !r.server { return .Closed }
+                if n == 1 { return .Broken(PROTOCOL_ERROR) }
+                return if n == 0 { .Bye(NO_REASON, []) } else { .Bye(std.bytes.load_u16_be(body, 0), body[2..].to_vec()) }
+            }
             if kind == PONG { return .Pong(move body) }
             return .Broken(PROTOCOL_ERROR)
         }
-        if kind != BINARY && kind != CONTINUATION { return .Broken(if kind == 1 { WRONG_KIND } else { PROTOCOL_ERROR }) }
+        if kind != BINARY && kind != CONTINUATION && !(kind == TEXT && r.server) { return .Broken(if kind == 1 { WRONG_KIND } else { PROTOCOL_ERROR }) }
         // A message starts with its kind and goes on with continuations.
         if (kind == CONTINUATION) != r.open { return .Broken(PROTOCOL_ERROR) }
         r.open = !last
+        if kind != CONTINUATION { r.text = kind == TEXT }
         r.message.push_bytes(body)
-        if last { return .Message(std.mem.take(mut r.message)) }
+        if last { return if r.text { .Text(std.mem.take(mut r.message)) } else { .Message(std.mem.take(mut r.message)) } }
     }
     .More
 }

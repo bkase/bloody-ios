@@ -96,7 +96,10 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
 - `new_…` answers an object the caller owns, the plain name (`string`, `array`) an autoreleased one.
 - CoreFoundation's functions work on the same objects.
 - The app reads its own folder from the host; everything it writes stays in its memory, so a fork
-  has its own files. There is no network but the one between an app and itself.
+  has its own files. There is no network but the one between an app and itself, unless `BLOODY_HOST_LOOPBACK=1`: then
+  `NSURLSession`, and nothing else, also reaches servers of this machine at 127.0.0.1 (`fnd_host_links.blood`). While such
+  a connection is open, the app's clock goes no faster than the real one, and runs cannot be repeated exactly. A fork closes
+  its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
 
@@ -270,7 +273,7 @@ compared with what the driver of a Linux machine draws.
   about a frame after it has heard what the scripts before it posted.
 - **`canvas`** in two dimensions (`js_canvas`) is a display list; WebGL (`js_gl`) goes through `kit_gl` to our shaders.
 - **Media queries.** What `matchMedia` gave tells its listeners when the phone turns, the text grows or darkness falls.
-- **No network** but what the app serves itself. Web Audio runs its clock and is silent, as is the rest of the phone.
+- **No network** but what the app serves itself, and this machine if you allow it. Web Audio runs its clock and is silent, as is the rest of the phone.
 
 To compare, a page runs in a browser engine on Linux as well; `fixtures/guests/web_*.m` are compared with Apple's simulator.
 One difference is known: `scrollTo` beyond the end of a page says so until the script is over on Apple's, and stops at the
@@ -391,11 +394,13 @@ sh fixtures/guests/build.sh workers                    # compile a test app on L
 sh fixtures/guests/check.sh                            # run test apps with known output
 blood test nav_examples                                # tests with nav; yours can use nav_sim.Daemon("APP")
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
+python3 -I fixtures/loopback_test.py                   # test an app that talks to a server of this machine
 BLOODY_TRACE=1 …    # print every call the app makes
 BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
+BLOODY_HOST_LOOPBACK=1 … # `NSURLSession` may load from http:// and ws:// servers at 127.0.0.1 or localhost
 BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
 BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
 BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a daemon that runs already

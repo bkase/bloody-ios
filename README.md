@@ -299,7 +299,7 @@ This is a prototype. "Runs" means as far as apps have needed it, not that all of
 | **Graphics and models** | Metal, Core ML | Only what apps have needed so far |
 | **Web views** | Pages with scripts, modules, workers, canvas, WebGL and WebAssembly, in an engine of our own | It is smaller than a real browser's, and pages from the internet do not load |
 | **Extensions** | Widgets and app extensions, each as a phone of its own | They do not share an app group with their app |
-| **Network** | An app can talk to a server inside itself | No internet: requests fail as they do offline. Services that need an account, such as CloudKit, refuse |
+| **Network** | An app can talk to a server inside itself, and with `BLOODY_HOST_LOOPBACK=1` over HTTP and web sockets to one at `127.0.0.1` | No internet: requests fail as they do offline. Services that need an account, such as CloudKit, refuse |
 
 It is for tests before a merge and for feedback while you or an agent work. Signing, final QA on a real iPhone and
 App Store submission still need Apple's tools.

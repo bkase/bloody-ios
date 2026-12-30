@@ -1,4 +1,5 @@
-/// Loading over HTTP from a server within the app. There is no other: see `fnd_sockets.blood`.
+/// Loading over HTTP from a server within the app (see `fnd_sockets.blood`), or, if that is allowed, from one of
+/// this machine's (see `fnd_host_links.blood`). There is no other.
 /// A task comes here on a thread of its queue, which waits until the answer is there.
 namespace foundation
 
@@ -51,26 +52,70 @@ pub fn joined_pieces(b: [u8]) -> Option<Vec<u8>> {
 }
 
 /// Where a URL's server is on this phone, if it can be there.
-priv fn http_target(url: u64) -> Option<Net> needs { std.Unsafe, k.Sys } {
+priv fn http_target(url: u64, scheme: str) -> Option<Net> needs { std.Unsafe, k.Sys } {
     if !is_this_machine(url) { return .None }
     let u = parse_url(url_text(url))
-    if std.text.ascii_lower_str(u.scheme ?? "") != "http" { return .None }
+    if std.text.ascii_lower_str(u.scheme ?? "") != scheme { return .None }
     let port = (try std.num.parse_u64(u.port ?? "80")).ok() ?? return .None
     let newer = (u.host ?? "").contains(":")
     .Some(Net { port, ip: if newer { HOME6[..].to_vec() } else { HOME4[..].to_vec() }, path: "" })
 }
 
-/// The bytes of a request as they go to the server.
-priv fn http_request(t: u64, r: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+/// A socket that is connected with the server of a URL, which the caller owns; 0 if nobody is there.
+priv fn reach(url: u64, to: Net) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    // Whoever says "localhost" means the one or the other.
+    let ways: Vec<Vec<u8>> = [to.ip.clone()]
+    if to.ip.len() == 4 { ways.push(HOME6[..].to_vec()) }
+    for way in ways {
+        let ip = way.clone()
+        let h = new_socket(if ip.len() == 16 { INET6 } else { INET }, BY_STREAM, 6)
+        if join_net(h, Net { port: to.port, ip, path: "" }) is .Ok(_) { return h }
+        close_handle(h)
+        objc.release(h)
+    }
+    reach_host(url, to.port)
+}
+
+/// All that has arrived at a socket and was not read.
+priv fn take_arrived(h: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let part = slot(slot(h, 1), 1)
+    let b = data_bytes(part)
+    splice_data(part, 0, slot(part, 1), 0, 0)
+    tell_sender(slot(h, 3))
+    b
+}
+
+/// The response as the app sees it, autoreleased. The cookies in it are kept.
+priv fn http_response(url: u64, a: Answer) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let heads = objc.autorelease(new(DICTIONARY_M))
+    for (n, v) in a.heads {
+        if std.text.ascii_lower_str(n) == "set-cookie" { for c in read_cookies(v, parse_url(url_text(url)).host ?? "", parse_url(url_text(url)).path, right_now()) { let o = new_cookie(c); keep_cookie(shared_cookies(), o) } }
+        let before = header(heads, string(n))
+        put_header(heads, string(n), string(if before == 0 { v.clone() } else { "${text(before)}, $v" }))
+    }
+    let made = guest.send(cls(HTTP_RESPONSE), objc.sel("alloc"), 0, 0)
+    objc.autorelease(guest.call8(stubs.MSG_SEND, [made, objc.sel("initWithURL:statusCode:HTTPVersion:headerFields:"), url, a.status, string(a.version), heads, 0, 0]))
+}
+
+/// What a request for a web socket says itself, whatever the app wants there.
+priv fn is_of_sockets(name: str) -> bool {
+    match name {
+        "upgrade" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" => true
+        _ => false
+    }
+}
+
+/// The bytes of a request as they go to the server; with a key they ask for a web socket.
+priv fn http_request(t: u64, r: u64, key: str) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
     let url = slot(r, 1)
     let u = parse_url(url_text(url))
-    let method = if slot(r, 2) == 0 { "GET" } else { text(slot(r, 2)) }
+    let method = if slot(r, 2) == 0 || !key.is_empty() { "GET" } else { text(slot(r, 2)) }
     let from = (if u.path.is_empty() { "/" } else { u.path.clone() })
     if u.query is .Some(q) { from.push("?$q") }
-    let body: Vec<u8> = if slot(r, 4) == 0 { streamed(objc.associated(r, objc.sel("HTTPBodyStream"))) } else { data_bytes(slot(r, 4)) }
+    let body: Vec<u8> = if !key.is_empty() { [] } else if slot(r, 4) == 0 { streamed(objc.associated(r, objc.sel("HTTPBodyStream"))) } else { data_bytes(slot(r, 4)) }
     let head = "$method $from HTTP/1.1\r\n"
     let own = pairs_of(slot(r, 3))
-    let usual: Vec<(str, str)> = [("Host", if u.port is .Some(p) { "${u.host ?? ""}:$p" } else { u.host ?? "" }), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9"), ("Connection", "close")]
+    let usual: Vec<(str, str)> = [("Host", if u.port is .Some(p) { "${u.host ?? ""}:$p" } else { u.host ?? "" }), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9"), ("Connection", if key.is_empty() { "close" } else { "Upgrade" })]
     if !body.is_empty() || method == "POST" || method == "PUT" { usual.push(("Content-Length", "${body.len()}")) }
     if !body.is_empty() { usual.push(("Content-Type", "application/x-www-form-urlencoded")) }
     let session = slot(slot(t, 1), 1)
@@ -85,7 +130,8 @@ priv fn http_request(t: u64, r: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Cal
     let cookies = if slot(r, FIRST_ALLOWED) == 0 { [] } else { [("${text(slot(c, 2))}=${text(slot(c, 3))}") for c in cookies_for(shared_cookies(), url)] }
     if !cookies.is_empty() { usual.push(("Cookie", join_plain(cookies, "; "))) }
     for (n, v) in usual { if header(slot(r, 3), string(n)) == 0 || n == "Connection" { head.push("$n: $v\r\n") } }
-    for (n, v) in own { if std.text.ascii_lower_str(text(n)) != "connection" { head.push("${text(n)}: ${text(v)}\r\n") } }
+    if !key.is_empty() { head.push("Upgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n") }
+    for (n, v) in own { if std.text.ascii_lower_str(text(n)) != "connection" && (key.is_empty() || !is_of_sockets(std.text.ascii_lower_str(text(n)))) { head.push("${text(n)}: ${text(v)}\r\n") } }
     head.push("\r\n")
     let out = std.bytes.of_str(head)
     out.push_bytes(body)
@@ -118,23 +164,15 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
     for turn in 0..21u64 {
         let request = current_request(t)
         let url = slot(request, 1)
-        let to = http_target(url) ?? return turn > 0
-        let h = new_socket(if to.ip.len() == 16 { INET6 } else { INET }, BY_STREAM, 6)
-        if join_net(h, to) is .Err(_) {
-            close_handle(h)
-            objc.release(h)
-            // Whoever says "localhost" means the one or the other.
-            if to.ip.len() == 16 { return turn > 0 }
-            h = new_socket(INET6, BY_STREAM, 6)
-            if join_net(h, Net { port: to.port, ip: HOME6[..].to_vec(), path: "" }) is .Err(_) {
-                close_handle(h)
-                objc.release(h)
-                return turn > 0
-            }
+        let h: u64 = if http_target(url, "http") is .Some(to) { reach(url, to) } else { 0 }
+        if h == 0 {
+            // The first one is told by [[finish_task]]. A server has sent us to this one.
+            if turn > 0 { put(t, 4, loading_error(url)) }
+            return turn > 0
         }
         // Whoever stops the task closes the socket.
         objc.set_associated(t, objc.sel("__socket"), h, 1)
-        let b = http_request(t, request)
+        let b = http_request(t, request, "")
         let at = heap.alloc(b.len())
         k.put_bytes(at, b)
         let _ = socket_send(h, at, b.len(), 0, .None)
@@ -149,11 +187,9 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
             let deadline = if seconds > 0.0 && seconds < 1.0e6 { sched.now() + (seconds * 1.0e9).to_u64() } else { world.FOREVER }
             while is_dry_socket(h) && !late { late = !sched.block(slot(h, 1), deadline) }
             if late || slot(h, 3) == 0 { break }
-            let part = slot(slot(h, 1), 1)
-            let over = slot(part, 1) == 0
-            got.push_bytes(data_bytes(part))
-            splice_data(part, 0, slot(part, 1), 0, 0)
-            tell_sender(slot(h, 3))
+            let part = take_arrived(h)
+            let over = part.is_empty()
+            got.push_bytes(part)
             while answer is .None {
                 let a = read_answer(got) ?? break
                 got = got[a.length..].to_vec()
@@ -177,14 +213,7 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
             return true
         }
         let a = answer ?? return true
-        let heads = objc.autorelease(new(DICTIONARY_M))
-        for (n, v) in a.heads {
-            if std.text.ascii_lower_str(n) == "set-cookie" { for c in read_cookies(v, parse_url(url_text(url)).host ?? "", parse_url(url_text(url)).path, right_now()) { let o = new_cookie(c); keep_cookie(shared_cookies(), o) } }
-            let before = header(heads, string(n))
-            put_header(heads, string(n), string(if before == 0 { v.clone() } else { "${text(before)}, $v" }))
-        }
-        let made = guest.send(cls(HTTP_RESPONSE), objc.sel("alloc"), 0, 0)
-        let response = objc.autorelease(guest.call8(stubs.MSG_SEND, [made, objc.sel("initWithURL:statusCode:HTTPVersion:headerFields:"), url, a.status, string(a.version), heads, 0, 0]))
+        let response = http_response(url, a)
         if a.status >= 301 && a.status <= 308 && a.status != 304 { if a.head("location") is .Some(where) {
             if turn == 20 { put(t, 4, load_error(url, TOO_MANY_WAYS, "too many HTTP redirects")); return true }
             let next = objc.autorelease(copy_request(request, URL_REQUEST))
