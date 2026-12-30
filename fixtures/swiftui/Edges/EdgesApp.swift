@@ -82,6 +82,12 @@ struct DetailView: View {
         VStack(spacing: 24) {
             Text("Detail").accessibilityIdentifier("detail.title")
             Meta().accessibilityIdentifier("detail.meta")
+            Button {} label: {
+                VStack {
+                    Text("Studio")
+                    Meta()
+                }
+            }
             Button("Back", action: back).accessibilityIdentifier("detail.back")
             Button("Start", action: start).accessibilityIdentifier("detail.start")
         }
@@ -104,7 +110,7 @@ struct Meta: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Today, 4 marks"))
+        .accessibilityLabel(Text("Today with 4 marks"))
     }
 
     @ViewBuilder private var parts: some View {
