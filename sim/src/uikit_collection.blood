@@ -58,7 +58,9 @@ const GV_BACK_IN: u64 = SC_BYTES + 312
 /// 0 until the first layout, which tells the list to `reloadData`: apps have a say in that method. 1 while
 /// it does so, when there is nothing to forget yet, and then 2.
 const GV_LOADED: u64 = SC_BYTES + 320
-const GV_BYTES: u64 = SC_BYTES + 328
+/// The layout has worked out its places since the cells in sight were asked what size they want.
+const GV_UNASKED: u64 = SC_BYTES + 328
+const GV_BYTES: u64 = SC_BYTES + 336
 const SHOWN_WORDS: u64 = 6
 
 // UICollectionReusableView and UICollectionViewCell, after what every cell has.
@@ -286,7 +288,8 @@ priv fn set_layout(v: u64, ly: u64) needs { guest.App } {
     k.w64(v + GV_LAYOUT, objc.retain(ly))
     let _ = objc.store_weak(ly + LY_VIEW, v)
     objc.release(was)
-    stale_layout(ly)
+    // It may have been the layout of other data, or of this before that changed.
+    forget_places(ly, true)
 }
 /// Another layout, to whose places everything in sight moves.
 priv fn change_layout(v: u64, ly: u64, moving: bool, done: u64) needs { guest.App } {
@@ -317,7 +320,7 @@ priv fn collection_items(v: u64, s: u64) -> u64 needs { guest.App } { if s < col
 /// The app changed something everything depends on.
 priv fn grid_changed(v: u64) needs { guest.App } {
     k.w64(v + GV_STALE, 1)
-    if k.r64(v + GV_LAYOUT) != 0 { let _ = guest.tell(k.r64(v + GV_LAYOUT), "invalidateLayout", []) }
+    if k.r64(v + GV_LAYOUT) != 0 { forget_places(k.r64(v + GV_LAYOUT), true) }
     needs_layout(v)
 }
 
@@ -332,6 +335,7 @@ priv fn ready_grid(v: u64) needs { guest.App } {
     }
     if k.r64(ly + LY_STALE) == 0 { return }
     k.w64(ly + LY_STALE, 0)
+    k.w64(v + GV_UNASKED, 1)
     let _ = guest.tell(ly, "prepareLayout", [])
     set_content_size(v, guest.ask(ly, objc.sel("collectionViewContentSize"), [], []).size())
     // Content that got shorter may have left nothing to see here.
@@ -353,20 +357,24 @@ priv fn layout_grid(v: u64) needs { guest.App } {
     k.w64(v + GV_LAYING, 1)
     let seen = geo.read_rect(v + GV_SEEN)
     if b != seen {
-        if guest.ask(ly, objc.sel("shouldInvalidateLayoutForBoundsChange:"), [], [b.x, b.y, b.w, b.h]).yes() {
+        // A layout that compares the size with the view's finds no difference, for the view has it already.
+        if guest.ask(ly, objc.sel("shouldInvalidateLayoutForBoundsChange:"), [], [b.x, b.y, b.w, b.h]).yes() || b.size() != seen.size() {
             let c = guest.ask(ly, objc.sel("invalidationContextForBoundsChange:"), [], [b.x, b.y, b.w, b.h]).x
             let _ = guest.tell(ly, "invalidateLayoutWithContext:", [c])
-        } else if b.size() != seen.size() { k.w64(ly + LY_STALE, 1) }
+        }
         geo.write_rect(v + GV_SEEN, b)
     }
     ready_grid(v)
     let turns: u64 = 0
+    // Of those that stay in sight each is asked once, or two that never agree with the layout would go on.
+    let all = k.r64(v + GV_UNASKED) != 0
     while turns < 20 {
-        let moved = show_elements(v)
+        let moved = show_elements(v, all && turns == 0)
         if !show_faces(v) && !moved { break }
         turns += 1
         ready_grid(v)
     }
+    k.w64(v + GV_UNASKED, 0)
     put_background(v, k.r64(v + GV_BACK), v + GV_BACK_IN)
     k.w64(v + GV_LAYING, 0)
 }
@@ -386,7 +394,8 @@ priv fn item_cell(v: u64, s: u64, i: u64) -> u64 needs { std.Unsafe, k.Sys } {
 
 /// Shows what the layout has for the visible part and lets go of the rest. True if cells turned out
 /// to have another size than was thought, so that everything has to be placed again.
-priv fn show_elements(v: u64) -> bool needs { guest.App } {
+/// An app's own layout is told what the cells that come want, or with `ask_all` what all of them do.
+priv fn show_elements(v: u64, ask_all: bool) -> bool needs { guest.App } {
     let b = bounds_of(v)
     let ly = k.r64(v + GV_LAYOUT)
     let all: Vec<u64> = []
@@ -394,7 +403,31 @@ priv fn show_elements(v: u64) -> bool needs { guest.App } {
         let r = place_frame(a)
         if k.r64(a + EA_HIDDEN) == 0 && r.x < b.right() && r.right() > b.x && r.y < b.bottom() && r.bottom() > b.y { all.push(a) }
     }
-    show_all(v, all, 0, v)
+    let own = overrides(ly, "UICollectionViewLayout", PREFERRED)
+    // By their items: a view that comes may be one that has just left with another.
+    let ask: Vec<u64> = []
+    if own { for a in all { if ask_all || index_of(v, a) == NOTHING { ask.push(a) } } }
+    let changed = show_all(v, all, 0, v)
+    for a in ask { if fits_place(v, ly, a) { changed = true } }
+    changed
+}
+const PREFERRED: str = "shouldInvalidateLayoutForPreferredLayoutAttributes:withOriginalAttributes:"
+/// The number of the element with these attributes among those in sight, or `NOTHING`.
+priv fn index_of(v: u64, a: u64) -> u64 needs { guest.App } { shown_index(v, k.r64(a + EA_CATEGORY), k.r64(a + EA_KIND), path_section(k.r64(a + EA_PATH)), path_row(k.r64(a + EA_PATH))) }
+/// Asks an element in sight what size it wants, and an app's own layout whether that changes anything. True if
+/// it does.
+priv fn fits_place(v: u64, ly: u64, a: u64) -> bool needs { guest.App } {
+    // Those that our layouts have placed are measured for them in [[show_all]].
+    if k.r64(a + EA_PLACE) != 0 || k.r64(a + EA_CATEGORY) == IS_DECORATION { return false }
+    let n = index_of(v, a)
+    if n == NOTHING { return false }
+    let o = shown_word(v, n, 4)
+    if is_carried(o) { return false }
+    let better = guest.tell(o, "preferredLayoutAttributesFittingAttributes:", [a])
+    if better == 0 || !flagged(guest.tell(ly, PREFERRED, [better, a])) { return false }
+    let c = guest.tell(ly, "invalidationContextForPreferredLayoutAttributes:withOriginalAttributes:", [better, a])
+    let _ = guest.tell(ly, "invalidateLayoutWithContext:", [c])
+    true
 }
 
 /// Is it a header or footer that is held at the edge of what one sees, whatever moves below it?
@@ -408,7 +441,7 @@ priv fn is_held_back(ly: u64, a: u64) -> bool needs { std.Unsafe } {
 priv fn show_all(v: u64, all: Vec<u64>, face: u64, into: u64) -> bool needs { guest.App } {
     let ly = k.r64(v + GV_LAYOUT)
     let keep: Vec<u64> = []
-    for a in all { keep.push(shown_index(v, k.r64(a + EA_CATEGORY), k.r64(a + EA_KIND), path_section(k.r64(a + EA_PATH)), path_row(k.r64(a + EA_PATH)))) }
+    for a in all { keep.push(index_of(v, a)) }
     let n = shown_count(v)
     while n > 0 {
         n -= 1
@@ -870,8 +903,10 @@ priv fn apply_changes(v: u64) needs { guest.App } {
     let ly = k.r64(v + GV_LAYOUT)
     if e.len() == 0 {
         // Without changes this is how apps have cells measured again.
-        if ly != 0 { seq.clear(ly + LY_KNOWN) }
-        if ly != 0 { let _ = animate_with(if k.r64(NO_ANIMATIONS) == 0 { EDIT_TIME } else { 0 }, 0, 0, .EaseInOut) { => relayout_grid(v) } }
+        if ly == 0 { return }
+        seq.clear(ly + LY_KNOWN)
+        forget_places(ly, false)
+        let _ = animate_with(if k.r64(NO_ANIMATIONS) == 0 { EDIT_TIME } else { 0 }, 0, 0, .EaseInOut) { => relayout_grid(v) }
         return
     }
     if ly == 0 || window_of(v) == 0 || k.r64(v + GV_STALE) != 0 {
@@ -928,6 +963,7 @@ priv fn apply_changes(v: u64) needs { guest.App } {
     renumber_faces(v, c)
     count_items(v)
     check_counts(v, old, c, sections_again)
+    forget_places(ly, true)
     let _ = guest.tell(ly, "prepareForCollectionViewUpdates:", [foundation.array(told)])
     let before: Vec<u64> = []
     for m in 0..shown_count(v) { before.push(shown_word(v, m, 4)) }
