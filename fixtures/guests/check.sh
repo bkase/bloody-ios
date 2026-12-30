@@ -11,7 +11,7 @@
 #
 # If there is a folder NAME.app, the app runs from a bundle made of it.
 # A line `// args: …` at the top of an app asks for a run with those arguments; several lines, several
-# runs.
+# runs. A line `// peer: SERVER.py`: that script runs the app, next to a server outside of it.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -23,7 +23,8 @@ if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected'
 once() { # app, arguments
     app="build/guests/$1"
     [ -d "$root/$app.app" ] && app="$app.app"
-    { cd "$root" && timeout 30 ${RUN-build/bloody run} "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
+    peer=$(sed -n "s|^// peer: |$here/|p" "$here/$1.m" 2>/dev/null)
+    { cd "$root" && timeout 30 ${peer:+python3 -I "$peer"} ${RUN-build/bloody run} "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {

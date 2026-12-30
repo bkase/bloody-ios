@@ -1,5 +1,5 @@
 /// Loading over HTTP from a server within the app (see `fnd_sockets.blood`), or, if that is allowed, from one of
-/// this machine's (see `fnd_host_links.blood`). There is no other.
+/// this machine's (see `fnd_host_links.blood`, and `fnd_arriving.blood` for how its answer is handed on). There is no other.
 /// A task comes here on a thread of its queue, which waits until the answer is there.
 namespace foundation
 
@@ -87,11 +87,12 @@ priv fn still_wanted(t: u64, h: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } 
     0
 }
 
-/// All that has arrived at a socket and was not read.
-priv fn take_arrived(h: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+/// All that has arrived at a socket and was not read, or the first `most` bytes of it.
+priv fn take_arrived(h: u64, most: u64 = world.FOREVER) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
     let part = slot(slot(h, 1), 1)
-    let b = data_bytes(part)
-    splice_data(part, 0, slot(part, 1), 0, 0)
+    let n = std.num.min(slot(part, 1), most)
+    let b = k.bytes(slot(part, 2), n)
+    splice_data(part, 0, n, 0, 0)
     tell_sender(slot(h, 3))
     b
 }
@@ -117,13 +118,12 @@ priv fn is_of_sockets(name: str) -> bool {
 }
 
 /// The bytes of a request as they go to the server; with a key they ask for a web socket.
-priv fn http_request(t: u64, r: u64, key: str) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+priv fn http_request(t: u64, r: u64, key: str, body: [u8]) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
     let url = slot(r, 1)
     let u = parse_url(url_text(url))
     let method = if slot(r, 2) == 0 || !key.is_empty() { "GET" } else { text(slot(r, 2)) }
     let from = (if u.path.is_empty() { "/" } else { u.path.clone() })
     if u.query is .Some(q) { from.push("?$q") }
-    let body: Vec<u8> = if !key.is_empty() { [] } else if slot(r, 4) == 0 { streamed(objc.associated(r, objc.sel("HTTPBodyStream"))) } else { data_bytes(slot(r, 4)) }
     let head = "$method $from HTTP/1.1\r\n"
     let own = pairs_of(slot(r, 3))
     let usual: Vec<(str, str)> = [("Host", if u.port is .Some(p) { "${u.host ?? ""}:$p" } else { u.host ?? "" }), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9"), ("Connection", if key.is_empty() { "close" } else { "Upgrade" })]
@@ -149,6 +149,9 @@ priv fn http_request(t: u64, r: u64, key: str) -> Vec<u8> needs { std.Unsafe, k.
     out
 }
 
+/// What a request says itself that is to be sent.
+priv fn request_body(r: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } { if slot(r, 4) == 0 { streamed(objc.associated(r, objc.sel("HTTPBodyStream"))) } else { data_bytes(slot(r, 4)) } }
+
 /// All that a stream of the app has.
 priv fn streamed(stream: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
     let out: Vec<u8> = []
@@ -168,22 +171,56 @@ priv fn streamed(stream: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
 const TIMED_OUT: i64 = -1001
 const LOST: i64 = -1005
 const TOO_MANY_WAYS: i64 = -1007
+/// So often a server may send us on.
+const MOST_MOVES: u64 = 20
+
+/// Where a server sends us instead.
+priv fn moves(a: Answer) -> Option<str> { if a.status >= 301 && a.status <= 308 && a.status != 304 { a.head("location") } else { .None } }
+/// Gives a task the request for another place, if the delegate does not mind.
+priv fn follow_move(t: u64, request: u64, response: u64, status: u64, where: str) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    let method = if slot(request, 2) == 0 { "GET" } else { text(slot(request, 2)) }
+    let next = objc.autorelease(copy_request(request, URL_REQUEST))
+    let there = guest.tell(guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [string(where), slot(request, 1)]), "absoluteURL", [])
+    keep(next, 1, there)
+    if status == 303 || status <= 302 && method == "POST" { keep(next, 2, string("GET")); keep(next, 4, 0) }
+    let delegate = if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) }
+    let asked = objc.sel("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")
+    if objc.answers(delegate, asked) {
+        let said = heap.alloc(8)
+        k.w64(said, next)
+        let block = swift.flow.block(stubs.import(loading_number(.Decided)), said)
+        let _ = guest.call8(stubs.MSG_SEND, [delegate, asked, slot(t, 1), t, response, next, block, 0])
+        objc_api.block_release(block)
+        next = k.r64(said)
+        heap.free(said)
+    }
+    if next != 0 { set_current(t, next) }
+    next != 0
+}
 
 /// Does a task load from a server of the app? Then its whole answer is there afterwards, or what went wrong.
 priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
     if answer_kept(t) != 0 { return false }
-    for turn in 0..21u64 {
+    let turn: u64 = 0
+    while true {
         let request = current_request(t)
         let url = slot(request, 1)
         let h: u64 = if http_target(url, "http") is .Some(to) { still_wanted(t, reach(url, to)) } else { 0 }
         if h == 0 {
             // The first one is told by [[finish_task]]. A server has sent us to this one.
-            if turn > 0 { put(t, 4, loading_error(url)) }
-            return turn > 0
+            let asked = turn > 0 || slot(t, T_BODY) != 0
+            if asked { put(t, 4, loading_error(url)) }
+            return asked
+        }
+        if k.r64(slot(h, 3) + SO_UNSENT) != 0 {
+            let how = ask_host(t, h, turn == MOST_MOVES)
+            if how == Asked.Done { return true }
+            if how == Asked.Moved { turn += 1 }
+            continue
         }
         // Whoever stops the task closes the socket.
         objc.set_associated(t, objc.sel("__socket"), h, 1)
-        let b = http_request(t, request, "")
+        let b = http_request(t, request, "", request_body(request))
         let at = heap.alloc(b.len())
         k.put_bytes(at, b)
         let _ = socket_send(h, at, b.len(), 0, .None)
@@ -192,12 +229,10 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
         let answer: Option<Answer> = .None
         let body: Option<Vec<u8>> = .None
         let late = false
-        let endless = false
         let seconds = k.rf64(request + 40)
         let method = if slot(request, 2) == 0 { "GET" } else { text(slot(request, 2)) }
         while body is .None {
-            // The app's clock does not wait for events ([[expect_nothing]]), so it cannot say that there are none.
-            let deadline = if endless { world.FOREVER } else if seconds > 0.0 && seconds < 1.0e6 { sched.now() + (seconds * 1.0e9).to_u64() } else { world.FOREVER }
+            let deadline = if seconds > 0.0 && seconds < 1.0e6 { sched.now() + (seconds * 1.0e9).to_u64() } else { world.FOREVER }
             while is_dry_socket(h) && !late { late = !sched.block(slot(h, 1), deadline) }
             if late || slot(h, 3) == 0 { break }
             let part = take_arrived(h)
@@ -206,13 +241,7 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
             while answer is .None {
                 let a = read_answer(got) ?? break
                 got = got[a.length..].to_vec()
-                if a.status >= 200 || a.status == 0 {
-                    if is_event_stream(a) && is_linked(h) {
-                        endless = true
-                        expect_nothing(h)
-                    }
-                    answer = .Some(a)
-                }
+                if a.status >= 200 || a.status == 0 { answer = .Some(a) }
             }
             if answer is .Some(a) {
                 if a.status == 204 || a.status == 304 || method == "HEAD" { body = .Some([]) } else if (a.head("transfer-encoding") ?? "").contains("chunked") { body = joined_pieces(got) } else if a.head("content-length") is .Some(n) {
@@ -233,25 +262,13 @@ priv fn load_from_server(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
         }
         let a = answer ?? return true
         let response = http_response(url, a)
-        if a.status >= 301 && a.status <= 308 && a.status != 304 { if a.head("location") is .Some(where) {
-            if turn == 20 { put(t, 4, load_error(url, TOO_MANY_WAYS, "too many HTTP redirects")); return true }
-            let next = objc.autorelease(copy_request(request, URL_REQUEST))
-            let there = guest.tell(guest.tell(objc.find("NSURL"), "URLWithString:relativeToURL:", [string(where), url]), "absoluteURL", [])
-            keep(next, 1, there)
-            if a.status == 303 || a.status <= 302 && method == "POST" { keep(next, 2, string("GET")); keep(next, 4, 0) }
-            let delegate = if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) }
-            let asked = objc.sel("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")
-            if objc.answers(delegate, asked) {
-                let said = heap.alloc(8)
-                k.w64(said, next)
-                let block = swift.flow.block(stubs.import(loading_number(.Decided)), said)
-                let _ = guest.call8(stubs.MSG_SEND, [delegate, asked, slot(t, 1), t, response, next, block, 0])
-                objc_api.block_release(block)
-                next = k.r64(said)
-                heap.free(said)
+        if moves(a) is .Some(where) {
+            if turn == MOST_MOVES { put(t, 4, load_error(url, TOO_MANY_WAYS, "too many HTTP redirects")); return true }
+            if follow_move(t, request, response, a.status, where) {
+                turn += 1
+                continue
             }
-            if next != 0 { set_current(t, next); continue }
-        } }
+        }
         keep(t, 5, response)
         let data = new_data(body ?? [])
         push(slot(t, T_BODY), data)

@@ -155,6 +155,36 @@ real time, real randomness or addresses from the host into the app.
 A framework has nothing to do for this: events come through `ui.handle` and pictures from the
 layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images.add` first.
 
+## Servers on this machine (`fnd_host_links.blood`, `fnd_arriving.blood`)
+
+An app that talks to a server can be run against one on the host, with `BLOODY_HOST_LOOPBACK=1`. Without it nothing
+here is reached. It is for `NSURLSession` and what Swift makes of it, over `http` and `ws`, to `localhost` and `127.0.0.1`
+exactly; those are never looked up, and a redirect is asked the same question. A server within the app comes first. BSD
+sockets, `NWConnection`, web views, `https` and `Data(contentsOf:)` see only the phone. Each request has a connection of
+its own.
+
+- **No threads, no locks.** `fnd_host_links.blood` has the connections: to the app each is a socket like those within it.
+  The host moves the bytes while the app's threads wait, and before each leap of the clock.
+- **As it comes.** An answer from outside may never end. `fnd_arriving.blood` hands it on piece by piece, to a delegate or to
+  a task that reads `URLSession.bytes(for:)`; whoever has a completion handler gets the whole. If nobody reads, or the task
+  is suspended, the server has to wait.
+- **Time.** While an answer is awaited, the app's clock runs no faster than the real one, or 90 seconds of patience would be
+  over at once; but servers are waited for no longer than 30 seconds an act. Runs like this are not repeatable, as the server
+  is not.
+- **Streams of events** (`text/event-stream`) are open all the time and do not hold the clock. It keeps beside the real one for
+  25 ms after a server has said something. The daemon says what it lets time pass for (`sched.pass_for`). For an app to come to
+  rest after an act, the clock leaps. `nav.advance` may be somebody waiting for the server: then the clock is at most 400 ms
+  ahead of the real one, and a word from the server ends the wait at once. After 3 seconds without an event (comments are none)
+  it leaps there, too. After 30 seconds of the app's without a word from a stream, the server gets up to 6 real ones to show
+  that it is alive, or apps would give up a healthy stream. Where nobody says what time passes for, as in `bloody run` and on
+  the canvas, every connection counts and time is real.
+- **The door.** Python's servers let five wait, and the kernel tries the others again after 200 ms or a second. So no more than
+  four connections at a time are new to a server, and one that is not let in within 5 ms knocks again.
+- **Forks.** The connection stays with the process that had it. The copy closes its descriptors first of all, without a word
+  to the server, and its loads end with -1005, as after a phone has slept; a GET that nothing has come of yet is asked again.
+- **`network off`**, and so `nav.Disruption.NetworkBlip`, breaks open connections with -1005, and new ones fail with
+  -1009 until the network is back.
+
 ## Tests (`daemon.blood`, `semtree.blood`, `probe.blood`, `gesture.blood`, `nav`)
 
 Tests are Blood programs of their own, which know nothing of `sim` and so compile at once. They say what they
@@ -408,6 +438,7 @@ BLOODY_TRACE=1 …    # print every call the app makes
 BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
+BLOODY_ENV="A=1 B=2" … # the app's environment; for values with spaces a line each, the last one ending in a newline
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
                     # (or, with BLOODY_HOST_LOOPBACK=1, now)
 BLOODY_HOST_LOOPBACK=1 … # `NSURLSession` may load from http:// and ws:// servers at 127.0.0.1 or localhost

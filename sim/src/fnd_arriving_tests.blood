@@ -1,0 +1,432 @@
+/// Loading from a server outside of the app. Each test runs in a process of its own, next to the server's.
+namespace foundation
+
+const MILLI: u64 = 1_000_000
+
+/// A server that is told what to do by the path, for as long as nobody ends it: its process and its port.
+fn new_server() -> (i32, u16) needs { std.Unsafe, k.Sys } {
+    let door = socket.listen_tcp("127.0.0.1", 0) catch { _ => -1 }
+    if door < 0 { k.die("no port") }
+    // As few may wait at the door as at that of Python's servers.
+    let _ = k.Sys.listen(door, 5) catch { _ => 0 }
+    let port = socket.port_of(door)
+    let pid = k.Sys.fork()
+    if pid != 0 {
+        let _ = k.Sys.close(door)
+        return (pid, port)
+    }
+    let _ = k.set_nocldwait()
+    let _ = k.arm_lifeline(-1)
+    while true {
+        let _ = socket.wait_one(door, world.FOREVER)
+        let c = socket.accept(door) ?? continue
+        if k.Sys.fork() == 0 {
+            let _ = k.arm_lifeline(-1)
+            serve_one(c)
+            k.Sys.exit_now(0)
+        }
+        let _ = k.Sys.close(c)
+    }
+    (0, 0)
+}
+fn serve_one(c: i32) needs { k.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head: Option<Answer> = .None
+    while head is .None {
+        let _ = socket.wait_one(c, world.FOREVER)
+        if socket.read(c, mut b) is .End { return }
+        head = read_answer(b)
+    }
+    let a = head ?? return
+    // The first word of a request is where an answer has its version.
+    let line = std.text.from_utf8_lossy(b).split("\r\n")[0].split(" ")
+    let want = (try std.num.parse_u64(a.head("content-length") ?? "0")).ok() ?? 0
+    while b.len() < a.length + want {
+        let _ = socket.wait_one(c, world.FOREVER)
+        if socket.read(c, mut b) is .End { return }
+    }
+    if line[1] == "/events" {
+        let _ = socket.send_all(c, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"))
+        for i in 0..1000u64 {
+            if !socket.send_all(c, std.bytes.of_str("$i,")) { return }
+            let _ = socket.wait_one(-1, 10 * MILLI)
+        }
+        return
+    }
+    // Says something at once, and then every so many milliseconds, or then only that it is still there.
+    if line[1].starts_with("/every/") || line[1].starts_with("/alive/") {
+        let ms = (try std.num.parse_u64(line[1][7..])).ok() ?? 0
+        let alive = line[1].starts_with("/alive/")
+        let _ = socket.send_all(c, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"))
+        for i in 0..1000u64 {
+            if !socket.send_all(c, std.bytes.of_str(if alive && i > 0 { ": alive\n\n" } else { "$i," })) { return }
+            let _ = socket.wait_one(-1, ms * MILLI)
+        }
+        return
+    }
+    if line[1] == "/slow" { let _ = socket.wait_one(-1, 300 * MILLI) }
+    let said = "${line[0]} ${std.text.from_utf8_lossy(b.view_of()[a.length..])}"
+    let _ = socket.send_all(c, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${said.len()}\r\n\r\n$said"))
+}
+
+/// An app that only sleeps.
+fn start_app(allowed: bool) needs { guest.App } {
+    if allowed { k.w64(world.HOST_LOOPBACK, 1) }
+    sched.start_timer()
+    let _ = sched.spawn(libsystem.ours("dispatch_main"), 0, 0, 0, 0, libsystem.number(.Exited), 0)
+    sched.run(sched.now())
+}
+/// Starts to load something. With a `reader` somebody wants to read it as it comes; see [[new_reader]].
+fn start_load(method: str, url: str, body: str = "", reader: u64 = 0) -> u64 needs { guest.App } {
+    let before = sched.enter_main()
+    let pool = objc.pool_push()
+    let r = objc.autorelease(new_request(guest.tell(objc.find("NSURL"), "URLWithString:", [string(url)]), M_URL_REQUEST))
+    keep(r, 2, string(method))
+    if !body.is_empty() { keep(r, 4, objc.autorelease(new_data(std.bytes.of_str(body)))) }
+    let t = objc.retain(new_task(guest.tell(objc.find("NSURLSession"), "sharedSession", []), r, DATA_TASK, reader))
+    if reader != 0 { want_stream(t); k.w64(reader, 0) }
+    resume(t)
+    objc.pool_pop(pool)
+    sched.leave_main(before)
+    t
+}
+/// A completion handler that keeps the handle it is given in its own first word: `objc_storeStrong(block, handle)`.
+fn new_reader() -> u64 needs { guest.App } { swift.flow.block(libsystem.ours("objc_storeStrong"), 0) }
+/// Lets so much time pass, up to `ms`, that a task is done.
+fn finish_load(t: u64, ms: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let until = sched.now() + ms * MILLI
+    while slot(t, T_STATE) != T_COMPLETED && sched.now() < until { sched.run(sched.now() + MILLI) }
+}
+/// What was loaded, or the number of the error, or that there is neither.
+fn loaded_text(t: u64) -> str needs { guest.App } {
+    if slot(t, T_STATE) != T_COMPLETED { return "not yet" }
+    if slot(t, 4) != 0 { return "${guest.tell(slot(t, 4), "code", []).to_i64()}" }
+    let all: Vec<u8> = []
+    for p in items(slot(t, T_BODY)) { all.push_bytes(data_bytes(p)) }
+    "${slot(slot(t, 5), 5)} ${std.text.from_utf8_lossy(all)}"
+}
+fn load_now(method: str, url: str, body: str = "") -> str needs { guest.App } {
+    let t = start_load(method, url, body)
+    finish_load(t, 3000)
+    loaded_text(t)
+}
+fn stream_text(h: u64) -> str needs { guest.App } {
+    let d = take_stream(h)
+    let s = std.text.from_utf8_lossy(data_bytes(d))
+    objc.release(d)
+    s
+}
+/// Do the numbers go on where the ones before stopped, none missing?
+fn counts_from(text: str, first: u64) -> bool {
+    let all = text.split(",")
+    for i in 0..(all.len() - 1) { if all[i] != "${first + i}" { return false } }
+    all.len() > 1
+}
+fn how_many(text: str) -> u64 { text.split(",").len() - 1 }
+fn end_app(server: i32) needs { k.Sys } {
+    let _ = k.Sys.kill(server, 9)
+    probe.leave()
+}
+
+test "nobody outside is reached unless that is allowed" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(false)
+            probe.must("refused", load_now("GET", "http://localhost:$port/") == "-1004")
+            probe.must("no connection was tried", k.r64(world.HOST_LINKS) == 0)
+            end_app(server)
+        }
+    } }
+}
+
+test "only this machine's own names lead outside" {
+    for other in ["2130706433", "localhost.", "192.0.2.1", "::ffff:127.0.0.1", "fe80::1"] { assert !is_host_name(other) }
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            start_app(true)
+            for (url, error) in [("http://192.0.2.1/", "-1009"), ("http://127.0.0.2/", "-1004"), ("http://example.com/", "-1009"), ("https://localhost/", "-1004"), ("http://user@192.0.2.1:80/localhost", "-1009"), ("http://localhost:1/", "-1004")] {
+                probe.must(url, load_now("GET", url) == error)
+            }
+            probe.leave()
+        }
+    } }
+}
+
+test "a server outside is asked and answers" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            probe.must("GET", load_now("GET", "http://localhost:$port/") == "200 GET ")
+            for m in ["POST", "PUT", "PATCH", "DELETE"] { probe.must(m, load_now(m, "http://127.0.0.1:$port/x", "{\"a\":1}") == "200 $m {\"a\":1}") }
+            probe.must("HEAD", load_now("HEAD", "http://127.0.0.1:$port/") == "200 ")
+            // 300 ms are 300 ms for the app, too, and nothing is over before that.
+            let began = sched.now()
+            probe.must("slow", load_now("GET", "http://127.0.0.1:$port/slow") == "200 GET ")
+            let took = (sched.now() - began) / MILLI
+            probe.must("in its own time: $took ms", took >= 300 && took < 2000)
+            probe.must("nothing is left", k.r64(world.HOST_LINKS) == 0)
+            end_app(server)
+        }
+    } }
+}
+
+test "a network that is gone breaks what was open" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let reader = new_reader()
+            let stream = start_load("GET", "http://localhost:$port/events", "", reader)
+            let slow = start_load("GET", "http://localhost:$port/slow")
+            sched.run(sched.now() + 150 * MILLI)
+            probe.must("open", k.r64(reader) != 0 && slot(stream, T_STATE) == T_RUNNING && slot(slow, T_STATE) == T_RUNNING)
+            // What `nav.Disruption.NetworkBlip` does.
+            kits.phone.set_online(false)
+            sched.run(sched.now() + 100 * MILLI)
+            probe.must("the stream is broken: ${loaded_text(stream)}", loaded_text(stream) == "-1005" && loaded_text(slow) == "-1005")
+            probe.must("nobody is asked", load_now("GET", "http://localhost:$port/") == "-1009")
+            sched.run(sched.now() + 900 * MILLI)
+            kits.phone.set_online(true)
+            probe.must("back again", load_now("GET", "http://localhost:$port/") == "200 GET ")
+            end_app(server)
+        }
+    } }
+}
+
+test "of two copies the first keeps its stream, and the other can open one" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let reader = new_reader()
+            let t = start_load("GET", "http://localhost:$port/events", "", reader)
+            sched.run(sched.now() + 200 * MILLI)
+            let h = objc.retain(k.r64(reader))
+            let first = stream_text(h)
+            probe.must("a stream", counts_from(first, 0))
+            // This one is on its way, and nothing of it has come.
+            let slow = start_load("GET", "http://localhost:$port/slow")
+            sched.run(sched.now() + 100 * MILLI)
+            let sent = start_load("POST", "http://localhost:$port/slow", "once")
+            sched.run(sched.now() + 100 * MILLI)
+            let (out, in) = socket.pipe(true)
+            for lives in [true, false] {
+                if (if lives { snapshot.split_beside() } else { snapshot.split() }) == 0 {
+                    if lives {
+                        sched.run(sched.now() + 20 * MILLI)
+                        probe.must("lost: ${loaded_text(t)}", loaded_text(t) == "-1005" && end_of_stream(h) != 0)
+                        finish_load(slow, 2000)
+                        probe.must("asked again: ${loaded_text(slow)}", loaded_text(slow) == "200 GET ")
+                        probe.must("not sent twice", loaded_text(sent) == "-1005")
+                        let own = new_reader()
+                        let _ = start_load("GET", "http://localhost:$port/events", "", own)
+                        sched.run(sched.now() + 200 * MILLI)
+                        probe.must("a stream of its own", k.r64(own) != 0 && counts_from(stream_text(k.r64(own)), 0))
+                    } else {
+                        // Only looks: nothing has changed for it, and it never waits.
+                        probe.must("as it was", loaded_text(t) == "not yet" && loaded_text(slow) == "not yet" && !has_host_links())
+                    }
+                    let _ = k.Sys.write_bytes(in, [1u8])
+                    probe.leave()
+                }
+            }
+            let _ = k.Sys.close(in)
+            sched.run(sched.now() + 300 * MILLI)
+            let more = stream_text(h)
+            probe.must("it goes on, and nothing is missing", counts_from(more, how_many(first)))
+            finish_load(slow, 2000)
+            finish_load(sent, 2000)
+            probe.must("so do the others", loaded_text(slow) == "200 GET " && loaded_text(sent) == "200 POST once")
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            while !(socket.read(out, mut b) is .End) {}
+            probe.must("both copies are well", b.len() == 2)
+            let before = sched.enter_main()
+            cancel_task(t)
+            sched.leave_main(before)
+            sched.run(sched.now() + 10 * MILLI)
+            probe.must("stopped", loaded_text(t) == "-999" && k.r64(world.HOST_LINKS) == 0)
+            end_app(server)
+        }
+    } }
+}
+
+test "a host that must not wait gets the CPU back" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let t = start_load("GET", "http://localhost:$port/slow")
+            sched.run(sched.now() + 100 * MILLI)
+            let (clock, real) = (sched.now(), std.perf.now_ns())
+            probe.must("not done", !sched.run_for(clock + 1000 * MILLI, 20 * MILLI) && has_host_links())
+            let took = std.perf.now_ns() - real
+            probe.must("in time", took >= 20 * MILLI && took < 100 * MILLI && sched.now() > clock && sched.now() <= clock + took)
+            clock = sched.now()
+            // Whoever keeps the app's clock beside the real one himself.
+            k.w64(world.UNPACED, 1)
+            real = std.perf.now_ns()
+            probe.must("beside the real clock nobody waits", sched.run_for(clock + 50 * MILLI, 20 * MILLI) && sched.now() == clock + 50 * MILLI && std.perf.now_ns() - real < 20 * MILLI)
+            k.w64(world.UNPACED, 0)
+            finish_load(t, 1000)
+            probe.must("done", loaded_text(t) == "200 GET ")
+            end_app(server)
+        }
+    } }
+}
+
+/// Opens a stream and answers its task and the handle it can be read from, once it has said its first word.
+fn listen_to(url: str) -> (u64, u64) needs { guest.App } {
+    let reader = new_reader()
+    let t = start_load("GET", url, "", reader)
+    let until = sched.now() + 3000 * MILLI
+    while k.r64(reader) == 0 && sched.now() < until { sched.run(sched.now() + MILLI) }
+    probe.must("a stream", k.r64(reader) != 0)
+    let h = objc.retain(k.r64(reader))
+    let said = ""
+    while said.is_empty() && sched.now() < until {
+        sched.run(sched.now() + MILLI)
+        said = stream_text(h)
+    }
+    probe.must("its first word: $said", said == "0,")
+    (t, h)
+}
+fn real_ms(from: u64) -> u64 { (std.perf.now_ns() - from) / MILLI }
+
+test "a stream that is only open does not hold the clock" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let (t, h) = listen_to("http://localhost:$port/every/60000")
+            sched.pass_for(false)
+            let (clock, real) = (sched.now(), std.perf.now_ns())
+            // As an app is brought to rest: in steps.
+            for _ in 0..400u64 { sched.run(sched.now() + 50 * MILLI) }
+            probe.must("20 seconds in ${real_ms(real)} ms", sched.now() == clock + 20_000 * MILLI && real_ms(real) < 1000)
+            // An answer that is under way does hold it, stream or not.
+            let slow = start_load("GET", "http://localhost:$port/slow")
+            real = std.perf.now_ns()
+            finish_load(slow, 3000)
+            probe.must("answered: ${loaded_text(slow)}", loaded_text(slow) == "200 GET " && real_ms(real) >= 250)
+            probe.must("still open", loaded_text(t) == "not yet" && end_of_stream(h) == 0)
+            end_app(server)
+        }
+    } }
+}
+
+test "many requests at once do not find the door shut" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let real = std.perf.now_ns()
+            let all = [start_load("GET", "http://localhost:$port/slow") for _ in 0..40u64]
+            for t in all { finish_load(t, 5000) }
+            for t in all { probe.must("answered: ${loaded_text(t)}", loaded_text(t) == "200 GET ") }
+            probe.must("all in ${real_ms(real)} ms", real_ms(real) < 900)
+            end_app(server)
+        }
+    } }
+}
+
+test "whoever lets time pass hears a stream as soon as it speaks" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let (_, h) = listen_to("http://localhost:$port/every/400")
+            // The clock is far ahead, and then somebody begins to wait.
+            sched.pass_for(false)
+            sched.run(sched.now() + 5000 * MILLI)
+            sched.pass_for(true)
+            let (clock, real) = (sched.now(), std.perf.now_ns())
+            let said = ""
+            while said.is_empty() && sched.now() < clock + 3000 * MILLI {
+                sched.run(sched.now() + 10 * MILLI)
+                said = stream_text(h)
+            }
+            let (app, took) = ((sched.now() - clock) / MILLI, real_ms(real))
+            probe.must("“$said” after $took ms, $app for the app", said == "1," && took < 1000 && app <= took + 450)
+            end_app(server)
+        }
+    } }
+}
+
+test "a silent server is waited for only so long" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let (t, _) = listen_to("http://localhost:$port/alive/1000")
+            sched.pass_for(true)
+            let (clock, real) = (sched.now(), std.perf.now_ns())
+            for _ in 0..250u64 { sched.run(sched.now() + 100 * MILLI) }
+            probe.must("25 seconds in ${real_ms(real)} ms", sched.now() == clock + 25_000 * MILLI && real_ms(real) >= 2500 && real_ms(real) < 6000)
+            probe.must("still open", loaded_text(t) == "not yet")
+            end_app(server)
+        }
+    } }
+}
+
+test "however far the clock leaps, a server that is alive can say so, and one that is not is given up" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            // A request gives up after 60 seconds of silence.
+            let (alive, _) = listen_to("http://localhost:$port/every/500")
+            sched.pass_for(false)
+            let real = std.perf.now_ns()
+            sched.run(sched.now() + 200_000 * MILLI)
+            probe.must("alive after ${real_ms(real)} ms", loaded_text(alive) == "not yet" && real_ms(real) < 10_000)
+            let before = sched.enter_main()
+            cancel_task(alive)
+            sched.leave_main(before)
+            let (dead, _) = listen_to("http://localhost:$port/every/60000")
+            real = std.perf.now_ns()
+            sched.run(sched.now() + 61_000 * MILLI)
+            probe.must("${loaded_text(dead)} after ${real_ms(real)} ms", loaded_text(dead) == "-1001" && real_ms(real) < 10_000)
+            end_app(server)
+        }
+    } }
+}
+
+test "a copy, and a phone whose network was gone, have a new stream at once" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        if probe.enter() {
+            let (server, port) = new_server()
+            start_app(true)
+            let url = "http://localhost:$port/every/60000"
+            let (t, h) = listen_to(url)
+            let (out, in) = socket.pipe(true)
+            if snapshot.split_beside() == 0 {
+                sched.pass_for(false)
+                let real = std.perf.now_ns()
+                sched.run(sched.now() + 10 * MILLI)
+                probe.must("lost: ${loaded_text(t)}", loaded_text(t) == "-1005" && end_of_stream(h) != 0)
+                // As long as an app waits before it tries again.
+                sched.run(sched.now() + 1500 * MILLI)
+                let _ = listen_to(url)
+                probe.must("again after ${real_ms(real)} ms", real_ms(real) < 500)
+                let _ = k.Sys.write_bytes(in, [1u8])
+                probe.leave()
+            }
+            let _ = k.Sys.close(in)
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            while !(socket.read(out, mut b) is .End) {}
+            probe.must("the copy is well", b.len() == 1 && loaded_text(t) == "not yet")
+            sched.pass_for(false)
+            kits.phone.set_online(false)
+            sched.run(sched.now() + 100 * MILLI)
+            probe.must("broken: ${loaded_text(t)}", loaded_text(t) == "-1005")
+            kits.phone.set_online(true)
+            let real = std.perf.now_ns()
+            sched.run(sched.now() + 1500 * MILLI)
+            let _ = listen_to(url)
+            probe.must("back after ${real_ms(real)} ms", real_ms(real) < 500)
+            end_app(server)
+        }
+    } }
+}

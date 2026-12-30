@@ -1,5 +1,5 @@
 /// Loading URLs: NSURLRequest, NSURLSession and its tasks. The simulated phone has no network but to
-/// servers within the app (`fnd_http.blood`), so a task for another web address ends the way it does on a phone in flight mode; files and `data:`
+/// servers within the app (`fnd_http.blood`), and to those of this machine if that is allowed (`fnd_host_links.blood`), so a task for another web address ends the way it does on a phone in flight mode; files and `data:`
 /// URLs load.
 ///
 ///     NSURLRequest          +8 URL   +16 method   +24 headers   +32 body   +40 timeout   +48 policy
@@ -28,6 +28,12 @@ const T_WAY: u64 = 14
 const T_LOADER: u64 = 15
 const T_BODY: u64 = 16
 const T_CURRENT: u64 = 19
+/// For an answer that is handed on as it comes, see `fnd_arriving.blood`: how the task gets it ([[T_WHOLE]] and
+/// the ones after it), and 1 and what the delegate said to the response, or 0 before that. Web sockets have the two words before.
+const T_HOW: u64 = 22
+const T_ANSWER: u64 = 23
+/// 1 if somebody wants to read while it comes: `URLSession.bytes(for:)`.
+const T_STREAM: u64 = 24
 
 // NSURLSessionTaskState.
 const T_RUNNING: u64 = 0
@@ -265,8 +271,8 @@ priv fn finish_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
         parts = if own { items(slot(t, T_BODY)) } else { [slot(kept, 2)] }
         let all: Vec<u8> = []
         for p in parts { all.push_bytes(data_bytes(p)) }
-        put(t, T_RECEIVED, all.len())
-        if slot(t, 4) == 0 {
+        if !is_shown(t) { put(t, T_RECEIVED, all.len()) }
+        if slot(t, 4) == 0 && !is_shown(t) {
             data = objc.autorelease(new_data(all))
             response = slot(t, 5)
         }
@@ -364,7 +370,7 @@ priv fn downloaded(data: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
 priv fn resume(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     if slot(t, T_STATE) != T_SUSPENDED { return }
     put(t, T_STATE, T_RUNNING)
-    if slot(t, T_WAY) == ON_THE_WAY { return }
+    if slot(t, T_WAY) == ON_THE_WAY { return go_on_loading(t) }
     put(t, T_WAY, ON_THE_WAY)
     dispatch.after_function(dispatch.global(0), DELAY, stubs.import(loading_number(.Arrived)), objc.retain(t))
 }
@@ -384,11 +390,16 @@ priv fn arrived(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     hand_over(t)
 }
 
+/// The queue on which a task's session wants to be told, or 0 if it does not care.
+priv fn delegate_queue(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let queue = slot(slot(t, 1), 3)
+    if queue == 0 { 0 } else if queue == single(MAIN_OPERATIONS) { dispatch.main_queue() } else { slot(queue, 3) }
+}
+
 /// Everything is there: tells whoever waits for the task, on the delegate queue.
 priv fn hand_over(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
-    let queue = slot(slot(t, 1), 3)
     // What a web socket has said before must be heard before.
-    let on = if slot(t, T_KIND) == SOCKET_TASK && slot(t, S_STATE) != S_NEW { socket_queue(t) } else if queue == 0 { 0 } else if queue == single(MAIN_OPERATIONS) { dispatch.main_queue() } else { slot(queue, 3) }
+    let on = if slot(t, T_KIND) == SOCKET_TASK && slot(t, S_STATE) != S_NEW { socket_queue(t) } else { delegate_queue(t) }
     if on != 0 { dispatch.async_function(on, stubs.import(loading_number(.Finish)), t) } else {
         finish_task(t)
         end_session(slot(t, 1))
@@ -403,6 +414,7 @@ priv fn cancel_task(t: u64) needs { std.Unsafe, k.Sys, k.Call } {
     put(t, T_STATE, T_CANCELING)
     let socket = objc.associated(t, objc.sel("__socket"))
     if socket != 0 { close_handle(socket) }
+    go_on_loading(t)
     // One that never started has nobody on the way who would finish it.
     if waiting { dispatch.async_function(dispatch.global(0), stubs.import(loading_number(.Arrived)), objc.retain(t)) }
 }
@@ -448,15 +460,17 @@ priv enum LoadFn {
     None, Arrived, Finish, SocketNews, Nothing, Itself, Word(u64), SetCopy(u64), Number(u64), SetNumber(u64), Real, SetReal,
     RNew, RInit, RInitPolicy, RCopy, RMutable, RHeader, RSetHeader, RAddHeader, RSetHeaders, RPage, RSetPage, RStream, RSetStream,
     CDefault, CCopy, SShared, SNew, SNewDelegate, SData, SDownload, SUpload, SUploadPlain, SDataPlain, SDownloadPlain, SInvalidate, STasks, STasksByKind, SFlush, SResume,
-    TResume, TCancel, TSuspend, TProgress, TSetDelegate, TPriority, TSetPriority, TCurrent, TCancelForLater, Decided, OName, Charset, OInit, OHeader, StatusText
+    TResume, TCancel, TSuspend, TProgress, TSetDelegate, TPriority, TSetPriority, TCurrent, TCancelForLater, Decided, Allowed, Tell, OName, Charset, OInit, OHeader, StatusText
 }
 
-const LOAD_TABLE: [(str, LoadFn); 113] = [
+const LOAD_TABLE: [(str, LoadFn); 115] = [
     ("", .None)
     ("", .Arrived)
     ("", .SocketNews)
     ("", .Finish)
     ("", .Decided)
+    ("", .Allowed)
+    ("", .Tell)
     ("+[NSURLRequest requestWithURL:]", .RNew)
     ("+[NSURLRequest requestWithURL:cachePolicy:timeoutInterval:]", .RNew)
     ("-[NSURLRequest initWithURL:]", .RInit)
@@ -675,8 +689,17 @@ pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call }
         .SDataPlain => f.ret(new_task(me, f.x(2), DATA_TASK, 0))
         .SDownload => f.ret(new_task(me, f.x(2), DOWNLOAD_TASK, f.x(3)))
         .SDownloadPlain => f.ret(new_task(me, f.x(2), DOWNLOAD_TASK, 0))
-        .SUpload => f.ret(new_task(me, f.x(2), UPLOAD_TASK, f.x(4)))
-        .SUploadPlain => f.ret(new_task(me, f.x(2), UPLOAD_TASK, 0))
+        .SUpload => {
+            let t = new_task(me, f.x(2), UPLOAD_TASK, f.x(4))
+            keep_upload(t, f.x(3))
+            f.ret(t)
+        }
+        .SUploadPlain => {
+            let t = new_task(me, f.x(2), UPLOAD_TASK, 0)
+            // One that is streamed has no other body than the request's.
+            if !LOAD_TABLE[index].0.contains("Streamed") { keep_upload(t, f.x(3)) }
+            f.ret(t)
+        }
         .SInvalidate => {
             if LOAD_TABLE[index].0.contains("AndCancel") { for t in running(me, .None) { cancel_task(t) } }
             put(me, 7, 1)
@@ -705,6 +728,8 @@ pub fn call_load(index: u64, f: frame.Frame) needs { std.Unsafe, k.Sys, k.Call }
             if f.x(2) != 0 { let _ = guest.call(k.r64(f.x(2) + 16), f.x(2), 0, 0, 0) }
         }
         .Decided => k.w64(swift.flow.about(me), f.x(1))
+        .Allowed => was_answered(swift.flow.about(me), f.x(1))
+        .Tell => tell_message(me)
         // `text/html; charset=UTF-8` says utf-8.
         .Charset => {
             let said = std.text.ascii_lower_str(text(header(slot(me, 3), string("Content-Type"))))

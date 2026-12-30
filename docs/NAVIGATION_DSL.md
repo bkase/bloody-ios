@@ -65,6 +65,10 @@ workspace.blood: ["sim", "draw", "viewer", "viewer/page", "nav", "nav_sim", "nav
 
 ## 3. Daemon Control Wire Protocol (`bloody daemon APP --socket PATH`)
 
+`--arg WORD` and `--env NAME=VALUE`, each as often as needed, give the app launch arguments and an environment;
+`nav_sim.Daemon.With(APP, ARGS, ENV)` starts a daemon like that. They show in the list of processes: what is secret
+belongs in `BLOODY_ENV`, which a daemon takes over from whoever starts it, like `BLOODY_ARGS` and `BLOODY_HOST_LOOPBACK`.
+
 Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length + `u8` kind + payload; JSON or compact little-endian binary):
 
 | Kind | Direction | Name | Payload / Semantics |

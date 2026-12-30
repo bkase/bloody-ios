@@ -1,0 +1,494 @@
+/// Answers over HTTP from servers of this machine's, if the app may reach those; `fnd_host_links.blood` has the connections.
+///
+/// Unlike an answer from within the app such a one is handed on as it comes, because it may never end: to a
+/// delegate, response first, then every piece on the session's queue, one after the other; or to a Swift
+/// task that reads `URLSession.bytes(for:)`. Whoever wants all of it at once gets that.
+///
+/// The thread of the app that loads a task does everything here. So a copy of the app has all there is to
+/// know about its loads, except the connections: a load of which nothing was handed on yet is asked for again
+/// if that does no harm, and any other fails as if the connection were lost.
+namespace foundation
+
+// How a task gets what comes: T_HOW.
+const T_WHOLE: u64 = 0
+/// The delegate has got everything but the end.
+const T_PIECES: u64 = 1
+/// Somebody reads from a handle.
+const T_READ: u64 = 2
+
+/// How many bytes may lie in a stream that nobody reads before the server has to wait.
+const STREAM_ROOM: u64 = 131_072
+/// What a request and a session's configuration say that say nothing.
+const USUAL_PATIENCE: f64 = 60.0
+
+// ---- bodies ----
+
+@derive(Copy, Eq, Show)
+priv enum Part { Size, Data, After, Trailer, UntilClosed, Over, Broken }
+
+/// Takes the body of an answer out of what comes, in whatever pieces it does.
+pub struct Body {
+    part: Part
+    /// How much of this piece, or of all, is to come.
+    left: u64
+    in_pieces: bool
+    /// The beginning of a line that has not come to its end.
+    line: Vec<u8>
+}
+
+/// What to expect after the head of an answer to a request of this kind.
+pub fn Body.after(a: Answer, method: str) -> Body {
+    let whole = Body { part: .Over, left: 0, in_pieces: false, line: [] }
+    if method == "HEAD" || a.status == 204 || a.status == 304 { return whole }
+    if std.text.ascii_lower_str(a.head("transfer-encoding") ?? "").contains("chunked") { return Body { part: .Size, left: 0, in_pieces: true, line: [] } }
+    let .Some(said) = a.head("content-length") else { return Body { part: .UntilClosed, left: 0, in_pieces: false, line: [] } }
+    let size: Option<u64> = try std.num.parse_u64(said)
+    let .Some(n) = size else { return Body { part: .Broken, left: 0, in_pieces: false, line: [] } }
+    if n == 0 { whole } else { Body { part: .Data, left: n, in_pieces: false, line: [] } }
+}
+
+/// Takes in what has come and answers what of it is the body's.
+pub fn Body.take(mut b: Body, from: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < from.len() {
+        match b.part {
+            .UntilClosed => {
+                out.push_bytes(from[at..])
+                return out
+            }
+            .Data => {
+                let n = std.num.min(b.left, from.len() - at)
+                out.push_bytes(from[at..(at + n)])
+                at += n
+                b.left -= n
+                if b.left == 0 { b.part = if b.in_pieces { .After } else { .Over } }
+            }
+            .Size | .After | .Trailer => {
+                let c = from[at]
+                at += 1
+                if c != 10 {
+                    if b.line.len() == LONGEST_LINE { b.part = .Broken } else { b.line.push(c) }
+                    continue
+                }
+                if b.line.len() > 0 && b.line[b.line.len() - 1] == 13 { b.line.truncate(b.line.len() - 1) }
+                b.end_line()
+                b.line = []
+            }
+            .Over | .Broken => return out
+        }
+    }
+    out
+}
+const LONGEST_LINE: u64 = 8192
+
+priv fn Body.end_line(mut b: Body) {
+    match b.part {
+        .Size => {
+            let .Some(n) = piece_size(b.line) else {
+                b.part = .Broken
+                return
+            }
+            b.left = n
+            b.part = if n == 0 { .Trailer } else { .Data }
+        }
+        .After => b.part = if b.line.is_empty() { .Size } else { .Broken }
+        .Trailer => if b.line.is_empty() { b.part = .Over }
+        _ => {}
+    }
+}
+/// The hexadecimal number in front of a piece; what may follow it means nothing to us.
+priv fn piece_size(line: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for x in line {
+        let c = x.to_u64()
+        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else if c == 59 || c == 32 || c == 9 { break } else { return .None }
+        if digits == 15 { return .None }
+        n = n * 16 + v
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(n) }
+}
+
+/// Is there nothing more to come? `closed` says that the server has hung up.
+pub fn Body.is_over(b: Body, closed: bool) -> bool { b.part == Part.Over || closed && b.part == Part.UntilClosed }
+pub fn Body.is_broken(b: Body) -> bool { b.part == Part.Broken }
+
+// ---- loading ----
+
+/// What came of waiting for a server.
+@derive(Copy, Eq, Show)
+priv enum Came {
+    Good
+    /// The server has said all it had to say.
+    End
+    /// The connection broke.
+    Lost
+    /// The time was over.
+    Late
+    /// This process is a copy; the connection is the other one's.
+    Parted
+    /// The app has stopped the task.
+    Stopped
+}
+
+/// How long a server may say nothing, in nanoseconds of the app's clock: what the request says, or else the
+/// session.
+priv fn patience_of(t: u64, request: u64) -> u64 needs { std.Unsafe } {
+    let own = k.rf64(request + 40)
+    let configuration = slot(slot(t, 1), 1)
+    let seconds = if own == USUAL_PATIENCE && configuration != 0 { k.rf64(configuration + 9 * 8) } else { own }
+    if seconds > 0.0 && seconds < 1.0e6 { (seconds * 1.0e9).to_u64() } else { world.FOREVER }
+}
+
+/// A delegate is given a long answer in pieces, none longer than this.
+const MOST_AT_ONCE: u64 = 0x1_0000
+
+/// Waits for a server to say something and puts it onto the end of `into`.
+priv fn hear_more(h: u64, mut into: std.bytes.Bytes, patience: u64) -> Came needs { std.Unsafe, k.Sys, k.Call } {
+    let deadline = sched.now().saturating_add(patience)
+    expect_more(h)
+    let in_time = true
+    while in_time && is_dry_socket(h) { in_time = sched.block(slot(h, 1), deadline) }
+    expect_no_more(h)
+    // Whoever stops a task closes its socket.
+    if slot(h, 3) == 0 { return .Stopped }
+    let part = take_arrived(h, MOST_AT_ONCE)
+    if !part.is_empty() {
+        into.push_bytes(part)
+        return .Good
+    }
+    if !in_time { return .Late }
+    match k.r64(slot(h, 3) + SO_WHY) {
+        PARTED => .Parted
+        WAS_CUT => .Lost
+        _ => .End
+    }
+}
+
+/// What came of asking a server once.
+@derive(Copy, Eq)
+priv enum Asked {
+    Done
+    /// This is a copy of the app that has asked, and has to ask itself. Nobody knows of an answer yet, and no harm is
+    /// done by asking once more.
+    Again
+    /// The task has another request now.
+    Moved
+}
+
+/// One request of a task to a server of this machine's, over the socket `h`, and its answer. Unless there is more to ask, the
+/// answer is there afterwards, or what went wrong, or both have been handed on already.
+priv fn ask_host(t: u64, h: u64, last: bool) -> Asked needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, T_BODY) == 0 { put(t, T_BODY, new_mutable_array(1)) }
+    // Whoever stops the task closes the socket.
+    objc.set_associated(t, objc.sel("__socket"), h, 1)
+    let how = talk(t, h, last)
+    objc.set_associated(t, objc.sel("__socket"), 0, 1)
+    close_handle(h)
+    objc.release(h)
+    if slot(t, T_STATE) == T_CANCELING { .Done } else { how }
+}
+
+priv fn talk(t: u64, h: u64, last: bool) -> Asked needs { std.Unsafe, k.Sys, k.Call } {
+    let request = current_request(t)
+    let url = slot(request, 1)
+    let method = if slot(request, 2) == 0 { "GET" } else { text(slot(request, 2)) }
+    let patience = patience_of(t, request)
+    let body = body_to_send(t, request)
+    let message = http_request(t, request, "", body)
+    let at = heap.alloc(message.len())
+    k.put_bytes(at, message)
+    // It may be lost by now, which is found out when nothing comes back.
+    let sent = socket_send(h, at, message.len(), 0, .None)
+    heap.free(at)
+    if sent is .Ok(_) && !body.is_empty() {
+        expect_no_more(h)
+        tell_delegate(t, BODY_WENT, body.len())
+    }
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let answer: Option<Answer> = .None
+    while answer is .None {
+        let came = hear_more(h, mut raw, patience)
+        if came != Came.Good { return broken(t, url, method, if came == Came.End { .Lost } else { came }) }
+        while answer is .None {
+            let a = read_answer(raw) ?? break
+            raw.consume(a.length)
+            if a.status == 0 || a.status == 101 { return broken(t, url, method, .Lost) }
+            if a.status >= 200 { answer = .Some(a) }
+        }
+        if answer is .None && raw.len() > LONGEST_HEAD { return broken(t, url, method, .Lost) }
+    }
+    let a = answer ?? return .Done
+    let response = http_response(url, a)
+    if moves(a) is .Some(where) {
+        if last {
+            put(t, 4, load_error(url, TOO_MANY_WAYS, "too many HTTP redirects"))
+            return .Done
+        }
+        if follow_move(t, request, response, a.status, where) {
+            let now = current_request(t)
+            if slot(now, 2) != 0 && text(slot(now, 2)) != method { objc.set_associated(t, objc.sel("__upload"), 0, 1) }
+            return .Moved
+        }
+    }
+    keep(t, 5, response)
+    let rest = Body.after(a, method)
+    if a.status == 200 && is_event_stream(a) { now_streams(h, patience) }
+    hand_on(t, h, url, mut rest, mut raw, patience)
+    .Done
+}
+const LONGEST_HEAD: u64 = 0x10_0000
+/// Are these only comments, lines that begin with a colon? In a stream of events they mean nothing, and servers
+/// send them so that nobody takes them for dead.
+fn is_sign_of_life(part: [u8]) -> bool {
+    let first = true
+    for c in part {
+        if first && c != 58 && c != 10 && c != 13 { return false }
+        first = c == 10 || c == 13
+    }
+    true
+}
+
+/// Without an answer: again, or never.
+priv fn broken(t: u64, url: u64, method: str, came: Came) -> Asked needs { std.Unsafe, k.Sys, k.Call } {
+    if came == Came.Parted && (method == "GET" || method == "HEAD") { return .Again }
+    if came != Came.Stopped { put(t, 4, why_broken(url, came)) }
+    .Done
+}
+priv fn why_broken(url: u64, came: Came) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    match came {
+        .Stopped => load_error(url, CANCELLED_ERROR, "cancelled")
+        .Late => load_error(url, TIMED_OUT, "The request timed out.")
+        _ => load_error(url, LOST, "The network connection was lost.")
+    }
+}
+
+/// Gives what a server says to whoever wants it, as it comes, until the end.
+priv fn hand_on(t: u64, h: u64, url: u64, mut body: Body, mut raw: std.bytes.Bytes, patience: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let whole = new_mutable_data(0)
+    let to = begin_handing_on(t)
+    let how = slot(t, T_HOW)
+    let came = if how == T_PIECES && !is_welcome(t) { Came.Stopped } else { Came.Good }
+    let refused = came == Came.Stopped && slot(t, T_STATE) != T_CANCELING
+    while came == Came.Good {
+        let pool = objc.pool_push()
+        let part = body.take(raw)
+        raw.clear()
+        if part.len() > 0 {
+            if !is_sign_of_life(part) { heard_event(h) }
+            put(t, T_RECEIVED, slot(t, T_RECEIVED) + part.len())
+            let d = objc.autorelease(new_data(part))
+            match how {
+                T_PIECES => tell_delegate(t, DATA_CAME, d)
+                T_READ => write_bytes(to, data_at(d), data_length(d))
+                _ => splice_data(whole, slot(whole, 1), 0, data_at(d), data_length(d))
+            }
+        }
+        objc.pool_pop(pool)
+        if slot(t, T_STATE) == T_CANCELING { came = .Stopped; break }
+        if body.is_over(false) { break }
+        if body.is_broken() { came = .Lost; break }
+        // The server waits while the app has stopped the task for now, or does not read.
+        while slot(t, T_STATE) == T_SUSPENDED || how == T_READ && slot(t, T_STATE) == T_RUNNING && slot(slot(slot(to, 1), 1), 1) >= STREAM_ROOM { let _ = sched.block(t, world.FOREVER) }
+        came = hear_more(h, mut raw, patience)
+        if came == Came.End {
+            if !body.is_over(true) { came = .Lost }
+            break
+        }
+    }
+    let good = came == Came.Good || came == Came.End
+    if !good && (refused || slot(t, T_STATE) != T_CANCELING) { put(t, 4, why_broken(url, came)) }
+    if how == T_READ {
+        if !good { objc.set_associated(slot(to, 1), objc.sel("__error"), objc.autorelease(why_broken(url, came)), 1) }
+        close_handle(to)
+        objc.release(to)
+    }
+    if how == T_WHOLE && good { push(slot(t, T_BODY), whole) }
+    objc.release(whole)
+}
+
+/// Finds out who wants what comes, and shows them the response. Answers the handle to write to, if it is one.
+priv fn begin_handing_on(t: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, T_STREAM) != 0 && slot(t, 3) != 0 {
+        let c = new(CHANNEL)
+        put(c, 1, new_mutable_data(0))
+        let from = new_handle(c, ON_CHANNEL, MAY_READ)
+        let to = new_handle(objc.retain(c), ON_CHANNEL, MAY_WRITE)
+        objc.set_associated(from, objc.sel("__task"), t, 1)
+        put(t, T_HOW, T_READ)
+        tell_delegate(t, READER_COMES, from)
+        objc.release(from)
+        return to
+    }
+    let delegate = task_delegate(t)
+    let pieces = slot(t, 3) == 0 && slot(t, T_KIND) != DOWNLOAD_TASK && (objc.answers(delegate, objc.sel(HAS_RESPONSE)) || objc.answers(delegate, objc.sel(HAS_DATA)))
+    put(t, T_HOW, if pieces { T_PIECES } else { T_WHOLE })
+    0
+}
+const HAS_RESPONSE: str = "URLSession:dataTask:didReceiveResponse:completionHandler:"
+const HAS_DATA: str = "URLSession:dataTask:didReceiveData:"
+const HAS_SENT: str = "URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:"
+
+/// Shows the delegate the response and waits for it to say whether it wants the rest, however long it thinks.
+priv fn is_welcome(t: u64) -> bool needs { std.Unsafe, k.Sys, k.Call } {
+    if !objc.answers(task_delegate(t), objc.sel(HAS_RESPONSE)) { return slot(t, T_STATE) != T_CANCELING }
+    put(t, T_ANSWER, 0)
+    tell_delegate(t, HAS_ANSWER, 0)
+    while slot(t, T_ANSWER) == 0 && slot(t, T_STATE) != T_CANCELING { let _ = sched.block(t, world.FOREVER) }
+    // NSURLSessionResponseCancel is 0.
+    slot(t, T_ANSWER) > 1
+}
+/// The delegate has said it. That may be much later, from any thread, and only the first time counts.
+priv fn was_answered(t: u64, what: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    if slot(t, T_ANSWER) != 0 { return }
+    put(t, T_ANSWER, 1 + (what & 3))
+    let _ = sched.wake(t, world.FOREVER)
+    objc.release(t)
+}
+
+/// Whatever keeps a task from going on may be over.
+priv fn go_on_loading(t: u64) needs { std.Unsafe, k.Sys } {
+    if k.r64(world.HOST_LOOPBACK) == 0 { return }
+    let _ = sched.wake(t, world.FOREVER)
+}
+
+/// Has the delegate, or whoever reads, been given what came already?
+priv fn is_shown(t: u64) -> bool needs { std.Unsafe } { slot(t, T_HOW) != T_WHOLE }
+
+priv fn task_delegate(t: u64) -> u64 needs { std.Unsafe } { if slot(t, 6) != 0 { slot(t, 6) } else { slot(slot(t, 1), 2) } }
+
+// ---- telling ----
+
+// What a message for the delegate's queue is about.
+const HAS_ANSWER: u64 = 0
+const DATA_CAME: u64 = 1
+const BODY_WENT: u64 = 2
+const READER_COMES: u64 = 3
+
+// A message, a block of the heap that is also what its sender waits on: the task, what, with what, done?
+const M_TASK: u64 = 0
+const M_WHAT: u64 = 8
+const M_WITH: u64 = 16
+const M_DONE: u64 = 24
+const M_BYTES: u64 = 32
+
+/// Tells something on the session's queue, and waits until that is done: so everything has its order, and a
+/// server is read from no faster than the app takes it.
+priv fn tell_delegate(t: u64, what: u64, with: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let m = heap.zalloc(M_BYTES)
+    k.w64(m + M_TASK, t)
+    k.w64(m + M_WHAT, what)
+    k.w64(m + M_WITH, with)
+    let on = delegate_queue(t)
+    if on == 0 { tell_message(m) } else {
+        dispatch.async_function(on, stubs.import(loading_number(.Tell)), m)
+        while k.r64(m + M_DONE) == 0 { let _ = sched.block(m, world.FOREVER) }
+    }
+    heap.free(m)
+}
+priv fn tell_message(m: u64) needs { std.Unsafe, k.Sys, k.Call } {
+    let (t, with) = (k.r64(m + M_TASK), k.r64(m + M_WITH))
+    let (delegate, session) = (task_delegate(t), slot(t, 1))
+    let what = k.r64(m + M_WHAT)
+    // One that was stopped in the meantime says nothing but that.
+    if slot(t, T_STATE) != T_CANCELING || what == READER_COMES {
+        match what {
+            HAS_ANSWER => {
+                let b = swift.flow.block(stubs.import(loading_number(.Allowed)), objc.retain(t))
+                let _ = guest.call8(stubs.MSG_SEND, [delegate, objc.sel(HAS_RESPONSE), session, t, slot(t, 5), b, 0, 0])
+                objc_api.block_release(b)
+            }
+            DATA_CAME => if objc.answers(delegate, objc.sel(HAS_DATA)) { let _ = guest.call8(stubs.MSG_SEND, [delegate, objc.sel(HAS_DATA), session, t, with, 0, 0, 0]) }
+            BODY_WENT => if objc.answers(delegate, objc.sel(HAS_SENT)) { let _ = guest.call8(stubs.MSG_SEND, [delegate, objc.sel(HAS_SENT), session, t, with, with, with, 0]) }
+            _ => {
+                let block = slot(t, 3)
+                put(t, 3, 0)
+                let _ = guest.call(k.r64(block + 16), block, with, slot(t, 5), 0)
+                objc_api.block_release(block)
+            }
+        }
+    }
+    k.w64(m + M_DONE, 1)
+    let _ = sched.wake(m, world.FOREVER)
+}
+
+// ---- what is sent ----
+
+/// Remembers what an upload is to send: data or the URL of a file. Servers within the app never see it.
+priv fn keep_upload(t: u64, what: u64) needs { std.Unsafe, k.Sys, k.Call } { if k.r64(world.HOST_LOOPBACK) != 0 && what != 0 { objc.set_associated(t, objc.sel("__upload"), what, 1) } }
+priv fn body_to_send(t: u64, request: u64) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let given = objc.associated(t, objc.sel("__upload"))
+    if given == 0 { return request_body(request) }
+    if is_data(given) { data_bytes(given) } else { contents(given) ?? [] }
+}
+
+// ---- for Swift's `AsyncBytes` ----
+
+/// Somebody wants a task's bytes as they come. Its completion handler is then called with a handle to read
+/// from, if the bytes come from a server of the host's, and with all of them otherwise.
+pub fn want_stream(t: u64) needs { std.Unsafe } { put(t, T_STREAM, 1) }
+pub fn is_handle(o: u64) -> bool needs { std.Unsafe } { o != 0 && is_a(o, FILE_HANDLE) }
+/// The task that writes to a stream.
+pub fn task_of_stream(h: u64) -> u64 needs { std.Unsafe, k.Sys } { objc.associated(h, objc.sel("__task")) }
+/// All that is there, as data the caller owns. The server may go on.
+pub fn take_stream(h: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    let d = take_bytes(h, world.FOREVER)
+    let _ = sched.wake(task_of_stream(h), world.FOREVER)
+    d
+}
+/// Why a stream has ended, or 0 if that is all there was.
+pub fn end_of_stream(h: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } { objc.associated(slot(h, 1), objc.sel("__error")) }
+
+// ---- tests ----
+
+fn answer_like(head: str) -> Answer { read_answer(std.bytes.of_str("$head\r\n\r\n")) ?? Answer { status: 0, version: "", heads: [], length: 0 } }
+/// All of a body that comes in steps of so many bytes, and whether that is all of it, or a mistake.
+fn taken_from(mut b: Body, all: str, step: u64, closed: bool) -> (str, bool, bool) {
+    let from = std.bytes.of_str(all)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < from.len() {
+        let n = std.num.min(step, from.len() - at)
+        out.push_bytes(b.take(from[at..(at + n)]))
+        at += n
+    }
+    (std.text.from_utf8_lossy(out), b.is_over(closed), b.is_broken())
+}
+
+test "a body is the same in whatever pieces it comes" {
+    for step in [1u64, 2, 3, 7, 100] {
+        let chunked = Body.after(answer_like("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked"), "GET")
+        assert taken_from(mut chunked, "5\r\nhello\r\nA;x=1\r\n 012345678\r\n0\r\nX: y\r\n\r\nmore", step, false) == ("hello 012345678", true, false)
+        let long = Body.after(answer_like("HTTP/1.1 200 OK\r\nContent-Length: 5"), "GET")
+        assert taken_from(mut long, "hello more", step, false) == ("hello", true, false)
+        let open = Body.after(answer_like("HTTP/1.1 200 OK"), "GET")
+        assert taken_from(mut open, "data: 1\n\n", step, false) == ("data: 1\n\n", false, false)
+        assert open.is_over(true)
+    }
+}
+
+test "a body that breaks off or makes no sense is no body" {
+    let short = Body.after(answer_like("HTTP/1.1 200 OK\r\nContent-Length: 5"), "GET")
+    assert taken_from(mut short, "hell", 9, true) == ("hell", false, false)
+    let cut = Body.after(answer_like("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"), "GET")
+    assert taken_from(mut cut, "5\r\nhello\r\n", 9, true) == ("hello", false, false)
+    for bad in ["x\r\n", "\r\n", "3\r\nabcd\r\n", "ffffffffffffffffffff\r\n"] {
+        let b = Body.after(answer_like("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"), "GET")
+        assert taken_from(mut b, bad, 1, false).2
+    }
+    assert Body.after(answer_like("HTTP/1.1 200 OK\r\nContent-Length: many"), "GET").is_broken()
+}
+
+test "a comment in a stream is no event" {
+    for own in [": heartbeat\n\n", ":\r\n\r\n", "\n"] { assert is_sign_of_life(std.bytes.of_str(own)) }
+    for event in ["data: 1\n\n", ": heartbeat\n\ndata: 1\n\n", "0,"] { assert !is_sign_of_life(std.bytes.of_str(event)) }
+}
+
+test "some answers have no body, whatever they say" {
+    for (head, method) in [("HTTP/1.1 200 OK\r\nContent-Length: 5", "HEAD"), ("HTTP/1.1 204 No Content", "GET"), ("HTTP/1.1 304 Not Modified\r\nContent-Length: 5", "GET"), ("HTTP/1.1 200 OK\r\nContent-Length: 0", "POST")] {
+        assert Body.after(answer_like(head), method).is_over(false)
+    }
+}
