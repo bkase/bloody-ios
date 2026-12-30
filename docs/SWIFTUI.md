@@ -937,7 +937,9 @@ everybody hears of it, in this order of rank: `highPriorityGesture`, the view's 
 asked besides. A gesture that may still be recognized makes those behind it wait, and what they
 wanted to say is said, or never, when it is decided. A long press that has begun to count keeps
 taps behind it away; a button behind a gesture acts, but does not look pressed; a scroll view takes the
-finger after 10 points unless a drag inside has it. Recognizers are pure trees over
+finger after 10 points unless a drag inside has it. A recognizer of UIKit's whose delegate lets it work
+alongside others takes the finger from no gesture and nothing that scrolls; if it is for a movement, buttons
+lose the finger when it begins, whatever its `cancelsTouchesInView` says. Recognizers are pure trees over
 `swiftui.recognizers.Input` and can be tested without an app. Two fingers of a `nav.pinch` or `nav.rotate` in a
 test, or the wheel with ctrl in the viewer, move at the same time; `events.moves_too` keeps them one
 step.

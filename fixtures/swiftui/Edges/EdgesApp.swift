@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 // Screens in a hosting controller of the app's own, with a recognizer of UIKit's on all of them: a
-// swipe from the left edge goes back, also from a screen that itself takes every finger at once.
+// swipe from the left edge goes back, also from a screen that itself takes every finger at once. The
+// rows of a list have a recognizer of their own inside of that one, which tells a press from a tap.
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -25,7 +26,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-enum Screen { case home, detail, pad }
+enum Screen { case home, detail, pad, rows }
 
 struct RootView: View {
     @State private var screen = Screen.home
@@ -34,9 +35,10 @@ struct RootView: View {
     var body: some View {
         ZStack {
             switch screen {
-            case .home: HomeView { screen = .detail }
+            case .home: HomeView(open: { screen = .detail }, list: { screen = .rows })
             case .detail: DetailView(back: { screen = .home }, start: { screen = .pad })
             case .pad: PadView(marks: $marks)
+            case .rows: RowsView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -59,11 +61,13 @@ struct RootView: View {
 /// What is masked is there all the same.
 struct HomeView: View {
     let open: () -> Void
+    let list: () -> Void
 
     var body: some View {
         VStack(spacing: 24) {
             Text("Home").accessibilityIdentifier("home.title")
             Button("Open", action: open).accessibilityIdentifier("home.open")
+            Button("Rows", action: list).accessibilityIdentifier("home.rows")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .mask { Rectangle().ignoresSafeArea() }
@@ -119,6 +123,106 @@ struct PadView: View {
             }
             .allowsHitTesting(false)
         }
+    }
+}
+
+/// A tap opens a row, and a finger that rests on it holds it, unless the list is dragged. Rows with an
+/// odd number leave their recognizer as UIKit makes it, which takes touches from views; rows are none.
+/// The button is as wide as the screen: a swipe from the edge begins and ends on it.
+struct RowsView: View {
+    @State private var opened = 0
+    @State private var held = 0
+
+    var body: some View {
+        VStack {
+            Text("\(opened) opened, \(held) held").accessibilityIdentifier("rows.count")
+            Button {
+                print("pressed")
+            } label: {
+                Text("Wide").frame(maxWidth: .infinity, minHeight: 60).contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("rows.wide")
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(0..<30) { n in
+                        HoldRow(number: n) {
+                            print("opened \(n)")
+                            opened += 1
+                        } hold: {
+                            print("held \(n)")
+                            held += 1
+                        }
+                    }
+                }
+            }
+        }
+        .background(.white)
+    }
+}
+
+struct HoldRow: View {
+    let number: Int
+    let open: () -> Void
+    let hold: () -> Void
+    @State private var pressing = false
+
+    var body: some View {
+        Text(pressing ? "Row \(number), pressed" : "Row \(number)")
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .background(pressing ? .yellow : .white)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: open)
+            .gesture(PressAndHold(cancels: number % 2 == 1, pressing: $pressing, held: hold))
+            .accessibilityIdentifier("row.\(number)")
+    }
+}
+
+/// Begins as the finger comes down and measures the time itself.
+struct PressAndHold: UIGestureRecognizerRepresentable {
+    let cancels: Bool
+    @Binding var pressing: Bool
+    let held: () -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var from = CGPoint.zero
+        var timer: Task<Void, Never>?
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let recognizer = UILongPressGestureRecognizer()
+        recognizer.minimumPressDuration = 0
+        recognizer.cancelsTouchesInView = cancels
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        let coordinator = context.coordinator
+        let point = recognizer.location(in: nil)
+        switch recognizer.state {
+        case .began:
+            coordinator.from = point
+            pressing = true
+            coordinator.timer = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(480))
+                guard !Task.isCancelled else { return }
+                pressing = false
+                held()
+            }
+        case .changed:
+            if hypot(point.x - coordinator.from.x, point.y - coordinator.from.y) > 10 { end(coordinator) }
+        default:
+            end(coordinator)
+        }
+    }
+
+    private func end(_ coordinator: Coordinator) {
+        coordinator.timer?.cancel()
+        pressing = false
     }
 }
 
