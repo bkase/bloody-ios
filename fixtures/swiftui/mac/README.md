@@ -44,5 +44,5 @@ Good to know:
 
 To clean up: `xcrun simctl delete bloody-ref`, and delete `work/`.
 
-The apps target iOS 17.0. A folder with an empty file `TARGET18` is built for iOS 18.0 instead.
+The apps target iOS 17.0. A folder with an empty file `TARGET18` is built for iOS 18.0 instead, one with `TARGET26` for iOS 26.0.
 An app that makes its `UIWindow(frame:)` itself, without scenes, gets no scene entry in its Info.plist; with one, its window is never seen.
