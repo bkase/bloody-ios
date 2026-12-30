@@ -18,7 +18,7 @@ static void get(NSString *where, NSData *body) {
 @end
 static NSURLSessionWebSocketTask *open_socket(NSString *path) {
     NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"ws://127.0.0.1:%d%@", port, path]]];
-    [q setValue:@"Bearer x" forHTTPHeaderField:@"Authorization"]; [q setValue:@"t3" forHTTPHeaderField:@"Sec-WebSocket-Protocol"];
+    [q setValue:@"Bearer x" forHTTPHeaderField:@"Authorization"]; [q setValue:@"t3" forHTTPHeaderField:@"Sec-WebSocket-Protocol"]; [q setValue:[NSString stringWithFormat:@"%.3f", [NSDate date].timeIntervalSince1970] forHTTPHeaderField:@"X-Date"];
     NSURLSessionWebSocketTask *t = [[NSURLSession sharedSession] webSocketTaskWithRequest:q]; t.delegate = [Hears new]; t.maximumMessageSize = 64 << 20; [t resume]; return t;
 }
 static void hear(NSURLSessionWebSocketTask *t, int left) {

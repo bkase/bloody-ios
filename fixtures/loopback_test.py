@@ -50,7 +50,7 @@ class Server:
                     heads[name.lower()] = value
                 self.asked.append((path, heads))
                 if "upgrade" in heads and path != "/deny":
-                    talk["heads"] = heads
+                    talk["heads"], talk["at"] = heads, time.time()
                     self.talks.append(talk)
                     talk["end"] = self.talk(c, f, path, heads, talk["heard"], len(self.talks))
                     return
@@ -156,7 +156,7 @@ class Talker:
     def fork(self): return Talker(self.phone.fork(), self.mark)
 
 
-def daemon(server): return phones.Daemon(APP, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{server.port} stay"})
+def daemon(server, **more): return phones.Daemon(APP, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{server.port} stay", **more})
 
 
 def a_fork_loses_the_connection_and_the_original_keeps_it():
@@ -181,6 +181,49 @@ def a_fork_loses_the_connection_and_the_original_keeps_it():
         two.phone.close()
         three.phone.close()
         check("nothing" not in one.goes_on(600) and talk["end"] is None, "the end of a copy ended the original's connection")
+
+
+def newest(server, n):
+    """The number used once and the date, against ours, with which the last `n` connections were asked for."""
+    return [t["heads"]["sec-websocket-key"] for t in server.talks[-n:]], [float(t["heads"]["x-date"]) - t["at"] for t in server.talks[-n:]]
+
+
+def forks_have_their_own_luck_and_the_date_of_today():
+    with Server() as s, daemon(s) as d:
+        one = Talker(d.launch())
+        one.goes_on(500)
+        # Meanwhile the clock of a phone stands still.
+        time.sleep(3)
+        copies = [one.fork() for _ in range(3)]
+        before = len(s.talks)
+        for c in copies: c.goes_on(500)
+        check(len(s.talks) == before + 3, f"{len(s.talks) - before} connections for 3 copies")
+        keys, off = newest(s, 3)
+        check(len(set(keys)) == 3, f"copies say the same numbers: {keys}")
+        check(all(-1 < o < 1 for o in off), f"their dates are {off} seconds from ours")
+        # The original has only waited, and is right again with the next thing it does.
+        time.sleep(3)
+        one.phone.act({"Network": {"on": False}})
+        one.goes_on(300)
+        one.phone.act({"Network": {"on": True}})
+        one.goes_on(500)
+        check(len(s.talks) > before + 3 and -1 < newest(s, 1)[1][0] < 1, f"the original's date is {newest(s, 1)[1]} seconds from ours")
+
+
+def with_a_seed_and_a_date_forks_are_the_same_in_every_run():
+    seen = []
+    for _ in range(2):
+        with Server() as s, daemon(s, BLOODY_SEED="7", BLOODY_NOW="1798191660") as d:
+            one = Talker(d.launch())
+            one.goes_on(500)
+            before = len(s.talks)
+            for c in [one.fork(), one.fork()]: c.goes_on(500)
+            check(len(s.talks) == before + 2, f"{len(s.talks) - before} connections for 2 copies")
+            keys, off = newest(s, 2)
+            check(all(0 <= t["at"] + o - 1798191660 < 60 for t, o in zip(s.talks[-2:], off)), "the date is not the one that was chosen")
+            check(keys[0] != keys[1], "copies say the same numbers")
+            seen.append(keys)
+    check(seen[0] == seen[1], f"another run has other numbers: {seen}")
 
 
 def without_a_network_it_is_lost_and_comes_back():

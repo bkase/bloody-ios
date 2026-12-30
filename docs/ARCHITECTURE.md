@@ -100,6 +100,10 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
   `NSURLSession`, and nothing else, also reaches servers of this machine at 127.0.0.1 (`fnd_host_links.blood`). While such
   a connection is open, the app's clock goes no faster than the real one, and runs cannot be repeated exactly. A fork closes
   its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
+  Servers also look at dates and at numbers that are to be used once. So with `BLOODY_HOST_LOOPBACK=1` the app's date
+  is this machine's, unless `BLOODY_NOW` says another: it is put right at every fork and before every act, for the clock
+  of a phone nobody touches stands still. And each fork goes on with other random numbers; with `BLOODY_SEED` they depend
+  only on that and on which fork it is.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
 
@@ -400,6 +404,7 @@ BLOODY_LOG=1 …      # print what the app writes to Apple's log
 BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
 BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
 BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
+                    # (or, with BLOODY_HOST_LOOPBACK=1, now)
 BLOODY_HOST_LOOPBACK=1 … # `NSURLSession` may load from http:// and ws:// servers at 127.0.0.1 or localhost
 BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
 BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
