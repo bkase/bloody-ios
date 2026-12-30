@@ -476,6 +476,8 @@ pub fn function(flags: u64, result: u64, parameters: [u64]) -> u64 needs { std.U
 const ANY_CLASS: u32 = 0x8000_0000
 const HAS_PARENT: u32 = 0x4000_0000
 const ERROR: u32 = 0x100_0000
+/// Ours, for [[demands]]. Swift has these types under a kind of their own.
+const DEMANDING: u32 = 0x2000_0000
 
 /// `any P & Q`, or `Any` for none. With `object` only class instances fit.
 pub fn existential(protocols: [u64], object: bool, parent: u64) -> u64 needs { std.Unsafe, k.Sys } {
@@ -510,17 +512,18 @@ pub fn existential(protocols: [u64], object: bool, parent: u64) -> u64 needs { s
 // Flags of a shape.
 const SHAPE_KIND: u32 = 0xff
 const SHAPE_OF_CLASS: u32 = 1
+const SHAPE_OF_TYPE: u32 = 2
 const HAS_GENERALIZATION: u32 = 0x100
 const HAS_EXPRESSION: u32 = 0x200
 const HAS_SUGGESTED_VALUES: u32 = 0x400
 const IMPLICIT_PARAMETERS: u32 = 0x800
 const IMPLICIT_ARGUMENTS: u32 = 0x1000
 
-/// `any Clock<Duration>`: what such a type demands is described by a shape
-/// (`TargetExtendedExistentialTypeShape` in Metadata.h). Its values are laid out like those of
-/// `any Clock`, and that is the type we take it for: nothing asks which associated types the
-/// app's compiler has already checked.
-pub fn extended(shape: u64) -> u64 needs { std.Unsafe, k.Sys } {
+/// `any Clock<Duration>`, or `any Clock<Duration>.Type`: what such a type demands is described by
+/// a shape (`TargetExtendedExistentialTypeShape` in Metadata.h), and `given` are the types in the
+/// angle brackets. Its values are laid out like those of `any Clock`, and but for the one thing a
+/// cast has to ask as well ([[demands]]) it is the same type.
+pub fn extended(shape: u64, given: u64) -> u64 needs { std.Unsafe, k.Sys } {
     let flags = k.r32(shape)
     let parameters = k.r16(shape + 8).to_u64()
     let requirements = k.r16(shape + 10).to_u64()
@@ -537,12 +540,65 @@ pub fn extended(shape: u64) -> u64 needs { std.Unsafe, k.Sys } {
     // The type itself is the one parameter of the innermost list.
     let own = if (flags & HAS_GENERALIZATION) != 0 { "qd__" } else { "x" }
     let protocols: Vec<u64> = []
+    let more = false
     for i in 0..requirements {
         let r = at + i * 12
-        // Kind 0: conforms to a protocol.
-        if (k.r32(r) & 0x1f) == 0 && k.cstr(k.relative(r + 4)) == own { protocols.push(swift.witness.protocol_at(r + 8)) }
+        match k.r32(r) & 0x1f {
+            // Conforms to a protocol.
+            0 => { if k.cstr(k.relative(r + 4)) == own { protocols.push(swift.witness.protocol_at(r + 8)) } }
+            // Is the same as another.
+            1 => { more = true }
+            _ => {}
+        }
     }
-    existential(protocols, (flags & SHAPE_KIND) == SHAPE_OF_CLASS, 0)
+    let plain = existential(protocols, (flags & SHAPE_KIND) == SHAPE_OF_CLASS, 0)
+    let t = if more && given != 0 { demanding(plain, at, requirements, arguments, given) } else { plain }
+    if (flags & SHAPE_KIND) == SHAPE_OF_TYPE { any_metatype(t) } else { t }
+}
+
+/// The type `plain`, an `any P`, that also has to meet the `n` requirements at `at` with the `ngiven`
+/// types at `given`. There is one for all images that bring a shape for it.
+priv fn demanding(plain: u64, at: u64, n: u64, ngiven: u64, given: u64) -> u64 needs { std.Unsafe, k.Sys } {
+    let keys: Vec<u64> = [plain]
+    for i in 0..n {
+        keys.push((k.r32(at + i * 12) & 0x1f).to_u64())
+        keys.push(own_name(k.relative(at + i * 12 + 4)))
+        if (k.r32(at + i * 12) & 0x1f) == 1 { keys.push(own_name(k.relative(at + i * 12 + 8))) }
+    }
+    for i in 0..ngiven { keys.push(k.r64(given + i * 8)) }
+    let have = swift.table.get(swift.table.EXISTENTIAL, keys)
+    if have != 0 { return have }
+    let nprotocols = k.r32(plain + 12).to_u64()
+    let m = world.statics(8 + 16 + nprotocols * 8 + DEMANDS + ngiven * 8) + 8
+    let _ = k.Sys.memcpy(m - 8, plain - 8, 24 + nprotocols * 8)
+    k.w32(m + 8, k.r32(plain + 8) | DEMANDING)
+    let d = m + 16 + nprotocols * 8
+    k.w64(d, at)
+    k.w64(d + 8, n)
+    k.w64(d + 16, ngiven)
+    let _ = k.Sys.memcpy(d + DEMANDS, given, ngiven * 8)
+    let _ = swift.table.add(swift.table.EXISTENTIAL, keys, m)
+    m
+}
+/// Bytes of a demand before the types it was given.
+pub const DEMANDS: u64 = 24
+
+/// A name in the app as a key: without the places it points to, which differ between images.
+priv fn own_name(name: u64) -> u64 needs { std.Unsafe } {
+    let text: Vec<u8> = []
+    let at = name
+    while k.r8(at) != 0 {
+        let c = k.r8(at)
+        at += if c < 0x18 { 5 } else if c < 0x20 { 9 } else { 1 }
+        text.push(if c < 0x20 { 1 } else { c })
+    }
+    swift.table.text_key(std.text.from_utf8_lossy(text))
+}
+
+/// What `any P<A>` asks of a type apart from its protocols: where the requirements are, how many,
+/// how many types it was given, and those. 0 if there is nothing more.
+pub fn demands(t: u64) -> u64 needs { std.Unsafe } {
+    if swift.abi.kind(t) != swift.abi.EXISTENTIAL || (k.r32(t + 8) & DEMANDING) == 0 { 0 } else { t + 16 + k.r32(t + 12).to_u64() * 8 }
 }
 
 /// Is this the type `any Error`? It is the only one of its kind that conforms to its own protocol.
