@@ -81,12 +81,35 @@ struct DetailView: View {
     var body: some View {
         VStack(spacing: 24) {
             Text("Detail").accessibilityIdentifier("detail.title")
+            Meta().accessibilityIdentifier("detail.meta")
             Button("Back", action: back).accessibilityIdentifier("detail.back")
             Button("Start", action: start).accessibilityIdentifier("detail.start")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Without it a finger at the edge would be on nothing.
         .background(.white)
+    }
+}
+
+/// One element whatever it is made of. What it is made of depends on the size of the text.
+struct Meta: View {
+    @Environment(\.dynamicTypeSize) private var size
+
+    var body: some View {
+        Group {
+            if size.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 0) { parts }
+            } else {
+                HStack(spacing: 8) { parts }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Today, 4 marks"))
+    }
+
+    @ViewBuilder private var parts: some View {
+        Text("Today")
+        Text("4 marks")
     }
 }
 
