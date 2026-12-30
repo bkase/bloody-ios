@@ -98,11 +98,11 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
 - The app reads its own folder from the host; everything it writes stays in its memory, so a fork
   has its own files. There is no network but the one between an app and itself, unless `BLOODY_HOST_LOOPBACK=1`: then
   `NSURLSession`, and nothing else, also reaches servers of this machine at 127.0.0.1 (`fnd_host_links.blood`). While such
-  a connection is open, the app's clock goes no faster than the real one, and runs cannot be repeated exactly. A fork closes
+  a connection is open, or while the phone is offline under `BLOODY_HOST_LOOPBACK=1`, the app's clock goes no faster than the real one, and runs cannot be repeated exactly. A fork closes
   its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
   Servers also look at dates and at numbers that are to be used once. So with `BLOODY_HOST_LOOPBACK=1` the app's date
   is this machine's, unless `BLOODY_NOW` says another: it is put right at every fork and before every act, for the clock
-  of a phone nobody touches stands still. And each fork goes on with other random numbers; with `BLOODY_SEED` they depend
+  of a phone nobody touches stands still. Both the first launch and each fork draw fresh random numbers; with `BLOODY_SEED` they depend
   only on that and on which fork it is.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
