@@ -448,6 +448,7 @@ BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a d
                     # (`nav_sim.Daemon.WithArgs(APP, ARGS)`: a phone in it with launch arguments of its own)
 BLOODY_SNAPSHOT=name … # with BLOODY_DAEMON: phones of `nav_sim.Daemon` are copies of this snapshot in it, not launches
                     # (`nav_sim.save_snapshot`; `python3 -I fixtures/pinned.py -h` does all of it)
+BLOODY_PACE="250 100 1000" … # after each act of a test: at least so many ms, until nothing moves for so many, at most so many (500 250 2000)
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 
