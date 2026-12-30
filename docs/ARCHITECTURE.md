@@ -158,9 +158,10 @@ layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images
 ## Servers on this machine (`fnd_host_links.blood`, `fnd_arriving.blood`)
 
 An app that talks to a server can be run against one on the host, with `BLOODY_HOST_LOOPBACK=1`. Without it nothing
-here is reached. It is for `NSURLSession` and what Swift makes of it, over `http` and `ws`, to `localhost` and `127.0.0.1`
+here is reached. It is for `NSURLSession` and what Swift makes of it, and for the pages of web views with all they bring
+along, which are fetched with that; over `http` and `ws`, to `localhost` and `127.0.0.1`
 exactly; those are never looked up, and a redirect is asked the same question. A server within the app comes first. BSD
-sockets, `NWConnection`, web views, `https` and `Data(contentsOf:)` see only the phone. Each request has a connection of
+sockets, `NWConnection`, web sockets of pages, `https` and `Data(contentsOf:)` see only the phone. Each request has a connection of
 its own.
 
 - **No threads, no locks.** `fnd_host_links.blood` has the connections: to the app each is a socket like those within it.

@@ -2,7 +2,7 @@
 """Tests what an app gets from servers of this machine with BLOODY_HOST_LOOPBACK=1, and that it gets nothing without:
 a real server for HTTP and web sockets, and an app that asks it. Only the Python standard library.
 
-    sh fixtures/guests/build.sh loopback
+    sh fixtures/guests/build.sh loopback web_loopback
     python3 -I fixtures/loopback_test.py            all tests
     python3 -I fixtures/loopback_test.py fork       those with these words in their names
 """
@@ -12,6 +12,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phones
 
 APP = os.path.join(os.path.dirname(phones.BLOODY), "guests/loopback")
+WEB = APP.replace("loopback", "web_loopback")
+# Pages of the server's: what a web view shows, with what they bring along.
+PAGES = {
+    "/pages/article": ("text/html; charset=utf-8", "<!doctype html><title>An article</title><link rel=stylesheet href=/pages/look.css>"
+                       "<h1>Tea in Zürich</h1><p id=said>Nobody has said anything.<p>Read the <a href=/pages/notes>reader notes</a> next."
+                       "<script>fetch('/pages/words').then(r => r.text()).then(t => { document.getElementById('said').textContent = t })</script>"),
+    "/pages/notes": ("text/html; charset=utf-8", "<!doctype html><title>Notes</title><h1>What readers note</h1><p>Back to the <a href=http://localhost:PORT/pages/article>article</a>."),
+    "/pages/look.css": ("text/css", "h1 { background: #f00; margin: 0 }"),
+    "/pages/words": ("text/plain", "The kettle is on."),
+}
 
 
 def check(ok, what):
@@ -57,6 +67,11 @@ class Server:
                     talk["end"] = self.talk(c, f, path, heads, talk, len(self.talks))
                     return
                 body = f.read(int(heads.get("content-length", 0)))
+                if path in PAGES:
+                    kind, text = PAGES[path]
+                    text = text.replace("PORT", str(self.port)).encode()
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (kind.encode(), len(text)) + text)
+                    return
                 if path == "/events":
                     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
                     self.streams.append(True)
@@ -318,6 +333,41 @@ def without_a_network_the_clock_does_not_run_away():
         one.phone.act({"Network": {"on": True}})
         took = min(one.rests(3)[1] for _ in range(3))
         check(took < 0.1, f"1.5 seconds with one again, but nobody to talk to, took {took}")
+
+
+def labels(phone, role): return [n["label"] for n in phone.tree()["nodes"] if n["role"] == role]
+
+
+def a_web_view_shows_its_pages_and_follows_their_links():
+    with Server() as s, phones.Daemon(WEB, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": str(s.port)}) as d:
+        phone = d.launch()
+        phone.act(phones.advance(500))
+        log = phone.metrics()["log_text"]
+        check("may it open /pages/article\nstarted\narrived\nfinished /pages/article, 'An article', back 0\nlinks 1" in log, f"the app heard {log!r}")
+        check([p for p, _ in s.asked][:1] == ["/pages/article"] and {"/pages/look.css", "/pages/words"} <= {p for p, _ in s.asked}, f"the server was asked for {s.asked}")
+        nodes = phone.tree()["nodes"]
+        said = " ".join(n["label"] for n in nodes)
+        check("Tea in Zürich" in said and "The kettle is on." in said and "Nobody" not in said, f"the page says {said!r}")
+        check(labels(phone, "Link") == ["reader notes"], f"its links are {[(n['role'], n['label']) for n in nodes]}")
+        phone.act(phones.tap(phones.by_role("Link", "reader notes")))
+        phone.act(phones.advance(500))
+        check("finished /pages/notes, 'Notes', back 1" in phone.metrics()["log_text"], f"the app heard {phone.metrics()['log_text']!r}")
+        check(labels(phone, "Link") == ["article"], f"its links are {labels(phone, 'Link')}")
+        # The other name of this machine, and a copy that asks for itself.
+        two = phone.fork()
+        before = len(s.asked)
+        two.act(phones.tap(phones.by_role("Link", "article")))
+        two.act(phones.advance(500))
+        check(labels(two, "Link") == ["reader notes"] and labels(phone, "Link") == ["article"], "the copy did not go back alone")
+        check("/pages/article" in [p for p, _ in s.asked[before:]], "the copy did not ask")
+
+
+def without_leave_a_web_view_shows_nothing():
+    with Server() as s, phones.Daemon(WEB, {"BLOODY_HOST_LOOPBACK": "", "BLOODY_ARGS": str(s.port)}) as d:
+        phone = d.launch()
+        phone.act(phones.advance(500))
+        log = phone.metrics()["log_text"]
+        check("failed, NSURLErrorDomain -100" in log and "arrived" not in log and not s.asked, f"the app heard {log!r}, the server was asked for {s.asked}")
 
 
 def a_crowd_gets_in_through_a_narrow_door():
