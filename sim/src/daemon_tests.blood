@@ -52,7 +52,30 @@ test "a seed has a name, and what it is told" {
 test "launching again may be told too early" {
     assert is_relaunch(.Relaunch) == Option.Some(0u64)
     assert is_relaunch(nav.Act.Early { ms: 5, act: nav.Act.Early { ms: 7, act: nav.Act.Relaunch } }) == Option.Some(12u64)
+    assert is_relaunch(nav.Act.Early { ms: 5, act: .RelaunchWith(["-a"]) }) == Option.Some(5u64) && is_relaunch(.RelaunchWith([])) == Option.Some(0u64)
+    assert new_arguments(nav.Act.Early { ms: 5, act: .RelaunchWith(["-a"]) }) == Option.Some(["-a"]) && new_arguments(.RelaunchWith([])) == Option<Vec<str>>.Some([])
+    assert new_arguments(.Relaunch) is .None && new_arguments(nav.Act.Early { ms: 5, act: nav.Act.Relaunch }) is .None
     assert is_relaunch(.Back) is .None && is_relaunch(nav.Act.Early { ms: 5, act: nav.Act.Back }) is .None
+}
+
+test "launch arguments are a list of strings that C can hold" {
+    // Whatever else was in a LAUNCH never meant anything.
+    assert !has_arguments([]) && !has_arguments([0]) && !has_arguments("x") && has_arguments("[]")
+    assert read_arguments("[]")?.is_empty()
+    assert read_arguments("[\"-KEY\",\"a \\\"b\\\"\",\"\"]")? == ["-KEY", "a \"b\"", ""]
+    for bad in ["", "[", "[1]", "{}", "[\"a\\u0000b\"]"] { assert (try read_arguments(std.bytes.of_str(bad))) is .Err(.Protocol { .. }) }
+    check_arguments(["x".repeat(ARGUMENTS_MOST - 1)])?
+    assert (try check_arguments(["x".repeat(ARGUMENTS_MOST - 1), ""])) is .Err(.Protocol { .. })
+}
+
+test "a life is written down and read again" {
+    for given in [Vec<str>.new(), ["-KEY", "é ü"]] {
+        let args = given.clone()
+        let l = Kept { clock: 7, printed: 1 << 40, args, life: [1u8, 2, 91] }
+        assert read_life(write_life(l))? == l
+        let short = Kept { life: [], ..l }
+        assert read_life(write_life(short))? == short
+    }
 }
 
 test "signs are one more member of a tree, which nav passes over" {
@@ -214,18 +237,30 @@ priv fn asked(fd: i32, kind: u8, node: u32, more: str = "") -> Vec<u8> needs { k
 }
 priv fn tree(fd: i32, node: u32) -> nav.SemTree needs { k.Sys, std.test.Asserts } fails { nav.NavError } { nav.decode_tree(std.text.from_utf8_lossy(asked(fd, TREE, node, "\u{1}")))? }
 
+/// A daemon in a process of its own, and a connection to it.
+priv fn started(app: str, path: str) -> (i32, i32) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts } {
+    let pid = k.Sys.fork()
+    if pid == 0 { k.Sys.exit_now(run(app, path).to_i32()) }
+    let fd: i32 = -1
+    for _ in 0..500 {
+        // On macOS there is only the file.
+        if (if std.os.target() is .MacOs { try socket.connect_file(path) } else { try socket.connect_local(path) }) is .Ok(found) { fd = found; break }
+        let _ = socket.wait_one(-1, 10 * MS)
+    }
+    assert fd >= 0
+    (pid, fd)
+}
+priv fn quit(pid: i32, fd: i32) needs { k.Sys, std.test.Asserts } {
+    assert ask(fd, QUIT, []).kind == OK
+    let status: [u8; 4] = [0u8; 4]
+    assert k.Sys.reap(pid, mut status, 0) == pid && std.bytes.load_u32_le(status, 0) == 0
+    let _ = k.Sys.close(fd)
+}
+
 test "phones are launched, copied, used and closed over a socket" {
     provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
         let path = "/tmp/bloody-daemon-test-${k.Sys.getpid()}.sock"
-        let pid = k.Sys.fork()
-        if pid == 0 { k.Sys.exit_now(run(APP, path).to_i32()) }
-        let fd: i32 = -1
-        for _ in 0..500 {
-            // On macOS there is only the file.
-            if (if std.os.target() is .MacOs { try socket.connect_file(path) } else { try socket.connect_local(path) }) is .Ok(found) { fd = found; break }
-            let _ = socket.wait_one(-1, 10 * MS)
-        }
-        assert fd >= 0
+        let (pid, fd) = started(APP, path)
         let one = std.bytes.load_u32_le(ask(fd, LAUNCH, [0]).body, 0)
         let two = std.bytes.load_u32_le(asked(fd, FORK, one), 0)
         assert one != two
@@ -247,10 +282,63 @@ test "phones are launched, copied, used and closed over a socket" {
         assert no.kind == ERR && no.body[0] == 1
         let _ = asked(fd, CLOSE, two)
         assert ask(fd, TREE, [two.to_u8(), 0, 0, 0, 1]).kind == ERR
-        assert ask(fd, QUIT, []).kind == OK
-        let status: [u8; 4] = [0u8; 4]
-        assert k.Sys.reap(pid, mut status, 0) == pid && std.bytes.load_u32_le(status, 0) == 0
+        quit(pid, fd)
         assert !(std.sys.Fs.exists(path) ?? true)
-        let _ = k.Sys.close(fd)
+    } }
+}
+
+const SETTINGS: str = "fixtures/swiftui/Settings/release/Settings.app"
+
+priv fn launched(fd: i32, args: str) -> u32 needs { k.Sys, std.test.Asserts } {
+    let m = ask(fd, LAUNCH, std.bytes.of_str(args))
+    assert m.kind == OK
+    std.bytes.load_u32_le(m.body, 0)
+}
+priv fn relaunched(fd: i32, node: u32, args: str) -> u32 needs { k.Sys, std.test.Asserts } { std.bytes.load_u32_le(asked(fd, RELAUNCH, node, args), 0) }
+/// The name in the form, which the app takes from its launch arguments, or else from its defaults.
+priv fn name_in(fd: i32, node: u32) -> str needs { k.Sys, std.test.Asserts } fails { nav.NavError } { tree(fd, node)?.find(nav.field("Your name"))?.value.clone() }
+
+test "one daemon launches its app with any arguments, and again with others" {
+    provide { std.Unsafe, std.os.Libc, std.sys.Host } { provide { k.Sys, k.Call } {
+        let path = "/tmp/bloody-launch-test-${k.Sys.getpid()}.sock"
+        let outside = std.sys.EnvMap.from([("BLOODY_ARGS", "-name Outside")]) ?? std.sys.EnvMap.empty()
+        let (pid, fd) = provide { std.sys.Env.Fixed(outside) } { started(SETTINGS, path) }
+        // At once, while the app is still being loaded.
+        let eve = launched(fd, "[\"-name\",\"Eve Adams\"]")
+        assert name_in(fd, eve)? == "Eve Adams"
+        for old in ["", "\u{0}"] { assert name_in(fd, launched(fd, old))? == "Outside" }
+        assert name_in(fd, launched(fd, "[]"))? == "Ada"
+        // What is kept to be copied is nobody's phone.
+        let hidden = eve - 1
+        assert ask(fd, TREE, [hidden.to_u8(), 0, 0, 0, 1]).kind == ERR
+        // The second is a copy, too, and not of the first one's phone.
+        let _ = asked(fd, ACT, eve, nav.encode_act(.Tap(nav.toggle("Dark Mode"))))
+        let twin = launched(fd, "[\"-name\",\"Eve Adams\"]")
+        assert twin != eve && !tree(fd, twin)?.same_as(tree(fd, eve)?)
+        for bad in ["[1]", "[\"-name\"", "[\"\\u0000\"]"] { assert ask(fd, LAUNCH, std.bytes.of_str(bad)).kind == ERR }
+
+        // What the app has saved is there again, whatever it is launched with.
+        assert tree(fd, eve)?.find(nav.toggle("Dark Mode"))?.value == "1"
+        let same = relaunched(fd, eve, "")
+        assert name_in(fd, same)? == "Eve Adams" && tree(fd, same)?.find(nav.toggle("Dark Mode"))?.value == "1"
+        let zoe = relaunched(fd, same, "[\"-name\",\"Zoe\"]")
+        assert name_in(fd, zoe)? == "Zoe" && tree(fd, zoe)?.find(nav.toggle("Dark Mode"))?.value == "1"
+        // Arguments that are none change nothing.
+        let b = number(zoe)
+        b.push_str("[1]")
+        assert ask(fd, RELAUNCH, b).kind == ERR && name_in(fd, zoe)? == "Zoe"
+        // An act keeps the phone's number.
+        let _ = asked(fd, ACT, zoe, nav.encode_act(nav.Act.Early { ms: 20, act: .RelaunchWith([]) }))
+        assert name_in(fd, zoe)? == "Ada" && tree(fd, zoe)?.find(nav.toggle("Dark Mode"))?.value == "1"
+
+        // More than are kept: the first is launched anew, and a phone lives on without what it is a copy of.
+        for i in 0..LAUNCHES + 2 {
+            let one = launched(fd, "[\"-name\",\"N$i\"]")
+            assert name_in(fd, one)? == "N$i"
+            let _ = asked(fd, CLOSE, one)
+        }
+        assert name_in(fd, twin)? == "Eve Adams"
+        assert name_in(fd, launched(fd, "[\"-name\",\"Eve Adams\"]"))? == "Eve Adams"
+        quit(pid, fd)
     } }
 }

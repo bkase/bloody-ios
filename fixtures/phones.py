@@ -104,7 +104,9 @@ class Daemon:
             raise Refused(answer[1], answer[2:].decode("utf-8", "replace"))
         return answer[1:]
 
-    def launch(self): return Phone(self, struct.unpack("<I", self.ask(LAUNCH, b"\0"))[0])
+    def launch(self, args=None):
+        """`args` are launch arguments, `["-KEY", "value"]`, instead of those of BLOODY_ARGS."""
+        return Phone(self, struct.unpack("<I", self.ask(LAUNCH, b"\0" if args is None else json.dumps(args).encode()))[0])
 
 
 class Phone:
@@ -112,6 +114,10 @@ class Phone:
     def ask(self, kind, body=b""): return self.daemon.ask(kind, struct.pack("<I", self.node) + body)
     def fork(self): return Phone(self.daemon, struct.unpack("<I", self.ask(FORK))[0])
     def close(self): self.ask(CLOSE)
+
+    def relaunch(self, args=None):
+        """The app begins again with what it has kept, and with other launch arguments if there are any."""
+        self.node, = struct.unpack("<I", self.ask(RELAUNCH, b"" if args is None else json.dumps(args).encode()))
 
     def act(self, act):
         """Returns the app's time in ns, and whether it has come to rest."""

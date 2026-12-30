@@ -103,6 +103,9 @@ nav.relaunch()?
 nav.expect(nav.text("one"))?
 ```
 
+`nav.relaunch_with(["-SEED", "keep"])` does it with other launch arguments, for an app whose tests have it fill
+its store at launch.
+
 ## What is not there
 
 - Custom `DataStore`s of SwiftData; its `Schema` made from classes only, not from the app's own entities.

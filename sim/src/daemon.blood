@@ -13,14 +13,14 @@
 /// lives until somebody closes it or the daemon ends, not only as long as a connection does.
 ///
 ///     kind             body                                     the body of its OK
-///     1  LAUNCH        anything                                 node u32
+///     1  LAUNCH        nothing, or launch arguments             node u32
 ///     2  FORK          node u32                                 the copy's node u32
 ///     3  CLOSE         node u32
 ///     4  ACT           node u32, nav.Act as JSON                now in ns u64, settled u8
 ///     5  TREE          node u32, aside u8                       nav.SemTree as JSON, and `sometimes`
 ///     6  METRICS       node u32, log mark u64                   [[Metrics]] as JSON
 ///     7  SHOT          node u32, path
-///     8  RELAUNCH      node u32                                 the new node u32
+///     8  RELAUNCH      node u32, and maybe launch arguments     the new node u32
 ///     9  PROBE_SEED    node u32, length of name u32, name, arg
 ///     10 EXPLORE_ACTS  node u32                                 Vec<nav.Act> as JSON
 ///     11 QUIT
@@ -29,6 +29,12 @@
 ///
 /// `nav.NavError.from_code` reads the last one. An act that relaunches the app keeps its node; `RELAUNCH`
 /// closes that and gives out a new one. Either way the clock and the log go on from where they were.
+///
+/// Launch arguments are a JSON list of strings, those after the path of the binary: `["-KEY","value"]`. A
+/// `LAUNCH` whose body does not begin with `[` is one with those of `BLOODY_ARGS`, as is the launch the
+/// daemon begins with. The app is loaded only once whatever its arguments are: they are given to a copy from
+/// before the launch. That copy is kept, too, so the next `LAUNCH` with the same ones only copies it. An app
+/// that is relaunched without new arguments has the same ones again.
 ///
 /// After every act the app gets the time to come to rest, see [[hand.finish]]. For those who want to act
 /// too early (`nav.Act.Early`), a copy of the phone is kept that has not had that time; it takes the
@@ -54,14 +60,16 @@ pub const ERR: u8 = 129
 // that has to give up.
 /// `secret 16 bytes, node u32`: this connection belongs to that phone from now on.
 const HELLO: u8 = 40
-/// `secret, why…`: the app could not be launched.
+/// `secret, why…`: the app could not be launched. Of a phone that has said hello: a [[nav.NavError]] as JSON.
 const FAILED: u8 = 41
 /// What is left of a life, for the next one: [[write_kept]].
 const KEPT: u8 = 42
-/// Something could not be copied. `why…`
+/// Something could not be copied. `why…`; of the app before its launch `node u32, why…`.
 const SHORT: u8 = 43
 /// `node u32`, then what `KEPT` had: launch this again.
 const AGAIN: u8 = 44
+/// `node u32`, then launch arguments: launch the app with these.
+const START: u8 = 45
 
 /// The app as it was at launch, and as it was before that.
 const TEMPLATE: u32 = 0
@@ -74,6 +82,10 @@ const BUDGET: u64 = 20_000 * MS
 const PATIENCE: u64 = 60_000 * MS
 /// Nobody has a request as long as this.
 const MOST: u64 = 64 * 1024 * 1024
+/// Launch arguments may have so many bytes in all, as for Apple's `execve`.
+const ARGUMENTS_MOST: u64 = 256 * 1024
+/// So many launches with arguments are kept to be copied. Those not asked for the longest are ended first.
+const LAUNCHES: u64 = 16
 
 const SIGCHLD: i32 = serve.SIGCHLD
 
@@ -158,6 +170,49 @@ pub fn read_seed(b: [u8]) -> Option<(str, str)> {
     .Some((std.text.from_utf8_lossy(b[4..end]), std.text.from_utf8_lossy(b[end..])))
 }
 
+/// Whether a `LAUNCH` has launch arguments of its own.
+pub fn has_arguments(b: [u8]) -> bool { b.len() > 0 && b[0] == '[' }
+/// Launch arguments, as they come in a request.
+pub fn read_arguments(b: [u8]) -> Vec<str> fails { nav.NavError } {
+    let args = try { std.json.decode<Vec<str>>(std.text.from_utf8_lossy(b))? } catch { e => fail nav.NavError.Protocol("launch arguments: ${e.format()}") }
+    check_arguments(args)?
+    args
+}
+/// Fails if an app could not be given these.
+pub fn check_arguments(args: [str]) fails { nav.NavError } {
+    let bytes: u64 = 0
+    for a in args {
+        if a.contains("\u{0}") { fail nav.NavError.Protocol("launch arguments: a zero byte would end one") }
+        bytes += a.len() + 1
+    }
+    if bytes > ARGUMENTS_MOST { fail nav.NavError.Protocol("launch arguments: $bytes bytes are more than $ARGUMENTS_MOST") }
+}
+/// What [[write_kept]] and [[again]] tell each other.
+@derive(Eq, Show)
+pub struct Kept {
+    /// How long the app has run, and how much it has printed, in all its lives.
+    pub clock: u64
+    pub printed: u64
+    /// Its launch arguments, for the next life.
+    pub args: Vec<str>
+    /// What [[gesture.begin_life]] wants.
+    pub life: Vec<u8>
+}
+pub fn write_life(l: Kept) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let args = std.json.encode<Vec<str>>(l.args)
+    b.push_u64_le(l.clock)
+    b.push_u64_le(l.printed)
+    b.push_u32_le(args.len().to_u32())
+    b.push_str(args)
+    b.push_bytes(l.life)
+    b
+}
+pub fn read_life(b: [u8]) -> Kept fails { nav.NavError } {
+    let end = 20 + std.bytes.load_u32_le(b, 16).to_u64()
+    Kept { clock: std.bytes.load_u64_le(b, 0), printed: std.bytes.load_u64_le(b, 8), args: read_arguments(b[20..end])?, life: std.slice.to_vec(b[end..]) }
+}
+
 priv fn inner(kind: u8, body: [u8]) -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5)
     link.message(mut b, kind, body)
@@ -224,6 +279,8 @@ priv struct Phone {
     words: str
     /// Its last answers to `TREE`, without and with `aside`, as long as nothing has happened to it since.
     trees: [Option<Vec<u8>>; 2]
+    /// For a launch that is kept to be copied, its arguments as JSON. Clients do not know of it.
+    args: Option<str>
 }
 
 priv struct Server {
@@ -236,6 +293,10 @@ priv struct Server {
     phones: Vec<Phone>
     /// The connection to the app before its launch.
     cold: i32
+    /// What is to be said to that as soon as it is there.
+    unsaid: std.bytes.Bytes
+    /// The launches with arguments that are kept to be copied, the one last asked for at the end.
+    launches: Vec<u32>
     /// Phones that somebody waits for.
     busy: Vec<u32>
     stop: bool
@@ -302,7 +363,7 @@ priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { 
     let secret: Vec<u8> = Vec.filled(16, 0)
     k.fill_random_host(mut secret)
     let name = "bloody-daemon-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
-    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, busy: [], stop: false, status: 0, life: -1 }
+    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, unsaid: std.bytes.Bytes.new(), launches: [], busy: [], stop: false, status: 0, life: -1 }
     if std.os.target() is .MacOs {
         // There are only files, so whether somebody listens to this one has to be tried.
         if (try socket.connect_file(path)) is .Ok(fd) {
@@ -322,7 +383,7 @@ priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { 
     s
 }
 
-priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, token: .None, from, job: .None, queue: [], gone: .None, words: "", trees: [.None, .None] } }
+priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, token: .None, from, job: .None, queue: [], gone: .None, words: "", trees: [.None, .None], args: .None } }
 /// Adds a phone that has no process yet, and returns its number.
 priv fn add_phone(mut s: Server, from: Option<u32>) -> u32 {
     s.phones.push(new_phone(from))
@@ -467,13 +528,18 @@ priv fn obey(mut s: Server, move j: Job) needs { k.Sys } {
         return
     }
     if j.kind == LAUNCH {
+        let of = TEMPLATE
+        if has_arguments(j.body) {
+            let args = read_arguments(j.body) catch { e => return refuse(mut s, j, e) }
+            of = launched_with(mut s, args)
+        }
         j.kind = FORK
-        return copy(mut s, TEMPLATE, move j)
+        return copy(mut s, of, move j)
     }
     if j.kind < FORK || j.kind > EXPLORE_ACTS { return refuse(mut s, j, .Protocol("there is no request ${j.kind}")) }
     if j.body.len() < least(j.kind) { return refuse(mut s, j, .Protocol("request ${j.kind} is cut off")) }
     let id = std.bytes.load_u32_le(j.body, 0)
-    if id == TEMPLATE || id.to_u64() >= s.phones.len() { return refuse(mut s, j, .Protocol("no phone $id")) }
+    if id == TEMPLATE || id.to_u64() >= s.phones.len() || s.phones[id.to_u64()].args.is_some() { return refuse(mut s, j, .Protocol("no phone $id")) }
     if j.kind == CLOSE {
         // Closing what is closed is no mistake: it may have ended by itself.
         end(mut s, id, .Exited("phone $id was closed"))
@@ -497,6 +563,41 @@ pub fn is_harmless(kind: u8, aside: bool) -> bool { kind == METRICS || kind == S
 
 /// How long the body of a request is at least.
 fn least(kind: u8) -> u64 { if kind == TREE { 5 } else if kind == METRICS { 12 } else if kind == PROBE_SEED { 8 } else { 4 } }
+
+/// The launch with these arguments, to be copied: one from before, or a new one.
+priv fn launched_with(mut s: Server, args: Vec<str>) -> u32 needs { k.Sys } {
+    let told = std.json.encode<Vec<str>>(args)
+    s.launches.retain { id => s.phones[id.to_u64()].gone.is_none() }
+    if s.launches.find_index({ id => s.phones[id.to_u64()].args == Option.Some(told.clone()) }) is .Some(i) {
+        let id = s.launches[i]
+        s.launches.retain { l => l != id }
+        s.launches.push(id)
+        return id
+    }
+    if s.launches.len() >= LAUNCHES {
+        let idle = s.launches.find_index({ id => s.phones[id.to_u64()].job.is_none() && s.phones[id.to_u64()].queue.is_empty() })
+        if idle is .Some(i) {
+            let id = s.launches[i]
+            s.launches.retain { l => l != id }
+            end(mut s, id, .Exited("nobody has asked for this launch for long"))
+        }
+    }
+    let id = add_phone(mut s, .None)
+    s.phones[id.to_u64()].args = .Some(told.clone())
+    s.launches.push(id)
+    let body = number(id)
+    body.push_str(told)
+    tell_cold(mut s, START, body)
+    id
+}
+/// Says something to the app before its launch, which may still be loading.
+priv fn tell_cold(mut s: Server, kind: u8, body: [u8]) needs { k.Sys } {
+    let b = inner(kind, body)
+    if s.cold < 0 { s.unsaid.push_bytes(b) } else {
+        let cold = s.cold
+        send(mut s, cold, b)
+    }
+}
 
 priv fn copy(mut s: Server, of: u32, move j: Job) needs { k.Sys } {
     j.to = add_phone(mut s, .Some(of))
@@ -583,9 +684,16 @@ priv fn heard(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.St
         return
     }
     let id = s.peers[at].node
-    if id == COLD { return }
+    if id == COLD {
+        if m.kind == SHORT { end(mut s, std.bytes.load_u32_le(m.body, 0), .Protocol(std.text.from_utf8_lossy(m.body.view_of()[4..]))) }
+        return
+    }
     let phone = id.to_u64()
     match m.kind {
+        FAILED => {
+            let why = nav.decode_error(std.text.from_utf8_lossy(m.body)) catch { e => e }
+            end(mut s, id, why)
+        }
         OK | ERR => {
             let .Some(j) = s.phones[phone].job.clone() else { return }
             if m.kind == ERR || j.kind == ACT || j.kind == TREE || j.kind == METRICS || j.kind == EXPLORE_ACTS { return done(mut s, id, m.kind, m.body) }
@@ -609,8 +717,7 @@ priv fn heard(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.St
             }
             let body = number(to)
             body.push_bytes(m.body)
-            let cold = s.cold
-            send(mut s, cold, inner(AGAIN, body))
+            tell_cold(mut s, AGAIN, body)
         }
         link.LOG => s.phones[phone].words = std.text.from_utf8_lossy(m.body)
         _ => {}
@@ -624,6 +731,9 @@ priv fn arrived(mut s: Server, fd: i32, id: u32) needs { k.Sys, std.sys.Stdio } 
     s.peers[at].node = id
     if id == COLD {
         s.cold = fd
+        let unsaid = s.unsaid.view_of().to_vec()
+        s.unsaid = std.bytes.Bytes.new()
+        send(mut s, fd, unsaid)
         return
     }
     let phone = id.to_u64()
@@ -681,6 +791,8 @@ priv struct Me {
     /// What to add to the app's clock and to the length of its log: they do not begin again with the app.
     clock: u64
     printed: u64
+    /// What the app was launched with.
+    args: Vec<str>
 }
 
 /// On macOS: where [[launch]] finds the end to read of the pipe that breaks when the daemon goes.
@@ -703,7 +815,7 @@ priv fn launch(h: Home, app: str) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc
     }
     let _ = bloody.boot(app, []) catch { loader.LoadError { path: at, why } => return fail_launch(h, "${bundle.file_name(at)}: $why") }
     k.w64(world.OUT_MODE, 1)
-    let me = Me { id: TEMPLATE, fd: -1, errors: node.own_stderr(), inbox: link.Inbox.new(), hand: hand.empty(), early: -1, clock: 0, printed: 0 }
+    let me = Me { id: TEMPLATE, fd: -1, errors: node.own_stderr(), inbox: link.Inbox.new(), hand: hand.empty(), early: -1, clock: 0, printed: 0, args: [k.cstr(k.r64(k.r64(world.ARGV) + i * 8)).clone() for i in 1..k.r64(world.ARGC)] }
     crash.guard()
     session.create()
     let pid = snapshot.split_beside()
@@ -805,7 +917,13 @@ priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.
             let .Some((name, arg)) = read_seed(m.body) else { return say(me, ERR, refusal(.Protocol("request $PROBE_SEED is cut off"))) }
             do(h, mut me, .ProbeSeed { name, arg })
         }
-        RELAUNCH => do(h, mut me, .Relaunch)
+        RELAUNCH => {
+            if m.body.is_empty() { return do(h, mut me, .Relaunch) }
+            match try read_arguments(m.body) {
+                .Ok(args) => do(h, mut me, .RelaunchWith { args: args.clone() })
+                .Err(e) => say(me, ERR, refusal(e))
+            }
+        }
         TREE => {
             if m.body[0] != 0 { return ask_aside(mut me, TREE) }
             let (kind, body) = look(TREE, node.private_kb())
@@ -819,11 +937,23 @@ priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.
         }
         AGAIN => {
             let pid = snapshot.split_beside()
-            if pid < 0 { return }
+            if pid < 0 { return no_more_for(me, m.body) }
             if pid == 0 { again(h, mut me, m.body) }
+        }
+        START => {
+            let pid = snapshot.split_beside()
+            if pid < 0 { return no_more_for(me, m.body) }
+            if pid == 0 { first(h, mut me, m.body) }
         }
         _ => {}
     }
+}
+
+/// Tells the daemon that the phone it waits for, whose number `b` begins with, will not come.
+priv fn no_more_for(me: Me, b: [u8]) needs { k.Sys } {
+    let body = number(std.bytes.load_u32_le(b, 0))
+    body.push_str(NO_MORE)
+    say(me, SHORT, body)
 }
 
 /// [[hand.shoot]] passes its result over a pipe on macOS so `SA_NOCLDWAIT` stays active.
@@ -833,8 +963,10 @@ priv fn shoot(path: str) -> bool needs { std.Unsafe, k.Sys, std.sys.Fs, std.sys.
 priv fn do(h: Home, mut me: Me, a: nav.Act) needs { std.Unsafe, k.Sys, k.Call, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     sched.limit(BUDGET)
     if is_relaunch(a) is .Some(ms) {
+        let args = new_arguments(a) ?? me.args.clone()
+        if (try check_arguments(args)) is .Err(e) { return answer_act(mut me, .Err(e.clone())) }
         gesture.settle(ms)
-        let kept = write_kept(me)
+        let kept = write_kept(me, args)
         sched.limit(0)
         return say(me, KEPT, kept)
     }
@@ -859,8 +991,16 @@ priv fn answer_act(mut me: Me, r: Result<bool, nav.NavError>) needs { std.Unsafe
 /// If an act launches the app again, how long it waits before that, in milliseconds.
 pub fn is_relaunch(a: nav.Act) -> Option<u64> {
     match a {
-        .Relaunch => .Some(0)
+        .Relaunch | .RelaunchWith { .. } => .Some(0)
         .Early { ms, act } => if is_relaunch(act) is .Some(more) { .Some(ms + more) } else { .None }
+        _ => .None
+    }
+}
+/// The launch arguments that an act brings, if it does.
+pub fn new_arguments(a: nav.Act) -> Option<Vec<str>> {
+    match a {
+        .RelaunchWith { args } => .Some(args.clone())
+        .Early { act, .. } => new_arguments(act)
         _ => .None
     }
 }
@@ -987,27 +1127,41 @@ priv fn keep_complaints(mut me: Me) needs { std.Unsafe, k.Sys } {
     if !text.is_empty() { libsystem.emit_bytes(2, std.bytes.of_str(text)) }
 }
 
-// ---- the next life ----
+// ---- other lives ----
 
-/// The app goes to the background and saves what it has to save: `clock u64, printed u64`, then what
-/// [[gesture.begin_life]] wants.
-priv fn write_kept(me: Me) -> std.bytes.Bytes needs { std.Unsafe, k.Sys, k.Call } {
+/// The app is launched with arguments of its own, to be copied. `b` is the body of a `START`. Whoever asked
+/// for it is told by the copy, or here if there is nothing to copy.
+priv fn first(h: Home, mut me: Me, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
+    join(h, mut me, std.bytes.load_u32_le(b, 0))
+    let _ = try { begin_with(mut me, read_arguments(b[4..])?)? } catch { e => {
+        say(me, FAILED, nav.encode_error(e))
+        crash.leave(0)
+        return
+    } }
+    freeze()
+}
+/// The app's first moments, with these arguments.
+priv fn begin_with(mut me: Me, args: Vec<str>) -> bool needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
+    bloody.set_arguments(k.cstr(k.r64(k.r64(world.ARGV))), args)
+    me.args = args.clone()
+    start(mut me)?
+}
+
+/// The app goes to the background and saves what it has to save, for a life with these arguments.
+priv fn write_kept(me: Me, args: Vec<str>) -> std.bytes.Bytes needs { std.Unsafe, k.Sys, k.Call } {
     // Of one that ended in the middle of our own work nothing can be asked.
-    let kept = if crash.in_our_code() { [] } else { gesture.end_life() }
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_u64_le(now(me) - world.BOOT)
-    b.push_u64_le(me.printed + k.r64(world.OUT_LEN))
-    b.push_bytes(kept)
-    b
+    let life: Vec<u8> = if crash.in_our_code() { [] } else { gesture.end_life() }
+    write_life(Kept { clock: now(me) - world.BOOT, printed: me.printed + k.r64(world.OUT_LEN), args: args.clone(), life })
 }
 
 /// The app begins again as another phone, with what it has kept. `b` is the body of an `AGAIN`.
 priv fn again(h: Home, mut me: Me, b: [u8]) needs { std.Unsafe, k.Sys, k.Call } {
     join(h, mut me, std.bytes.load_u32_le(b, 0))
-    me.clock = std.bytes.load_u64_le(b, 4)
-    me.printed = std.bytes.load_u64_le(b, 12)
-    gesture.begin_life(b[20..])
-    let started = try start(mut me)
+    let l = read_life(b[4..]) catch { e => return answer_act(mut me, .Err(e)) }
+    me.clock = l.clock
+    me.printed = l.printed
+    gesture.begin_life(l.life)
+    let started = try begin_with(mut me, l.args)
     // As for the template: copies then share its memory, and are made sooner.
     if started.is_ok() { freeze() }
     answer_act(mut me, started)

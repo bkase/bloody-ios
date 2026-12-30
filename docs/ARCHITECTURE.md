@@ -398,6 +398,7 @@ BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 J
 BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
 BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
 BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a daemon that runs already
+                    # (`nav_sim.Daemon.WithArgs(APP, ARGS)`: a phone in it with launch arguments of its own)
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 

@@ -69,14 +69,14 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 
 | Kind | Direction | Name | Payload / Semantics |
 |---|---|---|---|
-| `1` | Client → Daemon | `LAUNCH` | `flags u8` → forks frozen template, returns `OK(node_id u32)`. |
+| `1` | Client → Daemon | `LAUNCH` | *(empty)* → forks frozen template, returns `OK(node_id u32)`. With launch arguments, a JSON list such as `["-KEY","value"]` (whatever follows the binary's path in `argv`), forks the app from before its launch and launches it with those instead of `BLOODY_ARGS`, without loading it again; that launch is kept frozen, so the next `LAUNCH` with the same list only forks it. A body that does not begin with `[` is as an empty one. |
 | `2` | Client → Daemon | `FORK` | `node_id u32` → forks `node_id` (~91 µs CoW), returns `OK(child_id u32)`. |
 | `3` | Client → Daemon | `CLOSE` | `node_id u32` → closes process, returns `OK`. |
 | `4` | Client → Daemon | `ACT` | `node_id u32, act_json…` → executes structured `Act` (resolving semantic `Locator` inside the node, advancing virtual time, logging to Session Log v2), returns `OK(now_ns u64, settled u8)` or `ERR(code u8, msg…)`. |
 | `5` | Client → Daemon | `TREE` | `node_id u32, probe_fork u8` → extracts unified `SemTree` JSON (in a throwaway ~90 µs probe fork when `probe_fork == 1` so getter side effects are discarded), including `route`, `facts`, and `metrics`. |
 | `6` | Client → Daemon | `METRICS` | `node_id u32, log_mark u64` → returns `private_kb`, `now_ns`, `new_log_mark`, `log_text`, `heap_bytes`, `route`, `facts`, `metrics`. |
 | `7` | Client → Daemon | `SHOT` | `node_id u32, path…` → renders PNG (+ `.frames` if no `.png` suffix) in a child fork. |
-| `8` | Client → Daemon | `RELAUNCH` | `node_id u32` → saves persisted state (`end_life`), starts fresh launch with `begin_life`, returns `OK(new_node_id u32)`. |
+| `8` | Client → Daemon | `RELAUNCH` | `node_id u32, args_json…` → saves persisted state (`end_life`: all files incl. `tmp/`, defaults, keychain), starts fresh launch with `begin_life`, returns `OK(new_node_id u32)`. `args_json` is a list as for `LAUNCH`; without it the app has the arguments again that it had. `Act.RelaunchWith` does the same and keeps the node. |
 | `9` | Client → Daemon | `PROBE_SEED` | `node_id u32, name_len u32, name…, arg…` → invokes registered `bloody_probe_v1` seed callback inside `node_id`. |
 | `10` | Client → Daemon | `EXPLORE_ACTS` | `node_id u32` → returns candidate semantic `Act`s discovered by `semtree` + `ui.pressed` + `accessibilityElements` + keyboard state. |
 | `11` | Client → Daemon | `QUIT` | Cleanly shuts down daemon and all child phone processes. |
