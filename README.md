@@ -102,6 +102,16 @@ tar -xzf bloody-ios-*-arm64.tar.gz
 ./bloody-ios-*-arm64/bloody serve MyApp.app
 ```
 
+The binary is not notarized by Apple. If a browser downloaded it, macOS says that `bloody` was not opened, and
+the command hangs until that is answered. Take the mark of the download off before you unpack it:
+
+```sh
+xattr -d com.apple.quarantine bloody-ios-*-macos-arm64.tar.gz
+```
+
+If you have unpacked it already, `xattr -dr com.apple.quarantine bloody-ios-*-macos-arm64` does the same for the folder.
+`curl`, `gh` and Homebrew leave no such mark.
+
 Keep `web` and `fonts` next to `bloody`; it looks for them there. A link to it from your `PATH` is fine.
 
 **Docker**, on an arm64 machine. The image is built from this repository and brings a test app along:
