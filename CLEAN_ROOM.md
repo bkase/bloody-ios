@@ -32,18 +32,30 @@ those names that give those answers. What they should do comes from:
 - **Open specifications and source**: Swift's [ABI documents](https://github.com/swiftlang/swift/tree/main/docs/ABI)
   and runtime, LLVM's file formats, [lzfse](https://github.com/lzfse/lzfse), Unicode, and Apple's public open-source
   Darwin repositories (`xnu`, `Libc`, `dyld`, `libpthread`, published under APSL) consulted as ABI and syscall
-  references for the macOS arm64 host port (without copying APSL source code). Files that follow one of these
-  name it in their comments.
+  references for the macOS arm64 host port (without copying APSL source code). One macOS hardware-probe run also read
+  lines 305–385 of `mach/vm_statistics.h` from the installed macOS SDK to confirm VM flag constants (no header text
+  was copied). Files that follow an open specification name it in their comments.
 - **Probes**: small apps of ours run on Apple's simulator, on a Mac, that print what comes back: advance widths,
   bounding boxes, spacing, order of callbacks, and Objective-C type encodings via public iOS APIs. Pictures of our own
-  apps are measured in the same way. Two earlier areas went beyond purely public API calls during development:
-  - **Nib decoding (`sim/src/nib*.blood`):** early test apps introspected Objective-C method names on 18 UIKit classes
-    (including `UINibDecoder`, skipping `_`-prefixed names) and logged the keys `UINibDecoder` requested and the
-    setters called while loading our own test nibs.
+  apps are measured in the same way. Two areas used additional non-artwork metadata from the simulator during
+  development:
   - **System symbol names (`sim/src/symbol_sizes.blood`):** the list of 8,596 public symbol names was read from the
     simulator runtime's `CoreGlyphs.bundle` name lists (excluding private symbols), then verified and measured via
     `UIImage(systemName:)`. No artwork or vector outlines were read or copied.
-- **Apps themselves**: which symbols they import, and what they do with the answers.
+  - **System symbol redraws (`sim/src/symbol_art.blood`):** to improve visual alignment of our own geometric drawings,
+    a Mac probe measured 3×3 ink-coverage grids for 2,450 symbols and generated short plain-text layout descriptions
+    for ~630 symbols; no images, vector outlines, or glyph path data ever left the Mac, and nothing was traced.
+- **Compiled nibs of our own**: `ibtool` writes a storyboard or xib as a `NIBArchive`, a plain list of classes, keys and
+  values. The nib tables (`sim/src/nib*.blood`) were rebuilt on 29 December 2026 — replacing an earlier prototype pass
+  that had used simulator runtime probes — so every key in them now has one of
+  three sources: it is in a nib compiled from a storyboard or xib we wrote (34 test apps, 166 files; `bloody nib FILE`
+  shows what is in one); it is the name of a property in UIKit's public documentation, behind the prefix that keys in
+  those nibs have; or it is in the source of Swift's open
+  [Foundation](https://github.com/swiftlang/swift-corelibs-foundation). Keys with none of these were removed, so a nib
+  that uses one loses that setting.
+- **Apps themselves**: which symbols compiled apps import, and what they do with the answers (including inspecting
+  open-source third-party app binaries with `objdump`/`nm` for symbol imports and ABI behavior during compatibility
+  debugging).
 
 The results that end up here are numbers, names and behavior. That includes tables you may come across: widths of
 letters (`draw/src/measured.blood`), names and bounding boxes of system symbols (`sim/src/symbol_sizes.blood`).
