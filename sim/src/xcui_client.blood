@@ -1,0 +1,524 @@
+/// The way from a UI test to the app it is about. The test runs in a process of ours like an app, and the app
+/// in others, the phones of `bloody daemon`; this is the test's end of the socket between them. What is said
+/// over it is in [[daemon]].
+///
+/// Everything that lasts is in the test's own memory, never in values of ours, so a test that is forked goes
+/// on with phones of its own: a copy notices that its process is another, makes a connection of its own and
+/// asks for a copy of the phone it had.
+///
+/// A daemon launches its app with one environment. So there is one daemon for each environment that tests ask
+/// for, started when it is first needed; they end when we do.
+///
+/// Two clocks run here, the test's and the phone's. They go on together: before the phone is asked for anything
+/// it gets the time that has gone by for the test, and the test waits as long as what it did took on the phone.
+namespace kits.xcui
+
+/// This kit's library number.
+pub const LIB: u64 = 300
+
+/// Our words in the test's memory, see `kits.root`.
+const ROOT: u64 = world.PART_ROOTS + (LIB - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+/// Strings (`NSString`): the app's bundle, its identifier, and the socket of a daemon that runs already.
+const APP: u64 = ROOT
+const BUNDLE: u64 = ROOT + 8
+const SOCKET: u64 = ROOT + 16
+/// 1: no launch is a copy of an earlier one.
+const ALONE: u64 = ROOT + 24
+/// Who hears of failures: a function `(object, NSString)`, or 0.
+const LISTENER: u64 = ROOT + 32
+/// The first of the daemons, and of the sessions.
+const DAEMONS: u64 = ROOT + 40
+const SESSIONS: u64 = ROOT + 48
+/// What `XCUIDevice` was told.
+const TURNED: u64 = ROOT + 56
+const LOOKS: u64 = ROOT + 64
+const PLACE: u64 = ROOT + 72
+/// How many sockets and pictures we have named.
+const NAMED: u64 = ROOT + 80
+/// The session that was in front last.
+const FRONT: u64 = ROOT + 88
+
+// A daemon: the next one, the hash of the environment, the socket's path, the connection and the process it
+// belongs to, and the daemon's process if we have started it.
+const D_NEXT: u64 = 0
+const D_KEY: u64 = 8
+const D_PATH: u64 = 16
+const D_FD: u64 = 24
+const D_OWNER: u64 = 32
+const D_PID: u64 = 40
+const D_BYTES: u64 = 48
+
+// A session: an app with a bundle identifier. The next one, the identifier, its daemon and its phone from 1,
+// the process that phone belongs to, `XCUIApplicationState`, both clocks when they were last the same, and the
+// launch arguments it runs with.
+const S_NEXT: u64 = 0
+const S_BUNDLE: u64 = 8
+const S_DAEMON: u64 = 16
+const S_NODE: u64 = 24
+const S_OWNER: u64 = 32
+const S_STATE: u64 = 40
+const S_CLOCK: u64 = 48
+const S_PHONE: u64 = 56
+const S_BYTES: u64 = 64
+
+// XCUIApplicationState.
+pub const NOT_RUNNING: u64 = 1
+pub const SUSPENDED: u64 = 2
+pub const BACKGROUND: u64 = 3
+pub const FOREGROUND: u64 = 4
+
+/// The home screen's identifier. Nothing of it is simulated but what the system asks over an app.
+const SPRINGBOARD: str = "com.apple.springboard"
+
+const MS: u64 = 1_000_000
+/// How long a daemon may take until it can be connected to, in steps of 10 ms.
+const START_STEPS: u64 = 1500
+/// How long an answer may take before other threads of the test get to run: the app may be waiting for a
+/// server that lives in the test.
+const PATIENCE: u64 = 20 * MS
+/// How often that happens before we believe that nobody will answer: ten minutes.
+const TRIES: u64 = 30_000
+/// The longest path a socket can have everywhere, less a few.
+const PATH_MAX: u64 = 96
+
+priv fn setting(name: str) -> str needs { k.Sys } {
+    let at = k.Sys.getenv(std.bytes.of_str("$name\0"))
+    if at == 0 { "" } else { k.cstr(at) }
+}
+priv fn keep(at: u64, s: str) needs { guest.App } {
+    let old = k.r64(at)
+    k.w64(at, if s.is_empty() { 0 } else { foundation.new_string(s) })
+    objc.release(old)
+}
+priv fn kept(at: u64) -> str needs { std.Unsafe, k.Sys } { foundation.text(k.r64(at)) }
+
+/// Which app the tests are about: the path of its bundle, its identifier, and, if there is a daemon for it
+/// already, that one's socket. What is empty comes from `BLOODY_XCUI_APP`, `BLOODY_XCUI_BUNDLE` and
+/// `BLOODY_DAEMON`.
+pub fn configure(app: str, bundle: str, path: str) needs { guest.App } {
+    keep(APP, app)
+    keep(BUNDLE, bundle)
+    keep(SOCKET, path)
+}
+fn app_path() -> str needs { std.Unsafe, k.Sys } { let s = kept(APP); if s.is_empty() { setting("BLOODY_XCUI_APP") } else { s } }
+fn app_bundle() -> str needs { std.Unsafe, k.Sys } { let s = kept(BUNDLE); if s.is_empty() { setting("BLOODY_XCUI_BUNDLE") } else { s } }
+fn app_socket() -> str needs { std.Unsafe, k.Sys } { let s = kept(SOCKET); if s.is_empty() { setting("BLOODY_DAEMON") } else { s } }
+
+/// May a launch be a copy of an earlier one with the same arguments and environment? Yes, unless this or
+/// `BLOODY_XCUI_SHARE=0` says otherwise.
+pub fn share(on: bool) needs { std.Unsafe } { k.w64(ALONE, if on { 0 } else { 1 }) }
+pub fn shares() -> bool needs { std.Unsafe, k.Sys } { k.r64(ALONE) == 0 && setting("BLOODY_XCUI_SHARE") != "0" }
+
+/// The name under which a launch is kept: the same for the same bundle, arguments and environment, whatever
+/// order the environment is in.
+pub fn snapshot_key(bundle: str, args: [str], env: [(str, str)]) -> str {
+    let sorted = env.to_vec()
+    sorted.sort()
+    // Each word with its length, so that none can pass for two.
+    let all = "${bundle.len()}:$bundle;${args.len()}:"
+    for a in args { all.push("${a.len()}:$a;") }
+    for (name, value) in sorted { all.push("${name.len()}:$name=${value.len()}:$value;") }
+    "xcui-${objc.hash_of(std.bytes.of_str(all))}-${all.len()}"
+}
+/// The same for an environment alone, as a number.
+fn environment_key(env: [(str, str)]) -> u64 { if env.is_empty() { 0 } else { objc.hash_of(std.bytes.of_str(snapshot_key("", [], env))) } }
+
+// ---- requests ----
+
+fn node_body(node: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(node.to_u32())
+    b
+}
+fn act_body(node: u64, a: nav.Act) -> std.bytes.Bytes {
+    let b = node_body(node)
+    b.push_str(nav.encode_act(a))
+    b
+}
+fn words_body(args: [str]) -> str { std.json.encode(args.to_vec()) }
+fn node_of(b: [u8]) -> u64 fails { nav.NavError } {
+    if b.len() < 4 { fail nav.NavError.Protocol("an answer of ${b.len()} bytes where a phone should be") }
+    std.bytes.load_u32_le(b, 0).to_u64()
+}
+
+/// Asks and waits for the answer.
+priv fn exchange(fd: i32, kind: u8, body: [u8]) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
+    if !socket.send_all(fd, daemon.frame(kind, body).view_of()) { fail nav.NavError.Protocol("the daemon is gone") }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tries: u64 = 0
+    loop {
+        if daemon.take(mut raw) is .Some(m) {
+            if m.kind == daemon.OK { return m.body.clone() }
+            if m.kind != daemon.ERR || m.body.is_empty() { fail nav.NavError.Protocol("an answer of kind ${m.kind}") }
+            fail nav.NavError.from_code(m.body[0], std.text.from_utf8_lossy(m.body[1..]))
+        }
+        if socket.wait_one(fd, PATIENCE) {
+            if socket.read(fd, mut raw) is .End { fail nav.NavError.Protocol("the daemon is gone") }
+            tries = 0
+            continue
+        }
+        tries += 1
+        if tries > TRIES { fail nav.NavError.Protocol("the daemon does not answer") }
+        if !sched.visiting() { sched.sleep(MS) }
+    }
+    []
+}
+
+// ---- daemons ----
+
+priv fn connect(path: str) -> i32 needs { k.Sys } { try { socket.connect_file(path)? } catch { _ => -1 } }
+
+/// Starts a daemon that ends with us, and says its process.
+priv fn start(words: [str]) -> i32 needs { std.Unsafe, k.Sys } {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let places: Vec<u64> = []
+    for w in words {
+        places.push(text.len())
+        text.push_str(w)
+        text.push_byte(0)
+    }
+    // exec wants pointers, so everything is where we know the address.
+    let chars = heap.alloc(text.len())
+    k.put_bytes(chars, text.view_of())
+    let list = heap.alloc(places.len() * 8 + 8)
+    for i in 0..places.len() { k.w64(list + i * 8, chars + places[i]) }
+    k.w64(list + places.len() * 8, 0)
+    let pid = k.Sys.fork()
+    if pid == 0 {
+        // PR_SET_PDEATHSIG, SIGTERM. macOS has no such thing.
+        if std.os.target() is .Linux { let _ = k.Sys.prctl(1, 15, 0, 0, 0) }
+        let _ = k.Sys.exec(chars, list)
+        k.Sys.exit_now(127)
+    }
+    heap.free(list)
+    heap.free(chars)
+    pid
+}
+
+/// A path that nobody has: with our process and a number.
+priv fn own_path(end: str) -> str needs { std.Unsafe, k.Sys } {
+    k.w64(NAMED, k.r64(NAMED) + 1)
+    let folder = setting("TMPDIR")
+    if folder.is_empty() { folder = "/tmp" }
+    let name = "bloody-xcui-${k.Sys.getpid()}-${k.r64(NAMED)}$end"
+    let path = std.path.join(folder, name)
+    if path.len() > PATH_MAX { "/tmp/$name" } else { path }
+}
+
+/// The daemon for this environment, connected.
+priv fn daemon_for(env: [(str, str)]) -> u64 needs { guest.App } fails { nav.NavError } {
+    let key = environment_key(env)
+    let d = k.r64(DAEMONS)
+    while d != 0 {
+        if k.r64(d + D_KEY) == key {
+            connected(d)?
+            return d
+        }
+        d = k.r64(d + D_NEXT)
+    }
+    let app = app_path()
+    let path = app_socket()
+    let pid: i32 = 0
+    if path.is_empty() || !env.is_empty() && !app.is_empty() {
+        if app.is_empty() { fail nav.NavError.Protocol("no app to launch: neither kits.xcui.configure nor BLOODY_XCUI_APP names one") }
+        path = own_path(".sock")
+        let bin = setting("BLOODY_BIN")
+        let words: Vec<str> = [if bin.is_empty() { k.exe_path() ?? "" } else { bin }, "daemon", app, "--socket", path.clone()]
+        for (name, value) in env {
+            words.push("--env")
+            words.push("$name=$value")
+        }
+        pid = start(words)
+        if pid < 0 { fail nav.NavError.Protocol("no process for a daemon") }
+    } else if !env.is_empty() { api.note("XCUIApplication.launchEnvironment, for a daemon that others have started: it keeps its own") }
+    d = heap.zalloc(D_BYTES)
+    k.w64(d + D_KEY, key)
+    k.w64(d + D_PATH, foundation.new_string(path))
+    k.w64(d + D_PID, pid.to_u64())
+    try { connected(d)? } catch { e => {
+        objc.release(k.r64(d + D_PATH))
+        heap.free(d)
+        fail e
+    } }
+    k.w64(d + D_NEXT, k.r64(DAEMONS))
+    k.w64(DAEMONS, d)
+    d
+}
+
+/// Its connection, which must be of this process: two that read from one would take each other's answers.
+priv fn connected(d: u64) -> i32 needs { guest.App } fails { nav.NavError } {
+    let me = k.Sys.getpid().to_u64()
+    if k.r64(d + D_OWNER) == me { return k.r32(d + D_FD).to_i32() }
+    // One we have from the process we are a copy of.
+    if k.r64(d + D_OWNER) != 0 { let _ = k.Sys.close(k.r32(d + D_FD).to_i32()) }
+    let path = foundation.text(k.r64(d + D_PATH))
+    let pid = k.r32(d + D_PID).to_i32()
+    let fd = connect(path)
+    let steps: u64 = 0
+    while fd < 0 {
+        if pid == 0 { fail nav.NavError.Protocol("no daemon at $path") }
+        // WNOHANG. It is our child only in the process that has started it.
+        let status: [u8; 4] = [0u8; 4]
+        if k.r64(d + D_OWNER) == 0 && k.Sys.reap(pid, mut status, 1) != 0 { fail nav.NavError.Protocol("the daemon has ended at once") }
+        steps += 1
+        if steps > START_STEPS {
+            let _ = k.Sys.kill(pid, 15)
+            fail nav.NavError.Protocol("the daemon does not come up")
+        }
+        let _ = k.Sys.usleep(10_000)
+        fd = connect(path)
+    }
+    k.w64(d + D_FD, fd.to_u32().to_u64())
+    k.w64(d + D_OWNER, me)
+    fd
+}
+
+// ---- sessions ----
+
+/// The session of the app with this identifier; empty is the app the tests are about.
+pub fn session(bundle: str) -> u64 needs { guest.App } {
+    let named = if bundle.is_empty() { app_bundle() } else { bundle.clone() }
+    let s = k.r64(SESSIONS)
+    while s != 0 {
+        if foundation.text(k.r64(s + S_BUNDLE)) == named { return s }
+        s = k.r64(s + S_NEXT)
+    }
+    s = heap.zalloc(S_BYTES)
+    k.w64(s + S_BUNDLE, foundation.new_string(named))
+    k.w64(s + S_STATE, NOT_RUNNING)
+    k.w64(s + S_NEXT, k.r64(SESSIONS))
+    k.w64(SESSIONS, s)
+    s
+}
+fn is_ours(bundle: str) -> bool needs { std.Unsafe, k.Sys } {
+    let own = app_bundle()
+    bundle.is_empty() || own.is_empty() || bundle == own
+}
+/// The session whose screen an app with this identifier shows: for the home screen, that of the app in front,
+/// over which the system asks its questions.
+fn seen_by(bundle: str) -> u64 needs { guest.App } { if bundle == SPRINGBOARD && k.r64(FRONT) != 0 { k.r64(FRONT) } else { session(bundle) } }
+
+pub fn state(s: u64) -> u64 needs { std.Unsafe } { k.r64(s + S_STATE) }
+priv fn become(s: u64, state: u64) needs { std.Unsafe } {
+    k.w64(s + S_STATE, state)
+    if state == FOREGROUND { k.w64(FRONT, s) }
+}
+
+/// The connection and the phone of a session that runs, both of this process.
+priv fn phone(s: u64) -> (i32, u64) needs { guest.App } fails { nav.NavError } {
+    if k.r64(s + S_NODE) == 0 { fail nav.NavError.Exited("the app has not been launched") }
+    let fd = connected(k.r64(s + S_DAEMON))?
+    let me = k.Sys.getpid().to_u64()
+    if k.r64(s + S_OWNER) != me {
+        // We are a copy of the test that had this phone, which goes on with it.
+        let node = node_of(exchange(fd, daemon.FORK, node_body(k.r64(s + S_NODE) - 1).view_of())?)?
+        k.w64(s + S_NODE, node + 1)
+        k.w64(s + S_OWNER, me)
+    }
+    (fd, k.r64(s + S_NODE) - 1)
+}
+
+priv fn use_phone(s: u64, d: u64, node: u64) needs { guest.App } {
+    k.w64(s + S_DAEMON, d)
+    k.w64(s + S_NODE, node + 1)
+    k.w64(s + S_OWNER, k.Sys.getpid().to_u64())
+    k.w64(s + S_CLOCK, sched.now())
+    k.w64(s + S_PHONE, 0)
+    become(s, FOREGROUND)
+}
+
+/// Gives the phone back, if there is one.
+priv fn drop_phone(s: u64) needs { guest.App } {
+    if k.r64(s + S_NODE) == 0 { return }
+    // Whoever has it from a process that we are a copy of leaves it to that one.
+    if k.r64(s + S_OWNER) == k.Sys.getpid().to_u64() {
+        let _ = try {
+            let (fd, node) = phone(s)?
+            let _ = exchange(fd, daemon.CLOSE, node_body(node).view_of())?
+        } catch { _ => {} }
+    }
+    k.w64(s + S_NODE, 0)
+}
+
+/// Launches the app, and waits until it has come to rest.
+///
+/// `again`: it ran before for the same test, so what it has saved must still be there. Otherwise it begins
+/// anew, and if [[shares]] says so it is a copy of the last one that began like that: the first launch with
+/// these arguments and this environment is kept in the daemon under [[snapshot_key]].
+pub fn launch(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
+    let bundle = foundation.text(k.r64(s + S_BUNDLE))
+    if !is_ours(bundle) { fail nav.NavError.Protocol("the app $bundle is not installed") }
+    let d = daemon_for(env)?
+    let fd = connected(d)?
+    if again && k.r64(s + S_NODE) != 0 {
+        if k.r64(s + S_DAEMON) == d {
+            let (_, node) = phone(s)?
+            let body = node_body(node)
+            body.push_str(words_body(args))
+            let new = node_of(exchange(fd, daemon.RELAUNCH, body.view_of())?)?
+            use_phone(s, d, new)
+            return
+        }
+        api.note("XCUIApplication.launch() with another environment than before: the app begins anew, without what it had saved")
+    }
+    drop_phone(s)
+    if !shares() {
+        use_phone(s, d, node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?)
+        return
+    }
+    let key = std.slice.to_vec(std.bytes.of_str(snapshot_key(bundle, args, env)))
+    // The first time there is none, which is an error to the daemon.
+    if (try exchange(fd, daemon.LAUNCH_SNAPSHOT, key)) is .Ok(b) {
+        use_phone(s, d, node_of(b)?)
+        return
+    }
+    let node = node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?
+    use_phone(s, d, node)
+    let body = node_body(node)
+    body.push_bytes(key)
+    let _ = exchange(fd, daemon.SAVE_SNAPSHOT, body.view_of())?
+}
+
+/// Ends the app. Its phone stays, for what it has saved, until somebody else needs the session.
+pub fn terminate(s: u64) needs { std.Unsafe } { become(s, NOT_RUNNING) }
+
+priv fn running(s: u64) needs { std.Unsafe } fails { nav.NavError } {
+    if state(s) == NOT_RUNNING { fail nav.NavError.Exited("the app is not running") }
+}
+
+/// An app that has crashed runs no longer.
+priv fn heard(s: u64, e: nav.NavError) needs { std.Unsafe } { if e is .Crashed { .. } | .Exited { .. } { become(s, NOT_RUNNING) } }
+
+priv fn perform(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
+    let (fd, node) = phone(s)?
+    let b = try { exchange(fd, daemon.ACT, act_body(node, a).view_of())? } catch { e => {
+        heard(s, e)
+        fail e
+    } }
+    if b.len() < 8 { fail nav.NavError.Protocol("an answer of ${b.len()} bytes where a time should be") }
+    let now = std.bytes.load_u64_le(b, 0)
+    let before = k.r64(s + S_PHONE)
+    k.w64(s + S_PHONE, now)
+    // The first act does not say how long it took, for nobody has told when the phone began.
+    if before != 0 && now > before && !sched.visiting() { sched.sleep(now - before) }
+    k.w64(s + S_CLOCK, sched.now())
+}
+
+/// Lets the time go by on the phone that has gone by for the test.
+priv fn catch_up(s: u64) needs { guest.App } fails { nav.NavError } {
+    let ms = (sched.now() - std.num.min(k.r64(s + S_CLOCK), sched.now())) / MS
+    if ms == 0 { return }
+    let at = k.r64(s + S_CLOCK) + ms * MS
+    let (fd, node) = phone(s)?
+    let b = try { exchange(fd, daemon.ACT, act_body(node, .Advance(ms)).view_of())? } catch { e => {
+        heard(s, e)
+        fail e
+    } }
+    k.w64(s + S_CLOCK, at)
+    if b.len() >= 8 { k.w64(s + S_PHONE, std.bytes.load_u64_le(b, 0)) }
+}
+
+/// Does something to the phone.
+pub fn act(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
+    running(s)?
+    catch_up(s)?
+    perform(s, a)?
+}
+
+/// Lets time pass, for the phone and the test alike.
+pub fn pass(s: u64, ms: u64) needs { guest.App } fails { nav.NavError } {
+    if state(s) == NOT_RUNNING {
+        if !sched.visiting() { sched.sleep(ms * MS) }
+        return
+    }
+    act(s, .Advance(ms))?
+}
+
+/// What is on the screen.
+pub fn tree(s: u64) -> nav.SemTree needs { guest.App } fails { nav.NavError } {
+    running(s)?
+    catch_up(s)?
+    let (fd, node) = phone(s)?
+    let body = node_body(node)
+    body.push_byte(0)
+    let b = try { exchange(fd, daemon.TREE, body.view_of())? } catch { e => {
+        heard(s, e)
+        fail e
+    } }
+    nav.decode_tree(std.text.from_utf8_lossy(b))?
+}
+
+/// The screen as a PNG file.
+pub fn shot(s: u64) -> Vec<u8> needs { guest.App } fails { nav.NavError } {
+    running(s)?
+    catch_up(s)?
+    let (fd, node) = phone(s)?
+    let path = own_path(".png")
+    let body = node_body(node)
+    body.push_str(path)
+    let _ = exchange(fd, daemon.SHOT, body.view_of())?
+    let got = k.file(path)
+    remove(path)
+    match got {
+        .Some(b) => b
+        .None => fail nav.NavError.Protocol("the picture $path is not there")
+    }
+}
+
+/// Takes away a file of this machine's, which the test itself could not: it lives in a world with files of its
+/// own. macOS has no such call for us; there the picture stays in the folder for temporary files.
+priv fn remove(path: str) needs { std.Unsafe, k.Sys } {
+    if std.os.target() is .MacOs { return }
+    let at = heap.alloc(path.len() + 1)
+    k.put_cstr(at, path)
+    // unlinkat, from AT_FDCWD.
+    let _ = k.Sys.syscall6(35, 0xffff_ffff_ffff_ff9c, at, 0, 0, 0, 0)
+    heap.free(at)
+}
+
+/// The home button: the app goes to the background.
+pub fn go_home(s: u64) needs { guest.App } fails { nav.NavError } {
+    if state(s) != FOREGROUND { return }
+    act(s, .Leave)?
+    k.w64(s + S_STATE, BACKGROUND)
+}
+/// Brings the app to the front, as it is if it runs.
+pub fn activate(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
+    match state(s) {
+        FOREGROUND => {}
+        NOT_RUNNING => launch(s, args, env, again)?
+        _ => {
+            act(s, .ReturnApp)?
+            become(s, FOREGROUND)
+        }
+    }
+}
+
+/// Ends all daemons that we have started. They end with us in any case where the system can do that.
+pub fn close_all() needs { guest.App } {
+    let s = k.r64(SESSIONS)
+    while s != 0 {
+        drop_phone(s)
+        become(s, NOT_RUNNING)
+        s = k.r64(s + S_NEXT)
+    }
+    k.w64(FRONT, 0)
+    let d = k.r64(DAEMONS)
+    k.w64(DAEMONS, 0)
+    while d != 0 {
+        let next = k.r64(d + D_NEXT)
+        if k.r64(d + D_OWNER) == k.Sys.getpid().to_u64() {
+            let fd = k.r32(d + D_FD).to_i32()
+            let pid = k.r32(d + D_PID).to_i32()
+            if pid != 0 {
+                let _ = try { let _ = exchange(fd, daemon.QUIT, [])? } catch { _ => {} }
+                let status: [u8; 4] = [0u8; 4]
+                let _ = k.Sys.reap(pid, mut status, 0)
+            }
+            let _ = k.Sys.close(fd)
+        }
+        objc.release(k.r64(d + D_PATH))
+        heap.free(d)
+        d = next
+    }
+}
