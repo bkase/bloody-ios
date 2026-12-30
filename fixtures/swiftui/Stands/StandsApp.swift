@@ -1,21 +1,27 @@
 import SwiftUI
 
 // Views that something else stands for, for whoever listens instead of looking
-// (`accessibilityRepresentation`), and a scroll view that starts further down than its insets are high.
+// (`accessibilityRepresentation`), a scroll view that starts further down than its insets are high, and
+// views whose names come from modifiers around them while what is in them changes.
 
 @main
 struct StandsApp: App {
-    @State private var scrolls = false
+    @State private var page = Page.stands
+    enum Page { case stands, scrolls, names }
 
     var body: some Scene {
         WindowGroup {
-            if scrolls { ScrollsView() } else { StandsView { scrolls = true } }
+            switch page {
+            case .stands: StandsView { page = $0 }
+            case .scrolls: ScrollsView()
+            case .names: NamesView()
+            }
         }
     }
 }
 
 struct StandsView: View {
-    let scroll: () -> Void
+    let go: (StandsApp.Page) -> Void
     @State private var clip = true
     @State private var sound = false
     @State private var level = 0.25
@@ -54,7 +60,10 @@ struct StandsView: View {
                 }
             Text("clip \(clip ? "on" : "off"), sound \(sound ? "on" : "off"), level \(level, format: .number)")
                 .accessibilityIdentifier("stands.state")
-            Button("Scroll", action: scroll).accessibilityIdentifier("stands.scroll")
+            HStack {
+                Button("Scroll") { go(.scrolls) }.accessibilityIdentifier("stands.scroll")
+                Button("Names") { go(.names) }.accessibilityIdentifier("stands.names")
+            }
         }
         .padding()
     }
@@ -123,4 +132,56 @@ struct ScrollsView: View {
         var y: Double
         var inset: Double
     }
+}
+
+/// Every view here is called something by a modifier around it. "Next" changes the texts in them, how many
+/// there are, or only what the modifier says.
+struct NamesView: View {
+    @State private var n = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack { Name("own \(n)").accessibilityIdentifier("names.own") }
+            Washed(text: "washed \(n)").accessibilityIdentifier("names.washed")
+            ZStack { Dot(); Text("on a dot \(n)") }.accessibilityIdentifier("names.dot")
+            Text("before a dot \(n)").background(Dot()).accessibilityIdentifier("names.back")
+            Name("unheard \(n)").accessibilityLabel("fixed")
+            Name("same").accessibilityLabel("label \(n)")
+            Name("inside \(n)").accessibilityIdentifier("names.id.label").accessibilityLabel("outside \(n)")
+            Name("inside \(n)").accessibilityLabel("within \(n)").accessibilityIdentifier("names.label.id")
+            Name("valued \(n)").accessibilityValue("value \(n)").accessibilityIdentifier("names.value")
+            Name("header \(n)").accessibilityAddTraits(n % 2 == 1 ? .isHeader : []).accessibilityIdentifier("names.traits")
+            VStack {
+                Text("one \(n)")
+                if n % 2 == 1 { Text("two") }
+            }
+            .accessibilityIdentifier("names.many")
+            ZStack {
+                Dot()
+                if n % 2 == 1 { Text("came later") }
+            }
+            .accessibilityLabel("dot")
+            VStack { Text("left \(n)"); Text("right") }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("names.combined")
+            Button { n += 1 } label: { Name("Next") }.accessibilityIdentifier("names.next")
+        }
+    }
+}
+
+struct Name: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View { Text(text) }
+}
+
+/// A text with something in front of it.
+struct Washed: View {
+    let text: String
+    var body: some View { Text(text).overlay(Color.red.opacity(0.2)) }
+}
+
+/// Stays as it is, whatever changes around it.
+struct Dot: View {
+    var body: some View { Circle().fill(.yellow).frame(width: 30, height: 30) }
 }

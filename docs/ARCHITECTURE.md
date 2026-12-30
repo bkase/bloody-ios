@@ -117,6 +117,7 @@ The home bar leaves two seconds after the last touch.
 What an app shows has names for those who cannot see it, and tests find things by the same names: a
 layer has a label, an identifier and, if that is not all of it, the part of it that shows anything
 (`layer.set_seen`). `swiftui_spoken.blood` says which views are elements and how large they are.
+What modifiers say of a layer lies over what it says of itself, and can be taken back (`layer.say_over`).
 
 `runloop.run()` is the main thread's loop: due work, then touches (`ui.handle`), then animation
 (`layer.tick`), then `ui.update()`, then sleep.

@@ -1158,6 +1158,10 @@ What other parts use of it:
   of the layer that holds the layers of `content`. Frames there: a plain button, or one of a style of the app's, is as
   large as what there is to see of its label, any other at least as its layout; a shape as large as its path; the
   picture in the icon of a `Label` that has a background is as large as that.
+- A modifier that says something of the layers in it (`accessibilityLabel`, `accessibilityIdentifier`, …) says it with
+  `layer.say_over`, `pass_over` or `widen_over`, never with `set_label`: that lies over what the layer says of itself,
+  which may be drawn anew without the modifier, as the modifier may without it. `layer.take_back` comes first whenever
+  the modifier is drawn again (`swiftui.spoken.again`), so that it finds the layers as they are without it.
 - `swiftui.spacing.Edge.symbol`: a picture in a stack is as far from what is below it as it reaches below its line
   (`symbols.less_air` takes away what grows with the letters); `spacing.NONE` where there is none.
 - `accessibilityRepresentation` draws what stands for a view into a layer that is `layer.HIDDEN` and `layer.HEARD`:
