@@ -6,10 +6,20 @@
 /// among themselves.
 ///
 /// The app never waits for a descriptor: while its threads wait, the host moves the bytes
-/// ([[pump_host_links]]). The app's clock, which else jumps to whatever comes next, then goes no
-/// faster than the real one ([[sched.wait_for_servers]]), or everything would seem to take too long. That stays so
-/// while a script has cut the network ([[is_paced]]): whoever waits for a server by the real clock would else let
-/// minutes of the app's time pass in a second without a network.
+/// ([[pump_host_links]]), and always before the app's clock jumps to whatever comes next. The clock goes no faster
+/// than the real one ([[sched.wait_for_servers]]) as long as a server has something to answer, or everything
+/// would seem to take too long. How long that is, [[pace]] says:
+///
+///     a request                       until the answer is all there
+///     a stream of events              until its head is there
+///     a web socket                    until it is open; then for [[ANSWERS_IN]] after each message to the server, or until one
+///                                     comes back; and while one is only half there
+///     what does not go out at once    until it has gone
+///
+/// What just stays open, in case there is news some day, holds up nothing, neither animations nor timers. But
+/// if somebody asks for time to pass, they may be waiting for just that news: then every connection
+/// counts ([[sched.pass_for]]). The clock also keeps to the real one while a script has cut the network: whoever
+/// waits for a server by the real clock would else let minutes of the app's time pass in a second.
 ///
 /// A copy of the app has none of them: two could not talk over one connection. It closes its descriptors right
 /// after the `fork()`, of which the server notices nothing as long as the original has its own, and finds
@@ -18,17 +28,57 @@ namespace foundation
 
 /// So much may wait to be read before the server has to wait.
 const LINK_ROOM: u64 = 0x40_0000
-/// How long a server may take to let somebody in, in milliseconds.
-const LET_IN: i32 = 2000
+/// How long a server may take to let somebody in, in nanoseconds of real time; how long one knocks, in
+/// milliseconds, and waits before knocking again.
+///
+/// A server only has room for so many who wait to be let in, often five. The kernel does not tell the others,
+/// it overlooks them, and tries again for them after longer and longer times, on Linux a second at first. A new
+/// connection is let in as soon as there is room.
+const LET_IN: u64 = 10_000_000_000
+const KNOCK: i32 = 5
+const PAUSE: u64 = 10_000_000
+/// So long, in nanoseconds of real time, a server is expected to say something to what came through a web socket.
+/// It need not, and nothing says whether it will.
+const ANSWERS_IN: u64 = 100_000_000
 
 pub fn has_host_links() -> bool needs { std.Unsafe } { k.r64(world.HOST_LINKS) != 0 }
 
 /// Is there no network, for an app that could reach this machine else? To it that is a server like any other.
 pub fn is_out_of_reach() -> bool needs { std.Unsafe } { k.r64(world.HOST_LOOPBACK) != 0 && !kits.phone.is_online() }
 
-/// Does the app's clock go no faster than the real one? A copy that has only lost its connections does not wait
-/// until it has new ones, and neither does an app that may not reach this machine at all, network or not.
-pub fn is_paced() -> bool needs { std.Unsafe } { k.r64(world.UNPACED) == 0 && (has_host_links() || is_out_of_reach()) }
+/// Has the host to look at servers, or at the real clock, before the app's clock may go on? A copy that has only
+/// lost its connections does not wait until it has new ones, and neither does an app that may not reach this
+/// machine at all, network or not.
+pub fn is_watched() -> bool needs { std.Unsafe } { k.r64(world.UNPACED) == 0 && (has_host_links() || k.r64(world.HOST_JOINS) != 0 || is_out_of_reach()) }
+
+/// For how many nanoseconds from now the app's clock goes no faster than the real one: `world.FOREVER` if nobody
+/// can say, and 0 if it need not at all.
+pub fn pace() -> u64 needs { std.Unsafe } { if !is_watched() { 0 } else if k.r64(world.TO_REST) == 0 || is_out_of_reach() { world.FOREVER } else { in_flight() } }
+
+/// The same for what servers still have to answer.
+priv fn in_flight() -> u64 needs { std.Unsafe } {
+    if k.r64(world.HOST_JOINS) != 0 { return world.FOREVER }
+    let by: u64 = 0
+    let b = single(SOCKETS)
+    while b != 0 {
+        if k.r64(b + SO_HOST) != 0 {
+            if slot(k.r64(b + SO_UNSENT), 1) != 0 { return world.FOREVER }
+            by = std.num.max(by, std.num.max(k.r64(b + SO_ANSWER_BY), k.r64(b + SO_REST_BY)))
+        }
+        b = k.r64(b + SO_NEXT)
+    }
+    if by == world.FOREVER { by } else { by.saturating_sub(std.perf.now_ns()) }
+}
+
+/// Is a socket connected with a server of this machine's?
+priv fn is_linked(h: u64) -> bool needs { std.Unsafe } { slot(h, 3) != 0 && k.r64(slot(h, 3) + SO_HOST) != 0 }
+/// The server of a socket will perhaps say something soon.
+priv fn expect_answer(h: u64) needs { std.Unsafe } { if is_linked(h) { k.w64(slot(h, 3) + SO_ANSWER_BY, std.perf.now_ns() + ANSWERS_IN) } }
+/// It has said it. What comes next comes when it comes.
+priv fn expect_nothing(h: u64) needs { std.Unsafe } { if is_linked(h) { k.w64(slot(h, 3) + SO_ANSWER_BY, 0) } }
+/// Something has come, perhaps only the beginning of it; and it was all.
+priv fn expect_rest(h: u64) needs { std.Unsafe } { if is_linked(h) { k.w64(slot(h, 3) + SO_REST_BY, std.perf.now_ns() + ANSWERS_IN) } }
+priv fn expect_no_rest(h: u64) needs { std.Unsafe } { if is_linked(h) { k.w64(slot(h, 3) + SO_REST_BY, 0) } }
 
 /// Is that what this machine is called? Others are refused, also those that would lead here.
 pub fn is_host_name(host: str) -> bool {
@@ -39,14 +89,45 @@ pub fn is_host_name(host: str) -> bool {
 /// A socket that is connected with a server of this machine's; 0 if there is none, or it is not allowed.
 priv fn reach_host(url: u64, port: u64) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
     if k.r64(world.HOST_LOOPBACK) == 0 || is_out_of_reach() || !is_host_name(parse_url(url_text(url)).host ?? "") || port == 0 || port > 65_535 { return 0 }
-    let fd = socket.connect_home(port.to_u16(), LET_IN) catch { _ => return 0 }
+    let fd = knock(port)
+    if fd < 0 { return 0 }
     let h = new_socket(INET, BY_STREAM, 6)
     let b = slot(h, 3)
     k.w64(b + SO_HOST, fd.to_u32().to_u64() + 1)
     k.w64(b + SO_UNSENT, new_mutable_data(0))
     k.w64(b + SO_STATE, JOINED)
+    // Nobody connects without a question.
+    k.w64(b + SO_ANSWER_BY, world.FOREVER)
     k.w64(world.HOST_LINKS, k.r64(world.HOST_LINKS) + 1)
     h
+}
+
+/// Connects to a port, and tries again as long as its server lets nobody in; below zero if there is none. The
+/// app goes on meanwhile. Only one thread at a time knocks where nobody opened before, and the others wait their turn.
+priv fn knock(port: u64) -> i32 needs { std.Unsafe, k.Sys, k.Call } {
+    let by = std.perf.now_ns() + LET_IN
+    let fd: i32 = -1
+    let first = false
+    k.w64(world.HOST_JOINS, k.r64(world.HOST_JOINS) + 1)
+    while true {
+        while !first && k.r64(world.HOST_DOOR) == port { let _ = sched.block(world.HOST_DOOR, world.FOREVER) }
+        let why: i32 = 0
+        fd = socket.connect_home(port.to_u16(), KNOCK) catch { std.os.Errno { code } => {
+            why = code
+            -1i32
+        } }
+        if fd >= 0 || why != socket.UNDER_WAY || std.perf.now_ns() >= by { break }
+        if k.r64(world.HOST_DOOR) == 0 {
+            k.w64(world.HOST_DOOR, port)
+            first = true
+        }
+        sched.sleep(PAUSE)
+        if is_out_of_reach() { break }
+    }
+    if first { k.w64(world.HOST_DOOR, 0) }
+    if k.r64(world.HOST_DOOR) == 0 { let _ = sched.wake(world.HOST_DOOR, 1) }
+    k.w64(world.HOST_JOINS, k.r64(world.HOST_JOINS) - 1)
+    fd
 }
 
 priv fn link_fd(b: u64) -> i32 needs { std.Unsafe } { (k.r64(b + SO_HOST) - 1).to_i32() }

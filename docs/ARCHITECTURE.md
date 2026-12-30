@@ -98,7 +98,11 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
 - The app reads its own folder from the host; everything it writes stays in its memory, so a fork
   has its own files. There is no network but the one between an app and itself, unless `BLOODY_HOST_LOOPBACK=1`: then
   `NSURLSession`, and nothing else, also reaches servers of this machine at 127.0.0.1 (`fnd_host_links.blood`). While such
-  a connection is open, or while the phone is offline under `BLOODY_HOST_LOOPBACK=1`, the app's clock goes no faster than the real one, and runs cannot be repeated exactly. A fork closes
+  a connection is open, runs cannot be repeated exactly. The app's clock goes no faster than the real one as long as a server has
+  something to answer: a request, a web socket that opens, or, for up to 100 ms, one that was just sent something. While `nav.advance` lets
+  time pass, every open connection counts, as whoever asks for time may be waiting for news from a server; and so does having no network under
+  `BLOODY_HOST_LOOPBACK=1`. After every other act of a test, a web socket or a `text/event-stream` that is only open holds up
+  nothing: the clock jumps to the next timer as ever, once what has arrived is heard (`foundation.pace`). A fork closes
   its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
   Servers also look at dates and at numbers that are to be used once. So with `BLOODY_HOST_LOOPBACK=1` the app's date
   is this machine's, unless `BLOODY_NOW` says another: it is put right at every fork and before every act, for the clock

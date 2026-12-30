@@ -22,10 +22,11 @@ def check(ok, what):
 class Server:
     """Answers at 127.0.0.1, and remembers of every web socket what it said and how it ended."""
 
-    def __init__(self):
-        self.door = socket.create_server(("127.0.0.1", 0))
+    def __init__(self, room=128, slow=0):
+        self.slow = slow
+        self.door = socket.create_server(("127.0.0.1", 0), backlog=room)
         self.port = self.door.getsockname()[1]
-        self.asked, self.talks = [], []
+        self.asked, self.talks, self.streams = [], [], []
         threading.Thread(target=self.serve, daemon=True).start()
 
     def __enter__(self): return self
@@ -33,6 +34,7 @@ class Server:
 
     def serve(self):
         while True:
+            time.sleep(self.slow)
             try:
                 c = self.door.accept()[0]
             except OSError:
@@ -52,9 +54,18 @@ class Server:
                 if "upgrade" in heads and path != "/deny":
                     talk["heads"], talk["at"] = heads, time.time()
                     self.talks.append(talk)
-                    talk["end"] = self.talk(c, f, path, heads, talk["heard"], len(self.talks))
+                    talk["end"] = self.talk(c, f, path, heads, talk, len(self.talks))
                     return
                 body = f.read(int(heads.get("content-length", 0)))
+                if path == "/events":
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    self.streams.append(True)
+                    mine = len(self.streams) - 1
+                    f.read()
+                    self.streams[mine] = False
+                    return
+                if path == "/late":
+                    time.sleep(0.2)
                 if path == "/slow":
                     time.sleep(1)
                 text = {"/hello": b"hello", "/big": b"x" * 5_000_000, "/slow": b"at last"}.get(path, path.encode() + b" " + body)
@@ -63,18 +74,20 @@ class Server:
         except (OSError, EOFError, struct.error) as e:
             talk["end"] = f"lost: {type(e).__name__}"
 
-    def talk(self, c, f, path, heads, heard, number):
+    def talk(self, c, f, path, heads, talk, number):
+        heard = talk["heard"]
         key = base64.b64encode(hashlib.sha1((heads["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: t3\r\nSec-WebSocket-Accept: " + key + b"\r\n\r\n")
 
         def say(first, b):
             n = len(b)
             c.sendall(bytes([first]) + (bytes([n]) if n < 126 else struct.pack(">BH", 126, n) if n < 65536 else struct.pack(">BQ", 127, n)) + b)
+        talk["say"] = say
         if path == "/drop":
             return "dropped"
         if path == "/bye":
             say(0x88, struct.pack(">H", 4001) + b"later")
-        else:
+        elif path != "/late":
             say(0x81, b"you are %d" % number)
         while True:
             two = f.read(2)
@@ -93,6 +106,8 @@ class Server:
                     say(0x88, b)
                 return f"closed {struct.unpack('>H', b[:2])[0]}"
             heard.append(b if n < 100 else n)
+            if path == "/late":
+                time.sleep(0.05)
             say(a, b)
 
 
@@ -153,10 +168,21 @@ class Talker:
         self.mark = seen["new_log_mark"]
         return seen["log_text"]
 
+    def rests(self, times):
+        """Does something that says nothing about time so often, each of which gives the app half a second of its own
+        to come to rest; also returns how long that really took."""
+        t0 = time.monotonic()
+        for _ in range(times):
+            self.phone.act({"TextSize": {"size": "large"}})
+        took = time.monotonic() - t0
+        seen = self.phone.metrics(self.mark)
+        self.mark = seen["new_log_mark"]
+        return seen["log_text"], took
+
     def fork(self): return Talker(self.phone.fork(), self.mark)
 
 
-def daemon(server, **more): return phones.Daemon(APP, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{server.port} stay", **more})
+def daemon(server, what="stay", **more): return phones.Daemon(APP, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{server.port} {what}", **more})
 
 
 def a_fork_loses_the_connection_and_the_original_keeps_it():
@@ -236,6 +262,69 @@ def without_a_network_it_is_lost_and_comes_back():
         one.phone.act({"Network": {"on": True}})
         text = one.goes_on(1000)
         check("you are" in text and re.search(r"heard '\d+\.1'", text), f"with a network again: {text}")
+
+
+def what_only_stays_open_holds_up_no_timer():
+    for what in ["quiet", "events"]:
+        with Server() as s, daemon(s, what) as d:
+            one = Talker(d.launch())
+            # A copy has to connect again.
+            one.goes_on(500)
+            links = lambda: s.streams[:] if what == "events" else [t["end"] is None for t in s.talks]
+            before = links()
+            check(before == [True, True], f"the app and its copy should be connected: {before}")
+            took = []
+            for _ in range(5):
+                text, seconds = one.rests(4)
+                took.append(seconds)
+                check(text.count("tick") in (1, 2, 3) and "over" not in text and "nothing" not in text, f"in 2 seconds of the app's: {text}")
+            check(links() == before, f"connections came or went: {links()}")
+            # Another process may have been in the way of one or the other.
+            check(sorted(took)[2] < 0.1, f"{what}: 2 seconds of the app's took {took}")
+
+
+def who_asks_gets_the_answer_in_time():
+    with Server() as s, daemon(s, "asks") as d:
+        one = Talker(d.launch())
+        # A copy finds out first that it has lost its connection.
+        one.goes_on(1500)
+        text = "".join(one.rests(4)[0] for _ in range(4))
+        check(min(text.count("request answered"), text.count("socket answered")) >= 5 and "too late" not in text and "lost" not in text, f"it got {text}")
+
+
+def who_asks_for_time_hears_what_comes_meanwhile():
+    with Server() as s, daemon(s, "quiet") as d:
+        one = Talker(d.launch())
+        one.goes_on(500)
+        talk = s.talks[-1]
+        threading.Timer(0.5, lambda: talk["say"](0x81, b"news")).start()
+        t0 = time.monotonic()
+        text = one.goes_on(1000)
+        check("heard 'news'" in text, f"it heard {text!r}")
+        check(time.monotonic() - t0 > 0.9, "a second was over too soon")
+        # What has come already is heard in any case.
+        talk["say"](0x81, b"more")
+        time.sleep(0.1)
+        check("heard 'more'" in one.rests(1)[0], "it did not hear what was there")
+
+
+def without_a_network_the_clock_does_not_run_away():
+    with Server() as s, daemon(s, "quiet") as d:
+        one = Talker(d.launch())
+        one.goes_on(500)
+        one.phone.act({"Network": {"on": False}})
+        took = one.rests(3)[1]
+        check(took > 1.4, f"1.5 seconds without a network took {took}")
+        one.phone.act({"Network": {"on": True}})
+        took = min(one.rests(3)[1] for _ in range(3))
+        check(took < 0.1, f"1.5 seconds with one again, but nobody to talk to, took {took}")
+
+
+def a_crowd_gets_in_through_a_narrow_door():
+    with Server(room=5, slow=0.005) as s:
+        t0 = time.monotonic()
+        same(run(s, "crowd"), ["24 answers"])
+        check(time.monotonic() - t0 < 2, f"it took {time.monotonic() - t0} seconds")
 
 
 def on_the_canvas_the_clock_is_the_real_one():

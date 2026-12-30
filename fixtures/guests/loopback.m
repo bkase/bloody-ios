@@ -29,6 +29,14 @@ static void hear(NSURLSessionWebSocketTask *t, int left) {
     }];
 }
 static void say(NSURLSessionWebSocketTask *t, NSString *s) { [t sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:s] completionHandler:^(NSError *e) { if (e) printf("not sent, %s\n", said(e)); }]; }
+// Has something open that is opened again whenever it is over, as it is for every copy of the app.
+static void stay_open(const char *what) {
+    if (strcmp(what, "events")) { NSURLSessionWebSocketTask *t = open_socket(@"/ws"); hear(t, 1 << 30); dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER); }
+    else {
+        [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/events", port]] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { printf("the stream is over, %s\n", said(e)); dispatch_semaphore_signal(done); }] resume];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    }
+}
 int main(int argc, char **argv) {
     @autoreleasepool {
         done = dispatch_semaphore_create(0); port = atoi(argv[1]); const char *what = argv[2];
@@ -42,6 +50,31 @@ int main(int argc, char **argv) {
             t = open_socket(@"/bye"); hear(t, 9); dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
             t = open_socket(@"/drop"); hear(t, 9); dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
             t = open_socket(@"/deny"); hear(t, 9); dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        } else if (!strcmp(what, "crowd")) {
+            // More at once than a server has room for at its door.
+            __block int good = 0; dispatch_group_t all = dispatch_group_create();
+            for (int i = 0; i < 24; i++) {
+                dispatch_group_enter(all);
+                [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/hello", port]] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                    @synchronized(all) { if (d.length == 5) good++; else printf("%s\n", said(e)); } dispatch_group_leave(all);
+                }] resume];
+            }
+            dispatch_group_wait(all, DISPATCH_TIME_FOREVER); printf("%d answers\n", good);
+        } else if (!strcmp(what, "quiet") || !strcmp(what, "events")) {
+            // Meanwhile there is a timer.
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ for (;;) { stay_open(what); usleep(100000); } });
+            for (int n = 1;; n++) { usleep(1000000); printf("tick %d\n", n); }
+        } else if (!strcmp(what, "asks")) {
+            // Asks in both ways once a second, and gives a server half a second of its own time to answer.
+            NSURLSessionWebSocketTask *t = open_socket(@"/late"); __block int lost = 0;
+            for (int n = 1;; n++) {
+                if (lost) { printf("again\n"); lost = 0; t = open_socket(@"/late"); }
+                usleep(1000000); dispatch_semaphore_t both = dispatch_semaphore_create(0);
+                say(t, [NSString stringWithFormat:@"%d", n]); [t receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *m, NSError *e) { lost = e != nil; dispatch_semaphore_signal(both); }];
+                printf("socket %s\n", dispatch_semaphore_wait(both, dispatch_time(DISPATCH_TIME_NOW, 500000000)) ? "too late" : lost ? "lost" : "answered");
+                [[[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/late", port]] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) { if (!e) dispatch_semaphore_signal(both); }] resume];
+                printf("request %s\n", dispatch_semaphore_wait(both, dispatch_time(DISPATCH_TIME_NOW, 500000000)) ? "too late" : "answered");
+            }
         } else for (int n = 0;; n++) {
             // Stays connected, and comes back when the connection is lost.
             NSURLSessionWebSocketTask *t = open_socket(@"/ws"); hear(t, 1 << 30);
