@@ -158,7 +158,8 @@ want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains i
 
 - `daemon.blood` is `bloody daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
   frozen, and passes requests on. Every phone is a fork of that or of another phone, in a process of its own, so a
-  crash ends one phone and not the test, and a test can hold several. An app gets 20 seconds of computing for an act.
+  crash ends one phone and not the test, and a test can hold several. Named snapshots in it are for tests in other
+  processes to begin from, at the same time. An app gets 20 seconds of computing for an act.
 - `hand.blood` does one `nav.Act` to the app in its process and lets it come to rest. `bloody stress … play`
   uses it as well.
 - `semtree.blood` puts together what is on the screen: SwiftUI's layers, UIKit's views, elements that a view only
@@ -410,6 +411,8 @@ BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on th
 BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
 BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a daemon that runs already
                     # (`nav_sim.Daemon.WithArgs(APP, ARGS)`: a phone in it with launch arguments of its own)
+BLOODY_SNAPSHOT=name … # with BLOODY_DAEMON: phones of `nav_sim.Daemon` are copies of this snapshot in it, not launches
+                    # (`nav_sim.save_snapshot`; `python3 -I fixtures/pinned.py -h` does all of it)
 BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
 ```
 

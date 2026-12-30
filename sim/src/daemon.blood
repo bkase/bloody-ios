@@ -24,6 +24,8 @@
 ///     9  PROBE_SEED    node u32, length of name u32, name, arg
 ///     10 EXPLORE_ACTS  node u32                                 Vec<nav.Act> as JSON
 ///     11 QUIT
+///     12 SAVE_SNAPSHOT    node u32, name
+///     13 LAUNCH_SNAPSHOT  name                             node u32
 ///     128 OK
 ///     129 ERR          code u8, nav.NavError as JSON
 ///
@@ -35,6 +37,11 @@
 /// daemon begins with. The app is loaded only once whatever its arguments are: they are given to a copy from
 /// before the launch. That copy is kept, too, so the next `LAUNCH` with the same ones only copies it. An app
 /// that is relaunched without new arguments has the same ones again.
+///
+/// A snapshot is a copy of a phone that is kept under a name, frozen, for as long as the daemon runs, whoever has
+/// asked for it. It is nobody's phone: it cannot be touched, looked at or closed, and `LAUNCH_SNAPSHOT` gives out
+/// copies of it, to any number of clients. The phone it was made of goes on. A name that is used again means the
+/// new one from then on. Like every copy, neither has the connections of the first with servers of this machine.
 ///
 /// After every act the app gets the time to come to rest, see [[hand.finish]]. For those who want to act
 /// too early (`nav.Act.Early`), a copy of the phone is kept that has not had that time; it takes the
@@ -52,6 +59,8 @@ pub const RELAUNCH: u8 = 8
 pub const PROBE_SEED: u8 = 9
 pub const EXPLORE_ACTS: u8 = 10
 pub const QUIT: u8 = 11
+pub const SAVE_SNAPSHOT: u8 = 12
+pub const LAUNCH_SNAPSHOT: u8 = 13
 pub const OK: u8 = 128
 pub const ERR: u8 = 129
 
@@ -261,6 +270,8 @@ priv struct Job {
     body: Vec<u8>
     /// The number for the copy, or for the next life.
     to: u32
+    /// What a snapshot is to be called.
+    name: str
     began: u64
 }
 
@@ -281,6 +292,8 @@ priv struct Phone {
     trees: [Option<Vec<u8>>; 2]
     /// For a launch that is kept to be copied, its arguments as JSON. Clients do not know of it.
     args: Option<str>
+    /// It is, or is about to be, a snapshot: nobody's phone either.
+    kept: bool
 }
 
 priv struct Server {
@@ -297,6 +310,7 @@ priv struct Server {
     unsaid: std.bytes.Bytes
     /// The launches with arguments that are kept to be copied, the one last asked for at the end.
     launches: Vec<u32>
+    snapshots: Map<str, u32>
     /// Phones that somebody waits for.
     busy: Vec<u32>
     stop: bool
@@ -363,7 +377,7 @@ priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { 
     let secret: Vec<u8> = Vec.filled(16, 0)
     k.fill_random_host(mut secret)
     let name = "bloody-daemon-${k.Sys.getpid()}-${std.bytes.load_u32_le(secret, 0)}"
-    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, unsaid: std.bytes.Bytes.new(), launches: [], busy: [], stop: false, status: 0, life: -1 }
+    let s = Server { home: Home { name: name.clone(), secret }, app: app.clone(), poller: socket.Poller.open()?, peers: [], serials: 0, phones: [new_phone(.None)], cold: -1, unsaid: std.bytes.Bytes.new(), launches: [], snapshots: Map.new(), busy: [], stop: false, status: 0, life: -1 }
     if std.os.target() is .MacOs {
         // There are only files, so whether somebody listens to this one has to be tried.
         if (try socket.connect_file(path)) is .Ok(fd) {
@@ -383,7 +397,7 @@ priv fn open(app: str, path: str) -> Server needs { k.Sys, std.sys.Fs } fails { 
     s
 }
 
-priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, token: .None, from, job: .None, queue: [], gone: .None, words: "", trees: [.None, .None], args: .None } }
+priv fn new_phone(from: Option<u32>) -> Phone { Phone { fd: -1, pid: 0, token: .None, from, job: .None, queue: [], gone: .None, words: "", trees: [.None, .None], args: .None, kept: false } }
 /// Adds a phone that has no process yet, and returns its number.
 priv fn add_phone(mut s: Server, from: Option<u32>) -> u32 {
     s.phones.push(new_phone(from))
@@ -507,7 +521,7 @@ priv fn listen(mut s: Server, fd: i32) needs { k.Sys } {
         if is_nonsense(s.peers[at].raw.view_of()) { return dismiss(mut s, fd) }
         let .Some(m) = take(mut s.peers[at].raw) else { return }
         s.peers[at].asked = true
-        obey(mut s, Job { fd, serial, kind: m.kind, body: m.body, to: 0, began: 0 })
+        obey(mut s, Job { fd, serial, kind: m.kind, body: m.body, to: 0, name: "", began: 0 })
     }
 }
 
@@ -536,10 +550,17 @@ priv fn obey(mut s: Server, move j: Job) needs { k.Sys } {
         j.kind = FORK
         return copy(mut s, of, move j)
     }
-    if j.kind < FORK || j.kind > EXPLORE_ACTS { return refuse(mut s, j, .Protocol("there is no request ${j.kind}")) }
+    if j.kind == LAUNCH_SNAPSHOT {
+        let name = std.text.from_utf8_lossy(j.body)
+        let .Some(of) = s.snapshots.lookup(name) else { return refuse(mut s, j, .Protocol(no_snapshot(name, s.snapshots.keys_view()))) }
+        if s.phones[of.to_u64()].gone.clone() is .Some(why) { return refuse(mut s, j, why) }
+        j.kind = FORK
+        return copy(mut s, of, move j)
+    }
+    if (j.kind < FORK || j.kind > EXPLORE_ACTS) && j.kind != SAVE_SNAPSHOT { return refuse(mut s, j, .Protocol("there is no request ${j.kind}")) }
     if j.body.len() < least(j.kind) { return refuse(mut s, j, .Protocol("request ${j.kind} is cut off")) }
     let id = std.bytes.load_u32_le(j.body, 0)
-    if id == TEMPLATE || id.to_u64() >= s.phones.len() || s.phones[id.to_u64()].args.is_some() { return refuse(mut s, j, .Protocol("no phone $id")) }
+    if id == TEMPLATE || id.to_u64() >= s.phones.len() || s.phones[id.to_u64()].args.is_some() || s.phones[id.to_u64()].kept { return refuse(mut s, j, .Protocol("no phone $id")) }
     if j.kind == CLOSE {
         // Closing what is closed is no mistake: it may have ended by itself.
         end(mut s, id, .Exited("phone $id was closed"))
@@ -547,13 +568,23 @@ priv fn obey(mut s: Server, move j: Job) needs { k.Sys } {
     }
     if s.phones[id.to_u64()].gone.clone() is .Some(why) { return refuse(mut s, j, why) }
     j.body = std.slice.to_vec(j.body.view_of()[4..])
-    if j.kind == FORK { return copy(mut s, id, move j) }
+    if j.kind == SAVE_SNAPSHOT {
+        j.name = std.text.from_utf8_lossy(j.body)
+        if j.name.is_empty() { return refuse(mut s, j, .Protocol("a snapshot without a name")) }
+    }
+    if j.kind == FORK || j.kind == SAVE_SNAPSHOT { return copy(mut s, id, move j) }
     if j.kind == TREE && s.phones[id.to_u64()].job.is_none() && s.phones[id.to_u64()].queue.is_empty() {
         // Nothing has happened to it, so it would say the same again.
         if s.phones[id.to_u64()].trees[aside(j)].clone() is .Some(known) { return answer(mut s, j, OK, known) }
     }
     s.phones[id.to_u64()].queue.push(move j)
     next(mut s, id)
+}
+/// What to say to somebody who asks for a snapshot that there is not.
+pub fn no_snapshot(name: str, all: [str]) -> str {
+    let there = all.to_vec()
+    there.sort()
+    "no snapshot is called \"$name\"${if there.is_empty() { "" } else { "; there is ${std.text.join(there, ", ")}" }}"
 }
 /// Which of [[Phone.trees]] a `TREE` asks for.
 fn aside(j: Job) -> u64 { if j.body[0] != 0 { 1 } else { 0 } }
@@ -599,8 +630,11 @@ priv fn tell_cold(mut s: Server, kind: u8, body: [u8]) needs { k.Sys } {
     }
 }
 
+/// Does a phone make another one for this?
+fn is_copying(kind: u8) -> bool { kind == FORK || kind == SAVE_SNAPSHOT }
 priv fn copy(mut s: Server, of: u32, move j: Job) needs { k.Sys } {
     j.to = add_phone(mut s, .Some(of))
+    s.phones[j.to.to_u64()].kept = j.kind == SAVE_SNAPSHOT
     j.body = number(j.to).into_vec()
     s.phones[of.to_u64()].queue.push(move j)
     next(mut s, of)
@@ -624,9 +658,22 @@ priv fn next(mut s: Server, id: u32) needs { k.Sys } {
 priv fn done(mut s: Server, id: u32, kind: u8, body: [u8]) needs { k.Sys } {
     let .Some(j) = drop_job(mut s, id) else { return }
     if j.kind == TREE && kind == OK { s.phones[id.to_u64()].trees[aside(j)] = .Some(std.slice.to_vec(body)) }
-    answer(mut s, j, kind, body)
+    if j.kind == SAVE_SNAPSHOT && kind == OK {
+        let before = s.snapshots.lookup(j.name)
+        s.snapshots.insert(j.name.clone(), j.to)
+        answer(mut s, j, OK, "")
+        if before is .Some(old) { drop_old(mut s, old) }
+    } else { answer(mut s, j, kind, body) }
     next(mut s, id)
+    drop_old(mut s, id)
     go_on(mut s, j)
+}
+/// Ends a snapshot whose name means another one now, once everybody who has asked for a copy of it has theirs.
+priv fn drop_old(mut s: Server, id: u32) needs { k.Sys } {
+    let at = id.to_u64()
+    if !s.phones[at].kept || s.phones[at].job.is_some() || !s.phones[at].queue.is_empty() { return }
+    for (_, one) in s.snapshots.entries() { if one == id { return } }
+    end(mut s, id, .Exited("another snapshot has its name now"))
 }
 /// A client that was answered may have asked for something else meanwhile.
 priv fn go_on(mut s: Server, j: Job) needs { k.Sys } { if s.peers[j.fd.to_u64()].serial == j.serial { listen(mut s, j.fd) } }
@@ -651,7 +698,7 @@ priv fn end(mut s: Server, id: u32, why: nav.NavError) needs { k.Sys } {
     s.phones[at].queue = []
     s.phones[at].trees = [.None, .None]
     for j in left {
-        if j.kind == FORK && j.to != TEMPLATE { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
+        if is_copying(j.kind) && j.to != TEMPLATE { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
         refuse(mut s, j, why)
     }
     for j in left { go_on(mut s, j) }
@@ -701,7 +748,7 @@ priv fn heard(mut s: Server, fd: i32, m: link.Message) needs { k.Sys, std.sys.St
         }
         SHORT => {
             let why = nav.NavError.Protocol(std.text.from_utf8_lossy(m.body))
-            if s.phones[phone].job.clone() is .Some(j) && j.kind == FORK { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
+            if s.phones[phone].job.clone() is .Some(j) && is_copying(j.kind) { s.phones[j.to.to_u64()].gone = .Some(why.clone()) }
             done(mut s, id, ERR, refusal(why))
         }
         KEPT => {
@@ -895,6 +942,17 @@ priv fn work(h: Home, mut me: Me, m: link.Message) needs { std.Unsafe, k.Sys, k.
         FORK => {
             let pid = snapshot.split_beside()
             if pid == 0 { join(h, mut me, std.bytes.load_u32_le(m.body, 0)) }
+            if pid < 0 { say(me, SHORT, NO_MORE) }
+        }
+        SAVE_SNAPSHOT => {
+            let pid = snapshot.split_beside()
+            if pid == 0 {
+                join(h, mut me, std.bytes.load_u32_le(m.body, 0))
+                // Nobody will act on it, so nobody can come too early either.
+                forget_early(mut me)
+                snapshot.tidy()
+                freeze()
+            }
             if pid < 0 { say(me, SHORT, NO_MORE) }
         }
         ACT => {

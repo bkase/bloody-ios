@@ -80,8 +80,37 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 | `9` | Client → Daemon | `PROBE_SEED` | `node_id u32, name_len u32, name…, arg…` → invokes registered `bloody_probe_v1` seed callback inside `node_id`. |
 | `10` | Client → Daemon | `EXPLORE_ACTS` | `node_id u32` → returns candidate semantic `Act`s discovered by `semtree` + `ui.pressed` + `accessibilityElements` + keyboard state. |
 | `11` | Client → Daemon | `QUIT` | Cleanly shuts down daemon and all child phone processes. |
+| `12` | Client → Daemon | `SAVE_SNAPSHOT` | `node_id u32, name…` → keeps a frozen copy of `node_id` under `name` until the daemon ends or the name is used again, returns `OK`. The phone goes on; the copy is nobody's phone and cannot be touched or closed. |
+| `13` | Client → Daemon | `LAUNCH_SNAPSHOT` | `name…` → forks that copy, returns `OK(node_id u32)`. Any client may ask, any number of times. `ERR(6)` names the snapshots there are if there is none of that name. |
 | `128` | Daemon → Client | `OK` | `body…` |
 | `129` | Daemon → Client | `ERR` | `code u8` (`1=NotFound, 2=Ambiguous, 3=NotSettled, 4=Crashed, 5=Exited, 6=Protocol, 7=HookFailed`) + UTF-8 message. |
+
+The daemon never waits for a phone: it passes requests on and goes on with other connections (`epoll`, `kqueue`), and
+every phone is a process, so those of different clients compute at the same time. Requests about one phone, and those of
+one connection, are answered in turn.
+
+### Many tests from one snapshot
+
+Bring the app somewhere once, then have any number of test processes begin there:
+
+```rust
+test "pin" {
+    provide { std.sys.Host, nav_sim.Live, nav_sim.Pins.Daemon(APP), nav_sim.Pinned } {
+        pair()?
+        nav_sim.save_snapshot("paired")?
+        speak_german()?
+        nav_sim.save_snapshot("german")?
+    }
+}
+```
+
+With `BLOODY_DAEMON=SOCKET BLOODY_SNAPSHOT=paired`, `nav_sim.Daemon(APP)` is a copy of that phone instead of a new launch,
+without a change to the test. `nav_sim.Daemon.Snapshot(APP, "german")` says so itself; `Daemon.WithArgs` always launches.
+Set `BLOOD_NO_VERDICT_CACHE=1`, as `blood test` does not know what is in a daemon. `fixtures/pinned.py` starts the daemon,
+pins and runs the tests. A copy has none of the connections to servers of this machine (`BLOODY_HOST_LOOPBACK=1`): the app
+has to make new ones, as after any fork.
+
+`nav.paste_text` puts a text into the focused field as one change, where `nav.type_text` presses a key for each character.
 
 ---
 
