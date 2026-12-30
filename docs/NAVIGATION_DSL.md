@@ -86,6 +86,9 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 | `11` | Client → Daemon | `QUIT` | Cleanly shuts down daemon and all child phone processes. |
 | `12` | Client → Daemon | `SAVE_SNAPSHOT` | `node_id u32, name…` → keeps a frozen copy of `node_id` under `name` until the daemon ends or the name is used again, returns `OK`. The phone goes on; the copy is nobody's phone and cannot be touched or closed. |
 | `13` | Client → Daemon | `LAUNCH_SNAPSHOT` | `name…` → forks that copy, returns `OK(node_id u32)`. Any client may ask, any number of times. `ERR(6)` names the snapshots there are if there is none of that name. |
+| `14` | Client → Daemon | `SCREENSHOT` | `node_id u32` → the screen as a PNG file, `OK(png…)`, 3 pixels to a point, drawn in a throwaway fork. With `x f64, y f64, w f64, h f64` behind it, only that part, in points and as far as it is on the screen; `ERR(7)` if nothing of it is. |
+| `15` | Client → Daemon | `SET_PASTEBOARD` | `node_id u32, type_len u32, type…, data…` → puts `data` on `UIPasteboard.general` in place of what is there (`public.utf8-plain-text`, `public.png`, …), posts the notification and lets the app come to rest, returns `OK`. An empty type empties it. |
+| `16` | Client → Daemon | `GET_PASTEBOARD` | `node_id u32, type…` → `OK(data…)` of the first thing of that type or a kind of it; a `UIImage` is encoded for `public.png`. `ERR(1)` if there is none. Without a type: a JSON list of the types there are. |
 | `128` | Daemon → Client | `OK` | `body…` |
 | `129` | Daemon → Client | `ERR` | `code u8` (`1=NotFound, 2=Ambiguous, 3=NotSettled, 4=Crashed, 5=Exited, 6=Protocol, 7=HookFailed`) + UTF-8 message. |
 
@@ -113,6 +116,22 @@ without a change to the test. `nav_sim.Daemon.Snapshot(APP, "german")` says so i
 Set `BLOOD_NO_VERDICT_CACHE=1`, as `blood test` does not know what is in a daemon. `fixtures/pinned.py` starts the daemon,
 pins and runs the tests. A copy has none of the connections to servers of this machine (`BLOODY_HOST_LOOPBACK=1`): the app
 has to make new ones, as after any fork.
+
+### Pictures and the pasteboard
+
+What `nav.Phone` has no word for is asked of `nav_sim.Pins` (or of a `nav_sim.Client`, which has the same functions):
+
+```rust
+provide { std.sys.Host, nav_sim.Live, nav_sim.Pins.Daemon(APP), nav_sim.Pinned } {
+    let png = nav_sim.screenshot(.None)?                               // all of the screen, as a PNG file
+    let add = nav_sim.read_picture(nav_sim.screenshot(.Some(nav.tree()?.find(nav.button("Add"))?.frame))?)?
+    assert add.at(2.0, 2.0) is .Some(c) && c.is_near(WHITE, 4)         // points; `pixel` counts pixels
+    nav_sim.set_pasteboard(nav_sim.TEXT, "a word")?
+    assert nav_sim.pasteboard(nav_sim.PNG)? is .None
+}
+```
+
+`nav_sim.Pins.With(APP, ARGS, ENV)` is the same for an app that is told something.
 
 `nav.paste_text` puts a text into the focused field as one change, where `nav.type_text` presses a key for each character.
 
