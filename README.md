@@ -248,6 +248,12 @@ sh fixtures/guests/build.sh tap         # needs LLVM 20 in ~/.local/llvm-20
 
 Use your own build command and source folder in the same way.
 
+### Run its tests
+
+`./build/bloody xctest MyApp.app MyTests.xctest` runs a bundle of XCTest's that Xcode built for a simulator: `--list`,
+`--only Class/test`, `--skip`, and `--json` for programs. Tests that drive the app (`XCUIApplication`) load, but cannot
+reach it yet.
+
 ### See what is missing
 
 `./build/bloody missing MyApp.app` lists what an app imports that is not written yet. Such a function

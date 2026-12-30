@@ -11,7 +11,8 @@
 #
 # If there is a folder NAME.app, the app runs from a bundle made of it.
 # A line `// args: …` at the top of an app asks for a run with those arguments; several lines, several
-# runs. A line `// peer: SERVER.py`: that script runs the app, next to a server outside of it.
+# runs. A line `// peer: SERVER.py`: that script runs the app, next to a server outside of it. A line
+# `// tests: …`: it is a bundle for `bloody xctest`.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -24,7 +25,9 @@ once() { # app, arguments
     app="build/guests/$1"
     [ -d "$root/$app.app" ] && app="$app.app"
     peer=$(sed -n "s|^// peer: |$here/|p" "$here/$1.m" 2>/dev/null)
-    { cd "$root" && timeout 30 ${peer:+python3 -I "$peer"} ${RUN-build/bloody run} "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
+    how=${RUN-build/bloody run}
+    grep -q '^// tests: ' "$here/$1.m" 2>/dev/null && how="build/bloody xctest build/guests"
+    { cd "$root" && timeout 30 ${peer:+python3 -I "$peer"} $how "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {
@@ -32,7 +35,9 @@ run() {
     # `// explore: 4`: the explorer walks through it until it has seen so many screens.
     most=$(sed -n 's|^// explore: ||p' "$source")
     if [ -n "$most" ]; then
-        { cd "$root" && timeout 30 build/bloody explore "build/guests/$1" --screens "$most" </dev/null 2>&1; echo "exit $?"; } | grep -v ' is at http\|^each try' | sed 's/ in [0-9]* ms.*//'
+        how=${RUN-build/bloody run}
+    grep -q '^// tests: ' "$here/$1.m" 2>/dev/null && how="build/bloody xctest build/guests"
+    { cd "$root" && timeout 30 build/bloody explore "build/guests/$1" --screens "$most" </dev/null 2>&1; echo "exit $?"; } | grep -v ' is at http\|^each try' | sed 's/ in [0-9]* ms.*//'
     elif grep -q '^// args: ' "$source"; then
         grep '^// args: ' "$source" | sed 's|^// args: ||' | while read -r args; do
             echo "-- $args"

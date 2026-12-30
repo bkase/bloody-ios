@@ -190,6 +190,9 @@ its own.
 Tests are Blood programs of their own, which know nothing of `sim` and so compile at once. They say what they
 want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains it and has the frames of the socket.
 
+- `xctest.blood` is `bloody xctest APP TESTS`: loads a bundle of compiled tests, whose main thread then runs
+  `xctest_runner.blood`, in the app's own time. `xctest_names.blood` has the names of XCTest, `xctest_asserts.blood` the
+  assertions of Swift, and `xcui.blood` the classes that drive an app, which do not reach one yet and say so.
 - `daemon.blood` is `bloody daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
   frozen, and passes requests on. Every phone is a fork of that or of another phone, in a process of its own, so a
   crash ends one phone and not the test, and a test can hold several. Named snapshots in it are for tests in other

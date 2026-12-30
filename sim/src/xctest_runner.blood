@@ -1,0 +1,1225 @@
+/// Runs the tests of a bundle inside its own process: finds the classes made from `XCTestCase`, makes an
+/// object for each test, and takes it from `setUp` to `tearDown`, whatever happens in between.
+///
+/// All of it is the work of the bundle's main thread. Every call into a test is a *step*: a function of
+/// ours, called where what is thrown can be caught, so a test that throws, or shall not go on after a
+/// failure, ends there and what cleans up after it still runs. What thread and run loop were in the
+/// middle of is put back then.
+///
+/// Time is virtual: a test that waits ten seconds for nothing takes none. So a limit on how long something
+/// may take always comes, and no test can hold up the others by waiting. One that waits where it cannot be
+/// reached (on a semaphore nobody signals) is noticed from outside, by [[xctest]].
+///
+/// All that is remembered between two calls is in the app's memory, in the words of the kit.
+namespace xctest.runner
+
+const ROOT: u64 = kits.root(kits.XCTEST)
+/// The test that runs, an `XCTestCase`, and what went wrong in it so far.
+pub const CASE: u64 = ROOT
+const FAILED: u64 = ROOT + 8
+/// Why it was skipped, a string of ours; 0 if it was not.
+const SKIPPED: u64 = ROOT + 16
+/// A failure on another thread, after which the test shall not go on.
+const HALTED: u64 = ROOT + 24
+/// Whether the main thread is in a step, so that something thrown arrives.
+const STEPPING: u64 = ROOT + 32
+/// Whether it waits there for something asynchronous to end.
+const PUMPING: u64 = ROOT + 40
+/// How deep the main run loop is where we wait with it; 0 if we do not.
+const PUMP_DEPTH: u64 = ROOT + 48
+/// Failures that are expected: the innermost of a chain of records.
+const EXPECTING: u64 = ROOT + 56
+/// Where reports go: a file descriptor, or 0 for where the app prints.
+const OUT: u64 = ROOT + 64
+const JSON: u64 = ROOT + 72
+const ONLY: u64 = ROOT + 80
+const SKIP: u64 = ROOT + 88
+const LIST: u64 = ROOT + 96
+/// When whoever watches from outside should lose patience.
+const DEADLINE: u64 = ROOT + 104
+const RAN: u64 = ROOT + 112
+const FAILED_TESTS: u64 = ROOT + 120
+const SKIPPED_TESTS: u64 = ROOT + 128
+const FAILURES: u64 = ROOT + 136
+const EXPECTED: u64 = ROOT + 144
+const STARTED: u64 = ROOT + 152
+/// Counts fulfillments, so that their order is known.
+const ORDER: u64 = ROOT + 160
+const BEGAN: u64 = ROOT + 168
+const FINISHED: u64 = ROOT + 184
+/// The running test as `Class/test`, a C string.
+const RUNNING: u64 = ROOT + 200
+const MEASURED_FROM: u64 = ROOT + 208
+const MEASURED_TO: u64 = ROOT + 216
+const EXPECTED_HERE: u64 = ROOT + 224
+
+/// What threads wait on: for an expectation, and those that shall not go on for ever.
+const NEWS: u64 = ROOT + 232
+const PARKED: u64 = ROOT + 240
+
+/// `XCTIssueType`.
+pub const ASSERTION: u64 = 0
+pub const THROWN: u64 = 1
+pub const UNCAUGHT: u64 = 2
+pub const SYSTEM: u64 = 4
+pub const UNMATCHED: u64 = 5
+
+/// `XCTWaiterResult`.
+pub const COMPLETED: u64 = 1
+pub const TIMED_OUT: u64 = 2
+pub const WRONG_ORDER: u64 = 3
+pub const INVERTED: u64 = 4
+pub const INTERRUPTED: u64 = 5
+
+const SECOND: f64 = 1_000_000_000.0
+/// How often a predicate is asked again.
+const POLL: u64 = 100_000_000
+/// How long after a test's own limit those outside step in.
+const GRACE: u64 = 2_000_000_000
+/// The domain of the error behind a failed `XCTUnwrap`, which has been reported already.
+pub const TOLD: str = "com.apple.XCTestErrorDomain.reported"
+
+const COMPLETION: str = "WithCompletionHandler:"
+const FAILING: str = "AndReturnError:"
+
+// ---- what the outside says and asks ----
+
+/// Says what to run. The texts are patterns, one in a line; see [[selected]].
+pub fn prepare(only: str, skip: str, list: bool, json: bool, out: u64) needs { std.Unsafe, k.Sys } {
+    k.w64(ONLY, world.static_str(only))
+    k.w64(SKIP, world.static_str(skip))
+    k.w64(LIST, if list { 1 } else { 0 })
+    k.w64(JSON, if json { 1 } else { 0 })
+    k.w64(OUT, out)
+}
+
+pub fn is_finished() -> bool needs { std.Unsafe } { k.r64(FINISHED) != 0 }
+/// When the running test has had more than its time; [[world.FOREVER]] if none runs.
+pub fn deadline() -> u64 needs { std.Unsafe } { if k.r64(DEADLINE) == 0 { world.FOREVER } else { k.r64(DEADLINE) } }
+
+/// The bundle can do no more: says so, as a failure of the test that ran, and ends the report. For who
+/// watches from outside, after the app has ended or while all of its threads wait.
+pub fn give_up(why: str) needs { std.Unsafe, k.Sys } {
+    if k.r64(FINISHED) != 0 { return }
+    let running = if k.r64(RUNNING) == 0 { "" } else { k.cstr(k.r64(RUNNING)) }
+    k.w64(FAILURES, k.r64(FAILURES) + 1)
+    if k.r64(JSON) != 0 { say("{\"event\":\"issue\",\"name\":${quoted(running)},\"type\":\"system\",\"message\":${quoted(why)},\"expected\":false}") }
+    else { say("<unknown>:0: error: ${if running.is_empty() { "the test bundle" } else { running }} : $why") }
+    if !running.is_empty() {
+        k.w64(FAILED, k.r64(FAILED) + 1)
+        end_test(running)
+    }
+    end_all()
+}
+
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn say(line: str) needs { std.Unsafe, k.Sys } {
+    if k.r64(OUT) == 0 { libsystem.emit_bytes(1, "$line\n") } else {
+        let whole = "$line\n"
+        let b: [u8] = whole
+        let done: u64 = 0
+        while done < b.len() {
+            let n = k.Sys.write_bytes(k.r64(OUT).to_i32(), b[done..])
+            if n <= 0 { return }
+            done += n.to_u64()
+        }
+    }
+}
+
+priv fn seconds(ns: u64) -> str { "${ns / 1_000_000_000}.${"${1000 + ns / 1_000_000 % 1000}"[1..]}" }
+priv fn now_text() -> str needs { std.Unsafe } { seconds(sched.now() - k.r64(BEGAN)) }
+
+// ---- finding tests ----
+
+pub struct Test {
+    pub cls: u64
+    pub selector: u64
+    /// The class with its module, as the runtime calls it, and without.
+    pub full: str
+    pub class: str
+    /// The method without what the compiler adds for `async` and `throws`.
+    pub method: str
+}
+pub fn Test.name(t: Test) -> str { "${t.class}/${t.method}" }
+
+/// The method's name as people write it, or nothing if this selector is no test.
+pub fn test_name(selector: str) -> Option<str> {
+    if !selector.starts_with("test") { return .None }
+    for end in [COMPLETION, FAILING] { if selector.ends_with(end) { return .Some(selector[..(selector.len() - end.len())].clone()) } }
+    if selector.contains(":") { .None } else { .Some(selector.clone()) }
+}
+
+/// Whether a pattern means this test: `Class`, `Class/test`, `Module.Class`, or either behind a target's name
+/// and a slash as Xcode writes them. `()` behind the method and what the compiler adds to it do not count.
+pub fn selected(pattern: str, full: str, method: str) -> bool {
+    let parts: Vec<str> = [p.clone() for p in pattern.trim().split("/") if !p.is_empty()]
+    if parts.is_empty() || parts.len() > 3 { return false }
+    match parts.len() {
+        1 => is_class(parts[0], full)
+        2 => if is_class(parts[0], full) { is_method(parts[1], method) } else { is_class(parts[1], full) }
+        _ => is_class(parts[1], full) && is_method(parts[2], method)
+    }
+}
+priv fn is_class(p: str, full: str) -> bool { p == full || p == after_dot(full) }
+priv fn is_method(p: str, method: str) -> bool {
+    let bare = if p.ends_with("()") { p[..(p.len() - 2)].clone() } else { p.clone() }
+    bare == method || (test_name(bare) ?? "") == method
+}
+
+priv fn after_dot(s: str) -> str { if (try s.rfind(".")).ok() is .Some(at) { s[(at + 1)..].clone() } else { s.clone() } }
+
+/// All tests of classes made from `XCTestCase`, by class and then by name, that `only` and `skip` leave.
+pub fn discover(only: [str], skip: [str]) -> Vec<Test> needs { std.Unsafe, k.Sys } {
+    let base = part.class("XCTestCase")
+    let found: Vec<Test> = []
+    let order: Vec<(str, str, u64)> = []
+    for i in 0..objc.count() {
+        let cls = objc.nth(i)
+        if cls == 0 || cls == base || !objc.inherits(cls, base) { continue }
+        let full = objc.shown(cls)
+        let short = after_dot(full)
+        let seen: Vec<u64> = []
+        let c = cls
+        while c != 0 && c != base {
+            for s in objc.own_selectors(c) {
+                if seen.contains(s) { continue }
+                seen.push(s)
+                let method = test_name(k.cstr(s)) ?? continue
+                if !only.is_empty() && !only.any({ p => selected(p, full, method) }) { continue }
+                if skip.any({ p => selected(p, full, method) }) { continue }
+                order.push((short.clone(), method.clone(), found.len()))
+                found.push(Test { cls, selector: s, full: full.clone(), class: short.clone(), method })
+            }
+            c = objc.superclass(c)
+        }
+    }
+    order.sort()
+    [found[o.2].clone() for o in order]
+}
+
+priv fn patterns(at: u64) -> Vec<str> needs { std.Unsafe, k.Sys } { if at == 0 { [] } else { [p.clone() for p in k.cstr(at).split("\n") if !p.is_empty()] } }
+
+// ---- running all ----
+
+/// What the bundle's main thread does instead of a `main`.
+priv fn run_all() -> u64 needs { guest.App } {
+    k.w64(BEGAN, sched.now())
+    let tests = discover(patterns(k.r64(ONLY)), patterns(k.r64(SKIP)))
+    if k.r64(LIST) != 0 {
+        for t in tests { say(if k.r64(JSON) != 0 { "{\"event\":\"test\",\"name\":${quoted(t.name())}}" } else { t.name() }) }
+        k.w64(FINISHED, 1)
+        return 0
+    }
+    if tests.is_empty() {
+        k.w64(FINISHED, 1)
+        foundation.note("no test of this bundle was asked for")
+        return 2
+    }
+    let i: u64 = 0
+    while i < tests.len() {
+        let cls = tests[i].cls
+        let broken = class_step(cls, "setUp")
+        while i < tests.len() && tests[i].cls == cls {
+            run_one(tests[i], broken)
+            i += 1
+        }
+        let after = class_step(cls, "tearDown")
+        if !after.is_empty() { report(UNCAUGHT, "+[${objc.shown(cls)} tearDown] $after", "", 0) }
+    }
+    end_all()
+    if k.r64(FAILURES) == 0 { 0 } else { 1 }
+}
+
+/// Sends a class `setUp` or `tearDown`; what it threw, or nothing.
+priv fn class_step(cls: u64, message: str) -> str needs { guest.App } {
+    if objc.method(objc.isa(cls), objc.sel(message)) == objc.method(objc.isa(part.class("XCTestCase")), objc.sel(message)) { return "" }
+    let s = Saved.now()
+    let r = guest.attempt(stubs.MSG_SEND, [cls, objc.sel(message)])
+    let thrown = if r is .None { "threw ${caught().1}" } else { "" }
+    s.restore()
+    thrown
+}
+
+priv fn end_all() needs { std.Unsafe, k.Sys } {
+    k.w64(FINISHED, 1)
+    k.w64(DEADLINE, 0)
+    let (ran, failed, skipped) = (k.r64(RAN), k.r64(FAILED_TESTS), k.r64(SKIPPED_TESTS))
+    if k.r64(JSON) != 0 {
+        say("{\"event\":\"finished\",\"tests\":$ran,\"passed\":${ran - failed - skipped},\"failed\":$failed,\"skipped\":$skipped,\"failures\":${k.r64(FAILURES)},\"expectedFailures\":${k.r64(EXPECTED)},\"seconds\":${now_text()}}")
+    } else {
+        say("Executed $ran test${if ran == 1 { "" } else { "s" }}, with ${if skipped > 0 { "$skipped skipped and " } else { "" }}$failed failed (${k.r64(FAILURES)} failure${if k.r64(FAILURES) == 1 { "" } else { "s" }}${if k.r64(EXPECTED) > 0 { ", ${k.r64(EXPECTED)} expected" } else { "" }}) in ${now_text()} seconds")
+    }
+}
+
+// ---- one test ----
+
+priv fn begin_test(name: str) needs { std.Unsafe, k.Sys } {
+    for at in [FAILED, SKIPPED, HALTED, EXPECTING, ORDER, EXPECTED_HERE, MEASURED_FROM, MEASURED_TO] { k.w64(at, 0) }
+    k.w64(STARTED, sched.now())
+    let at = heap.alloc(name.len() + 1)
+    k.put_cstr(at, name)
+    k.w64(RUNNING, at)
+    say(if k.r64(JSON) != 0 { "{\"event\":\"test_started\",\"name\":${quoted(name)}}" } else { "Test Case '$name' started." })
+}
+
+priv fn end_test(name: str) needs { std.Unsafe, k.Sys } {
+    let took = seconds(sched.now() - k.r64(STARTED))
+    let status = if k.r64(FAILED) > 0 { "failed" } else if k.r64(SKIPPED) != 0 { "skipped" } else { "passed" }
+    let why = if status == "skipped" { foundation.text(k.r64(SKIPPED)) } else { "" }
+    k.w64(RAN, k.r64(RAN) + 1)
+    if status == "failed" { k.w64(FAILED_TESTS, k.r64(FAILED_TESTS) + 1) }
+    if status == "skipped" { k.w64(SKIPPED_TESTS, k.r64(SKIPPED_TESTS) + 1) }
+    if k.r64(JSON) != 0 {
+        say("{\"event\":\"test_finished\",\"name\":${quoted(name)},\"status\":${quoted(status)},\"seconds\":$took,\"failures\":${k.r64(FAILED)},\"expectedFailures\":${k.r64(EXPECTED_HERE)}${if status == "skipped" { ",\"reason\":${quoted(why)}" } else { "" }}}")
+    } else { say("Test Case '$name' $status ($took seconds).${if why.is_empty() { "" } else { " $why" }}") }
+    heap.free(k.r64(RUNNING))
+    k.w64(RUNNING, 0)
+    k.w64(DEADLINE, 0)
+}
+
+/// Runs one test from beginning to end. `broken` says why its class cannot run any.
+priv fn run_one(t: Test, broken: str) needs { guest.App } {
+    let pool = objc.pool_push()
+    begin_test(t.name())
+    if broken.is_empty() {
+        let s = Saved.now()
+        let made = guest.attempt(xctest.names.address(.Make), [t.cls, t.selector])
+        if made is .Some(r) && r.x != 0 {
+            k.w64(CASE, r.x)
+            hear("testCaseWillStart:", [r.x])
+            let run = guest.tell(guest.tell(guest.tell(r.x, "testRunClass", []), "alloc", []), "initWithTest:", [r.x])
+            kits.objects.put(r.x, "testRun", run)
+            objc.release(run)
+            step(r.x, STEP_PERFORM, run)
+            end_expecting(0)
+            fill_run(run)
+            hear("testCaseDidFinish:", [r.x])
+            k.w64(CASE, 0)
+            objc.release(r.x)
+        } else {
+            let why = if made is .None { "threw ${caught().1}" } else { "returned nil" }
+            s.restore()
+            report(UNCAUGHT, "making the test $why", "", 0)
+        }
+    } else { report(UNCAUGHT, "+[${t.full} setUp] $broken", "", 0) }
+    objc.pool_pop(pool)
+    end_test(t.name())
+    objc.release(k.r64(SKIPPED))
+    k.w64(SKIPPED, 0)
+}
+
+priv fn fill_run(run: u64) needs { guest.App } {
+    if !part.is(run, "XCTestRun") { return }
+    let took = (sched.now() - k.r64(STARTED)).to_f64() / SECOND
+    for name in ["totalDuration", "testDuration"] { kits.objects.put_real(run, name, took) }
+    for name in ["testCaseCount", "executionCount"] { kits.objects.put(run, name, 1) }
+    for name in ["failureCount", "totalFailureCount"] { kits.objects.put(run, name, k.r64(FAILED)) }
+    let skipped = k.r64(SKIPPED) != 0
+    kits.objects.put(run, "skipCount", if skipped { 1 } else { 0 })
+    kits.objects.put(run, "hasBeenSkipped", if skipped { 1 } else { 0 })
+    kits.objects.put(run, "hasSucceeded", if k.r64(FAILED) == 0 { 1 } else { 0 })
+}
+
+/// Tells those who asked the observation center to.
+priv fn hear(message: str, x: [u64]) needs { guest.App } {
+    let center = swift.table.get(swift.table.KIT_SHARED, [part.class("XCTestObservationCenter")])
+    if center == 0 { return }
+    for o in foundation.items(kits.objects.get(center, "_observers")) { let _ = kits.objects.tell(o, message, x) }
+}
+
+/// A new object for a test, with the invocation that says which.
+priv fn make_case(cls: u64, selector: u64) -> u64 needs { guest.App } {
+    let v = invocation(cls, selector)
+    let o = guest.tell(guest.tell(cls, "alloc", []), "initWithInvocation:", [v])
+    objc.release(v)
+    o
+}
+priv fn invocation(cls: u64, selector: u64) -> u64 needs { guest.App } {
+    let types = objc.types_of(cls, selector)
+    // A category may have been compiled without them.
+    let signature = if types != 0 { foundation.signature_of(types) } else { foundation.signature_for(cls, selector) }
+    if signature == 0 { return 0 }
+    let v = foundation.new_invocation(signature)
+    let _ = guest.tell(v, "setSelector:", [selector])
+    v
+}
+
+/// What a test is called: `-[Class test]`.
+pub fn name_of(case: u64) -> str needs { guest.App } {
+    let v = kits.objects.get(case, "invocation")
+    let selector = if v == 0 { 0 } else { guest.tell(v, "selector", []) }
+    let method = if selector == 0 { "(null)" } else { k.cstr(selector) }
+    "-[${objc.shown(objc.isa(case))} ${test_name(method) ?? method}]"
+}
+
+// ---- steps ----
+
+const STEP_SEND: u64 = 0
+const STEP_ERROR: u64 = 1
+const STEP_ASYNC: u64 = 2
+const STEP_BLOCK: u64 = 3
+const STEP_PERFORM: u64 = 4
+
+/// What the main thread was doing, to be put back after something was thrown right through it.
+priv struct Saved {
+    thread: Vec<u64>
+    words: Vec<u64>
+    depth: u64
+    pool: u64
+}
+const THREAD_WORDS: [u64; 5] = [sched.TASK, sched.EXECUTOR, sched.EXECUTOR_TABLE, sched.TRACKING, sched.QUEUE]
+const WORDS: [u64; 5] = [STEPPING, PUMPING, PUMP_DEPTH, EXPECTING, DEADLINE]
+
+fn Saved.now() -> Saved needs { std.Unsafe, k.Sys } {
+    let me = sched.current()
+    Saved {
+        thread: [k.r64(me + at) for at in THREAD_WORDS]
+        words: [k.r64(at) for at in WORDS]
+        depth: runloop.depth(me)
+        pool: objc.pool_push()
+    }
+}
+fn Saved.restore(s: Saved) needs { guest.App } {
+    let me = sched.current()
+    for i in 0..THREAD_WORDS.len() { k.w64(me + THREAD_WORDS[i], s.thread[i]) }
+    for i in 0..WORDS.len() { k.w64(WORDS[i], s.words[i]) }
+    runloop.set_depth(me, s.depth)
+    objc.pool_pop(s.pool)
+}
+
+/// What was just thrown at us, if it is an object of the kinds we throw ourselves, and in words. It is over then.
+priv fn caught() -> (Thrown, str) needs { guest.App } {
+    let (o, words) = exceptions.caught()
+    let what = if o == 0 { Thrown.Other } else if part.is(o, "_XCTestCaseInterruptionException") { Thrown.Halt } else if part.is(o, "_XCTSkipFailureException") { Thrown.Skip } else { Thrown.Other }
+    let said = if what == Thrown.Skip { foundation.text(guest.tell(o, "reason", [])) } else if o != 0 { foundation.said_of_exception(o) } else { words }
+    exceptions.end_catch()
+    (what, said)
+}
+@derive(Copy, Eq)
+priv enum Thrown { Halt, Skip, Other }
+
+/// Does one thing with a test, `what` with `a`, and sees to it that it ends. False if the test shall not go on.
+priv fn step(case: u64, what: u64, a: u64) -> bool needs { guest.App } {
+    let before = k.r64(FAILURES)
+    let s = Saved.now()
+    let outermost = what == STEP_PERFORM
+    k.w64(STEPPING, 1)
+    if !outermost { k.w64(DEADLINE, sched.now() + allowance(case) + GRACE) }
+    let r = guest.attempt(xctest.names.address(.Step), [case, what, a])
+    let (how, said) = if r is .None { caught() } else { (Thrown.Halt, "") }
+    s.restore()
+    let goes_on = r is .Some(_) && k.r64(HALTED) == 0 && k.r64(SKIPPED) == 0
+    k.w64(HALTED, 0)
+    if r is .None && how != Thrown.Halt {
+        let stepping = k.r64(STEPPING)
+        k.w64(STEPPING, 0)
+        if how == Thrown.Skip { skipped(said) } else { report(UNCAUGHT, "failed: caught $said", "", 0) }
+        k.w64(STEPPING, stepping)
+    }
+    // An error that is thrown is a failure too, and what threw it did not do its work.
+    goes_on && !(what == STEP_ERROR || what == STEP_ASYNC) || goes_on && k.r64(FAILURES) == before
+}
+
+/// How long one step may take, in nanoseconds.
+priv fn allowance(case: u64) -> u64 needs { std.Unsafe, k.Sys } { nanoseconds(std.num.max(kits.objects.real(case, "executionTimeAllowance"), 60.0)) }
+priv fn nanoseconds(seconds: f64) -> u64 { if seconds != seconds || seconds <= 0.0 { 0 } else if seconds > 1.0e9 { 1_000_000_000_000_000_000 } else { (seconds * SECOND).to_u64() } }
+
+/// The inside of a step, where the app may throw.
+priv fn in_step(case: u64, what: u64, a: u64) needs { guest.App } {
+    match what {
+        STEP_ERROR => {
+            let at = heap.zalloc(8)
+            let fine = (guest.send(case, a, at, 0) & 0xff) != 0
+            let e = k.r64(at)
+            heap.free(at)
+            if !fine { thrown(e) }
+        }
+        STEP_ASYNC => run_async(case, a)
+        STEP_BLOCK => { let _ = guest.run_block(a, 0, 0, 0) }
+        STEP_PERFORM => { let _ = guest.tell(case, "performTest:", [a]) }
+        _ => { let _ = guest.send(case, a, 0, 0) }
+    }
+}
+
+/// Everything about one test, in Apple's order. `invokeTest`.
+priv fn run_steps(case: u64) needs { guest.App } {
+    let stepping = k.r64(STEPPING)
+    // Failures between two steps are only noted.
+    k.w64(STEPPING, 0)
+    let fine = own_step(case, STEP_ASYNC, "setUpWithCompletionHandler:") && own_step(case, STEP_ERROR, "setUpWithError:") && own_step(case, STEP_SEND, "setUp")
+    if fine {
+        let v = kits.objects.get(case, "invocation")
+        let selector = if v == 0 { 0 } else { guest.tell(v, "selector", []) }
+        if selector != 0 {
+            let name = k.cstr(selector)
+            let _ = step(case, if name.ends_with(COMPLETION) { STEP_ASYNC } else if name.ends_with(FAILING) { STEP_ERROR } else { STEP_SEND }, selector)
+        }
+    }
+    let skipped = k.r64(SKIPPED)
+    // What cleans up is no less for a test that was skipped.
+    k.w64(SKIPPED, 0)
+    let blocks = kits.objects.get(case, "_blocks")
+    while foundation.count_of(blocks) > 0 {
+        let all = foundation.items(blocks)
+        let b = objc.retain(all[all.len() - 1])
+        let _ = guest.tell(blocks, "removeLastObject", [])
+        let _ = step(case, STEP_BLOCK, b)
+        objc.release(b)
+        blocks = kits.objects.get(case, "_blocks")
+    }
+    let _ = own_step(case, STEP_SEND, "tearDown")
+    let _ = own_step(case, STEP_ERROR, "tearDownWithError:")
+    let _ = own_step(case, STEP_ASYNC, "tearDownWithCompletionHandler:")
+    if skipped != 0 {
+        objc.release(k.r64(SKIPPED))
+        k.w64(SKIPPED, skipped)
+    }
+    if k.r64(FAILED) == 0 && k.r64(SKIPPED) == 0 {
+        for x in foundation.items(kits.objects.get(case, "_expects")) {
+            if kits.objects.get(x, "_waited") == 0 { report(ASSERTION, "Failed due to unwaited expectation '${kits.objects.text(x, "expectationDescription")}'.", "", 0) }
+        }
+    }
+    k.w64(STEPPING, stepping)
+}
+
+/// A step that sends the test a message, if it has its own answer to that.
+priv fn own_step(case: u64, what: u64, message: str) -> bool needs { guest.App } {
+    let selector = objc.sel(message)
+    if objc.method(objc.isa(case), selector) == objc.method(part.class("XCTestCase"), selector) { return true }
+    step(case, what, selector)
+}
+
+// ---- waiting ----
+
+/// Lets the bundle go on until virtual time `until`, or until [[poke]] says that there is news.
+priv fn pump(until: u64) needs { guest.App } {
+    let me = sched.current()
+    if me != world.THREADS {
+        let _ = sched.block(NEWS, until)
+        return
+    }
+    let outer = k.r64(PUMP_DEPTH)
+    k.w64(PUMP_DEPTH, runloop.depth(me) + 1)
+    let _ = runloop.run_once(until)
+    k.w64(PUMP_DEPTH, outer)
+}
+
+/// Has all who wait look again. A run loop that the app itself runs in there is left alone: when that
+/// ends, the one we wait with has done something, and looks as well.
+priv fn poke() needs { std.Unsafe, k.Sys } {
+    let main = world.THREADS
+    if k.r64(PUMP_DEPTH) != 0 && runloop.depth(main) == k.r64(PUMP_DEPTH) { runloop.stop(main) }
+    let _ = sched.wake(NEWS, world.FOREVER)
+}
+
+// Something asynchronous under way: is it over, and with what error?
+const OVER: u64 = 0
+const ERROR: u64 = 8
+
+/// Calls an `async` method through its completion handler and waits until it is done.
+priv fn run_async(case: u64, selector: u64) needs { guest.App } {
+    // If the test is left alone in the middle, somebody may still call the block: then the record stays.
+    let record = heap.zalloc(16)
+    let block = swift.flow.block(xctest.names.address(.Completed), record)
+    let until = sched.now() + allowance(case)
+    k.w64(PUMPING, 1)
+    let _ = guest.send(case, selector, block, 0)
+    while k.r64(record + OVER) == 0 && k.r64(HALTED) == 0 && sched.now() < until { pump(until) }
+    k.w64(PUMPING, 0)
+    if k.r64(record + OVER) == 0 {
+        if k.r64(HALTED) == 0 { report(SYSTEM, "Test exceeded execution time allowance of ${seconds(allowance(case))} seconds", "", 0) }
+        return
+    }
+    let e = objc.autorelease(k.r64(record + ERROR))
+    heap.free(record)
+    objc_api.block_release(block)
+    if e != 0 { thrown(e) }
+}
+
+/// A test, or what goes before or after it, ended with an error, an `NSError`.
+priv fn thrown(e: u64) needs { guest.App } {
+    if e == 0 {
+        report(THROWN, "failed: caught an error that is not there", "", 0)
+        return
+    }
+    let own = swift.failures.original(e)
+    if own != 0 && swift.errors.is_box(own) {
+        let held = swift.errors.value(own)
+        if swift.abi.descriptor(held.type_) == swift.types.find(xctest.names.SKIP) {
+            skipped(if k.r64(held.at + 8) == 0 { "" } else { swift.text.at(held.at) })
+            return
+        }
+    }
+    if is_told(e) { return }
+    report(THROWN, "failed: caught error: \"${said_of(if own != 0 { own } else { e })}\"", "", 0)
+}
+
+/// Whether an error only stands for a failure that is in the report already.
+pub fn is_told(e: u64) -> bool needs { guest.App } { e != 0 && !swift.errors.is_box(e) && foundation.text(guest.tell(e, "domain", [])) == TOLD }
+
+/// An error in words, whether Swift's or an `NSError`.
+pub fn said_of(e: u64) -> str needs { guest.App } {
+    if e != 0 && swift.errors.is_box(e) {
+        let held = swift.errors.value(e)
+        return swift.show.describe(held.at, held.type_, false)
+    }
+    foundation.text(guest.tell(e, "description", []))
+}
+
+priv fn skipped(why: str) needs { std.Unsafe, k.Sys } {
+    k.w64(SKIPPED, foundation.new_string(if why.is_empty() { "Test skipped" } else { "Test skipped - $why" }))
+}
+
+// ---- failures ----
+
+/// Something is not as the test wants it. The test hears of it as an `XCTIssue`, and may add to that. If it
+/// shall not go on after a failure, this does not return on the main thread.
+pub fn report(type: u64, says: str, file: str, line: u64) needs { guest.App } {
+    let issue = kits.objects.new("XCTIssue")
+    kits.objects.put(issue, "type", type)
+    kits.objects.put(issue, "compactDescription", foundation.string(says))
+    if !file.is_empty() {
+        let where = kits.objects.new("XCTSourceCodeLocation")
+        kits.objects.put(where, "_path", foundation.string(file))
+        kits.objects.put(where, "fileURL", objc.autorelease(foundation.new_file_url(file, false)))
+        kits.objects.put(where, "lineNumber", line)
+        let context = kits.objects.new("XCTSourceCodeContext")
+        kits.objects.put(context, "location", where)
+        kits.objects.put(issue, "sourceCodeContext", context)
+        objc.release(where)
+        objc.release(context)
+    }
+    let _ = objc.autorelease(issue)
+    let case = k.r64(CASE)
+    if case == 0 { let _ = note(issue) } else { let _ = guest.tell(case, "recordIssue:", [issue]) }
+}
+
+const TYPES: [str; 6] = ["assertion", "error", "exception", "performance", "system", "unmatched"]
+
+/// Writes a failure down. True if it counts.
+priv fn note(issue: u64) -> bool needs { guest.App } {
+    let expected = is_expected(issue)
+    let says = kits.objects.text(issue, "compactDescription")
+    let context = kits.objects.get(issue, "sourceCodeContext")
+    let at = if context == 0 { 0 } else { kits.objects.get(context, "location") }
+    let file = if at == 0 { "" } else if kits.objects.get(at, "_path") != 0 { kits.objects.text(at, "_path") } else { foundation.text(guest.tell(kits.objects.get(at, "fileURL"), "path", [])) }
+    let line = if at == 0 { 0 } else { kits.objects.get(at, "lineNumber") }
+    let running = if k.r64(RUNNING) == 0 { "" } else { k.cstr(k.r64(RUNNING)) }
+    let count = if expected { EXPECTED } else { FAILURES }
+    let here = if expected { EXPECTED_HERE } else { FAILED }
+    k.w64(count, k.r64(count) + 1)
+    k.w64(here, k.r64(here) + 1)
+    if k.r64(JSON) != 0 {
+        let type = kits.objects.get(issue, "type")
+        let place = if file.is_empty() { "" } else { ",\"file\":${quoted(file)},\"line\":$line" }
+        say("{\"event\":\"issue\",\"name\":${quoted(running)},\"type\":${quoted(if type < TYPES.len() { TYPES[type] } else { "assertion" })},\"message\":${quoted(says)}$place,\"expected\":${if expected { "true" } else { "false" }}}")
+    } else { say("${if file.is_empty() { "<unknown>" } else { file }}:$line: ${if expected { "expected failure" } else { "error" }}: $running : $says") }
+    if k.r64(CASE) != 0 { hear(if expected { "testCase:didRecordExpectedFailure:" } else { "testCase:didRecordIssue:" }, [k.r64(CASE), issue]) }
+    !expected
+}
+
+/// Leaves the test where it is. On the main thread by throwing, which its step catches. Another thread has
+/// nobody to catch it: the test ends without it. If the main thread only waits for an `async` test to end, the
+/// failing thread stops for good; if the main thread runs the test itself, the thread goes on and the test ends
+/// where it next waits for something.
+priv fn halt() needs { guest.App } {
+    if sched.current() == world.THREADS {
+        if k.r64(STEPPING) == 0 { return }
+        let e = guest.tell(objc.create(part.class("_XCTestCaseInterruptionException"), 0), "initWithName:reason:userInfo:", [foundation.string("_XCTestCaseInterruptionException"), foundation.string("Interrupting test"), 0])
+        exceptions.throw_object(objc.autorelease(e))
+        return
+    }
+    k.w64(HALTED, 1)
+    poke()
+    if k.r64(PUMPING) == 0 { return }
+    dispatch.lose_worker()
+    while true { let _ = sched.block(PARKED, world.FOREVER) }
+}
+
+/// After waiting on the main thread: ends the test there if another thread said that it is over.
+priv fn halt_if_told() needs { guest.App } { if k.r64(HALTED) != 0 && sched.current() == world.THREADS { halt() } }
+
+// ---- failures that are expected ----
+
+// A record: the one around it, why (a string), does it count?, must there be one?, who says which (a block, or a
+// closure and its context), how many there were.
+const E_OUTER: u64 = 0
+const E_WHY: u64 = 8
+const E_ENABLED: u64 = 16
+const E_STRICT: u64 = 24
+const E_BLOCK: u64 = 32
+const E_CODE: u64 = 40
+const E_CONTEXT: u64 = 48
+const E_COUNT: u64 = 56
+const E_BYTES: u64 = 64
+
+/// From now on failures are expected, for a reason. Ends with [[end_expecting]].
+pub fn expect_failures(why: str, enabled: bool, strict: bool, block: u64, code: u64, context: u64) needs { guest.App } {
+    let r = heap.zalloc(E_BYTES)
+    k.w64(r + E_OUTER, k.r64(EXPECTING))
+    k.w64(r + E_WHY, foundation.new_string(why))
+    k.w64(r + E_ENABLED, if enabled { 1 } else { 0 })
+    k.w64(r + E_STRICT, if strict { 1 } else { 0 })
+    if block != 0 { k.w64(r + E_BLOCK, objc_api.block_copy(block)) }
+    k.w64(r + E_CODE, code)
+    k.w64(r + E_CONTEXT, context)
+    k.w64(EXPECTING, r)
+}
+/// The same as options say, if there are any.
+pub fn expect_with(why: str, options: u64) needs { guest.App } {
+    if options == 0 { expect_failures(why, true, true, 0, 0, 0) }
+    else { expect_failures(why, kits.objects.get(options, "enabled") != 0, kits.objects.get(options, "strict") != 0, kits.objects.get(options, "issueMatcher"), 0, 0) }
+}
+pub fn expecting() -> u64 needs { std.Unsafe } { k.r64(EXPECTING) }
+
+/// Ends what is expected since `outer` was the innermost. Where there had to be a failure and was none, that is one.
+pub fn end_expecting(outer: u64) needs { guest.App } {
+    let missing: Vec<str> = []
+    while k.r64(EXPECTING) != outer && k.r64(EXPECTING) != 0 {
+        let r = k.r64(EXPECTING)
+        k.w64(EXPECTING, k.r64(r + E_OUTER))
+        if k.r64(r + E_ENABLED) != 0 && k.r64(r + E_STRICT) != 0 && k.r64(r + E_COUNT) == 0 && k.r64(SKIPPED) == 0 { missing.push(foundation.text(k.r64(r + E_WHY))) }
+        objc.release(k.r64(r + E_WHY))
+        if k.r64(r + E_BLOCK) != 0 { objc_api.block_release(k.r64(r + E_BLOCK)) }
+        heap.free(r)
+    }
+    for why in missing { report(UNMATCHED, "Expected failure${if why.is_empty() { "" } else { " '$why'" }} but none recorded", "", 0) }
+}
+
+priv fn is_expected(issue: u64) -> bool needs { guest.App } {
+    if kits.objects.get(issue, "type") == UNMATCHED { return false }
+    let r = k.r64(EXPECTING)
+    while r != 0 {
+        if k.r64(r + E_ENABLED) != 0 && matches(r, issue) {
+            k.w64(r + E_COUNT, k.r64(r + E_COUNT) + 1)
+            return true
+        }
+        r = k.r64(r + E_OUTER)
+    }
+    false
+}
+priv fn matches(r: u64, issue: u64) -> bool needs { guest.App } {
+    if k.r64(r + E_BLOCK) != 0 { return (guest.run_block(k.r64(r + E_BLOCK), issue, 0, 0) & 0xff) != 0 }
+    if k.r64(r + E_CODE) == 0 { return true }
+    // Swift's `XCTIssue` is a value with the object in it.
+    let at = heap.alloc(8)
+    k.w64(at, issue)
+    let c = swift.args.Closure.of(k.r64(r + E_CODE), k.r64(r + E_CONTEXT))
+    let yes = c.test(at) catch { _ => false }
+    c.done()
+    heap.free(at)
+    yes
+}
+
+// ---- expectations ----
+
+priv fn is_fulfilled(x: u64) -> bool needs { std.Unsafe, k.Sys } { kits.objects.get(x, "_count") >= std.num.max(kits.objects.get(x, "expectedFulfillmentCount"), 1) }
+
+priv fn fulfill(x: u64) needs { guest.App } {
+    let was = is_fulfilled(x)
+    if was && kits.objects.get(x, "assertForOverFulfill") != 0 {
+        report(ASSERTION, "API violation - multiple calls made to -[XCTestExpectation fulfill] for ${kits.objects.text(x, "expectationDescription")}.", "", 0)
+        return
+    }
+    kits.objects.put(x, "_count", kits.objects.get(x, "_count") + 1)
+    if !was && is_fulfilled(x) {
+        k.w64(ORDER, k.r64(ORDER) + 1)
+        kits.objects.put(x, "_order", k.r64(ORDER))
+        poke()
+    }
+}
+
+/// Whether this one has to be asked again and again.
+priv fn is_asked(x: u64) -> bool needs { std.Unsafe, k.Sys } { part.is(x, "XCTNSPredicateExpectation") || part.is(x, "XCTKVOExpectation") }
+
+/// Looks whether what it waits for is there by now.
+priv fn ask(x: u64) needs { guest.App } {
+    if is_fulfilled(x) { return }
+    let (on, wanted, handler) = (kits.objects.get(x, "_watched"), kits.objects.get(x, "_wanted"), kits.objects.get(x, "_handler"))
+    let yes = if part.is(x, "XCTNSPredicateExpectation") { (guest.tell(wanted, "evaluateWithObject:", [on]) & 0xff) != 0 && (handler == 0 || (guest.run_block(handler, 0, 0, 0) & 0xff) != 0) }
+    else if handler != 0 { (guest.run_block(handler, on, 0, 0) & 0xff) != 0 } else {
+        let v = guest.tell(on, "valueForKeyPath:", [kits.objects.get(x, "_path")])
+        if wanted == 0 { v != 0 } else { foundation.equal(v, wanted) }
+    }
+    if yes { fulfill(x) }
+}
+
+/// How it stands with a list of expectations; 0 if that is still open. `last` says that time is up.
+fn judge(list: [Expected], ordered: bool, last: bool) -> u64 {
+    if list.any({ x => x.inverted && x.done }) { return INVERTED }
+    let all = !list.any({ x => !x.inverted && !x.done })
+    if ordered {
+        let latest: u64 = 0
+        let open = false
+        for x in list {
+            if x.inverted { continue }
+            if x.done && (open || x.order < latest) { return WRONG_ORDER }
+            if x.done { latest = x.order } else { open = true }
+        }
+    }
+    // What must not happen may still do so until the end.
+    if all && (last || !list.any({ x => x.inverted })) { return COMPLETED }
+    if last { TIMED_OUT } else { 0 }
+}
+@derive(Copy)
+struct Expected {
+    done: bool
+    inverted: bool = false
+    order: u64 = 0
+}
+
+/// Waits for expectations, and says how that went.
+pub fn wait(list: [u64], timeout: f64, ordered: bool) -> u64 needs { guest.App } {
+    let now = sched.now()
+    let until = if timeout > 1.0e9 { world.FOREVER } else { now + nanoseconds(timeout) }
+    let asked = list.any({ x => is_asked(x) })
+    for x in list { kits.objects.put(x, "_waited", 1) }
+    while true {
+        for x in list { if is_asked(x) { ask(x) } }
+        if k.r64(HALTED) != 0 { return INTERRUPTED }
+        let states = [Expected { done: is_fulfilled(x), inverted: kits.objects.get(x, "inverted") != 0, order: kits.objects.get(x, "_order") } for x in list]
+        let how = judge(states, ordered, sched.now() >= until)
+        if how != 0 { return how }
+        pump(if asked { std.num.min(until, sched.now() + POLL) } else { until })
+    }
+    TIMED_OUT
+}
+
+priv fn names_of(list: [u64]) -> str needs { std.Unsafe, k.Sys } { std.text.join(["\"${kits.objects.text(x, "expectationDescription")}\"" for x in list], ", ") }
+priv fn open_ones(list: [u64]) -> Vec<u64> needs { std.Unsafe, k.Sys } { [x for x in list if !is_fulfilled(x) && kits.objects.get(x, "inverted") == 0] }
+
+/// Waits as a test does, for which anything but success is a failure.
+pub fn wait_in_test(list: [u64], timeout: f64, ordered: bool) -> u64 needs { guest.App } {
+    let how = wait(list, timeout, ordered)
+    match how {
+        TIMED_OUT => report(ASSERTION, "Asynchronous wait failed: Exceeded timeout of ${plain(timeout)} seconds, with unfulfilled expectations: ${names_of(open_ones(list))}.", "", 0)
+        WRONG_ORDER => report(ASSERTION, "Asynchronous wait failed: Fulfilled expectations out of order: ${names_of([x for x in list if is_fulfilled(x)])}.", "", 0)
+        INVERTED => report(ASSERTION, "Asynchronous wait failed: Fulfilled inverted expectation ${names_of([x for x in list if is_fulfilled(x) && kits.objects.get(x, "inverted") != 0])}.", "", 0)
+        _ => {}
+    }
+    halt_if_told()
+    how
+}
+
+/// The same for an `XCTWaiter`, or its class: only its delegate hears what went wrong.
+pub fn wait_as(waiter: u64, list: [u64], timeout: f64, ordered: bool) -> u64 needs { guest.App } {
+    let how = wait(list, timeout, ordered)
+    if waiter != 0 {
+        let done = [x for x in list if is_fulfilled(x)]
+        kits.objects.put(waiter, "fulfilledExpectations", foundation.array(done))
+        let to = kits.objects.get(waiter, "delegate")
+        if to != 0 {
+            let _ = match how {
+                TIMED_OUT => kits.objects.tell(to, "waiter:didTimeoutWithUnfulfilledExpectations:", [waiter, foundation.array(open_ones(list))])
+                WRONG_ORDER => {
+                    let open = open_ones(list)
+                    kits.objects.tell(to, "waiter:fulfillmentDidViolateOrderingConstraintsForExpectation:requiredExpectation:", [waiter, done[done.len() - 1], if open.is_empty() { list[0] } else { open[0] }])
+                }
+                INVERTED => kits.objects.tell(to, "waiter:didFulfillInvertedExpectation:", [waiter, [x for x in done if kits.objects.get(x, "inverted") != 0][0]])
+                _ => 0
+            }
+        }
+    }
+    halt_if_told()
+    how
+}
+
+/// A number of seconds without needless digits.
+priv fn plain(v: f64) -> str { if v >= 0.0 && v < 1.0e15 && v == v.floor() { "${v.to_u64()}" } else { "$v" } }
+
+priv fn new_expectation(cls: str, says: str) -> u64 needs { guest.App } {
+    let x = kits.objects.new(cls)
+    kits.objects.put(x, "expectationDescription", foundation.string(says))
+    objc.autorelease(x)
+}
+
+/// One that a test made itself: it has to wait for it, and it may not be fulfilled too often.
+priv fn belongs(case: u64, x: u64) -> u64 needs { guest.App } {
+    kits.objects.put(x, "assertForOverFulfill", 1)
+    add_to(case, "_expects", x)
+    x
+}
+
+/// Adds to a list that an object has, which is made when there is something in it.
+priv fn add_to(o: u64, name: str, x: u64) needs { guest.App } {
+    let list = kits.objects.get(o, name)
+    if list == 0 || !responds_to_change(list) {
+        let new = foundation.new_mutable_array(4)
+        for one in foundation.items(list) { let _ = guest.tell(new, "addObject:", [one]) }
+        // Straight into its place: a setter would keep a copy that cannot change.
+        let at = kits.objects.at(o, name)
+        k.w64(at, new)
+        objc.release(list)
+        list = new
+    }
+    let _ = guest.tell(list, "addObject:", [x])
+}
+priv fn responds_to_change(list: u64) -> bool needs { std.Unsafe, k.Sys } { objc.is_kind(list, objc.find("NSMutableArray")) }
+
+priv fn listen(x: u64, name: u64, object: u64, center: u64) needs { guest.App } {
+    let to = if center == 0 { foundation.default_center() } else { center }
+    kits.objects.put(x, "_center", to)
+    kits.objects.put(x, "expectationDescription", foundation.string("Expect notification '${foundation.text(name)}'"))
+    let _ = guest.tell(to, "addObserver:selector:name:object:", [x, objc.sel("_heard:"), name, object])
+}
+
+// ---- measuring ----
+
+/// Runs a block as often as the options say, once more to get warm, and tells how long it took, and what else
+/// metrics say. Time is the virtual clock's.
+priv fn measure(case: u64, metrics: u64, options: u64, block: u64, manually: bool) needs { guest.App } {
+    let times = if options == 0 { 5 } else { std.num.clamp(kits.objects.get(options, "iterationCount"), 1, 1000) }
+    let given = foundation.items(metrics)
+    // Each measuring has metrics of its own, which may remember things.
+    let own = [guest.tell(m, "copy", []) for m in given]
+    let found: Vec<(str, str, Vec<f64>)> = []
+    for i in 0..(times + 1) {
+        for m in own { let _ = kits.objects.tell(m, "willBeginMeasuring", []) }
+        k.w64(MEASURED_FROM, sched.read_clock())
+        k.w64(MEASURED_TO, 0)
+        let _ = guest.run_block(block, 0, 0, 0)
+        if k.r64(MEASURED_TO) == 0 { k.w64(MEASURED_TO, sched.read_clock()) }
+        for m in own { let _ = kits.objects.tell(m, "didStopMeasuring", []) }
+        let (from, to) = (timestamp(k.r64(MEASURED_FROM)), timestamp(k.r64(MEASURED_TO)))
+        for m in own {
+            let at = heap.zalloc(8)
+            let list = kits.objects.tell(m, "reportMeasurementsFromStartTime:toEndTime:error:", [from, to, at])
+            let e = k.r64(at)
+            heap.free(at)
+            if e != 0 { report(THROWN, "failed: a metric reported error \"${said_of(e)}\"", "", 0) }
+            if i == 0 { continue }
+            for one in foundation.items(list) {
+                if !part.is(one, "XCTPerformanceMeasurement") { continue }
+                let name = kits.objects.text(one, "displayName")
+                let there = false
+                for f in mut found {
+                    if f.0 == name {
+                        f.2.push(value_of(one))
+                        there = true
+                    }
+                }
+                if !there { found.push((name, kits.objects.text(one, "unitSymbol"), [value_of(one)])) }
+            }
+        }
+        objc.release(from)
+        objc.release(to)
+    }
+    for m in own { objc.release(m) }
+    for (name, unit, values) in found {
+        let sum = 0.0
+        for v in values { sum += v }
+        let average = kits.objects.fixed(sum / values.len().to_f64(), 6)
+        let all = [kits.objects.fixed(v, 6) for v in values]
+        let running = if k.r64(RUNNING) == 0 { "" } else { k.cstr(k.r64(RUNNING)) }
+        if k.r64(JSON) != 0 { say("{\"event\":\"measured\",\"name\":${quoted(running)},\"metric\":${quoted(name)},\"unit\":${quoted(unit)},\"average\":$average,\"values\":[${std.text.join(all, ",")}]}") }
+        else { say("$running measured [$name, $unit] average: $average, values: [${std.text.join(all, ", ")}]") }
+    }
+}
+priv fn value_of(m: u64) -> f64 needs { guest.App } {
+    let v = kits.objects.get(m, "value")
+    if v == 0 { kits.objects.real(m, "doubleValue") } else { guest.ask(v, objc.sel("doubleValue"), [], []).d[0] }
+}
+priv fn timestamp(at: u64) -> u64 needs { guest.App } {
+    let t = kits.objects.new("XCTPerformanceMeasurementTimestamp")
+    kits.objects.put(t, "absoluteTime", at)
+    kits.objects.put(t, "absoluteTimeNanoSeconds", at)
+    let d = foundation.new_date(foundation.right_now())
+    kits.objects.put(t, "date", d)
+    objc.release(d)
+    t
+}
+priv fn metrics_of_ours() -> u64 needs { guest.App } { foundation.array([objc.autorelease(kits.objects.new("XCTClockMetric"))]) }
+
+// ---- attachments ----
+
+priv fn attachment(type: str, payload: u64) -> u64 needs { guest.App } {
+    let a = kits.objects.new("XCTAttachment")
+    kits.objects.put(a, "uniformTypeIdentifier", foundation.string(type))
+    kits.objects.put(a, "payload", payload)
+    objc.autorelease(a)
+}
+
+/// Runs a part of a test that has a name.
+pub fn activity(name: str) -> u64 needs { guest.App } {
+    let a = kits.objects.new("XCTActivity")
+    kits.objects.put(a, "name", foundation.string(name))
+    if k.r64(JSON) != 0 && k.r64(RUNNING) != 0 { say("{\"event\":\"activity\",\"name\":${quoted(k.cstr(k.r64(RUNNING)))},\"activity\":${quoted(name)}}") }
+    objc.autorelease(a)
+}
+
+// ---- the methods ----
+
+/// The first of the arguments behind the eighth, or a variadic one, as text of a format.
+priv fn formatted(format: u64, args: u64) -> str needs { guest.App } {
+    if format == 0 { return "" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    printf.format_text(mut b, std.bytes.of_str(foundation.text(format)), args)
+    std.text.from_utf8_lossy(b)
+}
+priv fn path_at(at: u64) -> str needs { std.Unsafe, k.Sys } { if at == 0 { "" } else { k.cstr(at) } }
+
+/// A suite of tests that a program puts together for itself.
+priv fn suite(name: str, tests: [u64]) -> u64 needs { guest.App } {
+    let s = kits.objects.new("XCTestSuite")
+    kits.objects.put(s, "_name", foundation.string(name))
+    for t in tests { add_to(s, "tests", t) }
+    objc.autorelease(s)
+}
+priv fn cases_of(cls: u64) -> Vec<u64> needs { guest.App } { [objc.autorelease(make_case(cls, t.selector)) for t in discover([], []) if t.cls == cls] }
+
+pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    match xctest.names.function(i) {
+        .Main => {
+            foundation.show_environment()
+            loader.run_initializers()
+            let pool = objc.pool_push()
+            let code = run_all()
+            objc.pool_pop(pool)
+            sched.exit(code)
+        }
+        .Step => in_step(o, f.x(1), f.x(2))
+        .Make => f.ret(make_case(o, f.x(1)))
+        .Completed => {
+            let record = k.r64(o + 32)
+            if k.r64(record + OVER) == 0 {
+                k.w64(record + ERROR, objc.retain(f.x(1)))
+                k.w64(record + OVER, 1)
+                poke()
+            }
+        }
+        .AsyncNone => { let _ = guest.run_block(f.x(2), 0, 0, 0) }
+        .CaseCount => f.ret(1)
+        .RunClass => f.ret(part.class(if part.is(o, "XCTestSuite") { "XCTestSuiteRun" } else { "XCTestCaseRun" }))
+        .PerformAny => {}
+        .RunTest => {
+            let run = guest.tell(guest.tell(guest.tell(o, "testRunClass", []), "alloc", []), "initWithTest:", [o])
+            kits.objects.put(o, "testRun", run)
+            objc.release(run)
+            let _ = guest.tell(o, "performTest:", [run])
+        }
+        .New => {
+            kits.objects.start(o)
+            kits.objects.put(o, "invocation", f.x(2))
+        }
+        .NewSelector => {
+            let v = invocation(objc.isa(o), f.x(2))
+            f.ret(guest.tell(o, "initWithInvocation:", [v]))
+            objc.release(v)
+        }
+        .OfInvocation => f.ret(objc.autorelease(guest.tell(guest.tell(o, "alloc", []), "initWithInvocation:", [f.x(2)])))
+        .OfSelector => f.ret(objc.autorelease(guest.tell(guest.tell(o, "alloc", []), "initWithSelector:", [f.x(2)])))
+        .Name => f.ret(foundation.string(name_of(o)))
+        .Perform => {
+            // A test may run others, which are then the ones that fail.
+            let outer = k.r64(CASE)
+            k.w64(CASE, o)
+            let _ = guest.tell(o, "invokeTest", [])
+            k.w64(CASE, outer)
+        }
+        .Invoke => run_steps(o)
+        .AddBlock => {
+            let b = objc_api.block_copy(f.x(2))
+            add_to(o, "_blocks", b)
+            objc_api.block_release(b)
+        }
+        .AddAttachment => { if f.x(2) != 0 { add_to(o, "_attached", f.x(2)) } }
+        .Expect => f.ret(belongs(o, new_expectation("XCTestExpectation", foundation.text(f.x(2)))))
+        .ExpectPredicate => {
+            let x = guest.tell(guest.tell(part.class("XCTNSPredicateExpectation"), "alloc", []), "initWithPredicate:object:", [f.x(2), f.x(3)])
+            kits.objects.put(x, "_handler", f.x(4))
+            f.ret(belongs(o, objc.autorelease(x)))
+        }
+        .ExpectNotification => {
+            let wide = xctest.names.name(i).contains("notificationCenter")
+            let x = new_expectation("XCTNSNotificationExpectation", "")
+            kits.objects.put(x, "_handler", if wide { f.x(5) } else { f.x(4) })
+            listen(x, f.x(2), f.x(3), if wide { f.x(4) } else { 0 })
+            f.ret(belongs(o, x))
+        }
+        .ExpectValue | .ExpectValueHandler => {
+            let x = new_expectation("XCTKVOExpectation", "Expect value of '${foundation.text(f.x(3))}'")
+            kits.objects.put(x, "_watched", f.x(2))
+            kits.objects.put(x, "_path", f.x(3))
+            kits.objects.put(x, if xctest.names.function(i) == .ExpectValue { "_wanted" } else { "_handler" }, f.x(4))
+            f.ret(belongs(o, x))
+        }
+        .WaitAll => {
+            let list = [x for x in foundation.items(kits.objects.get(o, "_expects")) if kits.objects.get(x, "_waited") == 0]
+            let handler = f.x(2)
+            if list.is_empty() {
+                report(ASSERTION, "API violation - call made to wait without any expectations having been set.", "", 0)
+                return
+            }
+            // The handler comes first: the failure may end the test.
+            let how = wait(list, f.d(0), false)
+            let _ = guest.run_block(handler, if how == COMPLETED { 0 } else { kits.objects.error("com.apple.XCTestErrorDomain", 0, "The operation couldn’t be completed.") }, 0, 0)
+            if how != COMPLETED && how != INTERRUPTED { let _ = wait_in_test(list, 0.0, false) }
+            halt_if_told()
+        }
+        // Without a limit of its own a wait ends with the test's.
+        .WaitThese | .WaitOrdered => {
+            let limited = xctest.names.name(i).contains("timeout")
+            let _ = wait_in_test(foundation.items(f.x(2)), if limited { f.d(0) } else { kits.objects.real(o, "executionTimeAllowance") }, xctest.names.function(i) == .WaitOrdered && (f.x(3) & 0xff) != 0)
+        }
+        .RecordOld => report(if (f.x(5) & 0xff) != 0 { ASSERTION } else { UNCAUGHT }, foundation.text(f.x(2)), foundation.text(f.x(3)), f.x(4))
+        .RecordIssue => { if f.x(2) != 0 && note(f.x(2)) && kits.objects.get(o, "continueAfterFailure") == 0 { halt() } }
+        .Measure => measure(o, metrics_of_ours(), 0, f.x(2), false)
+        .MeasureWith => measure(o, metrics_of_ours(), f.x(2), f.x(3), false)
+        .MeasureMetrics => {
+            let wide = xctest.names.name(i).contains("options")
+            measure(o, f.x(2), if wide { f.x(3) } else { 0 }, if wide { f.x(4) } else { f.x(3) }, false)
+        }
+        .MeasureManual => measure(o, metrics_of_ours(), 0, f.x(4), true)
+        .StartMeasuring => k.w64(MEASURED_FROM, sched.read_clock())
+        .StopMeasuring => k.w64(MEASURED_TO, sched.read_clock())
+        .DefaultMetrics => f.ret(if xctest.names.name(i).contains("Performance") { foundation.array([foundation.string("com.apple.XCTPerformanceMetric_WallClockTime")]) } else { metrics_of_ours() })
+        .Suite => f.ret(suite(objc.shown(o), cases_of(o)))
+        .Invocations => f.ret(foundation.array([objc.autorelease(invocation(o, t.selector)) for t in discover([], []) if t.cls == o]))
+        .SuiteNamed => {
+            if !objc.is_meta(objc.isa(o)) {
+                kits.objects.put(o, "_name", f.x(2))
+                return
+            }
+            f.ret(suite(foundation.text(f.x(2)), []))
+        }
+        .SuiteDefault => {
+            let classes: Vec<u64> = []
+            for t in discover([], []) { if !classes.contains(t.cls) { classes.push(t.cls) } }
+            f.ret(suite("All tests", [suite(objc.shown(c), cases_of(c)) for c in classes]))
+        }
+        .SuiteName => f.ret(kits.objects.get(o, "_name"))
+        .SuiteAdd => add_to(o, "tests", f.x(2))
+        .SuiteCount => {
+            let n: u64 = 0
+            for t in foundation.items(kits.objects.get(o, "tests")) { n += guest.tell(t, "testCaseCount", []) }
+            f.ret(n)
+        }
+        .SuitePerform => { for t in foundation.items(kits.objects.get(o, "tests")) { let _ = guest.tell(t, "runTest", []) } }
+        .Observe => { if f.x(2) != 0 { add_to(o, "_observers", f.x(2)) } }
+        .Unobserve => { let _ = guest.tell(kits.objects.get(o, "_observers"), "removeObject:", [f.x(2)]) }
+        .Fulfill => fulfill(o)
+        .PredicateNew => {
+            kits.objects.start(o)
+            kits.objects.put(o, "_wanted", f.x(2))
+            kits.objects.put(o, "_watched", f.x(3))
+            kits.objects.put(o, "expectationDescription", foundation.string("Expect predicate `${foundation.text(guest.tell(f.x(2), "description", []))}`${if f.x(3) == 0 { "" } else { " for object ${foundation.text(guest.tell(f.x(3), "description", []))}" }}"))
+        }
+        .PredicateGet => f.ret(kits.objects.get(o, "_wanted"))
+        .ObjectGet => f.ret(kits.objects.get(o, "_watched"))
+        .HandlerGet => f.ret(kits.objects.get(o, "_handler"))
+        .HandlerSet => kits.objects.put(o, "_handler", f.x(2))
+        .NoticeNamed | .NoticeNew | .NoticeCenter => {
+            kits.objects.start(o)
+            let kind = xctest.names.function(i)
+            listen(o, f.x(2), if kind == .NoticeNamed { 0 } else { f.x(3) }, if kind == .NoticeCenter { f.x(4) } else { 0 })
+        }
+        .NoticeHeard => {
+            let handler = kits.objects.get(o, "_handler")
+            if !is_fulfilled(o) && (handler == 0 || (guest.run_block(handler, f.x(2), 0, 0) & 0xff) != 0) { fulfill(o) }
+        }
+        .ValueNew | .ValueWanted => {
+            kits.objects.start(o)
+            kits.objects.put(o, "_path", f.x(2))
+            kits.objects.put(o, "_watched", f.x(3))
+            if xctest.names.function(i) == .ValueWanted { kits.objects.put(o, "_wanted", f.x(4)) }
+            kits.objects.put(o, "expectationDescription", foundation.string("Expect value of '${foundation.text(f.x(2))}'"))
+        }
+        .WaitTwo | .WaitThree => f.ret(wait_as(if objc.is_meta(objc.isa(o)) { 0 } else { o }, foundation.items(f.x(2)), f.d(0), xctest.names.function(i) == .WaitThree && (f.x(3) & 0xff) != 0))
+        .AttachText => f.ret(attachment("public.plain-text", f.x(2)))
+        .AttachData => f.ret(attachment("public.data", f.x(2)))
+        .AttachDataTyped => f.ret(attachment(foundation.text(f.x(3)), f.x(2)))
+        .AttachNamed => {
+            let a = attachment(if f.x(2) == 0 { "public.data" } else { foundation.text(f.x(2)) }, f.x(4))
+            kits.objects.put(a, "name", f.x(3))
+            kits.objects.put(a, "userInfo", f.x(5))
+            f.ret(a)
+        }
+        .AttachImage => f.ret(attachment("public.png", f.x(2)))
+        .AttachScreen => f.ret(attachment("public.png", kits.objects.tell(f.x(2), "PNGRepresentation", [])))
+        .AttachObject => f.ret(attachment("public.data", f.x(2)))
+        .AttachFile => {
+            let a = attachment("public.data", f.x(2))
+            kits.objects.put(a, "name", guest.tell(f.x(2), "lastPathComponent", []))
+            f.ret(a)
+        }
+        .LocationNew => {
+            kits.objects.put(o, "_path", f.x(2))
+            kits.objects.put(o, "fileURL", objc.autorelease(foundation.new_file_url(foundation.text(f.x(2)), false)))
+            kits.objects.put(o, "lineNumber", f.x(3))
+        }
+        .IssueAdd => add_to(o, "attachments", f.x(2))
+        .Activity => {
+            let a = objc.retain(activity(foundation.text(f.x(2))))
+            let _ = guest.run_block(f.x(3), a, 0, 0)
+            objc.release(a)
+        }
+        .NonStrict => {
+            let options = kits.objects.new("XCTExpectedFailureOptions")
+            kits.objects.put(options, "strict", 0)
+            f.ret(objc.autorelease(options))
+        }
+        // Of what a real device could tell, only time means something here.
+        .Report => {
+            if !part.is(o, "XCTClockMetric") {
+                f.ret(foundation.array([]))
+                return
+            }
+            let m = kits.objects.new("XCTPerformanceMeasurement")
+            kits.objects.put(m, "identifier", foundation.string("com.apple.dt.XCTMetric_Clock.time.monotonic"))
+            kits.objects.put(m, "displayName", foundation.string("Clock Monotonic Time"))
+            kits.objects.put(m, "unitSymbol", foundation.string("s"))
+            kits.objects.put_real(m, "doubleValue", (kits.objects.get(f.x(3), "absoluteTime") - kits.objects.get(f.x(2), "absoluteTime")).to_f64() / SECOND)
+            f.ret(foundation.array([objc.autorelease(m)]))
+        }
+        // `(test, expected, file, line, condition, format, …)`: the condition says by itself that it failed.
+        .Failure | .Preformatted => {
+            let says = if xctest.names.function(i) == .Failure { formatted(f.x(5), f.stack()) } else { foundation.text(f.x(5)) }
+            let what = foundation.text(f.x(4))
+            report(if (f.x(1) & 0xff) != 0 { ASSERTION } else { UNCAUGHT }, if says.is_empty() { what } else if what.is_empty() { says } else { "$what - $says" }, path_at(f.x(2)), f.x(3))
+        }
+        // The assertions of Objective-C fill in the expressions as they were written, all of them objects. `XCTFail` has none.
+        .FailureFormat => f.ret(foundation.string(if (f.x(0) & 0xffff_ffff) == 0 { "failed" } else if f.x(1) == 0 { "(%@) failed" } else { "(%@) failed: threw an exception" }))
+        .ValueText => f.ret(foundation.string(if o == 0 { "nil" } else { value_text(o) }))
+        .Current => f.ret(k.r64(CASE))
+        .Skip => {
+            let e = guest.tell(objc.create(part.class("_XCTSkipFailureException"), 0), "initWithName:reason:userInfo:", [foundation.string("_XCTSkipFailureException"), foundation.string(formatted(f.x(2), f.stack())), 0])
+            exceptions.throw_object(objc.autorelease(e))
+        }
+        .ExpectAll => expect_with(foundation.text(o), 0)
+        .ExpectAllWith => expect_with(foundation.text(o), f.x(1))
+        .ExpectIn | .ExpectInWith => {
+            let wide = xctest.names.function(i) == .ExpectInWith
+            let outer = expecting()
+            expect_with(foundation.text(o), if wide { f.x(1) } else { 0 })
+            let _ = guest.run_block(if wide { f.x(2) } else { f.x(1) }, 0, 0, 0)
+            end_expecting(outer)
+        }
+    }
+}
+
+/// A value that the compiler put into an `NSValue`, in words.
+priv fn value_text(v: u64) -> str needs { guest.App } {
+    if !objc.is_kind(v, objc.find("NSValue")) || objc.is_kind(v, objc.find("NSNumber")) { return foundation.text(guest.tell(v, "description", [])) }
+    let kind = k.cstr(guest.tell(v, "objCType", []))
+    let at = heap.zalloc(256)
+    let _ = guest.tell(v, "getValue:", [at])
+    let raw = k.r64(at)
+    let out = match kind {
+        "c" => "${(raw & 0xff).to_u8().to_i8()}"
+        "C" | "B" => "${raw & 0xff}"
+        "s" => "${(raw & 0xffff).to_u16().to_i16()}"
+        "S" => "${raw & 0xffff}"
+        "i" => "${(raw & 0xffff_ffff).to_u32().to_i32()}"
+        "I" => "${raw & 0xffff_ffff}"
+        "q" | "l" => "${raw.to_i64()}"
+        "Q" | "L" => "$raw"
+        "d" => "${k.rf64(at)}"
+        "f" => "${k.rf32(at)}"
+        "@" => if raw == 0 { "nil" } else { foundation.text(guest.tell(raw, "description", [])) }
+        _ => foundation.text(guest.tell(v, "description", []))
+    }
+    heap.free(at)
+    out
+}

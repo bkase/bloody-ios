@@ -1,0 +1,133 @@
+/// `bloody xctest`: runs the tests in a bundle that Xcode built for a simulator, `X.xctest` or its binary.
+///
+/// The bundle is loaded as an app would be, but its main thread runs [[xctest.runner]] instead of a `main`. Here
+/// is what stands outside of it: the command's words, and watching that the bundle neither crashes nor waits for
+/// ever. It ends with 0 if all tests passed, 1 if one failed or the bundle did not survive, and 2 if the
+/// words make no sense or no test was found.
+namespace xctest
+
+pub struct Options {
+    /// What the tests are about, and the bundle with them.
+    pub app: str = ""
+    pub tests: str = ""
+    pub only: Vec<str> = []
+    pub skip: Vec<str> = []
+    pub list: bool = false
+    pub json: bool = false
+    /// Where a `bloody daemon` for the app listens.
+    pub socket: str = ""
+    pub env: Vec<(str, str)> = []
+}
+
+pub struct Wrong { pub why: str }
+
+pub const USAGE: str = "bloody xctest APP.app TESTS.xctest [--only CLASS[/TEST]]... [--skip CLASS[/TEST]]... [--list] [--json] [--daemon-socket PATH] [--env NAME=VALUE]..."
+
+/// Reads the words behind `xctest`.
+pub fn options(args: [str]) -> Options fails { Wrong } {
+    let o = Options {}
+    let places: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--list" {
+            o.list = true
+            continue
+        }
+        if a == "--json" {
+            o.json = true
+            continue
+        }
+        if !a.starts_with("--") {
+            places.push(std.path.normalize(a))
+            continue
+        }
+        if a != "--only" && a != "--skip" && a != "--daemon-socket" && a != "--env" { fail Wrong { why: "xctest has no option $a" } }
+        if i == args.len() { fail Wrong { why: "$a needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--only" => o.only.push(v)
+            "--skip" => o.skip.push(v)
+            "--daemon-socket" => { o.socket = v }
+            _ => {
+                let .Some(pair) = bloody.variable(v) else { fail Wrong { why: "--env wants NAME=VALUE, not $v" } }
+                o.env.push(pair)
+            }
+        }
+    }
+    if places.len() != 2 { fail Wrong { why: "xctest needs an app and a bundle of tests" } }
+    o.app = places[0].clone()
+    o.tests = places[1].clone()
+    o
+}
+
+/// A copy of our standard output that the bundle does not know of, for reports a program reads.
+const REPORT: i32 = 97
+
+pub fn main(args: [str]) -> u8 needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { loader.LoadError } {
+    let o = options(args) catch { w => {
+        std.sys.Stdio.eprintln("bloody: ${w.why}\nusage: $USAGE")
+        return 2
+    } }
+    if !k.there_is(o.app) {
+        std.sys.Stdio.eprintln("bloody: there is no app at ${o.app}")
+        return 2
+    }
+    if o.json {
+        // What the tests print goes with the errors, so that only reports are left here.
+        let _ = k.Sys.duplicate(1, REPORT)
+        let _ = k.Sys.duplicate(2, 1)
+    }
+    start(o)?
+    // Crashes are ours to report from here on, and then the process ends in a way of its own.
+    crash.guard()
+    let code = watch()
+    crash.leave(code)
+    0
+}
+
+/// Loads the bundle. The first `sched.run` starts its tests.
+pub fn start(o: Options) needs { std.Unsafe, k.Sys, k.Call, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { loader.LoadError } {
+    let path = std.sys.Fs.resolve(o.tests) catch { _ => o.tests.clone() }
+    // Programs ask for these to know that they are being tested.
+    let env: Vec<(str, str)> = [("XCTestBundlePath", path), ("XCTestConfigurationFilePath", "")]
+    for v in o.env { env.push((v.0.clone(), v.1.clone())) }
+    let missing = bloody.boot_with(o.tests, [], env, ["XCTest", "XCUIAutomation"], xctest.names.number(.Main))?
+    if !missing.is_empty() { std.sys.Stdio.eprintln("bloody: the tests use ${missing.len()} name${if missing.len() == 1 { "" } else { "s" }} that we do not have, first ${missing[0]} (see `bloody missing`)") }
+    xctest.runner.prepare(std.text.join(o.only, "\n"), std.text.join(o.skip, "\n"), o.list, o.json, if o.json { REPORT.to_u64() } else { 0 })
+    xcui.set_target(std.sys.Fs.resolve(o.app) catch { _ => o.app.clone() }, o.socket)
+}
+
+/// Lets the bundle run until it ends, skipping the time in which nothing happens. Returns the status for the shell.
+pub fn watch() -> i32 needs { std.Unsafe, k.Sys, k.Call, std.sys.Stdio } {
+    while true {
+        sched.run(sched.now())
+        if crash.happened() {
+            let why = crash.describe()
+            std.sys.Stdio.eprintln("bloody: ${why.trim()}")
+            xctest.runner.give_up("Crash: ${why.split("\n")[0]}")
+            return 1
+        }
+        if k.r64(world.EXITED) != 0 {
+            let code = k.r64(world.EXIT_CODE) & 0xff
+            if xctest.runner.is_finished() { return code.to_i32() }
+            xctest.runner.give_up("Crash: the process ended with status $code in the middle of the test")
+            return 1
+        }
+        let next = sched.next_deadline()
+        // A server of this machine's may have something to say before that.
+        if foundation.has_host_links() { next = std.num.min(next, sched.now() + 20_000_000) }
+        if next == world.FOREVER {
+            xctest.runner.give_up("Hang: every thread waits for another")
+            return 1
+        }
+        if sched.now() >= xctest.runner.deadline() {
+            xctest.runner.give_up("Hang: the main thread did not come back within the test's time")
+            return 1
+        }
+        sched.run(std.num.min(next, std.num.max(xctest.runner.deadline(), sched.now())))
+    }
+    1
+}

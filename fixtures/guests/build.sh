@@ -64,9 +64,17 @@ for g in "$@"; do
         [a-z]*)
             sed "s|/usr/lib/libSystem.B.dylib|/usr/lib/lib$l.dylib|" "$out/sdk/usr/lib/libSystem.tbd" >"$out/sdk/usr/lib/lib$l.tbd"
             also="$also -l$l" ;;
+        # Kits whose names are not among ours all the time have a list of their own.
+        XCTest)
+            ../../build/bloody stubs "$out/sdk/$l.tbd" "$l"
+            sed -i.old "s|/usr/lib/$l'|/System/Library/Frameworks/$l.framework/$l'|" "$out/sdk/$l.tbd"
+            also="$also -needed_library $out/sdk/$l.tbd" ;;
         *)
             printf -- "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios-simulator ]\ninstall-name: '/System/Library/Frameworks/%s.framework/%s'\n...\n" "$l" "$l" >"$out/sdk/$l.tbd"
             also="$also -needed_library $out/sdk/$l.tbd" ;;
     esac; done
-    ld64.lld -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $also $libraries "$out/$g.o" -o "$out/$g"
+    # A line `// tests: …` says that it has no `main`: a bundle for `bloody xctest`.
+    kind=""
+    grep -q '^// tests: ' "$source" && kind=-bundle
+    ld64.lld $kind -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $also $libraries "$out/$g.o" -o "$out/$g"
 done
