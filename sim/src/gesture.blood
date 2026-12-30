@@ -211,6 +211,142 @@ pub fn middle(l: u64) -> (f64, f64) needs { std.Unsafe } {
     (x + w / 2.0, y + h / 2.0)
 }
 
+/// Notes what a finger that is about to come down on a point will touch, for one that nobody has sent to
+/// something by its name: that of a person at the canvas. The next build of the app may have it elsewhere.
+/// Nothing is noted where no name leads back to it: then the finger goes to the same point again.
+/// Only while the main thread waits.
+pub fn note_touch(x: f64, y: f64) needs { std.Unsafe, k.Sys, k.Call } {
+    // The keyboard stays where it is, whatever it covers.
+    if !session.is_kept() || !events.has_room() || y >= toolkit.HEIGHT - keyboard.height() { return }
+    let b = ask_a_copy(.NameAt { x, y })
+    if b.len() < 24 { return }
+    let (mx, my) = (f64.from_bits(std.bytes.load_u64_le(b, 8)), f64.from_bits(std.bytes.load_u64_le(b, 16)))
+    let _ = session.record_intent(session.Intent { by: std.bytes.load_u64_le(b, 0), text: std.text.from_utf8_lossy(b.view_of()[24..]), x: mx, y: my, ups: 1 })
+}
+
+/// The layer that an intent of an older build is about, or 0: see [[target_layer]].
+pub fn find_again(by: u64, text: str) -> u64 needs { std.Unsafe, k.Sys, k.Call } {
+    if by == session.NAME { return layer.find_name(layer.root(), text) }
+    if by != session.LABEL { return 0 }
+    let b = ask_a_copy(.Target { text: text.clone() })
+    if b.len() == 8 { std.bytes.load_u64_le(b, 0) } else { 0 }
+}
+
+/// What only the app can say, because its own code finds what is under a finger.
+priv enum Question {
+    /// `by, x, y`, then the text of a [[session.Intent]], or nothing.
+    NameAt { x: f64, y: f64 }
+    /// A layer.
+    Target { text: str }
+}
+/// How long an app may take to answer, in nanoseconds. A finger waits for this.
+const PROMPTLY: u64 = 500_000_000
+const SIGKILL: i32 = 9
+
+/// Has a copy of the app answer a question. Nobody has asked for it, so it must do no harm: an app may wait
+/// for a lock where it says what is under a finger, which ends it if it is the host that asks. Then there
+/// is no answer, as when it takes too long.
+priv fn ask_a_copy(q: Question) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } {
+    let (out, in) = socket.pipe(true)
+    if out < 0 { return [] }
+    let pid = snapshot.split()
+    if pid == 0 {
+        // Its complaints are not the app's.
+        node.heard_by(0, -1)
+        let _ = k.Sys.close(2)
+        let _ = k.Sys.close(out)
+        let main = sched.enter_main()
+        let _ = objc.pool_push()
+        let answer: std.bytes.Bytes = std.bytes.Bytes.new()
+        match q {
+            .NameAt { x, y } => {
+                if name_at(x, y) is .Some((by, text, l)) {
+                    let (mx, my) = middle(l)
+                    for v in [by, mx.to_bits(), my.to_bits()] { answer.push_u64_le(v) }
+                    // What fits into a pipe at once. Longer names are none.
+                    if text.len() <= 2000 { answer.push_str(text) } else { answer.clear() }
+                }
+            }
+            .Target { text } => answer.push_u64_le(target_layer(text))
+        }
+        sched.leave_main(main)
+        let _ = k.Sys.write_bytes(in, answer)
+        crash.leave(0)
+    }
+    let _ = k.Sys.close(in)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_time = pid > 0 && socket.wait_one(out, PROMPTLY)
+    // It ends as soon as it has written, or without a word.
+    if in_time { while socket.read(out, mut raw) is .Some {} }
+    let _ = k.Sys.close(out)
+    if pid > 0 {
+        if !in_time { let _ = k.Sys.kill(pid, SIGKILL) }
+        // On macOS nobody has to, see [[k.set_nocldwait]].
+        if std.os.target() is .Linux { let _ = k.Sys.waitpid(pid, 0, 0) }
+    }
+    raw.into_vec()
+}
+
+/// How to find what is pressed at a point, and the layer that is found so.
+priv fn name_at(x: f64, y: f64) -> Option<(u64, str, u64)> needs { std.Unsafe, k.Sys, k.Call } {
+    let (what, parts) = toolkit.pressed(x, y)
+    if what == 0 { return .None }
+    let all: Vec<u64> = []
+    named_parts(layer.root(), what, mut all)
+    let near = [l for l in all if holds(l, x, y)]
+    // All of a button or a row rather than a word on it. Of a bar the one thing that is meant.
+    if parts { near.reverse() }
+    for l in near { if way_to(l) is .Some(way) { return outside(move way, l) } }
+    // Beside all that is written in a row.
+    if !parts { for l in all { if way_to(l) is .Some(way) { return outside(move way, l) } } }
+    .None
+}
+
+/// An identifier is the better name, as it stays when words are changed. It often belongs to something
+/// around a button that is just as large.
+priv fn outside(move way: (u64, str, u64), l: u64) -> Option<(u64, str, u64)> needs { std.Unsafe, k.Sys, k.Call } {
+    let (x, y, w, h) = layer.on_screen(l)
+    let at = l
+    while at != 0 {
+        let (ax, ay, aw, ah) = layer.on_screen(at)
+        if (ax - x).abs() > 1.0 || (ay - y).abs() > 1.0 || (aw - w).abs() > 1.0 || (ah - h).abs() > 1.0 { break }
+        if way_by(at, layer.IDENT) is .Some(better) { return .Some(better) }
+        at = k.r64(at + layer.PARENT)
+    }
+    .Some(way)
+}
+
+/// The names of a layer, the best first, if one of them leads to it and not to another.
+priv fn way_to(l: u64) -> Option<(u64, str, u64)> needs { std.Unsafe, k.Sys, k.Call } {
+    if is_back(l) && layer.find_name(layer.root(), BACK) == l { return .Some((session.NAME, BACK, l)) }
+    for word in [layer.IDENT, layer.LABEL, layer.HINT] { if way_by(l, word) is .Some(way) { return .Some(way) } }
+    .None
+}
+priv fn way_by(l: u64, word: u64) -> Option<(u64, str, u64)> needs { std.Unsafe, k.Sys, k.Call } {
+    if k.r64(l + word) == 0 { return .None }
+    let text = k.cstr(k.r64(l + word))
+    if text.is_empty() { return .None }
+    let found = target_layer(text)
+    if found != 0 && layer.is_in(found, l) { .Some((session.LABEL, text, found)) } else { .None }
+}
+priv fn is_back(l: u64) -> bool needs { std.Unsafe, k.Sys } { k.r64(l + layer.NAME) != 0 && k.cstr(k.r64(l + layer.NAME)) == BACK }
+
+/// The layers with names that are parts of what is pressed, each before those in it.
+priv fn named_parts(l: u64, what: u64, mut out: Vec<u64>) needs { std.Unsafe, k.Sys, k.Call } {
+    if l == 0 || layer.is(l, layer.HIDDEN) || layer.is(l, layer.GOING) { return }
+    if (k.r64(l + layer.IDENT) != 0 || k.r64(l + layer.LABEL) != 0 || k.r64(l + layer.HINT) != 0 || is_back(l)) && semtree.is_part(l, what) { out.push(l) }
+    let child = k.r64(l + layer.FIRST)
+    while child != 0 {
+        named_parts(child, what, mut out)
+        child = k.r64(child + layer.NEXT)
+    }
+}
+
+priv fn holds(l: u64, x: f64, y: f64) -> bool needs { std.Unsafe } {
+    let (lx, ly, w, h) = layer.on_screen(l)
+    x >= lx && y >= ly && x < lx + w && y < ly + h
+}
+
 /// Is anything on the screen called so?
 pub fn found(label: str) -> bool needs { std.Unsafe, k.Sys } { layer.find_label(layer.root(), label) != 0 }
 

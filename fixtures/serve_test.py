@@ -479,24 +479,25 @@ class Server:
         Server.running.remove(self)
 
 
-def copy_sources(folder):
-    """A small project of its own around tap.m, to edit and build."""
+def copy_sources(folder, guest="tap"):
+    """A small project of its own around tap.m or another guest, to edit and build."""
     guests = os.path.join(folder, "fixtures/guests")
     os.makedirs(guests)
     os.makedirs(os.path.join(folder, "build"))
-    for f in ["build.sh", "tap.m"]:
+    for f in ["build.sh", guest + ".m"]:
         shutil.copy(os.path.join(REPO, "fixtures/guests", f), guests)
+    os.symlink(os.path.join(REPO, "fixtures/guests/sdk"), os.path.join(guests, "sdk"))
     os.symlink(BLOODY, os.path.join(folder, "build/bloody"))
     return guests
 
 
-def build_variant(folder, *changes):
-    """Builds tap.m with some text replaced. Returns the path of the binary."""
+def build_variant(folder, *changes, guest="tap"):
+    """Builds tap.m, or another guest, with some text replaced. Returns the path of the binary."""
     folder = tempfile.mkdtemp(dir=folder)
-    guests = copy_sources(folder)
-    edit(os.path.join(guests, "tap.m"), *changes)
-    subprocess.run(["sh", os.path.join(guests, "build.sh"), "tap"], check=True, timeout=60)
-    return os.path.join(folder, "build/guests/tap")
+    guests = copy_sources(folder, guest)
+    edit(os.path.join(guests, guest + ".m"), *changes)
+    subprocess.run(["sh", os.path.join(guests, "build.sh"), guest], check=True, timeout=60)
+    return os.path.join(folder, "build/guests", guest)
 
 
 def edit(path, *changes):
@@ -967,12 +968,12 @@ def test_idle_costs_nothing(folder):
         c.watch(n)
     c.until(lambda: len(c.pictures) == 21, "21 pictures")
     c.quiet(1.5)
-    before, heard = s.cpu(), c.seen.total()
+    before, heard = s.cpu(), sum(c.seen.values())
     c.quiet(1)
     used = s.cpu() - before
     print(f"    CPU of the server and 21 watched nodes over a second: {used * 1e6:.0f} us")
     check(used == 0, "idle means no CPU at all")
-    check(c.seen.total() == heard, "and no messages")
+    check(sum(c.seen.values()) == heard, "and no messages")
     c.press(3, SLIDE)
     c.quiet(1)
     before = s.cpu()
@@ -1264,6 +1265,66 @@ def test_reload_of_swiftui(folder):
     """From a build for the store to one for finding mistakes: other code, the same app."""
     build = lambda how: os.path.join(REPO, "fixtures/swiftui/Tasks", how, "Tasks.app")
     reload_swiftui(folder, build("release"), build("debug"), ["Finish Buy milk", "Write the report"], "Buy milk")
+
+
+def test_reload_finds_what_was_touched(folder):
+    """The new build has everything further down. A phone that was on the screen of a row is on the screen of the
+    same row, not on that of the one that is there now."""
+    old = build_variant(folder, guest="uikit_demo")
+    new = build_variant(folder, ("for (int i = 60; i > 0; i--)", "for (int i = 60; i >= -1; i--)"), guest="uikit_demo")
+    s = Server(folder, binary=old)
+    c = Canvas(s.port)
+
+    def labels(n):
+        out = []
+
+        def add(layer):
+            if not layer["hidden"]:
+                out.append(layer["label"])
+                for child in layer["children"]:
+                    add(child)
+        add(c.outline(n))
+        return out
+
+    c.until(lambda: 0 in c.pictures and "Item 5" in c.pictures[0].texts, "the list")
+    c.fork(0, 2)
+    c.watch(1)
+    c.watch(2)
+    c.until(lambda: len(c.pictures) == 3, "three phones")
+    c.tap(1, *place(c.outline(1), "Item 5"))
+    # Beside the words, where there is nothing but the row.
+    x, y = place(c.outline(2), "Item 7")
+    c.tap(2, 300, y)
+    c.quiet(1.2)
+    c.tap(2, *place(c.outline(2), "Increment"))
+    c.quiet(0.5)
+    check("Item 5" in labels(1) and "Amount: 1" in labels(1), f"a phone shows an item: {labels(1)}")
+    check("Item 7" in labels(2) and "Amount: 2" in labels(2), f"another has two of one: {labels(2)}")
+    shutil.copy(new, s.app)
+    reloaded(c, 1)
+    c.quiet(0.5)
+    check("Item -1" in labels(0) and "Item 0" in labels(0), f"the new build has more rows: {labels(0)}")
+    check("Item 5" in labels(1) and "Amount: 1" in labels(1), f"the phone shows the same item: {labels(1)}")
+    check("Item 7" in labels(2) and "Amount: 2" in labels(2), f"so does the other: {labels(2)}")
+    s.stop()
+
+
+def test_an_app_that_waits_where_it_is_hit(folder):
+    """Its view takes a lock to say whether a finger is on it, which another thread has most of the time. To ask what
+    a finger touches must not end it."""
+    binary = build_variant(folder,
+                           ("@interface Slow : UIButton", "int pthread_mutex_lock(void *);\nint pthread_mutex_unlock(void *);\nstatic long lock[8] = {0x32AAABA7};\n@interface Slow : UIButton"),
+                           ("for (unsigned long i = 0; i < 60000000; i++) n += i;", "pthread_mutex_lock(lock); n++; pthread_mutex_unlock(lock);"),
+                           ("for (;;) usleep(1000);", "for (;;) { pthread_mutex_lock(lock); usleep(20000); pthread_mutex_unlock(lock); usleep(100); }"),
+                           guest="uikit_slowhit")
+    s = Server(folder, binary=binary)
+    c = Canvas(s.port)
+    c.until(lambda: 0 in c.pictures and "Think" in c.pictures[0].texts, "the button")
+    for i in range(5):
+        c.tap(0, 200, 230)
+        c.until(lambda: f"pressed {i + 1}" in c.pictures[0].texts, f"tap {i + 1}, not {c.logs[0]!r}")
+    check(c.nodes[0]["state"] == RUNNING and c.logs[0] == "", f"it goes on and hears of nothing: {c.logs[0]!r}")
+    s.stop()
 
 
 def test_reload_waits_for_slow_writes(folder):

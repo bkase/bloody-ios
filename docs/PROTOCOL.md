@@ -54,7 +54,9 @@ The server watches the app bundle. When it changes and has been quiet for a mome
 the app is launched. Every node keeps, in its own memory, the list of everything that happened to
 it since launch, with virtual times; forks inherit it. The new version replays each node's list, so
 every node on the canvas keeps its place and its state, now running the new code. The simulator is
-deterministic and skips waiting, so a replay takes milliseconds. A build that does not load, or that crashes where the old one did
+deterministic and skips waiting, so a replay takes milliseconds. With each finger that came down the
+list says what it touched, by identifier or label: if the new version has that elsewhere, the finger goes
+there. What has no name of its own, or is not on the screen any more, is touched where it was. A build that does not load, or that crashes where the old one did
 not, changes nothing but `error` in the status.
 
 With `--build COMMAND --watch FOLDER` the server also runs the command whenever a source file in
