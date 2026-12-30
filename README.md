@@ -80,7 +80,7 @@ that everything in them works: features that need a server, an account or specia
 
 ## Try it
 
-You need **Linux on arm64** or **macOS on Apple Silicon (arm64)**: the code of the apps is not translated.
+You need **Linux on arm64** or **macOS 15 or newer on Apple Silicon (arm64)**: the code of the apps is not translated.
 
 ### Prebuilt binaries
 
