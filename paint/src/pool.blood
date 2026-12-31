@@ -1,0 +1,312 @@
+/// Where pictures are kept on the graphics card: slices of texture arrays for whole phones, and
+/// places on shared pages for small masks. Only the bookkeeping: a backend owns the textures.
+///
+/// `now` is the number of the frame being made. What this frame has asked for is never given
+/// away before the next one, because its commands have not run yet.
+namespace paint
+
+// ---- phones at several sizes ----
+
+/// The sizes at which phones are kept, smallest first.
+@derive(Copy, Eq)
+pub enum LodTier {
+    Overview
+    Grid
+    Standard
+    Retina2x
+    Retina3x
+}
+
+pub const TIERS: [LodTier; 5] = [.Overview, .Grid, .Standard, .Retina2x, .Retina3x]
+
+pub fn LodTier.index(t: LodTier) -> u64 {
+    match t {
+        .Overview => 0
+        .Grid => 1
+        .Standard => 2
+        .Retina2x => 3
+        .Retina3x => 4
+    }
+}
+
+/// Width and height of a slice, in pixels, for a phone of 402 × 874 points.
+pub fn LodTier.size(t: LodTier) -> (u32, u32) {
+    match t {
+        .Overview => (80, 174)
+        .Grid => (240, 522)
+        .Standard => (402, 874)
+        .Retina2x => (804, 1748)
+        .Retina3x => (1206, 2622)
+    }
+}
+
+/// Pixels for each point: a phone at this scale fills its slice exactly.
+pub fn LodTier.scale(t: LodTier) -> f32 {
+    match t {
+        .Overview => 80.0 / 402.0
+        .Grid => 240.0 / 402.0
+        .Standard => 1.0
+        .Retina2x => 2.0
+        .Retina3x => 3.0
+    }
+}
+
+/// The smallest size that is still sharp when a phone is shown with `scale` pixels for each point.
+pub fn tier_for_scale(scale: f32) -> LodTier {
+    // A hair of room: a fifth is close enough to 80 of 402.
+    for t in TIERS { if scale <= t.scale() * 1.01 { return t } }
+    if scale > 0.0 { .Retina3x } else { .Overview }
+}
+
+@derive(Copy)
+priv struct Slot {
+    /// Of what it shows, or 0 while it is free.
+    key: u64
+    last: u64
+    pins: u32
+}
+
+pub struct LodPool {
+    priv slots: [Vec<Slot>; 5]
+    priv places: [Map<u64, u32>; 5]
+    /// How many slices each size may have.
+    priv most: [u32; 5]
+}
+
+/// What [[LodPool.acquire]] gives.
+@derive(Copy, Eq)
+pub struct SlotAlloc {
+    pub slice: u32
+    /// What was in the slice until now, and is not there any more.
+    pub evicted: Option<u64>
+    /// The slice does not show the key yet: it has to be drawn.
+    pub fresh: bool
+}
+
+/// Every slice is pinned or needed by this frame.
+@derive(Copy, Eq)
+pub struct PoolFull {}
+
+pub fn LodPool.new(most: [u32; 5]) -> LodPool { LodPool { slots: [[], [], [], [], []], places: [Map.new(), Map.new(), Map.new(), Map.new(), Map.new()], most } }
+
+/// The slice that shows a key, if there is one. This alone does not keep it: [[LodPool.acquire]] does.
+pub fn LodPool.lookup(p: LodPool, key: u64, tier: LodTier) -> Option<u32> { p.places[tier.index()].lookup(key) }
+
+/// A slice for the picture `key`, the hash of what it shows, never 0. All who ask for the same one
+/// share a slice.
+pub fn LodPool.acquire(mut p: LodPool, key: u64, tier: LodTier, now: u64) -> SlotAlloc fails { PoolFull } {
+    let t = tier.index()
+    if p.places[t].lookup(key) is .Some(slice) {
+        p.slots[t][slice.to_u64()].last = now
+        return SlotAlloc { slice, evicted: .None, fresh: false }
+    }
+    let new = Slot { key, last: now, pins: 0 }
+    if p.slots[t].len() < p.most[t].to_u64() {
+        let slice = p.slots[t].len().to_u32()
+        p.slots[t].push(new)
+        p.places[t].insert(key, slice)
+        return SlotAlloc { slice, evicted: .None, fresh: true }
+    }
+    // One that is free, else the one nobody has asked for the longest.
+    let best: Option<u64> = .None
+    for i in 0..p.slots[t].len() {
+        let s = p.slots[t][i]
+        if s.key != 0 && (s.pins > 0 || s.last >= now) { continue }
+        if s.key == 0 {
+            best = .Some(i)
+            break
+        }
+        if best is .Some(b) && p.slots[t][b].last <= s.last { continue }
+        best = .Some(i)
+    }
+    let i = best ?? fail PoolFull {}
+    let old = p.slots[t][i].key
+    if old != 0 { let _ = p.places[t].remove(old) }
+    p.slots[t][i] = new
+    p.places[t].insert(key, i.to_u32())
+    SlotAlloc { slice: i.to_u32(), evicted: if old != 0 { .Some(old) } else { .None }, fresh: true }
+}
+
+/// Keeps a picture until it is let go as often as it was pinned: one pin for each phone on the
+/// screen that shows it. False if it is not there.
+pub fn LodPool.pin(mut p: LodPool, key: u64, tier: LodTier) -> bool {
+    let i = p.lookup(key, tier) ?? return false
+    p.slots[tier.index()][i.to_u64()].pins += 1
+    true
+}
+
+pub fn LodPool.unpin(mut p: LodPool, key: u64, tier: LodTier) -> bool {
+    let i = p.lookup(key, tier) ?? return false
+    let pins = p.slots[tier.index()][i.to_u64()].pins
+    if pins == 0 { return false }
+    p.slots[tier.index()][i.to_u64()].pins = pins - 1
+    true
+}
+
+/// Lets go of everything, for a host that pins anew what it shows in each frame.
+pub fn LodPool.unpin_all(mut p: LodPool) { for t in 0..5u64 { for i in 0..p.slots[t].len() { p.slots[t][i].pins = 0 } } }
+
+/// Frees the slice of a picture that will not come back. Not while it is pinned.
+pub fn LodPool.release(mut p: LodPool, key: u64, tier: LodTier) -> bool {
+    let i = (p.lookup(key, tier) ?? return false).to_u64()
+    let t = tier.index()
+    if p.slots[t][i].pins > 0 { return false }
+    let _ = p.places[t].remove(key)
+    p.slots[t][i] = Slot { key: 0, last: 0, pins: 0 }
+    true
+}
+
+/// How many slices of a size are in use.
+pub fn LodPool.used(p: LodPool, tier: LodTier) -> u64 { p.places[tier.index()].len() }
+
+// ---- masks ----
+
+/// A place on a page of the atlas.
+@derive(Copy, Eq)
+pub struct AtlasRect {
+    pub page: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// The left, top, right and bottom of a place as parts of its page, exactly at its pixels' borders.
+pub fn AtlasRect.uv(r: AtlasRect, page_size: u32) -> [f32; 4] {
+    let n = page_size.to_f32()
+    [r.x.to_f32() / n, r.y.to_f32() / n, (r.x + r.w).to_f32() / n, (r.y + r.h).to_f32() / n]
+}
+
+/// Part of the line above which a page is still empty.
+@derive(Copy)
+priv struct Step {
+    x: u32
+    y: u32
+    w: u32
+}
+
+priv struct Page {
+    line: Vec<Step>
+    keys: Vec<u64>
+    last: u64
+}
+
+pub struct AtlasPacker {
+    pub size: u32
+    priv most: u64
+    /// Empty pixels to the right of and below each mask, so that filters do not mix neighbours.
+    priv gap: u32
+    priv pages: Vec<Page>
+    priv places: Map<u64, AtlasRect>
+    /// Goes up whenever a page is emptied: places from before may be gone.
+    pub generation: u64
+}
+
+/// What [[AtlasPacker.acquire]] gives.
+@derive(Copy)
+pub struct AtlasAlloc {
+    pub at: AtlasRect
+    pub uv: [f32; 4]
+    /// The mask has to be drawn there.
+    pub fresh: bool
+    /// A page that was emptied to make room for it.
+    pub reset: Option<u32>
+}
+
+/// The mask is larger than a page, or all pages are needed by this frame.
+@derive(Copy, Eq)
+pub struct AtlasFull {}
+
+/// Pages of `size × size` pixels, `most` of them at the most, 2048 being a good size.
+pub fn AtlasPacker.new(size: u32, most: u32) -> AtlasPacker { AtlasPacker { size, most: most.to_u64(), gap: 1, pages: [], places: Map.new(), generation: 0 } }
+
+pub fn AtlasPacker.lookup(a: AtlasPacker, key: u64) -> Option<AtlasRect> { a.places.lookup(key) }
+
+pub fn AtlasPacker.pages(a: AtlasPacker) -> u64 { a.pages.len() }
+
+/// The place of the mask `key`, a new one if it has none. The page not used for the longest is
+/// emptied when all are full.
+pub fn AtlasPacker.acquire(mut a: AtlasPacker, key: u64, w: u32, h: u32, now: u64) -> AtlasAlloc fails { AtlasFull } {
+    if a.places.lookup(key) is .Some(at) {
+        // Another size under the same key would be drawn over the neighbours.
+        if at.w != w || at.h != h { fail AtlasFull {} }
+        a.pages[at.page.to_u64()].last = now
+        return AtlasAlloc { at, uv: at.uv(a.size), fresh: false, reset: .None }
+    }
+    if w > a.size || h > a.size { fail AtlasFull {} }
+    let reset: Option<u32> = .None
+    let i: u64 = 0
+    let found: Option<(u32, u32)> = .None
+    while i < a.pages.len() {
+        found = place_on(mut a.pages[i].line, a.size, w, h, a.gap)
+        if found is .Some(_) { break }
+        i += 1
+    }
+    if found is .None {
+        if a.pages.len() < a.most { a.pages.push(Page { line: [Step { x: 0, y: 0, w: a.size }], keys: [], last: now }) } else {
+            let oldest: Option<u64> = .None
+            for k in 0..a.pages.len() {
+                if a.pages[k].last >= now { continue }
+                if oldest is .Some(o) && a.pages[o].last <= a.pages[k].last { continue }
+                oldest = .Some(k)
+            }
+            i = oldest ?? fail AtlasFull {}
+            let keys = std.mem.take(mut a.pages[i].keys)
+            for k in keys { let _ = a.places.remove(k) }
+            a.pages[i].line = [Step { x: 0, y: 0, w: a.size }]
+            a.generation += 1
+            reset = .Some(i.to_u32())
+        }
+        found = place_on(mut a.pages[i].line, a.size, w, h, a.gap)
+    }
+    let (x, y) = found ?? fail AtlasFull {}
+    let at = AtlasRect { page: i.to_u32(), x, y, w, h }
+    a.pages[i].last = now
+    a.pages[i].keys.push(key)
+    a.places.insert(key, at)
+    AtlasAlloc { at, uv: at.uv(a.size), fresh: true, reset }
+}
+
+/// Finds the highest place where a mask fits, the leftmost of those, and takes it.
+priv fn place_on(mut line: Vec<Step>, size: u32, w: u32, h: u32, gap: u32) -> Option<(u32, u32)> {
+    let best: Option<(u32, u32)> = .None
+    for i in 0..line.len() {
+        let x = line[i].x
+        if x + w > size { break }
+        // It rests on the lowest of the steps below it and its gap.
+        let right = std.num.min(x + w + gap, size)
+        let y: u32 = 0
+        let k = i
+        while k < line.len() && line[k].x < right {
+            y = std.num.max(y, line[k].y)
+            k += 1
+        }
+        if y + h > size { continue }
+        if best is .Some(b) && b.1 <= y { continue }
+        best = .Some((x, y))
+    }
+    let (x, y) = best ?? return .None
+    let right = std.num.min(x + w + gap, size)
+    let out: Vec<Step> = []
+    let put = false
+    for s in line {
+        let end = s.x + s.w
+        if s.x < x { out.push(Step { w: std.num.min(end, x) - s.x, ..s }) }
+        if !put && end > x {
+            out.push(Step { x, y: std.num.min(y + h + gap, size), w: right - x })
+            put = true
+        }
+        if end > right {
+            let from = std.num.max(s.x, right)
+            out.push(Step { x: from, y: s.y, w: end - from })
+        }
+    }
+    // Steps of one height are one.
+    line.clear()
+    for s in out {
+        if s.w == 0 { continue }
+        let n = line.len()
+        if n > 0 && line[n - 1].y == s.y { line[n - 1].w += s.w } else { line.push(s) }
+    }
+    .Some((x, y))
+}

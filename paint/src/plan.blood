@@ -1,0 +1,769 @@
+/// The frame plan: a display list as render passes and flat records, for any graphics card.
+///
+///     let p = paint.plan(list, scale, paint.Caps.all(), 0x000000ff)
+///     if !p.supported { ...draw the whole list with `draw` instead... }
+///     for pass in p.passes { ... }
+///
+/// Passes run in their order. Those between [[Pass.Main]]s only get a picture ready; the item
+/// that shows it is the first one of the next `.Main`, and has the picture's number in `source`:
+///
+/// - After `.GroupEnd { id }` comes a quad of [[PAINT_GROUP]]: the group's picture, sent through its
+///   filters, laid down by the rule `blend` with the item's opacity and clip.
+/// - After `.BackdropBlur { id, .. }` comes a quad or a path of [[PAINT_BACKDROP]].
+///
+/// So every pixel is written by an item, with the same clips as all others, and a card that can
+/// read what it draws on is free to join passes. One that cannot runs them as they are.
+///
+/// Every `.Main` is whole in itself: clips it needs are opened in it and closed at its end, even
+/// where the list goes on inside of them. Stencils need not outlive a pass.
+///
+/// All positions are in pixels of the frame, in a group's picture as well: its top left pixel is
+/// the one at `bounds`. Colors are as in the list, `0xRRGGBBAA`, not multiplied by alpha, and mixed
+/// as they are stored, in sRGB.
+///
+/// Each item is cut by its clip, where `draw` cuts a whole layer once. Both agree but for pixels on the
+/// smooth edge of a clip that several items cover: a little of what is behind shows there.
+namespace paint
+
+/// What a backend can do. What it cannot makes the plan `supported: false` as a whole.
+@derive(Copy)
+pub struct Caps {
+    /// Only the short operations up to `Op.Image`: no paints, fonts of the app's, groups, clips or warps.
+    pub fast_ops_only: bool
+    /// Glass, and filters that blur.
+    pub allow_blur: bool
+    /// Pictures of their own, also for layers that fade as a whole.
+    pub allow_groups: bool
+    /// Shapes of paths, and clips that are not one upright rounded rectangle.
+    pub allow_paths: bool
+    pub allow_warp: bool
+    pub allow_mesh: bool
+}
+
+pub fn Caps.all() -> Caps { Caps { fast_ops_only: false, allow_blur: true, allow_groups: true, allow_paths: true, allow_warp: true, allow_mesh: true } }
+/// Quads, shadows and text, for a first backend.
+pub fn Caps.fast() -> Caps { Caps { fast_ops_only: true, allow_blur: false, allow_groups: false, allow_paths: false, allow_warp: false, allow_mesh: false } }
+
+/// `items[from..to]`.
+@derive(Copy)
+pub struct Range {
+    pub from: u64
+    pub to: u64
+}
+
+pub enum Pass {
+    /// Draws items onto a target: 0 is the frame, others are groups by their `id`. With `clear` it
+    /// starts out in `clear_color`; each target has exactly one such pass, its first.
+    Main { target: u32, clear: bool, clear_color: u32, items: Range }
+    /// From here to the matching `GroupEnd` passes are about the picture of a group.
+    ///
+    /// `parent` is the target it will be laid on. `filters` have their lengths in pixels.
+    /// `needs_backdrop`: something in the group shows what is behind the group. If `copies_backdrop`
+    /// too, the picture starts out as a copy of the parent's pixels instead of empty, and is laid down
+    /// by moving the parent's pixels toward it by the opacity: `mix(parent, picture, opacity)`. If
+    /// not, blurs in the group look at the group's picture laid over the parent's.
+    GroupBegin { id: u32, parent: u32, bounds: Rect, opacity: f32, blend: u32, filters: Vec<draw.Filter>, needs_backdrop: bool, copies_backdrop: bool }
+    GroupEnd { id: u32 }
+    /// Blurs what `target` shows so far inside `bounds`; pixels outside do not count, not even at the
+    /// border. `target_pass` is the pass that drew on the target last. First the colors are
+    /// changed: by `vivid` and `curve` if `is_glass` (see `draw.Look`), then `tint` is laid over
+    /// them. `sigma` is the deviation in pixels, `zoom` enlarges the result from the middle of
+    /// `bounds`. The shape is that of the item that follows; `radius` (in pixels, for a rectangle) and
+    /// `clip_path_key` (its mask, for a path, else 0) repeat it.
+    ///
+    /// `id` counts the blurs of a frame from 0. `nesting_depth` is 0 for a blur with no other
+    /// one behind it, else one more than the deepest of those. Blurs of the same depth never
+    /// read each other. To blur many phones at once in step, run each up to its blur number 0, blur
+    /// all of these together, then go on to number 1: that is always right.
+    BackdropBlur { id: u32, target: u32, target_pass: u32, bounds: Rect, radius: f32, sigma: f32, tint: u32, is_glass: bool, vivid: f32, zoom: f32, curve: Vec<f32>, clip_path_key: u64, nesting_depth: u32 }
+}
+
+/// The kind of a quad: all of the rounded rectangle, or the line inside its edge.
+pub const FILLED: u32 = 0
+pub const BORDER: u32 = 1
+
+/// What a quad is painted with.
+pub const PAINT_COLOR: u32 = 0
+/// From `color` at (gx0, gy0) to `color2` at (gx1, gy1), and on in the last color beyond.
+pub const PAINT_LINEAR: u32 = 1
+/// The picture `image_hash`; `uv` are the left, top, right and bottom of the part to show.
+pub const PAINT_IMAGE: u32 = 2
+/// The picture of the group `source`. Pixels map to pixels.
+pub const PAINT_GROUP: u32 = 3
+/// What the blur `source` made. Pixels map to pixels.
+pub const PAINT_BACKDROP: u32 = 4
+/// `color`, where the mask `mask_key` covers. The planner makes none; a backend turns a
+/// [[DrawItem.PathMask]] in one color into such a quad once the mask is in its atlas.
+pub const PAINT_MASK: u32 = 5
+
+/// One thing to draw. `mat` is `a b c d x y`: it takes (x, y) to `(a·x + c·y + x0, b·x + d·y + y0)`,
+/// which is pixels. Whatever `draw` moves to whole pixels is already moved, with a `mat`
+/// that changes nothing.
+pub enum DrawItem {
+    /// A rectangle. Its corners are `radius`, `corner` ([[SHARP]], [[EASED]], [[CIRCLE]]) and `ease`,
+    /// as [[Corner]] has them; `inner` are those of a border's inner edge, which is `border_w` further
+    /// in on each side. If nothing is left inside, all is filled. Gradient ends are in the
+    /// quad's own space, that of x and y.
+    Quad { x: f32, y: f32, w: f32, h: f32, radius: f32, corner: u32, ease: [f32; 2], kind: u32, color: u32, color2: u32, border_w: f32, inner: Corner, gx0: f32, gy0: f32, gx1: f32, gy1: f32, mat: [f32; 6], clip: ClipRect, opacity: f32, image_hash: u64, uv: [f32; 4], mask_key: u64, paint_kind: u32, ramp_key: u64, source: u32 }
+    TextRun { x: f32, y: f32, size: f32, weight: u32, color: u32, text: str, mat: [f32; 6], clip: ClipRect, opacity: f32 }
+    GlyphRun { x: f32, y: f32, size: f32, font: u64, member: u32, place: Vec<i64>, lean: f32, color: u32, letters: Vec<draw.Letter>, mat: [f32; 6], clip: ClipRect, opacity: f32 }
+    /// The blurred silhouette of a rounded rectangle; `blur` is the deviation, in the units of x.
+    /// `shade` is the picture of it that `draw.Shade` makes; it reaches `draw.shadow_reach(shade.sigma)`
+    /// pixels past the rectangle on all sides.
+    ShadowQuad { x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: u32, mat: [f32; 6], clip: ClipRect, opacity: f32, shade: ShadeRef }
+    /// A path, filled or as a line along it. `bounds` are whole pixels around it; `mask_key` names its
+    /// coverage in them, `ramp_key` the colors of a gradient. `source` is the blur behind glass.
+    PathMask { path: Vec<f32>, even_odd: bool, stroke: Option<draw.Line>, paint: draw.Paint, mat: [f32; 6], clip: ClipRect, opacity: f32, bounds: Rect, mask_key: u64, ramp_key: u64, source: u32 }
+    /// Until the matching `WarpEnd` pixels are those of a flat picture. The row `x y 1` times `by`,
+    /// three rows of three numbers, divided by its third number, is the pixel on the target. What
+    /// is closer to the eye than [[NEAREST]] does not show. `clip` is on the target; the clips of
+    /// items inside are on the flat picture. Warps do not nest and lie in one pass.
+    WarpBegin { by: [f32; 9], clip: ClipRect }
+    WarpEnd
+    /// Until the matching `ClipPop` nothing outside the path shows. Items inside have `complex_clip`.
+    ClipPath { path: Vec<f32>, even_odd: bool, mat: [f32; 6] }
+    ClipPop
+}
+
+/// What `draw.Shade.new` takes, in pixels. With `key` the same, so are the pictures without their
+/// middle: shadows of any size share those of one kind of corner.
+@derive(Copy)
+pub struct ShadeRef {
+    pub w: f32
+    pub h: f32
+    pub radius: f32
+    pub sigma: f32
+    pub key: u64
+}
+
+pub struct FramePlan {
+    pub width: u32
+    pub height: u32
+    pub scale: f32
+    /// False: draw the whole list with `draw`. There are no passes then, so nothing can be half there.
+    pub supported: bool
+    /// Why not, in a few words.
+    pub reason: str
+    pub passes: Vec<Pass>
+    pub items: Vec<DrawItem>
+    /// All layers of the list, for keeping pictures of them.
+    pub layers: Vec<Layer>
+    /// The list as one number, see [[list_key]].
+    pub key: u64
+}
+
+/// Beyond these, as in `draw`, shadows are made simpler.
+const MOST_SHADE_RADIUS: f32 = 1024.0
+const MOST_SHADE_BLUR: f32 = 64.0
+/// Pictures shown larger than this many pixels are not moved to whole ones.
+const MOST_SIZED: f32 = 4.0e6
+/// From here on there is no difference to 255 of 255.
+const OPAQUE: f32 = 0.99804
+
+const SAME: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+priv fn six(m: draw.Matrix) -> [f32; 6] { [m.a, m.b, m.c, m.d, m.x, m.y] }
+
+// ---- counting ----
+
+/// What comes before an operation, for asking what is inside of one at once.
+@derive(Copy)
+priv struct Tally {
+    /// Everything but layers, clips and ends.
+    drawn: u64
+    glass: u64
+    vibrant: u64
+    /// Groups with other rules.
+    mixing: u64
+}
+
+priv fn is_glass(op: draw.Op) -> bool { op is .Blur { .. } | .Fill { paint: .Glass { .. }, .. } | .Stroke { paint: .Glass { .. }, .. } }
+
+priv fn tallies(ops: [draw.Op]) -> Vec<Tally> {
+    let t = Tally { drawn: 0, glass: 0, vibrant: 0, mixing: 0 }
+    let out: Vec<Tally> = [t]
+    for op in ops {
+        if !(op is .Push { .. } | .Clip { .. } | .Pop) { t.drawn += 1 }
+        if is_glass(op) { t.glass += 1 }
+        if op is .Group { blend, .. } { if draw.is_vibrant(blend) { t.vibrant += 1 } else if blend != draw.NORMAL { t.mixing += 1 } }
+        out.push(t)
+    }
+    out
+}
+
+/// For each operation that opens something, where that is closed; for others, where they are.
+priv fn ends_of(ops: [draw.Op]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..ops.len() {
+        out.push(i)
+        if draw.opens(ops[i]) {
+            out[i] = ops.len()
+            open.push(i)
+        } else if ops[i] is .Pop {
+            if (try open.pop()).ok() is .Some(at) { out[at] = i }
+        }
+    }
+    out
+}
+
+// ---- the planner ----
+
+@derive(Copy)
+priv struct State {
+    m: draw.Matrix
+    clip: ClipRect
+    opacity: f32
+}
+
+/// What a `Pop` has to undo.
+@derive(Copy)
+priv struct Frame {
+    before: State
+    clip: bool
+    warp: bool
+    group: Option<Laid>
+}
+
+/// An open group, and how it is laid down.
+@derive(Copy)
+priv struct Laid {
+    id: u32
+    bounds: Pixels
+    clip: ClipRect
+    opacity: f32
+    /// How many blurs there were when it began.
+    blurs: u64
+}
+
+priv struct OpenClip {
+    target: u32
+    path: Vec<f32>
+    even_odd: bool
+    m: draw.Matrix
+}
+
+/// The pass being filled.
+@derive(Copy)
+priv struct Open {
+    clear: bool
+    color: u32
+    from: u64
+    /// Where items begin that are not clips from before.
+    fresh: u64
+}
+
+/// Pixels that depend on a blur, and how deep that is.
+@derive(Copy)
+priv struct Blurred {
+    where: Pixels
+    depth: u32
+}
+
+priv struct Planner {
+    caps: Caps
+    ends: Vec<u64>
+    tally: Vec<Tally>
+    passes: Vec<Pass>
+    items: Vec<DrawItem>
+    /// The targets we are inside of, and the last pass on each.
+    targets: Vec<(u32, u32)>
+    groups: u32
+    blurs: u32
+    blurred: Vec<Blurred>
+    open: Open
+    clips: Vec<OpenClip>
+    warped: bool
+    reason: str
+}
+
+pub fn plan(list: draw.List, scale: f32, caps: Caps, background: u32) -> FramePlan {
+    let (w, h) = list.pixel_size(scale)
+    let p = Planner {
+        caps
+        ends: ends_of(list.ops)
+        tally: tallies(list.ops)
+        passes: []
+        items: []
+        targets: [(0, 0)]
+        groups: 0
+        blurs: 0
+        blurred: []
+        open: Open { clear: true, color: background, from: 0, fresh: 0 }
+        clips: []
+        warped: false
+        reason: ""
+    }
+    let all = Pixels { x0: 0, y0: 0, x1: whole(w.to_f32()), y1: whole(h.to_f32()) }
+    walk(mut p, list.ops, State { m: draw.Matrix.scale(scale), clip: boxed(all), opacity: 1.0 })
+    cut(mut p)
+    let supported = p.reason.is_empty()
+    let Planner { passes, items, reason, .. } = move p
+    if !supported {
+        passes.clear()
+        items.clear()
+    }
+    FramePlan { width: w.to_u32(), height: h.to_u32(), scale, supported, reason, passes, items, layers: layers_of(list.ops), key: list_key(list) }
+}
+
+priv fn refuse(mut p: Planner, why: str) { if p.reason.is_empty() { p.reason = why.clone() } }
+
+priv fn target(p: Planner) -> u32 { p.targets[p.targets.len() - 1].0 }
+
+/// Ends the pass being filled, and leaves it out if it does nothing.
+priv fn cut(mut p: Planner) {
+    let on = target(p)
+    let o = p.open
+    if p.items.len() == o.fresh && !o.clear {
+        p.items.truncate(o.from)
+        return
+    }
+    for c in p.clips { if c.target == on { p.items.push(.ClipPop) } }
+    let last = p.targets.len() - 1
+    p.targets[last].1 = p.passes.len().to_u32()
+    p.passes.push(.Main { target: on, clear: o.clear, clear_color: o.color, items: Range { from: o.from, to: p.items.len() } })
+}
+
+/// Begins a pass on the innermost target, inside the clips that are open there.
+priv fn begin(mut p: Planner, clear: bool) {
+    let on = target(p)
+    let from = p.items.len()
+    for c in p.clips { if c.target == on { p.items.push(.ClipPath { path: c.path.clone(), even_odd: c.even_odd, mat: six(c.m) }) } }
+    p.open = Open { clear, color: 0, from, fresh: p.items.len() }
+}
+
+priv fn walk(mut p: Planner, ops: [draw.Op], start: State) {
+    let s = start
+    let frames: Vec<Frame> = []
+    let i: u64 = 0
+    while i < ops.len() && p.reason.is_empty() {
+        let end = p.ends[i]
+        let skip = false
+        if p.caps.fast_ops_only && ops[i] is .Group { .. } | .Clip { .. } | .Warp { .. } | .Fill { .. } | .Stroke { .. } | .Glyphs { .. } {
+            refuse(mut p, "an operation beyond the short ones")
+            return
+        }
+        match ops[i] {
+            .Push { x, y, w, h, a, b, c, d, opacity, clip, radius, .. } => {
+                let inner = State { m: layer_matrix(s.m, x, y, w, h, a, b, c, d), ..s }
+                let f = Frame { before: s, clip: false, warp: false, group: .None }
+                let visible = opacity >= 0.002 && near(inner.m)
+                if visible && clip {
+                    let (c, by_path) = cut_to(inner, w, h, radius)
+                    inner.clip = c
+                    if by_path && !c.empty() {
+                        let path: Vec<f32> = []
+                        draw.add_rounded(mut path, 0.0, 0.0, w, h, radius, false)
+                        open_clip(mut p, move path, false, inner.m)
+                        f.clip = true
+                    }
+                }
+                if !visible || inner.clip.empty() { skip = true } else {
+                    if opacity < 0.999 {
+                        if alone(p, i, end) { inner.opacity *= opacity } else if begin_group(mut p, ops, i, inner, opacity, draw.NORMAL, [], true) is .Some((g, within)) {
+                            f.group = .Some(g)
+                            inner = within
+                        } else {
+                            // Nothing in it shows.
+                            if f.clip { close_clip(mut p) }
+                            skip = true
+                        }
+                    }
+                    if !skip {
+                        frames.push(f)
+                        s = inner
+                    }
+                }
+            }
+            .Group { opacity, blend, filters } => {
+                let f = Frame { before: s, clip: false, warp: false, group: .None }
+                if opacity < 0.002 && !blends_around(blend) { skip = true } else {
+                    let mixes = p.tally[end].mixing > p.tally[i + 1].mixing
+                    let by_itself = blend != draw.NORMAL || !filters.is_empty() || mixes
+                    if !by_itself && (opacity * s.opacity >= OPAQUE || alone(p, i, end)) {
+                        frames.push(f)
+                        s.opacity *= opacity
+                    } else if begin_group(mut p, ops, i, s, opacity, blend, filters_in_pixels(filters, s.m), !by_itself) is .Some((g, within)) {
+                        f.group = .Some(g)
+                        frames.push(f)
+                        s = within
+                    } else { skip = true }
+                }
+            }
+            .Clip { path, even_odd } => {
+                let c = s.clip.within(seen(s.clip, path_bounds(path, s.m)))
+                if c.empty() { skip = true } else {
+                    open_clip(mut p, path.clone(), even_odd, s.m)
+                    frames.push(Frame { before: s, clip: true, warp: false, group: .None })
+                    s.clip = ClipRect { complex_clip: true, ..c }
+                }
+            }
+            .Warp { by } => {
+                if !p.caps.allow_warp { refuse(mut p, "a warp") }
+                if p.warped { refuse(mut p, "a warp inside a warp") }
+                if warp_in_pixels(by, s.m) is .Some(wide) {
+                    let flat: [f32; 9] = [0.0; 9]
+                    for k in 0..9u64 { flat[k] = wide[k].to_f32() }
+                    p.items.push(.WarpBegin { by: flat, clip: s.clip })
+                    frames.push(Frame { before: s, clip: false, warp: true, group: .None })
+                    p.warped = true
+                    s.clip = boxed(Pixels { x0: whole(-FAR), y0: whole(-FAR), x1: whole(FAR), y1: whole(FAR) })
+                } else { skip = true }
+            }
+            .Pop => {
+                if (try frames.pop()).ok() is .Some(f) {
+                    leave(mut p, f)
+                    s = f.before
+                }
+            }
+            _ => one(mut p, ops[i], s)
+        }
+        i = if skip { end + 1 } else { i + 1 }
+    }
+    // Layers nobody closed.
+    while (try frames.pop()).ok() is .Some(f) { leave(mut p, f) }
+}
+
+/// True if at most one thing is drawn inside of an operation. It can then be faded by itself.
+priv fn alone(p: Planner, at: u64, end: u64) -> bool { p.tally[end].drawn - p.tally[at + 1].drawn <= 1 }
+
+/// True if a rule changes what is behind even where the group is empty.
+priv fn blends_around(blend: u32) -> bool { blend == draw.COPY || blend == draw.SOURCE_IN || blend == draw.SOURCE_OUT || blend == draw.DESTINATION_IN || blend == draw.DESTINATION_ATOP }
+
+priv fn leave(mut p: Planner, f: Frame) {
+    if f.group is .Some(g) { end_group(mut p, g) }
+    if f.warp {
+        p.items.push(.WarpEnd)
+        p.warped = false
+    }
+    if f.clip { close_clip(mut p) }
+}
+
+// ---- clips ----
+
+/// The clip inside a layer that cuts to its rounded rectangle, and whether that takes a path.
+priv fn cut_to(s: State, w: f32, h: f32, radius: f32) -> (ClipRect, bool) {
+    let b = s.m.bounds(0.0, 0.0, w, h)
+    if radius <= 0.0 && s.m.upright() { return (s.clip.within(seen(s.clip, on_pixels(b))).plainer(), false) }
+    let c = s.clip.within(seen(s.clip, b))
+    if even_scale(s.m) is .Some(by) {
+        let r = Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }
+        let k = corner_of(r.w, r.h, radius * by)
+        // Without a corner this would forget that its sides may lie between pixels.
+        if k.kind != SHARP { if c.rounded(r, k) is .Some(simple) { return (simple, false) } }
+    }
+    (ClipRect { complex_clip: true, ..c }, true)
+}
+
+priv fn open_clip(mut p: Planner, move path: Vec<f32>, even_odd: bool, m: draw.Matrix) {
+    if !p.caps.allow_paths { refuse(mut p, "a clip that is not one upright rounded rectangle") }
+    p.items.push(.ClipPath { path: path.clone(), even_odd, mat: six(m) })
+    let on = target(p)
+    p.clips.push(OpenClip { target: on, path, even_odd, m })
+}
+
+priv fn close_clip(mut p: Planner) {
+    p.items.push(.ClipPop)
+    let _ = (try p.clips.pop()).ok()
+}
+
+// ---- groups ----
+
+/// Begins the group that the operation at `at` opens. `plainly` if it only fades. `.None` if
+/// nothing of it shows, else what its end has to know and the state inside.
+priv fn begin_group(mut p: Planner, ops: [draw.Op], at: u64, s: State, opacity: f32, blend: u32, filters: Vec<draw.Filter>, plainly: bool) -> Option<(Laid, State)> {
+    if !p.caps.allow_groups { refuse(mut p, "a group") }
+    if p.warped { refuse(mut p, "a group inside a warp") }
+    if !p.caps.allow_blur && filters.any({ f => f is .Blur { .. } | .Shadow { .. } }) { refuse(mut p, "a filter that blurs") }
+    if !p.reason.is_empty() { return .None }
+    let end = p.ends[at]
+    let b = extent(ops, p.ends, at + 1, end, s.m)
+    let bounds = if plainly { if nothing(b) { return .None } else { seen(s.clip, b) } } else {
+        // Filters look beyond the clip, and spread the picture by as much.
+        let reach = spread_of(filters)
+        let far = whole(reach.ceil())
+        let c = s.clip.pixels()
+        let wide = Pixels { x0: c.x0 - far, y0: c.y0 - far, x1: c.x1 + far, y1: c.y1 + far }
+        let opaque = filters.len() == 1 && filters[0] is .Blur { opaque: true, .. }
+        if blends_around(blend) && !opaque { wide } else if nothing(b) { return .None } else if opaque {
+            Pixels { x0: std.num.max(c.x0, whole((b.x0 + 1.0).round())), y0: std.num.max(c.y0, whole((b.y0 + 1.0).round())), x1: std.num.min(c.x1, whole((b.x1 - 1.0).round())), y1: std.num.min(c.y1, whole((b.y1 - 1.0).round())) }
+        } else { seen(boxed(wide), grown(b, reach)) }
+    }
+    if bounds.empty() { return .None }
+    let glass = p.tally[end].glass > p.tally[at + 1].glass
+    let copies = plainly && (glass || p.tally[end].vibrant > p.tally[at + 1].vibrant)
+    p.groups += 1
+    let id = p.groups
+    let parent = target(p)
+    cut(mut p)
+    p.passes.push(.GroupBegin { id, parent, bounds: bounds.rect(), opacity: opacity * s.opacity, blend, filters: filters.clone(), needs_backdrop: glass || copies, copies_backdrop: copies })
+    p.targets.push((id, 0))
+    begin(mut p, true)
+    .Some((Laid { id, bounds, clip: s.clip, opacity: opacity * s.opacity, blurs: p.blurred.len() }, State { m: s.m, clip: boxed(bounds), opacity: 1.0 }))
+}
+
+priv fn end_group(mut p: Planner, g: Laid) {
+    cut(mut p)
+    p.passes.push(.GroupEnd { id: g.id })
+    let _ = (try p.targets.pop()).ok()
+    begin(mut p, false)
+    // Filters may have moved what was blurred anywhere in the group.
+    let deep: Option<u32> = .None
+    for i in g.blurs..p.blurred.len() { deep = .Some(std.num.max(deep ?? 0, p.blurred[i].depth)) }
+    if deep is .Some(depth) { p.blurred.push(Blurred { where: g.bounds, depth }) }
+    let r = g.bounds.rect()
+    quad(mut p, State { m: draw.Matrix.scale(1.0), clip: g.clip, opacity: g.opacity }, Shape { paint_kind: PAINT_GROUP, source: g.id, ..Shape.of(r.x, r.y, r.w, r.h) })
+}
+
+// ---- blurs ----
+
+/// How a backdrop is changed besides being blurred.
+priv struct Glass {
+    sigma: f32
+    radius: f32 = 0.0
+    tint: u32 = 0
+    real: bool = false
+    vivid: f32 = 1.0
+    zoom: f32 = 1.0
+    curve: Vec<f32> = []
+    key: u64 = 0
+}
+
+/// Has what is behind some pixels blurred, and gives the blur's number.
+priv fn blur(mut p: Planner, b: Pixels, move g: Glass) -> Option<u32> {
+    if !p.caps.allow_blur { refuse(mut p, "glass") }
+    if p.warped { refuse(mut p, "glass inside a warp") }
+    if !p.reason.is_empty() { return .None }
+    let depth: u32 = 0
+    for d in p.blurred { if d.where.touches(b) { depth = std.num.max(depth, d.depth + 1) } }
+    p.blurred.push(Blurred { where: b, depth })
+    let id = p.blurs
+    p.blurs += 1
+    cut(mut p)
+    let (on, last) = p.targets[p.targets.len() - 1]
+    let Glass { sigma, radius, tint, real, vivid, zoom, curve, key } = move g
+    p.passes.push(.BackdropBlur { id, target: on, target_pass: last, bounds: b.rect(), radius, sigma, tint, is_glass: real, vivid, zoom, curve, clip_path_key: key, nesting_depth: depth })
+    begin(mut p, false)
+    .Some(id)
+}
+
+// ---- items ----
+
+/// A quad before it is one: what most of them do not need has a value here.
+struct Shape {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    corner: Corner = NO_CORNER
+    kind: u32 = FILLED
+    color: u32 = 0
+    color2: u32 = 0
+    border: f32 = 0.0
+    inner: Corner = NO_CORNER
+    ends: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    image: u64 = 0
+    paint_kind: u32 = PAINT_COLOR
+    source: u32 = 0
+}
+
+fn Shape.of(x: f32, y: f32, w: f32, h: f32) -> Shape { Shape { x, y, w, h } }
+
+/// Adds a quad as it is, if any of it shows.
+priv fn quad(mut p: Planner, s: State, q: Shape) {
+    if seen(s.clip, s.m.bounds(q.x, q.y, q.w, q.h)).empty() { return }
+    p.items.push(.Quad {
+        x: q.x
+        y: q.y
+        w: q.w
+        h: q.h
+        radius: q.corner.radius
+        corner: q.corner.kind
+        ease: [q.corner.ease_x, q.corner.ease_y]
+        kind: q.kind
+        color: q.color
+        color2: q.color2
+        border_w: q.border
+        inner: q.inner
+        gx0: q.ends[0]
+        gy0: q.ends[1]
+        gx1: q.ends[2]
+        gy1: q.ends[3]
+        mat: six(s.m)
+        clip: s.clip
+        opacity: s.opacity
+        image_hash: q.image
+        uv: [0.0, 0.0, 1.0, 1.0]
+        mask_key: 0
+        paint_kind: q.paint_kind
+        ramp_key: 0
+        source: q.source
+    })
+}
+
+/// A rectangle whose corners may be rounded, painted as `q` says.
+priv fn rounded(mut p: Planner, s: State, radius: f32, move q: Shape) {
+    if radius <= 0.0 && s.m.upright() {
+        let b = on_pixels(s.m.bounds(q.x, q.y, q.w, q.h))
+        if q.paint_kind == PAINT_LINEAR { q.ends = ends_in_pixels(s.m, q.ends) }
+        quad(mut p, State { m: draw.Matrix.scale(1.0), ..s }, Shape { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, ..move q })
+        return
+    }
+    if !(q.w > 0.0 && q.h > 0.0) { return }
+    q.corner = corner_of(q.w, q.h, radius)
+    quad(mut p, s, q)
+}
+
+/// The ends of a gradient on the page. Where a layer is stretched one way the lines of one color
+/// lean, so these are not simply where the old ends have gone.
+priv fn ends_in_pixels(m: draw.Matrix, e: [f32; 4]) -> [f32; 4] {
+    let (dx, dy) = (e[2] - e[0], e[3] - e[1])
+    let long = dx * dx + dy * dy
+    // Upright: only a, d, x and y matter.
+    let (across, down) = (dx / long / m.a, dy / long / m.d)
+    let (x, y) = m.apply(e[0], e[1])
+    let steep = across * across + down * down
+    [x, y, x + across / steep, y + down / steep]
+}
+
+priv fn one(mut p: Planner, op: draw.Op, s: State) {
+    match op {
+        .Rect { x, y, w, h, radius, color } => if (color & 255) != 0 { rounded(mut p, s, radius, Shape { color, ..Shape.of(x, y, w, h) }) }
+        .Border { x, y, w, h, radius, width, color } => border(mut p, s, x, y, w, h, radius, width, color)
+        .Shadow { x, y, w, h, radius, blur: soft, color } => if (color & 255) != 0 { shadow(mut p, s, x, y, w, h, radius, soft, color) }
+        .Gradient { x, y, w, h, radius, x0, y0, x1, y1, from, to } => {
+            let ends: [f32; 4] = [x + x0 * w, y + y0 * h, x + x1 * w, y + y1 * h]
+            let (dx, dy) = (ends[2] - ends[0], ends[3] - ends[1])
+            // Between two ends in one place there is only the last color.
+            let q = if dx * dx + dy * dy < 1.0e-9 { Shape { color: to, ..Shape.of(x, y, w, h) } } else { Shape { color: from, color2: to, ends, paint_kind: PAINT_LINEAR, ..Shape.of(x, y, w, h) } }
+            rounded(mut p, s, radius, q)
+        }
+        .Image { x, y, w, h, hash } => image(mut p, s, x, y, w, h, hash)
+        .Blur { x, y, w, h, radius, sigma, tint } => {
+            let b = seen(s.clip, s.m.bounds(x, y, w, h))
+            if b.empty() { return }
+            let grow = s.m.stretch()
+            let id = blur(mut p, b, Glass { sigma: width_of_blur(sigma * grow), radius: std.num.max(radius, 0.0) * grow, tint }) ?? return
+            rounded(mut p, s, radius, Shape { paint_kind: PAINT_BACKDROP, source: id, ..Shape.of(x, y, w, h) })
+        }
+        .Text { x, y, size, weight, color, text } => {
+            if (color & 255) == 0 || !(size > 0.0) || seen(s.clip, reach_of(op, s.m)).empty() { return }
+            p.items.push(.TextRun { x, y, size, weight, color, text: text.clone(), mat: six(s.m), clip: s.clip, opacity: s.opacity })
+        }
+        .Glyphs { x, y, size, font, member, place, lean, color, letters } => {
+            if (color & 255) == 0 || !(size > 0.0) || letters.is_empty() { return }
+            p.items.push(.GlyphRun { x, y, size, font, member, place: place.clone(), lean, color, letters: letters.clone(), mat: six(s.m), clip: s.clip, opacity: s.opacity })
+        }
+        .Path { points, stroke, color } => shape(mut p, s, points, false, if stroke > 0.0 { .Some(plain_line(points, stroke)) } else { .None }, .Color { color })
+        .Fill { path, even_odd, paint } => shape(mut p, s, path, even_odd, .None, paint)
+        .Stroke { path, line, paint } => shape(mut p, s, path, false, .Some(line.clone()), paint)
+        .Push { .. } | .Pop | .Group { .. } | .Clip { .. } | .Warp { .. } => {}
+    }
+}
+
+/// The line of an `Op.Path`, which knows two kinds.
+priv fn plain_line(path: [f32], width: f32) -> draw.Line {
+    let round = !path.is_empty() && path[0] == draw.ROUND
+    draw.Line { cap: if round { draw.ROUND_CAP } else { draw.BUTT }, join: if round { draw.ROUND_JOIN } else { draw.MITER }, ..draw.Line.of(width) }
+}
+
+priv fn border(mut p: Planner, s: State, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: u32) {
+    if !(width > 0.0) || (color & 255) == 0 { return }
+    if radius <= 0.0 && s.m.upright() {
+        let e = on_pixels(s.m.bounds(x, y, w, h))
+        let line = width * s.m.stretch()
+        // Whole pixels for the line too, or it would be sharp on one side only.
+        let t = std.num.min(if line > 0.98 { line.round() } else { line }, std.num.min(e.x1 - e.x0, e.y1 - e.y0) / 2.0)
+        quad(mut p, State { m: draw.Matrix.scale(1.0), ..s }, Shape { kind: BORDER, color, border: t, ..Shape.of(e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0) })
+        return
+    }
+    if !(w > 0.0 && h > 0.0) { return }
+    quad(mut p, s, Shape { kind: BORDER, color, border: width, corner: corner_of(w, h, radius), inner: inner_corner(w, h, radius, width), ..Shape.of(x, y, w, h) })
+}
+
+priv fn shadow(mut p: Planner, s: State, x: f32, y: f32, w: f32, h: f32, radius: f32, soft: f32, color: u32) {
+    let there = soft * s.m.stretch()
+    if !(there < FAR) { return }
+    if there < 0.3 { return rounded(mut p, s, radius, Shape { color, ..Shape.of(x, y, w, h) }) }
+    let sigma = std.num.min(there, MOST_SHADE_BLUR)
+    // Pixels of the shadow's picture for each point of the list.
+    let grow = sigma / soft
+    let as_it_is = s.m.upright() && sigma == there
+    let pw = (if as_it_is { w * s.m.a } else { w * grow }).round()
+    let ph = (if as_it_is { h * s.m.d } else { h * grow }).round()
+    if !(pw >= 1.0 && pw < FAR && ph >= 1.0 && ph < FAR && near(s.m.moved(x, y))) { return }
+    // All radii past half a side mean the same half circles, and share one picture.
+    let round = std.num.min(std.num.min(radius * grow, MOST_SHADE_RADIUS), std.num.min(pw, ph) * 0.505)
+    let shade = ShadeRef { w: pw, h: ph, radius: round, sigma, key: shade_key(pw, ph, round, sigma) }
+    let reach = soft * 3.0
+    if seen(s.clip, grown(s.m.bounds(x - reach, y - reach, w + 2.0 * reach, h + 2.0 * reach), 1.0)).empty() { return }
+    if as_it_is {
+        let b = s.m.bounds(x, y, w, h)
+        p.items.push(.ShadowQuad { x: b.x0.round(), y: b.y0.round(), w: pw, h: ph, radius: round, blur: sigma, color, mat: SAME, clip: s.clip, opacity: s.opacity, shade })
+    } else { p.items.push(.ShadowQuad { x, y, w, h, radius: round / grow, blur: soft, color, mat: six(s.m), clip: s.clip, opacity: s.opacity, shade }) }
+}
+
+/// The key of a shadow's picture. Its middle is all the same, so past a certain size only the
+/// corners count.
+priv fn shade_key(w: f32, h: f32, radius: f32, sigma: f32) -> u64 {
+    let most = 2.0 * (draw.bend(w, h, radius).ceil() + draw.shadow_reach(sigma).to_f32()) + 2.0
+    let k = Key.new()
+    k.numbers([std.num.min(w, most), std.num.min(h, most), radius, sigma])
+    k.done()
+}
+
+priv fn image(mut p: Planner, s: State, x: f32, y: f32, w: f32, h: f32, hash: u64) {
+    if !(w > 0.0 && h > 0.0) { return }
+    if s.m.upright() && (w * s.m.a).round() * (h * s.m.d).round() <= MOST_SIZED {
+        let e = on_pixels(s.m.bounds(x, y, w, h))
+        let (x0, y0) = (e.x0.floor(), e.y0.floor())
+        quad(mut p, State { m: draw.Matrix.scale(1.0), ..s }, Shape { image: hash, paint_kind: PAINT_IMAGE, ..Shape.of(x0, y0, std.num.max(e.x1.ceil() - x0, 1.0), std.num.max(e.y1.ceil() - y0, 1.0)) })
+        return
+    }
+    rounded(mut p, s, 0.0, Shape { image: hash, paint_kind: PAINT_IMAGE, ..Shape.of(x, y, w, h) })
+}
+
+/// The rectangle around a filled path, as exactly as `draw` knows it.
+priv fn path_bounds(path: [f32], m: draw.Matrix) -> draw.Bounds {
+    let o = draw.Outline.new()
+    o.set(path, m)
+    o.bounds(0.0)
+}
+
+/// The same for a line along it.
+priv fn line_bounds(path: [f32], line: draw.Line, m: draw.Matrix) -> draw.Bounds {
+    let size = m.stretch()
+    let here = line.scaled(size)
+    let even = (m.a - m.d).abs() + (m.b + m.c).abs() < 1.0e-3 * size
+    let o = draw.Outline.new()
+    let edge = draw.Outline.new()
+    o.set_for_line(path, if even { m } else { draw.Matrix.scale(size) }, here.width / 2.0)
+    o.stroked(here, if even { draw.Matrix.scale(1.0) } else { m.then_inside(draw.Matrix.scale(1.0 / size)) }, mut edge)
+    edge.bounds(0.0)
+}
+
+/// A path, filled or as a line.
+priv fn shape(mut p: Planner, s: State, path: [f32], even_odd: bool, move stroke: Option<draw.Line>, paint: draw.Paint) {
+    if stroke is .Some(l) { if !(s.m.stretch() > 1.0e-6 && l.width > 0.0) { return } }
+    if paint is .Color { color } && (color & 255) == 0 { return }
+    if paint is .Gradient { stops, .. } && stops.is_empty() { return }
+    if paint is .Glass { curve, .. } && curve.len() < 5 { return }
+    if paint is .Mesh { columns, rows, at, colors } {
+        if columns < 2 || rows < 2 || columns > 64 || rows > 64 { return }
+        let n = columns.to_u64() * rows.to_u64()
+        if at.len() < n * 2 || colors.len() < n { return }
+    }
+    let rough = around(path, s.m)
+    let b = seen(s.clip, grown(if stroke is .Some(l) { grown(rough, l.reach() * longest(s.m)) } else { rough }, 1.0))
+    if nothing(grown(rough, 1.0)) || b.empty() { return }
+    if !p.caps.allow_paths { return refuse(mut p, "a path") }
+    if paint is .Mesh { .. } && !p.caps.allow_mesh { return refuse(mut p, "a mesh") }
+    let key = mask_key_of(path, even_odd, stroke, s.m)
+    let source: u32 = 0
+    if paint is .Glass { blur: soft, vivid, zoom, curve } {
+        let there = seen(s.clip, if stroke is .Some(l) { line_bounds(path, l, s.m) } else { path_bounds(path, s.m) })
+        if there.empty() { return }
+        source = blur(mut p, there, Glass { sigma: width_of_blur(soft * s.m.stretch()), real: true, vivid, zoom: if zoom > 0.0 { zoom } else { 1.0 }, curve: curve.clone(), key }) ?? return
+    }
+    let ramp_key: u64 = if paint is .Gradient { stops, mixing, .. } { ramp_key_of(stops, mixing) } else { 0 }
+    p.items.push(.PathMask { path: path.to_vec(), even_odd, stroke, paint: paint.clone(), mat: six(s.m), clip: s.clip, opacity: s.opacity, bounds: b.rect(), mask_key: key, ramp_key, source })
+}

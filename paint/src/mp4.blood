@@ -1,0 +1,771 @@
+/// Films as `.mp4` files: ISO base media (ISO/IEC 14496-12) with HEVC or H.264 in it (14496-15).
+/// Only the box around the pictures; an encoder of the machine's makes those.
+///
+///     let m = paint.Muxer.new(track)
+///     m.add(sample, duration, sync, 0)         // each picture in the order it is decoded
+///     let file = m.finish(true)                // the index first, so that it plays while it loads
+///
+/// A film that does not fit in memory is written as it is made: [[Muxer.start]], then the pictures,
+/// each told to [[Muxer.add_sized]], then [[Muxer.end]], and [[Muxer.patch]] over the start.
+///
+/// Nothing here depends on the clock, so the same pictures make the same file.
+namespace paint
+
+/// What the pictures are coded in, with the parameter sets as the encoder gives them: whole NAL
+/// units, without start codes or lengths.
+pub enum Codec {
+    Hevc { vps: Vec<Vec<u8>>, sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>> }
+    Avc { sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>> }
+}
+
+/// What the numbers of a picture mean, in the codes of ISO/IEC 23091-2. A player that is not told
+/// guesses, and macOS then shows everything too pale.
+@derive(Copy, Eq)
+pub struct Cicp {
+    pub primaries: u16
+    pub transfer: u16
+    pub matrix: u16
+    pub full_range: bool
+}
+pub const BT709: u16 = 1
+pub const SRGB_TRANSFER: u16 = 13
+/// What a screen of a phone is.
+pub const SRGB: Cicp = Cicp { primaries: BT709, transfer: SRGB_TRANSFER, matrix: BT709, full_range: false }
+
+pub struct Track {
+    pub codec: Codec
+    pub width: u16
+    pub height: u16
+    /// Units of time in a second: 90000 or 1000000 are good for any rate.
+    pub timescale: u32
+    pub color: Cicp
+}
+
+@derive(Copy)
+priv struct Sample {
+    size: u32
+    duration: u32
+    /// How much later it is shown than decoded.
+    offset: i32
+    sync: bool
+}
+
+pub struct Muxer {
+    priv track: Track
+    priv config: Vec<u8>
+    priv samples: Vec<Sample>
+    priv data: Vec<u8>
+    /// The time of the picture [[Muxer.add_at]] was given last.
+    priv last: Option<u64>
+}
+
+/// Why no film can be made.
+@derive(Copy, Eq)
+pub enum Mp4Error {
+    /// A parameter set is missing, cut off, or not of the kind it should be.
+    Parameters
+    /// No size, no timescale, or no pictures.
+    Empty
+    /// Times that do not go up.
+    Time
+}
+
+// ---- boxes ----
+
+/// Begins a box; its size is filled in by [[close_box]].
+fn open_box(mut b: std.bytes.Bytes, kind: str) -> u64 {
+    let at = b.len()
+    b.push_u32_be(0)
+    b.push_str(kind)
+    at
+}
+fn close_box(mut b: std.bytes.Bytes, at: u64) { b.put_u32_be(at, (b.len() - at).to_u32()) }
+/// A box that starts with its version and flags.
+fn open_full(mut b: std.bytes.Bytes, kind: str, version: u32, flags: u32) -> u64 {
+    let at = open_box(mut b, kind)
+    b.push_u32_be(version << 24 | flags)
+    at
+}
+fn zeros(mut b: std.bytes.Bytes, n: u64) { for _ in 0..n { b.push_byte(0) } }
+/// A time in one word or, in boxes of version 1, two.
+fn put_time(mut b: std.bytes.Bytes, long: bool, v: u64) { if long { b.push_u64_be(v) } else { b.push_u32_be(v.to_u32()) } }
+
+// ---- parameter sets ----
+
+/// The bits of a NAL unit, without the bytes put in so that no start code appears.
+struct Bits { bytes: Vec<u8>, at: u64 }
+
+fn Bits.of(nal: [u8]) -> Bits {
+    let bytes: Vec<u8> = []
+    let zeros: u32 = 0
+    for v in nal {
+        if zeros >= 2 && v == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if v == 0 { zeros + 1 } else { 0 }
+        bytes.push(v)
+    }
+    Bits { bytes, at: 0 }
+}
+fn Bits.one(mut b: Bits) -> u32 fails { Mp4Error } {
+    if b.at / 8 >= b.bytes.len() { fail .Parameters }
+    let v = b.bytes[b.at / 8].to_u32() >> (7 - b.at % 8).to_u32() & 1
+    b.at += 1
+    v
+}
+fn Bits.skip(mut b: Bits, n: u64) { b.at += n }
+/// A number in Exp-Golomb code.
+fn Bits.golomb(mut b: Bits) -> u32 fails { Mp4Error } {
+    let zeros: u32 = 0
+    while b.one()? == 0 {
+        zeros += 1
+        if zeros > 31 { fail .Parameters }
+    }
+    let v: u32 = 1
+    for _ in 0..zeros { v = v << 1 | b.one()? }
+    v - 1
+}
+
+/// How colors are sampled, and with how many bits past eight.
+@derive(Copy)
+struct Depths { chroma: u32, luma_bits: u32, chroma_bits: u32 }
+
+/// What `hvcC` repeats from a sequence parameter set (Rec. ITU-T H.265, 7.3.2.2).
+fn depths_of_hevc(sps: [u8]) -> Depths fails { Mp4Error } {
+    let b = Bits.of(sps)
+    if b.bytes.len() < 15 { fail .Parameters }
+    let more = (b.bytes[2] >> 1 & 7).to_u64()
+    b.skip(24 + 96)
+    if more > 0 {
+        let profile = [false; 8]
+        let level = [false; 8]
+        for i in 0..8u64 {
+            profile[i] = b.one()? == 1
+            level[i] = b.one()? == 1
+        }
+        for i in 0..more {
+            if profile[i] { b.skip(88) }
+            if level[i] { b.skip(8) }
+        }
+    }
+    let _ = b.golomb()?
+    let chroma = b.golomb()?
+    if chroma == 3 { b.skip(1) }
+    for _ in 0..2u32 { let _ = b.golomb()? }
+    if b.one()? == 1 { for _ in 0..4u32 { let _ = b.golomb()? } }
+    let out = Depths { chroma, luma_bits: b.golomb()?, chroma_bits: b.golomb()? }
+    if chroma > 3 || out.luma_bits > 8 || out.chroma_bits > 8 { fail .Parameters }
+    out
+}
+
+/// The same for `avcC` (Rec. ITU-T H.264, 7.3.2.1.1).
+fn depths_of_avc(sps: [u8]) -> Depths fails { Mp4Error } {
+    let b = Bits.of(sps)
+    b.skip(32)
+    let _ = b.golomb()?
+    let chroma = b.golomb()?
+    if chroma == 3 { b.skip(1) }
+    let out = Depths { chroma, luma_bits: b.golomb()?, chroma_bits: b.golomb()? }
+    if chroma > 3 || out.luma_bits > 6 || out.chroma_bits > 6 { fail .Parameters }
+    out
+}
+
+/// All of one kind, none empty, none too long for the two bytes of its length.
+fn check_sets(sets: [Vec<u8>], hevc: bool, kind: u8, most: u64) fails { Mp4Error } {
+    if sets.is_empty() || sets.len() > most { fail .Parameters }
+    for s in sets { if s.len() < 3 || s.len() > 65535 || (if hevc { s[0] >> 1 & 63 } else { s[0] & 31 }) != kind { fail .Parameters } }
+}
+
+fn put_sets(mut b: std.bytes.Bytes, sets: [Vec<u8>]) {
+    for s in sets {
+        b.push_u16_be(s.len().to_u16())
+        b.push_bytes(s)
+    }
+}
+
+/// The contents of `hvcC` or `avcC`. Lengths in samples are four bytes.
+pub fn decoder_config(c: Codec) -> Vec<u8> fails { Mp4Error } {
+    let b = std.bytes.Bytes.new()
+    match c {
+        .Hevc { vps, sps, pps } => {
+            check_sets(vps, true, 32, 16)?
+            check_sets(sps, true, 33, 16)?
+            check_sets(pps, true, 34, 64)?
+            let d = depths_of_hevc(sps[0])?
+            let plain = Bits.of(sps[0])
+            b.push_byte(1)
+            // Profile, compatibility, constraints and level, as they are in the parameter set.
+            b.push_bytes(plain.bytes.view_of()[3..15])
+            b.push_u16_be(0xf000)
+            b.push_byte(0xfc)
+            b.push_byte(0xfc | d.chroma.to_u8())
+            b.push_byte(0xf8 | d.luma_bits.to_u8())
+            b.push_byte(0xf8 | d.chroma_bits.to_u8())
+            b.push_u16_be(0)
+            // No constant rate; how many layers of time, whether they nest; lengths of 4 bytes.
+            let layers = (plain.bytes[2] >> 1 & 7) + 1
+            b.push_byte(layers << 3 | (plain.bytes[2] & 1) << 2 | 3)
+            b.push_byte(3)
+            // `hvc1` promises that all parameter sets are here, and none among the pictures.
+            b.push_byte(0x80 | 32)
+            b.push_u16_be(vps.len().to_u16())
+            put_sets(mut b, vps)
+            b.push_byte(0x80 | 33)
+            b.push_u16_be(sps.len().to_u16())
+            put_sets(mut b, sps)
+            b.push_byte(0x80 | 34)
+            b.push_u16_be(pps.len().to_u16())
+            put_sets(mut b, pps)
+        }
+        .Avc { sps, pps } => {
+            check_sets(sps, false, 7, 31)?
+            check_sets(pps, false, 8, 255)?
+            let first = sps[0].view_of()
+            if first.len() < 4 { fail .Parameters }
+            b.push_byte(1)
+            b.push_bytes(first[1..4])
+            b.push_byte(0xfc | 3)
+            b.push_byte(0xe0 | sps.len().to_u8())
+            put_sets(mut b, sps)
+            b.push_byte(pps.len().to_u8())
+            put_sets(mut b, pps)
+            if first[1] == 100 || first[1] == 110 || first[1] == 122 || first[1] == 144 {
+                let d = depths_of_avc(first)?
+                b.push_byte(0xfc | d.chroma.to_u8())
+                b.push_byte(0xf8 | d.luma_bits.to_u8())
+                b.push_byte(0xf8 | d.chroma_bits.to_u8())
+                b.push_byte(0)
+            }
+        }
+    }
+    b.into_vec()
+}
+
+/// Where the first start code from `at` on begins and ends, or the end of the bytes twice.
+fn start_code(b: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    while i + 3 <= b.len() {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 { return (if i > at && b[i - 1] == 0 { i - 1 } else { i }, i + 3) }
+        i += 1
+    }
+    (b.len(), b.len())
+}
+
+/// The NAL units of a stream with start codes between them (Annex B).
+pub fn nal_units(stream: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let (_, from) = start_code(stream, 0)
+    while from < stream.len() {
+        let (to, next) = start_code(stream, from)
+        // Zeros may follow a unit, which itself never ends in one.
+        let end = to
+        while end > from && stream[end - 1] == 0 { end -= 1 }
+        if end > from { out.push(stream[from..end].to_vec()) }
+        from = next
+    }
+    out
+}
+
+/// A sample as the file has it: each unit behind its length in four bytes. Apple's encoder gives
+/// them like this already.
+pub fn sample_of(units: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in units {
+        out.push_u32_be(u.len().to_u32())
+        out.push_bytes(u)
+    }
+    out
+}
+
+/// A time in nanoseconds in units of a track. Each time is rounded by itself, so errors do not add up.
+pub fn ticks_of(ns: u64, timescale: u32) -> u64 { ns / 1000000000 * timescale.to_u64() + (ns % 1000000000 * timescale.to_u64() + 500000000) / 1000000000 }
+
+// ---- the muxer ----
+
+pub fn Muxer.new(move track: Track) -> Muxer fails { Mp4Error } {
+    if track.width == 0 || track.height == 0 || track.timescale == 0 { fail .Empty }
+    let config = decoder_config(track.codec)?
+    Muxer { track, config, samples: [], data: [], last: .None }
+}
+
+/// Adds a picture, in the order of decoding: units behind their lengths, see [[sample_of]].
+/// `sync` if decoding can start here. `offset` is how much later than decoded it is shown, 0
+/// unless the encoder reorders pictures.
+pub fn Muxer.add(mut m: Muxer, data: [u8], duration: u32, sync: bool, offset: i32) {
+    m.data.push_bytes(data)
+    m.add_sized(data.len().to_u32(), duration, sync, offset)
+}
+
+/// Notes a picture whose bytes the caller writes to the file itself.
+pub fn Muxer.add_sized(mut m: Muxer, size: u32, duration: u32, sync: bool, offset: i32) { m.samples.push(Sample { size, duration, offset, sync }) }
+
+/// Adds a picture that is shown from `pts` on until the next one. For pictures that are not reordered.
+/// The last one lasts as long as the one before it, or as [[Muxer.last_until]] says.
+pub fn Muxer.add_at(mut m: Muxer, data: [u8], pts: u64, sync: bool) fails { Mp4Error } {
+    if m.last is .Some(t) { m.last_until(pts)? }
+    let n = m.samples.len()
+    m.add(data, if n > 0 { m.samples[n - 1].duration } else { m.track.timescale / 60 }, sync, 0)
+    m.last = .Some(pts)
+}
+
+/// Says when the last picture given to [[Muxer.add_at]] goes away.
+pub fn Muxer.last_until(mut m: Muxer, pts: u64) fails { Mp4Error } {
+    let t = m.last ?? fail .Time
+    if pts <= t || pts - t > 0xffff_ffff { fail .Time }
+    m.samples[m.samples.len() - 1].duration = (pts - t).to_u32()
+}
+
+pub fn Muxer.count(m: Muxer) -> u64 { m.samples.len() }
+
+/// The whole file. With `faststart` the index comes before the pictures.
+pub fn Muxer.finish(m: Muxer, faststart: bool) -> Vec<u8> fails { Mp4Error } {
+    if m.samples.is_empty() { fail .Empty }
+    let b = file_type(m.track.codec)
+    let size = m.data.len()
+    let head = data_head(size)
+    if !faststart {
+        b.push_bytes(head)
+        let from = b.len()
+        b.push_bytes(m.data)
+        b.push_bytes(m.index(from))
+        return b.into_vec()
+    }
+    // The index is as long wherever the pictures lie, unless that takes wider numbers.
+    let before = b.len() + head.len()
+    let long = m.index(before).len()
+    let index = m.index(before + long)
+    if index.len() != long { index = m.index(before + index.len()) }
+    b.push_bytes(index)
+    b.push_bytes(head)
+    b.push_bytes(m.data)
+    b.into_vec()
+}
+
+/// What a file begins with that is written as it is made. The pictures follow.
+pub fn Muxer.start(m: Muxer) -> Vec<u8> {
+    let b = file_type(m.track.codec)
+    b.push_bytes(wide_head(0))
+    b.into_vec()
+}
+
+/// What goes behind the last picture of such a file.
+pub fn Muxer.end(m: Muxer) -> Vec<u8> fails { Mp4Error } {
+    if m.samples.is_empty() { fail .Empty }
+    m.index(m.start().len())
+}
+
+/// Eight bytes and where to write them in such a file, once all pictures are there: how many those are.
+pub fn Muxer.patch(m: Muxer) -> (u64, Vec<u8>) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(m.size() + 16)
+    (m.start().len() - 8, b.into_vec())
+}
+
+fn Muxer.size(m: Muxer) -> u64 {
+    let n: u64 = 0
+    for s in m.samples { n += s.size.to_u64() }
+    n
+}
+
+fn file_type(c: Codec) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let at = open_box(mut b, "ftyp")
+    b.push_str("isom")
+    b.push_u32_be(0x200)
+    // `iso4` for offsets of either sign.
+    for brand in ["isom", "iso4", "mp41"] { b.push_str(brand) }
+    if c is .Avc { .. } { b.push_str("avc1") }
+    close_box(mut b, at)
+    b
+}
+
+/// The start of `mdat`, in the short form if that does.
+fn data_head(size: u64) -> Vec<u8> {
+    if size + 8 > 0xffff_ffff { return wide_head(size) }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((size + 8).to_u32())
+    b.push_str("mdat")
+    b.into_vec()
+}
+fn wide_head(size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(1)
+    b.push_str("mdat")
+    b.push_u64_be(size + 16)
+    b.into_vec()
+}
+
+/// Pictures in one chunk: about half a second of a film.
+const CHUNK: u64 = 30
+
+/// The matrix that changes nothing.
+fn put_unity(mut b: std.bytes.Bytes) { for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] { b.push_u32_be(v) } }
+
+/// The box `moov`, if the first picture lies `from` bytes into the file.
+pub fn Muxer.index(m: Muxer, from: u64) -> Vec<u8> {
+    let scale = m.track.timescale
+    // When the first picture is shown, and when the last one is gone, counted from the first decoding.
+    let decoded: u64 = 0
+    let (first, last): (i64, i64) = (0x7fff_ffff_ffff_ffff, 0)
+    for s in m.samples {
+        let shown = decoded.to_i64() + s.offset.to_i64()
+        first = std.num.min(first, shown)
+        last = std.num.max(last, shown + s.duration.to_i64())
+        decoded += s.duration.to_u64()
+    }
+    if m.samples.is_empty() { first = 0 }
+    // Nothing is shown before time 0: if offsets say so, all move by the same.
+    let shift = if first < 0 { -first } else { 0 }
+    let start = (first + shift).to_u64()
+    let shown = (last - first).to_u64()
+    let long = std.num.max(decoded, shown + start) > 0xffff_ffff
+    let version: u32 = if long { 1 } else { 0 }
+    let b = std.bytes.Bytes.new()
+    let moov = open_box(mut b, "moov")
+
+    let mvhd = open_full(mut b, "mvhd", version, 0)
+    put_time(mut b, long, 0)
+    put_time(mut b, long, 0)
+    b.push_u32_be(scale)
+    put_time(mut b, long, shown)
+    b.push_u32_be(0x10000)
+    b.push_u16_be(0x100)
+    zeros(mut b, 10)
+    put_unity(mut b)
+    zeros(mut b, 24)
+    b.push_u32_be(2)
+    close_box(mut b, mvhd)
+
+    let trak = open_box(mut b, "trak")
+    // Enabled, and part of the film.
+    let tkhd = open_full(mut b, "tkhd", version, 3)
+    put_time(mut b, long, 0)
+    put_time(mut b, long, 0)
+    b.push_u32_be(1)
+    b.push_u32_be(0)
+    put_time(mut b, long, shown)
+    zeros(mut b, 16)
+    put_unity(mut b)
+    b.push_u32_be(m.track.width.to_u32() << 16)
+    b.push_u32_be(m.track.height.to_u32() << 16)
+    close_box(mut b, tkhd)
+
+    if start > 0 {
+        // Reordered pictures are shown late; the film begins with the first that is.
+        let edts = open_box(mut b, "edts")
+        let elst = open_full(mut b, "elst", version, 0)
+        b.push_u32_be(1)
+        put_time(mut b, long, shown)
+        put_time(mut b, long, start)
+        b.push_u32_be(0x10000)
+        close_box(mut b, elst)
+        close_box(mut b, edts)
+    }
+
+    let mdia = open_box(mut b, "mdia")
+    let mdhd = open_full(mut b, "mdhd", version, 0)
+    put_time(mut b, long, 0)
+    put_time(mut b, long, 0)
+    b.push_u32_be(scale)
+    put_time(mut b, long, decoded)
+    // No language.
+    b.push_u16_be(0x55c4)
+    b.push_u16_be(0)
+    close_box(mut b, mdhd)
+    let hdlr = open_full(mut b, "hdlr", 0, 0)
+    b.push_u32_be(0)
+    b.push_str("vide")
+    zeros(mut b, 12)
+    b.push_str("Video")
+    b.push_byte(0)
+    close_box(mut b, hdlr)
+
+    let minf = open_box(mut b, "minf")
+    let vmhd = open_full(mut b, "vmhd", 0, 1)
+    zeros(mut b, 8)
+    close_box(mut b, vmhd)
+    let dinf = open_box(mut b, "dinf")
+    let dref = open_full(mut b, "dref", 0, 0)
+    b.push_u32_be(1)
+    // The pictures are in this file.
+    let url = open_full(mut b, "url ", 0, 1)
+    close_box(mut b, url)
+    close_box(mut b, dref)
+    close_box(mut b, dinf)
+
+    let stbl = open_box(mut b, "stbl")
+    m.put_description(mut b)
+    m.put_tables(mut b, from, shift)
+    for at in [stbl, minf, mdia, trak, moov] { close_box(mut b, at) }
+    b.into_vec()
+}
+
+fn Muxer.put_description(m: Muxer, mut b: std.bytes.Bytes) {
+    let stsd = open_full(mut b, "stsd", 0, 0)
+    b.push_u32_be(1)
+    let hevc = m.track.codec is .Hevc { .. }
+    let entry = open_box(mut b, if hevc { "hvc1" } else { "avc1" })
+    zeros(mut b, 6)
+    b.push_u16_be(1)
+    zeros(mut b, 16)
+    b.push_u16_be(m.track.width)
+    b.push_u16_be(m.track.height)
+    // 72 dots an inch, one picture a sample, no name for the coder, 24 bits.
+    b.push_u32_be(0x48_0000)
+    b.push_u32_be(0x48_0000)
+    b.push_u32_be(0)
+    b.push_u16_be(1)
+    zeros(mut b, 32)
+    b.push_u16_be(24)
+    b.push_u16_be(0xffff)
+    let config = open_box(mut b, if hevc { "hvcC" } else { "avcC" })
+    b.push_bytes(m.config)
+    close_box(mut b, config)
+    let colr = open_box(mut b, "colr")
+    let c = m.track.color
+    b.push_str("nclx")
+    for v in [c.primaries, c.transfer, c.matrix] { b.push_u16_be(v) }
+    b.push_byte(if c.full_range { 0x80 } else { 0 })
+    close_box(mut b, colr)
+    let pasp = open_box(mut b, "pasp")
+    b.push_u32_be(1)
+    b.push_u32_be(1)
+    close_box(mut b, pasp)
+    close_box(mut b, entry)
+    close_box(mut b, stsd)
+}
+
+/// Numbers that repeat, each with how often.
+fn put_runs(mut b: std.bytes.Bytes, v: [u32]) {
+    let at = b.len()
+    b.push_u32_be(0)
+    let runs: u32 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        let n: u64 = 1
+        while i + n < v.len() && v[i + n] == v[i] { n += 1 }
+        b.push_u32_be(n.to_u32())
+        b.push_u32_be(v[i])
+        runs += 1
+        i += n
+    }
+    b.put_u32_be(at, runs)
+}
+
+fn Muxer.put_tables(m: Muxer, mut b: std.bytes.Bytes, from: u64, shift: i64) {
+    let n = m.samples.len()
+    let stts = open_full(mut b, "stts", 0, 0)
+    put_runs(mut b, [s.duration for s in m.samples])
+    close_box(mut b, stts)
+
+    let offsets: Vec<u32> = [(s.offset.to_i64() + shift).to_i32().to_u32() for s in m.samples]
+    if m.samples.any({ s => s.offset.to_i64() + shift != 0 }) {
+        let below = m.samples.any({ s => s.offset.to_i64() + shift < 0 })
+        let ctts = open_full(mut b, "ctts", if below { 1 } else { 0 }, 0)
+        put_runs(mut b, offsets)
+        close_box(mut b, ctts)
+    }
+    // Without this table every picture is one to start from.
+    if m.samples.any({ s => !s.sync }) {
+        let stss = open_full(mut b, "stss", 0, 0)
+        let at = b.len()
+        b.push_u32_be(0)
+        let count: u32 = 0
+        for i in 0..n {
+            if !m.samples[i].sync { continue }
+            b.push_u32_be(i.to_u32() + 1)
+            count += 1
+        }
+        b.put_u32_be(at, count)
+        close_box(mut b, stss)
+    }
+
+    let chunks = (n + CHUNK - 1) / CHUNK
+    let rest = n % CHUNK
+    let stsc = open_full(mut b, "stsc", 0, 0)
+    let full = n / CHUNK
+    b.push_u32_be((if full > 0 { 1 } else { 0 }) + (if rest > 0 { 1 } else { 0 }))
+    if full > 0 { for v in [1u32, CHUNK.to_u32(), 1] { b.push_u32_be(v) } }
+    if rest > 0 { for v in [full.to_u32() + 1, rest.to_u32(), 1] { b.push_u32_be(v) } }
+    close_box(mut b, stsc)
+
+    let stsz = open_full(mut b, "stsz", 0, 0)
+    b.push_u32_be(0)
+    b.push_u32_be(n.to_u32())
+    for s in m.samples { b.push_u32_be(s.size) }
+    close_box(mut b, stsz)
+
+    let places: Vec<u64> = []
+    let at = from
+    for i in 0..n {
+        if i % CHUNK == 0 { places.push(at) }
+        at += m.samples[i].size.to_u64()
+    }
+    let wide = !places.is_empty() && places[places.len() - 1] > 0xffff_ffff
+    let stco = open_full(mut b, if wide { "co64" } else { "stco" }, 0, 0)
+    b.push_u32_be(chunks.to_u32())
+    for p in places { put_time(mut b, wide, p) }
+    close_box(mut b, stco)
+}
+
+// ---- reading ----
+
+/// A box in a file: where it starts, where its contents do, where it ends, and how deep it is.
+pub struct BoxAt {
+    pub kind: str
+    pub at: u64
+    pub from: u64
+    pub to: u64
+    pub depth: u32
+}
+
+/// All boxes of a file in order, those inside of others too.
+pub fn boxes_of(b: [u8]) -> Vec<BoxAt> fails { Malformed } {
+    let out: Vec<BoxAt> = []
+    read_boxes(b, 0, b.len(), 0, mut out)?
+    out
+}
+
+/// How much comes before the boxes in a box, if it has any.
+fn before_boxes(kind: str) -> Option<u64> {
+    match kind {
+        "moov" | "trak" | "edts" | "mdia" | "minf" | "dinf" | "stbl" => .Some(0)
+        "stsd" | "dref" => .Some(8)
+        "hvc1" | "avc1" => .Some(78)
+        _ => .None
+    }
+}
+
+fn read_boxes(b: [u8], from: u64, to: u64, depth: u32, mut out: Vec<BoxAt>) fails { Malformed } {
+    let at = from
+    while at < to {
+        if to - at < 8 { fail Malformed {} }
+        let size = std.bytes.load_u32_be(b, at).to_u64()
+        let head: u64 = 8
+        if size == 1 {
+            if to - at < 16 { fail Malformed {} }
+            size = std.bytes.load_u64_be(b, at + 8)
+            head = 16
+        } else if size == 0 { size = to - at }
+        if size < head || size > to - at { fail Malformed {} }
+        let kind = std.text.from_utf8_lossy(b[at + 4..at + 8])
+        let inside = before_boxes(kind)
+        out.push(BoxAt { kind, at, from: at + head, to: at + size, depth })
+        if inside is .Some(skip) {
+            if size < head + skip { fail Malformed {} }
+            read_boxes(b, at + head + skip, at + size, depth + 1, mut out)?
+        }
+        at += size
+    }
+}
+
+/// A picture as the tables of a file have it.
+@derive(Copy, Eq)
+pub struct SampleAt {
+    pub at: u64
+    pub size: u32
+    /// When it is decoded and when shown, in units of the track, edits not counted.
+    pub dts: u64
+    pub pts: i64
+    pub duration: u32
+    pub sync: bool
+}
+
+/// What a file says about its only track.
+pub struct Mp4Info {
+    pub codec: str
+    pub width: u16
+    pub height: u16
+    pub timescale: u32
+    pub color: Option<Cicp>
+    /// The contents of `hvcC` or `avcC`.
+    pub config: Vec<u8>
+    /// Which time of the track the film begins with.
+    pub starts_at: i64
+    pub samples: Vec<SampleAt>
+}
+
+/// A table of a box: how many rows it has, of `row` bytes each, behind `skip` bytes.
+fn rows_of(b: [u8], x: BoxAt, skip: u64, row: u64) -> u64 fails { Malformed } {
+    if x.to - x.from < skip + 4 { fail Malformed {} }
+    let n = std.bytes.load_u32_be(b, x.from + skip).to_u64()
+    if x.to - x.from - skip - 4 < n * row { fail Malformed {} }
+    n
+}
+
+/// Reads back a file with one track of pictures, such as [[Muxer]] makes.
+pub fn read_mp4(b: [u8]) -> Mp4Info fails { Malformed } {
+    let boxes = boxes_of(b)?
+    let out = Mp4Info { codec: "", width: 0, height: 0, timescale: 0, color: .None, config: [], starts_at: 0, samples: [] }
+    let durations: Vec<u32> = []
+    let offsets: Vec<i32> = []
+    let syncs: Option<Set<u32>> = .None
+    let sizes: Vec<u32> = []
+    let chunks: Vec<u64> = []
+    let runs: Vec<(u32, u32)> = []
+    for x in boxes {
+        let at = x.from
+        match x.kind {
+            "mdhd" => {
+                if x.to - at < 24 { fail Malformed {} }
+                out.timescale = std.bytes.load_u32_be(b, at + if b[at] == 1 { 20 } else { 12 })
+            }
+            "elst" => {
+                let long = b[at] == 1
+                if rows_of(b, x, 4, if long { 20 } else { 12 })? != 1 { fail Malformed {} }
+                out.starts_at = if long { std.bytes.load_i64_be(b, at + 16) } else { std.bytes.load_i32_be(b, at + 12).to_i64() }
+            }
+            "hvc1" | "avc1" => {
+                out.codec = x.kind.clone()
+                out.width = std.bytes.load_u16_be(b, at + 24)
+                out.height = std.bytes.load_u16_be(b, at + 26)
+            }
+            "hvcC" | "avcC" => { out.config = b[at..x.to].to_vec() }
+            "colr" => {
+                if x.to - at < 11 || b[at..at + 4] != std.bytes.of_str("nclx") { continue }
+                out.color = .Some(Cicp { primaries: std.bytes.load_u16_be(b, at + 4), transfer: std.bytes.load_u16_be(b, at + 6), matrix: std.bytes.load_u16_be(b, at + 8), full_range: b[at + 10] >> 7 == 1 })
+            }
+            "stts" => for i in 0..rows_of(b, x, 4, 8)? {
+                // A broken number may not ask for more than there are pictures; it is checked below.
+                let n = std.num.min(std.bytes.load_u32_be(b, at + 8 + i * 8).to_u64(), b.len())
+                if durations.len() + n > b.len() { fail Malformed {} }
+                for _ in 0..n { durations.push(std.bytes.load_u32_be(b, at + 12 + i * 8)) }
+            }
+            "ctts" => for i in 0..rows_of(b, x, 4, 8)? {
+                let n = std.bytes.load_u32_be(b, at + 8 + i * 8).to_u64()
+                if offsets.len() + n > b.len() { fail Malformed {} }
+                for _ in 0..n { offsets.push(std.bytes.load_i32_be(b, at + 12 + i * 8)) }
+            }
+            "stss" => {
+                let all: Set<u32> = Set.new()
+                for i in 0..rows_of(b, x, 4, 4)? { let _ = all.insert(std.bytes.load_u32_be(b, at + 8 + i * 4)) }
+                syncs = .Some(move all)
+            }
+            "stsc" => for i in 0..rows_of(b, x, 4, 12)? { runs.push((std.bytes.load_u32_be(b, at + 8 + i * 12), std.bytes.load_u32_be(b, at + 12 + i * 12))) }
+            "stsz" => for i in 0..rows_of(b, x, 8, 4)? { sizes.push(std.bytes.load_u32_be(b, at + 12 + i * 4)) }
+            "stco" => for i in 0..rows_of(b, x, 4, 4)? { chunks.push(std.bytes.load_u32_be(b, at + 8 + i * 4).to_u64()) }
+            "co64" => for i in 0..rows_of(b, x, 4, 8)? { chunks.push(std.bytes.load_u64_be(b, at + 8 + i * 8)) }
+            _ => {}
+        }
+    }
+    if out.codec.is_empty() || sizes.len() != durations.len() || (!offsets.is_empty() && offsets.len() != sizes.len()) { fail Malformed {} }
+    let i: u64 = 0
+    let dts: u64 = 0
+    let run: u64 = 0
+    for c in 0..chunks.len() {
+        while run + 1 < runs.len() && runs[run + 1].0.to_u64() <= c + 1 { run += 1 }
+        if run >= runs.len() { fail Malformed {} }
+        let at = chunks[c]
+        for _ in 0..runs[run].1 {
+            if i >= sizes.len() { fail Malformed {} }
+            let sync = if syncs is .Some(all) { all.contains(i.to_u32() + 1) } else { true }
+            out.samples.push(SampleAt { at, size: sizes[i], dts, pts: dts.to_i64() + (if offsets.is_empty() { 0 } else { offsets[i].to_i64() }), duration: durations[i], sync })
+            at += sizes[i].to_u64()
+            dts += durations[i].to_u64()
+            i += 1
+        }
+    }
+    if i != sizes.len() { fail Malformed {} }
+    out
+}
