@@ -8,6 +8,7 @@ void bloody_gpu_close(void *gpu) { (void)gpu; }
 void *bloody_gpu_device_ptr(void *gpu) { (void)gpu; return NULL; }
 void *bloody_gpu_queue_ptr(void *gpu) { (void)gpu; return NULL; }
 void *bloody_gpu_get_phone_texture(void *gpu, uint32_t slot) { (void)gpu; (void)slot; return NULL; }
+void *bloody_gpu_texture_ptr(void *gpu, uint32_t number) { (void)gpu; (void)number; return NULL; }
 uint32_t bloody_gpu_texture(void *gpu, uint32_t kind, uint32_t w, uint32_t h) { (void)gpu; (void)kind; (void)w; (void)h; return 0; }
 uint32_t bloody_gpu_adopt_texture(void *gpu, void *texture) { (void)gpu; (void)texture; return 0; }
 void bloody_gpu_drop_texture(void *gpu, uint32_t number) { (void)gpu; (void)number; }
@@ -43,3 +44,39 @@ void bloody_gpu_shell_cursor(uint32_t n) { (void)n; }
 void bloody_gpu_shell_connect(void) {}
 void bloody_gpu_shell_send(const uint8_t *bytes, size_t count) { (void)bytes; (void)count; }
 double bloody_gpu_shell_now(void) { return 0; }
+
+void *bloody_gpu_cap_video_open(void *device, uint32_t w, uint32_t h, uint32_t fps, uint32_t hevc, uint32_t realtime, float quality) {
+    (void)device; (void)w; (void)h; (void)fps; (void)hevc; (void)realtime; (void)quality;
+    return NULL;
+}
+int32_t bloody_gpu_cap_video_open_error(void) { return -1; }
+uint32_t bloody_gpu_cap_video_width(void *v) { (void)v; return 0; }
+uint32_t bloody_gpu_cap_video_height(void *v) { (void)v; return 0; }
+int32_t bloody_gpu_cap_video_push_rgba(void *v, const uint8_t *rgba, uint32_t stride, uint32_t is_premul, uint64_t pts_ns, uint64_t dur_ns) {
+    (void)v; (void)rgba; (void)stride; (void)is_premul; (void)pts_ns; (void)dur_ns;
+    return -1;
+}
+int32_t bloody_gpu_cap_video_push_texture(void *v, void *texture, uint32_t is_bgra, uint32_t is_premul, uint64_t pts_ns, uint64_t dur_ns) {
+    (void)v; (void)texture; (void)is_bgra; (void)is_premul; (void)pts_ns; (void)dur_ns;
+    return -1;
+}
+int32_t bloody_gpu_cap_video_finish(void *v) { (void)v; return -1; }
+uint32_t bloody_gpu_cap_video_set_count(void *v, uint32_t kind) { (void)v; (void)kind; return 0; }
+uint64_t bloody_gpu_cap_video_set_size(void *v, uint32_t kind, uint32_t i) { (void)v; (void)kind; (void)i; return 0; }
+int32_t bloody_gpu_cap_video_set_copy(void *v, uint32_t kind, uint32_t i, uint8_t *to, uint64_t cap) {
+    (void)v; (void)kind; (void)i; (void)to; (void)cap;
+    return -1;
+}
+int32_t bloody_gpu_cap_video_peek(void *v, void *out) { (void)v; (void)out; return 0; }
+int32_t bloody_gpu_cap_video_take(void *v, uint8_t *to, uint64_t cap) { (void)v; (void)to; (void)cap; return -1; }
+void bloody_gpu_cap_video_close(void *v) { (void)v; }
+int32_t bloody_gpu_cap_png_encode_batch(void *jobs, size_t count) { (void)jobs; (void)count; return -1; }
+int32_t bloody_gpu_cap_png_from_texture(void *texture, void *job) { (void)texture; (void)job; return -1; }
+void bloody_gpu_cap_free(void *at) { (void)at; }
+uint64_t bloody_gpu_cap_address(const uint8_t *bytes) { return (uint64_t)(uintptr_t)bytes; }
+void bloody_gpu_cap_copy(void *from, uint8_t *to, uint64_t size) { (void)from; (void)to; (void)size; }
+void *bloody_gpu_cap_texture_new(void *device, const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride, uint32_t is_bgra) {
+    (void)device; (void)pixels; (void)w; (void)h; (void)stride; (void)is_bgra;
+    return NULL;
+}
+void bloody_gpu_cap_texture_free(void *texture) { (void)texture; }

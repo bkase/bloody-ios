@@ -18,6 +18,8 @@ void *bloody_gpu_queue_ptr(void *gpu);
 /// `Host.slot_of` gives it. It shows what the frames committed so far leave there. Do not keep it past the
 /// next frame: arrays move when they grow.
 void *bloody_gpu_get_phone_texture(void *gpu, uint32_t slot_id);
+/// An owned texture by its number, as an `id<MTLTexture>` borrowed from the renderer.
+void *bloody_gpu_texture_ptr(void *gpu, uint32_t number);
 
 /// Kinds of `bloody_gpu_texture`: masks, pictures, pages to draw on, the same for compute too, pictures with
 /// smaller copies of themselves, and blurs.

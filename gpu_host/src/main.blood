@@ -16,11 +16,13 @@
 /// Fonts are read from `fonts/` in the current directory.
 namespace gpu_host
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { provide { Gpu, Shell, std.tasks.PoolTasks } { start(std.os.args()) } }
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { provide { Gpu, Shell, bloody_gpu.guest.Native, bloody_gpu.capture.Cap, std.tasks.PoolTasks } { start(std.os.args()) } }
 
-fn start(args: [str]) -> u8 needs { Gpu, Shell, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn start(args: [str]) -> u8 needs { Gpu, Shell, bloody_gpu.guest.Native, bloody_gpu.capture.Cap, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.len() > 0 && args[0] == "parity" { return parity(args[1..]) }
     if args.len() > 0 && args[0] == "bench" { return bench(args[1..]) }
+    if args.len() > 0 && args[0] == "film" { return film_cmd(args[1..]) }
+    if args.len() > 0 && args[0] == "shot" { return shot_cmd(args[1..]) }
     let url = "ws://127.0.0.1:8123/ws"
     let (by_draw, fast) = (false, false)
     let shot: Option<(str, f64)> = .None
@@ -30,7 +32,7 @@ fn start(args: [str]) -> u8 needs { Gpu, Shell, std.tasks.Tasks, std.sys.Fs, std
             shot = .Some((args[i + 1].clone(), 4000.0))
             i += 1
         } else if args[i].starts_with("ws://") || args[i].starts_with("wss://") { url = args[i].clone() } else {
-            std.sys.Stdio.eprintln("usage: bloody-gpu [ws://127.0.0.1:8123/ws] [--cpu] [--fast] [--shot FILE.png]\n       bloody-gpu parity [--out FOLDER] [LIST.bin...]\n       bloody-gpu bench [--phones N]")
+            std.sys.Stdio.eprintln("usage: bloody-gpu [ws://127.0.0.1:8123/ws] [--cpu] [--fast] [--shot FILE.png]\n       bloody-gpu parity [--out FOLDER] [LIST.bin...]\n       bloody-gpu bench [--phones N]\n       bloody-gpu film STREAM.blf OUT.mp4 [--scale 2.0] [--h264] [--cpu]\n       bloody-gpu shot LIST.bin OUT.png [--scale 3.0]")
             return 2
         }
         i += 1
@@ -423,7 +425,132 @@ priv fn forks(mut h: Host, n: u64) needs { Gpu, std.tasks.Tasks, std.sys.Stdio }
     h.drop_place(place)
 }
 
+// ---- headless film & screenshot commands ----
+
+/// Encodes a `BLDYFLM1` stream (from `bloody film`) into an `.mp4` using Metal + VideoToolbox.
+priv fn film_cmd(args: [str]) -> u8 needs { Gpu, bloody_gpu.guest.Native, bloody_gpu.capture.Cap, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bloody-gpu film STREAM.blf OUT.mp4 [--scale 2.0] [--h264] [--cpu]")
+        return 2
+    }
+    let (input, output) = (args[0].clone(), args[1].clone())
+    let (scale, hevc, by_draw) = (2.0f32, true, false)
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--scale" && i + 1 < args.len() {
+            scale = (std.num.parse_f64(args[i + 1]) ?? 2.0).to_f32()
+            i += 2
+        } else if args[i] == "--h264" {
+            hevc = false
+            i += 1
+        } else if args[i] == "--cpu" {
+            by_draw = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("bloody-gpu film: unknown option ${args[i]}")
+            return 2
+        }
+    }
+    let h = Host.open() ?? {
+        std.sys.Stdio.eprintln("bloody-gpu: this machine has no graphics card that will do")
+        return 1
+    }
+    defer { h.close() }
+    equip(mut h)
+    h.by_draw = by_draw
+    let broker = bloody_gpu.guest.GuestBroker.new(h.device())
+    let target: Option<(Place, u32, u32)> = .None
+    let t0 = std.perf.now_ns()
+    let res: Option<bloody_gpu.capture.FilmCount> = try bloody_gpu.capture.film_file_to_mp4(input, output, bloody_gpu.capture.FilmOptions { scale, hevc, device: h.device() }) { step, mut _to =>
+        match step {
+            .Asset { hash, is_recipe: true, bytes } => {
+                if broker is .Some(b) {
+                    if b.run_recipe_with(bytes, mut h.store.renderer, bloody_gpu.guest.TEXTURE) is .Some(m) {
+                        let _ = h.adopt(hash, m.texture, m.w.to_u32(), m.h.to_u32())
+                        m.release_texture()
+                        return .Pixels
+                    }
+                }
+                .Failed
+            }
+            .Asset { hash, is_recipe: false, bytes } => {
+                h.image(hash, bytes.clone())
+                .Pixels
+            }
+            .Paint { list, scale: s } => {
+                let (w, h_) = list.pixel_size(s)
+                let (wu, hu) = (w.to_u32(), h_.to_u32())
+                let need_new = if target is .Some((_, tw, th)) { tw != wu || th != hu } else { true }
+                if need_new {
+                    if target is .Some((old, _, _)) { h.drop_place(old) }
+                    let p = h.own_place(wu, hu) ?? return .Failed
+                    target = .Some((p, wu, hu))
+                }
+                let .Some((place, _, _)) = target else { return .Failed }
+                h.store.renderer.look_for(list.ops)
+                bring_scripts(mut h)
+                h.draw([Shot { list: list.clone(), scale: s, background: 0xff, to: place }])
+                let _ = Gpu.wait(h.gpu, h.commit(0))
+                let tex = h.texture_ptr(place)
+                if tex == 0 { return .Failed }
+                .Texture { texture: tex, is_bgra: true, is_premul: true }
+            }
+        }
+    }
+    if target is .Some((p, _, _)) { h.drop_place(p) }
+    if move broker is .Some(b) { b.drop() }
+    match res {
+        .Some(c) => {
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+            let fps = if ms > 0.0 { c.painted.to_f64() * 1000.0 / ms } else { 0.0 }
+            say("film: ${c.painted} painted, ${c.repeated} repeated, ${(c.length_ns.to_f64() / 1.0e9 * 100.0).round() / 100.0} s in ${(ms * 10.0).round() / 10.0} ms (${fps.round()} fps) -> $output")
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("bloody-gpu film: failed to encode $input -> $output")
+            1
+        }
+    }
+}
+
+/// Renders one encoded `draw.List` to a fast PNG via Metal + Apple compression.
+priv fn shot_cmd(args: [str]) -> u8 needs { Gpu, bloody_gpu.capture.Cap, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bloody-gpu shot LIST.bin OUT.png [--scale 3.0]")
+        return 2
+    }
+    let scale = if args.len() >= 4 && args[2] == "--scale" { (std.num.parse_f64(args[3]) ?? 3.0).to_f32() } else { 3.0f32 }
+    let raw = std.sys.Fs.read(args[0]) catch { _ => {
+        std.sys.Stdio.eprintln("bloody-gpu shot: cannot read ${args[0]}")
+        return 1
+    } }
+    let list = draw.decode(raw) catch { _ => {
+        std.sys.Stdio.eprintln("bloody-gpu shot: broken display list ${args[0]}")
+        return 1
+    } }
+    let h = Host.open() ?? {
+        std.sys.Stdio.eprintln("bloody-gpu: this machine has no graphics card that will do")
+        return 1
+    }
+    defer { h.close() }
+    equip(mut h)
+    let (w, h_) = list.pixel_size(scale)
+    let place = h.own_place(w.to_u32(), h_.to_u32()) ?? return 1
+    h.store.renderer.look_for(list.ops)
+    bring_scripts(mut h)
+    h.draw([Shot { list, scale, background: 0xff, to: place }])
+    let _ = Gpu.wait(h.gpu, h.commit(0))
+    let pixels = h.read(place, w.to_u32(), h_.to_u32())
+    h.drop_place(place)
+    let png = (try bloody_gpu.capture.encode_png_fast(pixels, w, h_, false, true)).ok() ?? draw.write_png(pixels, w, h_)
+    let _ = std.sys.Fs.write(args[1], png) catch { _ => {
+        std.sys.Stdio.eprintln("bloody-gpu shot: cannot write ${args[1]}")
+        return 1
+    } }
+    0
+}
+
 /// The same program under the name of the package, for `blood build bloody_gpu.main`.
 namespace bloody_gpu
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { provide { gpu_host.Gpu, gpu_host.Shell, std.tasks.PoolTasks } { gpu_host.start(std.os.args()) } }
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { provide { gpu_host.Gpu, gpu_host.Shell, bloody_gpu.guest.Native, bloody_gpu.capture.Cap, std.tasks.PoolTasks } { gpu_host.start(std.os.args()) } }

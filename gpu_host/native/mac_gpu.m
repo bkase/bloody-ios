@@ -725,6 +725,11 @@ uint32_t bloody_gpu_texture(void *gpu, uint32_t kind, uint32_t w, uint32_t h) {
 
 uint32_t bloody_gpu_adopt_texture(void *gpu, void *texture) { return gpu && texture ? numbered(of(gpu), (__bridge id<MTLTexture>)texture) : 0; }
 
+void *bloody_gpu_texture_ptr(void *gpu, uint32_t number) {
+    if (!gpu || !number || number >= MOST_TEXTURES) return NULL;
+    return (__bridge void *)of(gpu)->textures[number];
+}
+
 void bloody_gpu_drop_texture(void *gpu, uint32_t number) {
     if (!gpu || !number || number >= MOST_TEXTURES) return;
     BloodyGpu *g = of(gpu);
