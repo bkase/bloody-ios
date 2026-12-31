@@ -1,0 +1,370 @@
+/// Films and screenshots, made by what an Apple Silicon Mac has built in: see `native/mac_capture.h`.
+///
+///     let e = VideoEncoder.open(0, w, h, VideoOptions { fps: 60 })?
+///     defer VideoEncoder.close(move e)
+///     e.encode_rgba(pixels, true, pts_ns, dur_ns)?       // or encode_texture, without a copy
+///     e.finish_to_file("film.mp4")?
+///
+/// [[film_to_mp4]] does that with a film as `bloody film` writes it, and [[encode_png_fast]] and
+/// [[encode_png_batch]] make screenshots.
+namespace bloody_gpu.capture
+
+/// One coded picture: `bloody_gpu_cap_sample`.
+@repr(C) @derive(Copy)
+priv struct Coded {
+    pts_ns: u64
+    dur_ns: u64
+    size: u64
+    is_keyframe: u32
+    reserved: u32
+}
+
+/// `bloody_gpu_cap_png_job`.
+@repr(C) @derive(Copy)
+priv struct PngJob {
+    pixels: u64
+    width: u32
+    height: u32
+    stride: u32
+    is_bgra: u32
+    is_premul: u32
+    error: i32
+    png: u64
+    png_size: u64
+}
+
+/// Handles are addresses, 0 for none.
+pub extern service Cap {
+    fn video_open(device: u64, width: u32, height: u32, fps: u32, hevc: u32, realtime: u32, quality: f32) -> u64 = "bloody_gpu_cap_video_open"
+    fn video_open_error() -> i32 = "bloody_gpu_cap_video_open_error"
+    fn video_width(v: u64) -> u32 = "bloody_gpu_cap_video_width"
+    fn video_height(v: u64) -> u32 = "bloody_gpu_cap_video_height"
+    fn video_push_rgba(v: u64, @ptr rgba: [u8], stride: u32, is_premul: u32, pts_ns: u64, dur_ns: u64) -> i32 = "bloody_gpu_cap_video_push_rgba"
+    fn video_push_texture(v: u64, texture: u64, is_bgra: u32, is_premul: u32, pts_ns: u64, dur_ns: u64) -> i32 = "bloody_gpu_cap_video_push_texture"
+    fn video_finish(v: u64) -> i32 = "bloody_gpu_cap_video_finish"
+    fn video_set_count(v: u64, kind: u32) -> u32 = "bloody_gpu_cap_video_set_count"
+    fn video_set_size(v: u64, kind: u32, i: u32) -> u64 = "bloody_gpu_cap_video_set_size"
+    fn video_set_copy(v: u64, kind: u32, i: u32, @ptr mut to: [u8], cap: u64) -> i32 = "bloody_gpu_cap_video_set_copy"
+    fn video_peek(v: u64, mut out: Coded) -> i32 = "bloody_gpu_cap_video_peek"
+    fn video_take(v: u64, @ptr mut to: [u8], cap: u64) -> i32 = "bloody_gpu_cap_video_take"
+    fn video_close(v: u64) = "bloody_gpu_cap_video_close"
+    fn png_encode_batch(mut jobs: [PngJob]) -> i32 = "bloody_gpu_cap_png_encode_batch"
+    fn png_from_texture(texture: u64, mut job: PngJob) -> i32 = "bloody_gpu_cap_png_from_texture"
+    fn free(at: u64) = "bloody_gpu_cap_free"
+    fn address(@ptr bytes: [u8]) -> u64 = "bloody_gpu_cap_address"
+    fn copy(from: u64, @ptr mut to: [u8], size: u64) = "bloody_gpu_cap_copy"
+    fn texture_new(device: u64, @ptr pixels: [u8], width: u32, height: u32, stride: u32, is_bgra: u32) -> u64 = "bloody_gpu_cap_texture_new"
+    fn texture_free(texture: u64) = "bloody_gpu_cap_texture_free"
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureError {
+    /// What the native side answered: see `mac_capture.h`, or an OSStatus.
+    Native { code: i32 }
+    /// Fewer pixels than the size says, or a size nothing can have.
+    Size
+    /// The encoder's output does not make a file.
+    Muxer
+    /// The film is cut off or broken, or has no pictures.
+    Film
+    /// Whoever paints the film could not, for example because it needs a graphics processor.
+    Painter
+}
+
+priv fn check(code: i32) fails { CaptureError } { if code != 0 { fail .Native { code } } }
+priv fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// Fails if `w` times `h` pixels of 4 bytes are more than there are.
+priv fn check_size(pixels: [u8], w: u64, h: u64) fails { CaptureError } {
+    if w == 0 || h == 0 || w > 0xff_ffff || h > 0xff_ffff || pixels.len() < w * h * 4 { fail .Size }
+}
+
+// ---- films ----
+
+/// Units of time in a second of the files.
+const TIMESCALE: u32 = 90000
+
+@derive(Copy)
+pub struct VideoOptions {
+    pub fps: u32 = 60
+    pub hevc: bool = true
+    /// Pictures come as they happen: the encoder may drop some to keep up. Otherwise it is as fast
+    /// as it can be and keeps them all.
+    pub realtime: bool = false
+    /// From 0 to 1.
+    pub quality: f32 = 0.75
+}
+
+/// The Mac's video encoder, and the `.mp4` around what it makes. It has to be closed, finished or not.
+pub linear struct VideoEncoder {
+    priv handle: u64
+    priv width: u64
+    priv height: u64
+    priv hevc: bool
+    priv until: u64
+}
+
+/// Opens an encoder for pictures of this size, on a `MTLDevice` or, with 0, the default one.
+pub fn VideoEncoder.open(device: u64, w: u64, h: u64, options: VideoOptions) -> VideoEncoder needs { Cap } fails { CaptureError } {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail .Size }
+    let handle = Cap.video_open(device, w.to_u32(), h.to_u32(), options.fps, flag(options.hevc), flag(options.realtime), options.quality)
+    if handle == 0 { fail .Native { code: Cap.video_open_error() } }
+    VideoEncoder { handle, width: w, height: h, hevc: options.hevc, until: 0 }
+}
+
+/// Encodes a picture, red first, rows without gaps. What is transparent is shown over black.
+/// Each has to be later than the one before it, and stays until the next.
+pub fn VideoEncoder.encode_rgba(mut e: VideoEncoder, rgba: [u8], is_premul: bool, pts_ns: u64, dur_ns: u64) needs { Cap } fails { CaptureError } {
+    check_size(rgba, e.width, e.height)?
+    check(Cap.video_push_rgba(e.handle, rgba, (e.width * 4).to_u32(), flag(is_premul), pts_ns, dur_ns))?
+    e.until = pts_ns + dur_ns
+}
+
+/// Encodes a `MTLTexture` of the encoder's device without copying it. Whatever draws it must be done;
+/// afterwards it may be drawn to again.
+pub fn VideoEncoder.encode_texture(mut e: VideoEncoder, texture: u64, is_bgra: bool, is_premul: bool, pts_ns: u64, dur_ns: u64) needs { Cap } fails { CaptureError } {
+    check(Cap.video_push_texture(e.handle, texture, flag(is_bgra), flag(is_premul), pts_ns, dur_ns))?
+    e.until = pts_ns + dur_ns
+}
+
+priv fn sets(v: u64, kind: u32) -> Vec<Vec<u8>> needs { Cap } fails { CaptureError } {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..Cap.video_set_count(v, kind) {
+        let set: Vec<u8> = Vec.filled(Cap.video_set_size(v, kind, i), 0)
+        let n = set.len()
+        check(Cap.video_set_copy(v, kind, i, mut set, n))?
+        out.push(move set)
+    }
+    out
+}
+
+/// The whole film.
+priv fn VideoEncoder.film(e: VideoEncoder) -> Vec<u8> needs { Cap } fails { CaptureError, paint.Mp4Error } {
+    check(Cap.video_finish(e.handle))?
+    let (sps, pps) = (sets(e.handle, 1)?, sets(e.handle, 2)?)
+    let codec: paint.Codec = if e.hevc { .Hevc { vps: sets(e.handle, 0)?, sps, pps } } else { .Avc { sps, pps } }
+    let m = paint.Muxer.new(paint.Track {
+        codec
+        width: Cap.video_width(e.handle).to_u16()
+        height: Cap.video_height(e.handle).to_u16()
+        timescale: TIMESCALE
+        // What the shader makes, and the encoder writes into the pictures.
+        color: paint.SRGB
+    })?
+    let next = Coded { pts_ns: 0, dur_ns: 0, size: 0, is_keyframe: 0, reserved: 0 }
+    while Cap.video_peek(e.handle, mut next) != 0 {
+        let bytes: Vec<u8> = Vec.filled(next.size, 0)
+        check(Cap.video_take(e.handle, mut bytes, next.size))?
+        m.add_at(bytes, paint.ticks_of(next.pts_ns, TIMESCALE), next.is_keyframe != 0)?
+    }
+    // With no length for the last picture, it stays as long as the one before.
+    let end = paint.ticks_of(e.until, TIMESCALE)
+    if end > paint.ticks_of(next.pts_ns, TIMESCALE) { m.last_until(end)? }
+    m.finish(true)?
+}
+
+/// Waits for the encoder and gives the film as an `.mp4`. Only once, and no pictures after it.
+pub fn VideoEncoder.finish_bytes(mut e: VideoEncoder) -> Vec<u8> needs { Cap } fails { CaptureError } {
+    try { e.film()? } catch {
+        paint.Mp4Error.Parameters | paint.Mp4Error.Empty | paint.Mp4Error.Time => fail .Muxer
+        other => fail other
+    }
+}
+
+/// The same into a file.
+pub fn VideoEncoder.finish_to_file(mut e: VideoEncoder, path: str) needs { Cap, std.sys.Fs } fails { CaptureError, std.sys.IoError } {
+    let bytes = e.finish_bytes()?
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn VideoEncoder.close(move e: VideoEncoder) needs { Cap } {
+    let VideoEncoder { handle, .. } = move e
+    Cap.video_close(handle)
+}
+
+/// What a film asks whoever paints it.
+pub enum FilmStep {
+    /// Keep this for the lists that follow: a picture, a font or, if `is_recipe`, a [[paint.Recipe]].
+    Asset { hash: u64, is_recipe: bool, bytes: Vec<u8> }
+    /// Paint this now, so many pixels to a point.
+    Paint { list: draw.List, scale: f32 }
+}
+
+/// What came of it.
+@derive(Copy)
+pub enum Painted {
+    /// The pixels are in the buffer that came along, red first, colors multiplied by alpha. Also the
+    /// answer to an asset that is kept.
+    Pixels
+    /// The picture is this `MTLTexture`, finished, and stays as it is until the next step.
+    Texture { texture: u64, is_bgra: bool, is_premul: bool }
+    /// It could not be done.
+    Failed
+}
+
+pub struct FilmOptions {
+    /// Pixels to a point.
+    pub scale: f32 = 2.0
+    pub hevc: bool = true
+    pub quality: f32 = 0.75
+    /// The `MTLDevice` that textures are from, or 0.
+    pub device: u64 = 0
+}
+
+/// What became a film.
+@derive(Copy, Eq, Show)
+pub struct FilmCount {
+    /// Pictures that were painted and encoded, and those that only made the one before last longer.
+    pub painted: u64
+    pub repeated: u64
+    /// From the first picture to the end of the last.
+    pub length_ns: u64
+}
+
+/// Has a film painted by `paint_step`, and writes it as an `.mp4`. What repeats is not painted or encoded again:
+/// the picture before it stays longer.
+///
+///     film_to_mp4(film, "film.mp4", FilmOptions { scale: 3.0 }) { step, mut to => paint_with(mut renderer, step, mut to) }?
+pub fn film_to_mp4(film: [u8], out: str, options: FilmOptions, paint_step: (FilmStep, mut [u8]) -> Painted) -> FilmCount needs { Cap, std.sys.Fs } fails { CaptureError, std.sys.IoError } {
+    let .Some(head) = paint.film_head(film) ?? .None else { fail .Film }
+    let (w, h) = draw.List { width: head.width, height: head.height, ops: [] }.pixel_size(options.scale)
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail .Size }
+    let e = VideoEncoder.open(options.device, w, h, VideoOptions { fps: head.fps, hevc: options.hevc, quality: options.quality })?
+    defer VideoEncoder.close(move e)
+    let count = feed(mut e, film, head, w * h * 4, options.scale, paint_step)?
+    e.finish_to_file(out)?
+    count
+}
+
+/// The same with a film that is in a file.
+pub fn film_file_to_mp4(path: str, out: str, options: FilmOptions, paint_step: (FilmStep, mut [u8]) -> Painted) -> FilmCount needs { Cap, std.sys.Fs } fails { CaptureError, std.sys.IoError } {
+    let film = std.sys.Fs.read(path)?
+    film_to_mp4(film, out, options, paint_step)?
+}
+
+/// Gives the encoder every picture of a film. How long one stays is known only when the next one
+/// comes, so each waits as a list until then. One that another replaces at the same time is never seen,
+/// and not painted.
+priv fn feed(mut e: VideoEncoder, film: [u8], head: paint.FilmHead, size: u64, scale: f32, paint_step: (FilmStep, mut [u8]) -> Painted) -> FilmCount needs { Cap } fails { CaptureError } {
+    let to: Vec<u8> = Vec.filled(size, 0)
+    let count = FilmCount { painted: 0, repeated: 0, length_ns: 0 }
+    let waiting: Option<(u64, Vec<u8>)> = .None
+    let (first, last): (Option<u64>, u64) = (.None, 0)
+    let at = paint.FILM_HEAD
+    while at < film.len() {
+        let .Some(piece) = paint.film_next(film, mut at) ?? .None else { fail .Film }
+        match move piece {
+            .Asset { hash, is_recipe, bytes } => {
+                if paint_step(.Asset { hash, is_recipe, bytes }, mut to) is .Failed { fail .Painter }
+            }
+            .Repeat { pts_ns } => {
+                if first is .None || pts_ns < last { fail .Film }
+                last = pts_ns
+                count.repeated += 1
+            }
+            .Frame { pts_ns, list } => {
+                if pts_ns < last { fail .Film }
+                if waiting is .Some(w) && w.0 < pts_ns { count.painted += show(mut e, w.1, w.0, pts_ns, scale, mut to, paint_step)? }
+                waiting = .Some((pts_ns, list))
+                last = pts_ns
+                if first is .None { first = .Some(pts_ns) }
+            }
+        }
+    }
+    let .Some(w) = waiting else { fail .Film }
+    // What was there last stays for as long as a picture usually does.
+    let end = last + 1_000_000_000 / head.fps.to_u64()
+    count.painted += show(mut e, w.1, w.0, end, scale, mut to, paint_step)?
+    count.length_ns = end - (first ?? 0)
+    count
+}
+
+/// Paints and encodes one picture. Answers 1.
+priv fn show(mut e: VideoEncoder, encoded: [u8], from: u64, until: u64, scale: f32, mut to: Vec<u8>, paint_step: (FilmStep, mut [u8]) -> Painted) -> u64 needs { Cap } fails { CaptureError } {
+    let list = draw.decode(encoded) ?? fail .Film
+    let (w, h) = list.pixel_size(scale)
+    if w != e.width || h != e.height { fail .Film }
+    match paint_step(.Paint { list, scale }, mut to) {
+        .Pixels => e.encode_rgba(to, true, from, until - from)?
+        .Texture { texture, is_bgra, is_premul } => e.encode_texture(texture, is_bgra, is_premul, from, until - from)?
+        .Failed => fail .Painter
+    }
+    1
+}
+
+/// Paints a film with `draw`, on the processor. Recipes are for graphics processors, so a film with one fails.
+pub fn paint_with(mut r: draw.Renderer, step: FilmStep, mut to: [u8]) -> Painted {
+    match step {
+        .Asset { is_recipe: true, .. } => .Failed
+        .Asset { hash, bytes, .. } => if (try r.add_image(hash, bytes)).is_ok() { .Pixels } else { .Failed }
+        .Paint { list, scale } => {
+            let (w, h) = list.pixel_size(scale)
+            if w * h * 4 != to.len() { return .Failed }
+            r.render(list, scale, 0xff, mut to)
+            .Pixels
+        }
+    }
+}
+
+// ---- screenshots ----
+
+/// A picture to be written: rows without gaps, four bytes a pixel.
+pub struct PngImage {
+    pub pixels: [u8]
+    pub width: u64
+    pub height: u64
+    /// Blue comes first.
+    pub is_bgra: bool
+    /// Colors are multiplied by alpha.
+    pub is_premul: bool
+}
+
+/// A picture as a PNG. Reading it gives the same pixels as reading what `draw.write_png` makes, and
+/// takes a fraction of the time to write.
+pub fn encode_png_fast(pixels: [u8], w: u64, h: u64, is_bgra: bool, is_premul: bool) -> Vec<u8> needs { Cap } fails { CaptureError } {
+    let out = encode_png_batch([PngImage { pixels, width: w, height: h, is_bgra, is_premul }])?
+    out.pop() ?? fail .Size
+}
+
+/// Many pictures at once, on all fast cores, in the order they came.
+pub fn encode_png_batch(images: [PngImage]) -> Vec<Vec<u8>> needs { Cap } fails { CaptureError } {
+    let jobs: Vec<PngJob> = Vec.with_capacity(images.len())
+    for i in images {
+        check_size(i.pixels, i.width, i.height)?
+        jobs.push(PngJob {
+            // `images` keeps the pixels where they are until this function is done.
+            pixels: Cap.address(i.pixels)
+            width: i.width.to_u32()
+            height: i.height.to_u32()
+            stride: (i.width * 4).to_u32()
+            is_bgra: flag(i.is_bgra)
+            is_premul: flag(i.is_premul)
+            error: 0
+            png: 0
+            png_size: 0
+        })
+    }
+    let code = Cap.png_encode_batch(mut jobs)
+    // Also if one failed: the others are there and have to be freed.
+    let out = [take_png(j) for j in jobs]
+    check(code)?
+    out
+}
+
+/// A `MTLTexture` as a PNG, with the rules of [[VideoEncoder.encode_texture]].
+pub fn encode_png_texture(texture: u64, is_bgra: bool, is_premul: bool) -> Vec<u8> needs { Cap } fails { CaptureError } {
+    let job = PngJob { pixels: 0, width: 0, height: 0, stride: 0, is_bgra: flag(is_bgra), is_premul: flag(is_premul), error: 0, png: 0, png_size: 0 }
+    let code = Cap.png_from_texture(texture, mut job)
+    let out = take_png(job)
+    check(code)?
+    out
+}
+
+/// Copies what the native side made, and frees it there.
+priv fn take_png(j: PngJob) -> Vec<u8> needs { Cap } {
+    if j.png == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(j.png_size, 0)
+    Cap.copy(j.png, mut out, j.png_size)
+    Cap.free(j.png)
+    out
+}

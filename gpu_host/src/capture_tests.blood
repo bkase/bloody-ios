@@ -1,0 +1,413 @@
+/// These use the real encoder and graphics processor of the Mac they run on. Where there is an
+/// `ffmpeg`, a decoder that is not Apple's checks the films; nothing but these tests needs it.
+namespace bloody_gpu.capture
+
+/// A renderer with every font and the picture of the demo.
+priv fn renderer() -> draw.Renderer needs { std.sys.Fs } fails { std.sys.IoError, draw.Malformed } {
+    let r = draw.Renderer.new()
+    for i in 0..draw.FILES.len() { r.add_font(i, std.sys.Fs.read("fonts/${draw.FILES[i]}")?)? }
+    r.add_image(draw.DEMO_IMAGE, draw.demo_image())?
+    r
+}
+priv fn painted(list: draw.List, scale: f32, background: u32) -> draw.Image needs { std.sys.Fs } fails { std.sys.IoError, draw.Malformed } {
+    let r = renderer()?
+    let (w, h) = list.pixel_size(scale)
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    r.render(list, scale, background, mut pixels)
+    draw.Image { w, h, pixels }
+}
+
+/// The picture twice, one below the other: any `h` rows from the first `h` on are a scrolled one.
+priv fn doubled(i: draw.Image) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(i.pixels.len() * 2)
+    out.push_bytes(i.pixels)
+    out.push_bytes(i.pixels)
+    out
+}
+priv fn scrolled(tall: [u8], i: draw.Image, rows: u64) -> [u8] from { tall } {
+    let from = rows % i.h * i.w * 4
+    tall[from..from + i.w * i.h * 4]
+}
+
+/// Runs a program of ffmpeg's. `.None` if it is not there; what it complains about is a failure.
+priv fn asked(program: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let c = std.sys.command(program)
+    c.args = args.to_vec()
+    try {
+        let o = std.sys.Process.run(c)?
+        assert o.stderr == ""
+        .Some(o.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$program is not here: the film was not decoded")
+            .None
+        }
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln(output.stderr)
+            assert output.stderr == ""
+            .None
+        }
+    }
+}
+
+/// Decodes all of a film, and gives the pictures with these numbers as red, green and blue. What
+/// ffmpeg does by itself is faster and up to two steps too dark.
+priv fn decoded(film: str, to: str, which: [u64]) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let some = std.text.join(["eq(n\\,$i)" for i in which], "+")
+    let _ = asked("ffmpeg", ["-v", "error", "-y", "-i", film.clone(), "-fps_mode", "passthrough", "-vf", "select=$some,scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp", "-f", "rawvideo", "-pix_fmt", "rgb24", to.clone()]) ?? return .None
+    .Some(std.sys.Fs.read(to)?)
+}
+
+/// How far a decoded picture is from its source on average, and how much brighter it is, in steps of 255.
+/// Colors have half the resolution, so edges of colored things are off; a wrong curve or range would
+/// make all of it brighter or darker.
+priv fn assert_close(rgb: [u8], rgba: [u8]) {
+    let (sum, bias, n): (u64, i64, i64) = (0, 0, 0)
+    let i: u64 = 0
+    // Every 7th pixel tells enough.
+    while i * 4 < rgba.len() {
+        for c in 0..3u64 {
+            let (a, b) = (rgb[i * 3 + c].to_i64(), rgba[i * 4 + c].to_i64())
+            sum += (a - b).abs().to_u64()
+            bias += a - b
+        }
+        n += 3
+        i += 7
+    }
+    assert sum.to_f64() / n.to_f64() < 1.0
+    assert (bias.to_f64() / n.to_f64()).abs() < 0.4
+}
+
+const COUNT: u64 = 180
+const FPS: u64 = 60
+priv fn at(i: u64) -> u64 { i * 1_000_000_000 / FPS }
+
+priv fn film_it(scale: f32, hevc: bool) needs { Cap, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, draw.Malformed, CaptureError } {
+    let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let image = painted(draw.demo_screen(), scale, 0xff)?
+    let tall = doubled(image)
+    // Opening the encoder is not part of how fast it is.
+    let e = VideoEncoder.open(0, image.w, image.h, VideoOptions { hevc })?
+    defer VideoEncoder.close(move e)
+    let began = std.perf.now_ns()
+    for i in 0..COUNT { e.encode_rgba(scrolled(tall, image, i * 6), true, at(i), at(i + 1) - at(i))? }
+    let path = dir.join("film.mp4")?
+    e.finish_to_file(path)?
+    let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+    let bytes = std.sys.Fs.read(path)?.len()
+    let name = if hevc { "HEVC" } else { "H.264" }
+    std.sys.Stdio.eprintln("$name ${image.w}x${image.h}: $COUNT pictures in ${(took * 1000.0).round().to_u64()} ms, ${(COUNT.to_f64() / took).round().to_u64()} fps, ${bytes / 1024} KB")
+    if asked("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,color_range,color_space,color_transfer,color_primaries,nb_read_packets,has_b_frames,duration", "-of", "default=noprint_wrappers=1", path.clone()]) is .Some(says) {
+        let codec = if hevc { "hevc" } else { "h264" }
+        for want in ["codec_name=$codec\n", "width=${image.w}\n", "height=${image.h}\n", "color_range=tv\n", "color_space=bt709\n", "color_transfer=iec61966-2-1\n", "color_primaries=bt709\n", "has_b_frames=0\n", "duration=3.000000\n", "nb_read_packets=$COUNT\n"] { if !says.contains(want) { assert says == want } }
+    }
+    let raw = dir.join("raw")?
+    let which: [u64; 2] = [0, COUNT - 1]
+    if decoded(path, raw, which)? is .Some(rgb) {
+        let size = image.w * image.h * 3
+        assert rgb.len() == 2 * size
+        for k in 0..2u64 { assert_close(rgb.view_of()[k * size..(k + 1) * size], scrolled(tall, image, which[k] * 6)) }
+    }
+}
+
+test "180 pictures as HEVC" {
+    provide { Cap, std.sys.Host } {
+        film_it(2.0, true)?
+        film_it(3.0, true)?
+    }
+}
+test "180 pictures as H.264" {
+    provide { Cap, std.sys.Host } {
+        film_it(2.0, false)?
+        film_it(3.0, false)?
+    }
+}
+
+// ---- colors ----
+
+const PATCH: u64 = 64
+const PATCHES: [[u8; 4]; 8] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [0, 0, 0, 255], [128, 128, 128, 255], [242, 242, 247, 255], [64, 32, 16, 128]]
+
+/// A row of patches. The last is half transparent, its colors multiplied by alpha or not.
+priv fn patches(is_bgra: bool, is_premul: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..PATCH * 2 {
+        for p in PATCHES {
+            let (r, g, b) = if p[3] == 128 && !is_premul { (128u8, 64u8, 32u8) } else { (p[0], p[1], p[2]) }
+            for _ in 0..PATCH { out.push_bytes(if is_bgra { [b, g, r, p[3]] } else { [r, g, b, p[3]] }) }
+        }
+    }
+    out
+}
+
+test "colors come back as they went in, whichever way" {
+    provide { Cap, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (w, h) = (PATCH * 8, PATCH * 2)
+        for hevc in [true, false] {
+            let e = VideoEncoder.open(0, w, h, VideoOptions { hevc, quality: 0.9 })?
+            defer VideoEncoder.close(move e)
+            e.encode_rgba(patches(false, true), true, at(0), 0)?
+            e.encode_rgba(patches(false, false), false, at(1), 0)?
+            let n: u64 = 2
+            for is_bgra in [false, true] {
+                for is_premul in [false, true] {
+                    let t = Cap.texture_new(0, patches(is_bgra, is_premul), w.to_u32(), h.to_u32(), (w * 4).to_u32(), flag(is_bgra))
+                    assert t != 0
+                    e.encode_texture(t, is_bgra, is_premul, at(n), at(1))?
+                    Cap.texture_free(t)
+                    n += 1
+                }
+            }
+            let (path, raw) = (dir.join("colors.mp4")?, dir.join("raw")?)
+            e.finish_to_file(path)?
+            if decoded(path, raw, [i for i in 0..n])? is .Some(rgb) {
+                assert rgb.len() == n * w * h * 3
+                for i in 0..n {
+                    for k in 0..8u64 {
+                        for c in 0..3u64 {
+                            let got = rgb[((i * h + PATCH) * w + k * PATCH + PATCH / 2) * 3 + c].to_i64()
+                            if (got - PATCHES[k][c].to_i64()).abs() > 2 { assert "picture $i, patch $k, color $c" == "$got" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "what cannot be encoded is refused, and an odd size is rounded up" {
+    provide { Cap, std.sys.Host } {
+        let none = VideoEncoder.open(0, 640, 480, VideoOptions {})?
+        defer VideoEncoder.close(move none)
+        assert (try none.finish_bytes()).err() == .Some(.Muxer)
+        let e = VideoEncoder.open(0, 641, 481, VideoOptions {})?
+        defer VideoEncoder.close(move e)
+        let px: Vec<u8> = Vec.filled(641 * 481 * 4, 200)
+        assert (try e.encode_rgba(px.view_of()[4..], true, 0, 1)).err() == .Some(.Size)
+        e.encode_rgba(px, true, at(5), at(1))?
+        // Not later than the one before.
+        assert (try e.encode_rgba(px, true, at(5), at(1))).err() == .Some(.Native { code: -4 })
+        e.encode_rgba(px, true, at(6), at(1))?
+        let small = Cap.texture_new(0, px, 16, 16, 64, 0)
+        assert (try e.encode_texture(small, false, true, at(7), at(1))).err() == .Some(.Native { code: -1 })
+        Cap.texture_free(small)
+        let film = e.finish_bytes()?
+        let boxes = paint.boxes_of(film)?
+        let track = boxes.find_index({ b => b.kind == "tkhd" }) ?? 0
+        assert std.bytes.load_u32_be(film, boxes[track].to - 8) >> 16 == 642
+        assert std.bytes.load_u32_be(film, boxes[track].to - 4) >> 16 == 482
+        // Closed with work under way.
+        let left = VideoEncoder.open(0, 640, 480, VideoOptions {})?
+        defer VideoEncoder.close(move left)
+        for i in 0..20u64 { left.encode_rgba(px.view_of()[..640 * 480 * 4], true, at(i), at(1))? }
+    }
+}
+
+// ---- films as lists ----
+
+/// The demo's screen, scrolled, with the picture of the demo on it.
+priv fn moved(y: f32) -> Vec<u8> {
+    let ops: Vec<draw.Op> = [
+        .Rect { x: 0.0, y: 0.0, w: 402.0, h: 874.0, radius: 0.0, color: 0xffff_ffff }
+        .Push { id: 0, x: 0.0, y: -y, w: 402.0, h: 874.0, a: 1.0, b: 0.0, c: 0.0, d: 1.0, opacity: 1.0, clip: false, radius: 0.0 }
+    ]
+    for op in draw.demo_screen().ops { ops.push(op.clone()) }
+    ops.push(.Image { x: 100.0, y: 200.0, w: 192.0, h: 128.0, hash: draw.DEMO_IMAGE })
+    ops.push(.Pop)
+    draw.List { width: 402.0, height: 874.0, ops }.encode().into_vec()
+}
+
+test "a film of lists becomes one that plays" {
+    provide { Cap, std.sys.Host } {
+        let pieces: Vec<paint.FilmPiece> = [.Asset { hash: draw.DEMO_IMAGE, is_recipe: false, bytes: draw.demo_image() }]
+        // 0 to 9 move, 10 to 39 stay, 40 is replaced at once, 41 to 44 stay again.
+        for i in 0..10u64 { pieces.push(.Frame { pts_ns: at(i), list: moved(i.to_f32() * 4.0) }) }
+        for i in 10..40u64 { pieces.push(.Repeat { pts_ns: at(i) }) }
+        pieces.push(.Frame { pts_ns: at(40), list: moved(500.0) })
+        pieces.push(.Frame { pts_ns: at(40), list: moved(80.0) })
+        for i in 41..45u64 { pieces.push(.Repeat { pts_ns: at(i) }) }
+        let film = paint.encode_film(paint.Film { head: paint.FilmHead { fps: 60, width: 402.0, height: 874.0 }, pieces })
+        let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (from, path, raw) = (dir.join("film.bldyflm")?, dir.join("film.mp4")?, dir.join("raw")?)
+        std.sys.Fs.write(from, film)?
+        for hevc in [true, false] {
+            let r = renderer()?
+            r.retain_images(Set.new())
+            let count = film_file_to_mp4(from, path, FilmOptions { hevc }) { step, mut to => paint_with(mut r, step, mut to) }?
+            assert count == FilmCount { painted: 11, repeated: 34, length_ns: at(44) + 16_666_666 }
+            if asked("ffprobe", ["-v", "error", "-show_entries", "packet=pts,duration", "-of", "csv=p=0", path.clone()]) is .Some(says) {
+                // Times are 90000ths: 1500 to a picture, 31 of them for the last that moved.
+                let want = ["${i * 1500},${if i == 9 { 46500u64 } else { 1500 }}" for i in 0..10u64]
+                want.push("60000,7500")
+                assert says.trim().replace(" ", "") == std.text.join(want, "\n")
+            }
+            if decoded(path, raw, [0, 9, 10])? is .Some(rgb) {
+                let size: u64 = 804 * 1748 * 3
+                assert rgb.len() == 3 * size
+                for (k, y) in [(0u64, 0.0f32), (1, 36.0), (2, 80.0)] { assert_close(rgb.view_of()[k * size..(k + 1) * size], painted(draw.decode(moved(y))?, 2.0, 0xff)?.pixels) }
+            }
+        }
+    }
+}
+
+/// A film of two pictures with something between them and behind them.
+priv fn short(move between: Vec<paint.FilmPiece>) -> Vec<u8> {
+    let pieces: Vec<paint.FilmPiece> = [.Frame { pts_ns: at(5), list: moved(0.0) }]
+    for p in move between { pieces.push(p) }
+    pieces.push(.Frame { pts_ns: at(8), list: moved(9.0) })
+    paint.encode_film(paint.Film { head: paint.FilmHead { fps: 60, width: 402.0, height: 874.0 }, pieces })
+}
+
+test "a film painted with Metal goes in as textures" {
+    provide { Cap, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("film.mp4")?
+        let film = short([.Repeat { pts_ns: at(6) }])
+        let gray: Vec<u8> = Vec.filled(402 * 874 * 4, 128)
+        for (w, h) in [(402u32, 874u32), (401, 874)] {
+            let texture = Cap.texture_new(0, gray, w, h, w * 4, 0)
+            let count: Option<FilmCount> = try film_to_mp4(film, path, FilmOptions { scale: 1.0 }) { _, mut _ => Painted.Texture { texture, is_bgra: false, is_premul: true } }
+            Cap.texture_free(texture)
+            // The second is not as large as the film.
+            if w == 402 { assert count == .Some(FilmCount { painted: 2, repeated: 1, length_ns: at(8) + 16_666_666 - at(5) }) } else { assert count is .None }
+        }
+        assert paint.boxes_of(std.sys.Fs.read(path)?)?.any({ b => b.kind == "hvc1" })
+    }
+}
+
+test "a broken film is an error, and leaves no file" {
+    provide { Cap, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("film.mp4")?
+        let whole = short([])
+        let empty = whole.view_of()[..20].to_vec()
+        let other = short([.Frame { pts_ns: at(6), list: draw.List { width: 9.0, height: 9.0, ops: [] }.encode().into_vec() }])
+        let films: Vec<Vec<u8>> = [
+            []
+            whole.view_of()[..12].to_vec()
+            empty.clone()
+            whole.view_of()[..whole.len() - 1].to_vec()
+            // Back in time, a list that is none, and one of another size.
+            short([.Repeat { pts_ns: at(4) }])
+            short([.Frame { pts_ns: at(6), list: [1, 2, 3] }])
+            other.clone()
+        ]
+        for film in films {
+            let r = draw.Renderer.new()
+            let count: Option<FilmCount> = try film_to_mp4(film, path, FilmOptions { scale: 1.0 }) { step, mut to => paint_with(mut r, step, mut to) }
+            assert count is .None
+        }
+        let recipe = short([.Asset { hash: 1, is_recipe: true, bytes: [] }])
+        let r = draw.Renderer.new()
+        let count: Option<FilmCount> = try film_to_mp4(recipe, path, FilmOptions { scale: 1.0 }) { step, mut to => paint_with(mut r, step, mut to) }
+        assert count is .None
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+// ---- screenshots ----
+
+/// That a PNG of ours holds what `draw` would have written.
+priv fn same(i: draw.Image, png: [u8]) -> bool fails { draw.Malformed } {
+    let (ours, theirs) = (draw.read_png(png)?, draw.read_png(draw.write_png(i.pixels, i.w, i.h))?)
+    ours.w == i.w && ours.h == i.h && ours.pixels == theirs.pixels
+}
+/// Red and blue the other way around.
+priv fn turned(px: [u8]) -> Vec<u8> {
+    let out = px.to_vec()
+    for i in 0..out.len() / 4 { out.swap(i * 4, i * 4 + 2) }
+    out
+}
+priv fn texture_png(px: [u8], w: u64, h: u64, is_bgra: bool, is_premul: bool) -> Vec<u8> needs { Cap } fails { CaptureError } {
+    let t = Cap.texture_new(0, px, w.to_u32(), h.to_u32(), (w * 4).to_u32(), flag(is_bgra))
+    let out = try encode_png_texture(t, is_bgra, is_premul)
+    Cap.texture_free(t)
+    (move out)?
+}
+
+test "a fast PNG has the pixels of a slow one" {
+    provide { Cap, std.sys.Host } {
+        let i = painted(draw.demo_screen(), 3.0, 0xff)?
+        assert i.w == 1206 && i.h == 2622
+        let began = std.perf.now_ns()
+        let png = encode_png_fast(i.pixels, i.w, i.h, false, true)?
+        let ours = std.perf.now_ns() - began
+        let theirs = draw.write_png(i.pixels, i.w, i.h)
+        std.sys.Stdio.eprintln("one ${i.w}x${i.h} PNG: ${ours / 1000} us, ${png.len() / 1024} KB; draw.write_png ${(std.perf.now_ns() - began - ours) / 1000} us in this build, ${theirs.len() / 1024} KB")
+        assert same(i, png)?
+        // Opaque, so there is no alpha in it.
+        assert png[25] == 2
+        assert draw.read_png(png)?.pixels == i.pixels
+        assert encode_png_fast(turned(i.pixels), i.w, i.h, true, true)? == png
+        let began = std.perf.now_ns()
+        let gpu = texture_png(i.pixels, i.w, i.h, false, true)?
+        std.sys.Stdio.eprintln("from a texture: ${(std.perf.now_ns() - began) / 1000} us, ${gpu.len() / 1024} KB")
+        assert same(i, gpu)?
+        assert texture_png(turned(i.pixels), i.w, i.h, true, true)? == gpu
+        // A decoder that is not ours, which looks at the checksums.
+        let dir = std.r#test.TempDir.with_prefix("bloody-capture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for p in [png.clone(), gpu.clone()] {
+            let path = dir.join("one.png")?
+            std.sys.Fs.write(path, p)?
+    let _ = asked("ffmpeg", ["-v", "error", "-err_detect", "crccheck+explode", "-i", path.clone(), "-f", "null", "-"])
+        }
+    }
+}
+
+test "PNGs with transparency, of all widths, and of noise" {
+    provide { Cap, std.sys.Host } {
+        let clear = painted(draw.List { width: 402.0, height: 874.0, ops: draw.demo().ops[1..].to_vec() }, 1.0, 0)?
+        for png in [encode_png_fast(clear.pixels, clear.w, clear.h, false, true)?, texture_png(clear.pixels, clear.w, clear.h, false, true)?] {
+            assert png[25] == 6
+            assert same(clear, png)?
+        }
+        // Every color with every alpha, also ones that cannot be: brighter than their alpha.
+        let seed: u64 = 7
+        for w in [1u64, 2, 5, 15, 16, 17, 33, 100, 257] {
+            let px: Vec<u8> = []
+            for _ in 0..w * 61 * 4 {
+                // A linear congruential generator; the high bits are the good ones.
+                seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1)
+                px.push((seed >> 56).to_u8())
+            }
+            for i in 0..w * 61 { if i % 3 == 0 { px[i * 4 + 3] = if i % 2 == 0 { 0 } else { 255 } } }
+            let i = draw.Image { w, h: 61, pixels: px }
+            let png = encode_png_fast(i.pixels, w, 61, false, true)?
+            assert same(i, png)?
+            assert same(i, texture_png(i.pixels, w, 61, false, true)?)?
+            assert encode_png_fast(turned(i.pixels), w, 61, true, true)? == png
+            // Colors that are not multiplied come back as they are: reading multiplies them.
+            draw.unmultiply(mut i.pixels)
+            assert draw.read_png(encode_png_fast(i.pixels, w, 61, false, false)?)?.pixels == draw.read_png(png)?.pixels
+        }
+        assert (try encode_png_fast([1, 2, 3], 1, 1, false, true)).err() == .Some(.Size)
+    }
+}
+
+test "200 screenshots of a phone at once" {
+    provide { Cap, std.sys.Host } {
+        let i = painted(draw.demo_screen(), 3.0, 0xff)?
+        let tall = doubled(i)
+        let images: Vec<PngImage> = []
+        for k in 0..200u64 { images.push(PngImage { pixels: scrolled(tall, i, k * 13), width: i.w, height: i.h, is_bgra: false, is_premul: true }) }
+        let best = std.u64.MAX
+        for _ in 0..3u32 {
+            let began = std.perf.now_ns()
+            let out = encode_png_batch(images)?
+            let took = std.perf.now_ns() - began
+            best = std.num.min(best, took)
+            std.sys.Stdio.eprintln("200 PNGs of ${i.w}x${i.h}: ${took / 1_000_000} ms")
+            assert out.len() == 200
+            for k in [0u64, 101, 199] { assert draw.read_png(out[k])?.pixels.view_of() == images[k].pixels }
+        }
+        // The aim is half a second. Other work on the machine gets some room.
+        assert best < 2_000_000_000
+    }
+}
