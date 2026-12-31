@@ -106,7 +106,8 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
   its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
   Servers also look at dates and at numbers that are to be used once. So with `BLOODY_HOST_LOOPBACK=1` the app's date
   is this machine's, unless `BLOODY_NOW` says another: it is put right at every fork and before every act, for the clock
-  of a phone nobody touches stands still. Both the first launch and each fork draw fresh random numbers; with `BLOODY_SEED` they depend
+  of a phone nobody touches stands still. Then the phone is in this machine's time zone, too (`TZ`, or `/etc/localtime`), so
+  that "today" is the same day for both; otherwise it is in GMT. Both the first launch and each fork draw fresh random numbers; with `BLOODY_SEED` they depend
   only on that and on which fork it is.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
