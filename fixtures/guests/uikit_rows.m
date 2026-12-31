@@ -16,6 +16,13 @@
 - (UICollectionViewLayoutAttributes *)preferredLayoutAttributesFittingAttributes:(UICollectionViewLayoutAttributes *)a;
 @end
 
+@interface UICollectionViewCompositionalLayout (Rows)
+- (instancetype)initWithSection:(NSCollectionLayoutSection *)s;
+@end
+@interface UICollectionView (Rows)
+- (void)reconfigureItemsAtIndexPaths:(NSArray<NSIndexPath *> *)paths;
+@end
+
 @interface Resized : UICollectionViewLayoutInvalidationContext
 @end
 @implementation Resized
@@ -83,12 +90,13 @@
 
 @interface Source : NSObject <UICollectionViewDataSource>
 @property (nonatomic) NSInteger count;
+@property (nonatomic) CGFloat first;
 @end
 @implementation Source
 - (NSInteger)collectionView:(UICollectionView *)c numberOfItemsInSection:(NSInteger)s { return self.count; }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)c cellForItemAtIndexPath:(NSIndexPath *)p {
     Row *r = [c dequeueReusableCellWithReuseIdentifier:@"r" forIndexPath:p];
-    r.wants = 50 + p.item % 2 * 20;
+    r.wants = p.item == 0 && self.first > 0 ? self.first : 50 + p.item % 2 * 20;
     return r;
 }
 @end
@@ -132,6 +140,18 @@ static void say(const char *what, UICollectionView *c) {
     c.collectionViewLayout = [Stack new];
     c.contentOffset = CGPointMake(0, 0);
     say("another layout", c);
+    // A row that is set up again while it is out of sight has its new height when it comes back.
+    NSCollectionLayoutSize *size = [NSCollectionLayoutSize sizeWithWidthDimension:[NSCollectionLayoutDimension fractionalWidthDimension:1] heightDimension:[NSCollectionLayoutDimension estimatedDimension:60]];
+    NSCollectionLayoutGroup *group = [NSCollectionLayoutGroup horizontalGroupWithLayoutSize:size subitems:@[[NSCollectionLayoutItem itemWithLayoutSize:size]]];
+    c.collectionViewLayout = [[UICollectionViewCompositionalLayout alloc] initWithSection:[NSCollectionLayoutSection sectionWithGroup:group]];
+    say("measured", c);
+    c.contentOffset = CGPointMake(0, 1000);
+    [c layoutIfNeeded];
+    s.first = 200;
+    [c reconfigureItemsAtIndexPaths:@[[NSIndexPath indexPathForItem:0 inSection:0]]];
+    [c layoutIfNeeded];
+    c.contentOffset = CGPointMake(0, 0);
+    say("grown out of sight", c);
     exit(0);
 }
 @end
