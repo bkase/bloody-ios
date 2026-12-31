@@ -198,7 +198,7 @@ want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains i
 - `daemon.blood` is `bloody daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
   frozen, and passes requests on. Every phone is a fork of that or of another phone, in a process of its own, so a
   crash ends one phone and not the test, and a test can hold several. Named snapshots in it are for tests in other
-  processes to begin from, at the same time. An app gets 20 seconds of computing for an act.
+  processes to begin from, at the same time. An app gets 40 seconds of computing for an act.
 - `hand.blood` does one `nav.Act` to the app in its process and lets it come to rest. `bloody stress … play`
   uses it as well.
 - `semtree.blood` puts together what is on the screen: SwiftUI's layers, UIKit's views, elements that a view only
