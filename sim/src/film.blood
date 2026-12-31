@@ -4,10 +4,13 @@
 ///
 ///     ffmpeg -f rawvideo -pixel_format rgba -video_size 804x1748 -framerate 30 -i PIPE film.mp4
 ///
+/// Or, with [[begin_lists]], what is on the screen goes there as it is, for somebody else to draw: see
+/// docs/PROTOCOL.md.
+///
 /// It is as smooth as the app would be on a phone, however long each picture takes us to draw.
 namespace film
 
-const PER_SECOND: u64 = 30
+pub const PER_SECOND: u64 = 30
 /// Pixels to a point.
 const SCALE: f32 = 2.0
 /// How long a finger can still be seen after it went up, and how large it is.
@@ -27,18 +30,59 @@ const SHOWED: u64 = 40
 const FINGERS: u64 = 48
 const FINGER_BYTES: u64 = 24
 const GOES: u64 = 16
-const BYTES: u64 = FINGERS + 2 * FINGER_BYTES
+/// Pictures for each second.
+const RATE: u64 = FINGERS + 2 * FINGER_BYTES
+/// 1 for drawings instead of pixels. Then `PIXELS` and `SIZE` are the last list, and this what was sent
+/// of its pictures, see [[images.Outbox.write]]: where, and how many bytes.
+const LISTS: u64 = RATE + 8
+const SENT: u64 = RATE + 16
+const SENT_SIZE: u64 = RATE + 24
+/// 1 once somebody does not take what we write.
+const BROKEN: u64 = RATE + 32
+const BYTES: u64 = RATE + 40
+
+/// What such a film starts with, and its parts.
+pub const MARK: str = "BLDYFLM1"
+pub const ASSET: u8 = 1
+pub const FRAME: u8 = 2
+pub const REPEAT: u8 = 3
 
 /// Begins to film into a file or pipe.
-pub fn begin(path: str) -> bool needs { std.Unsafe, k.Sys } {
+pub fn begin(path: str) -> bool needs { std.Unsafe, k.Sys } { open(path, PER_SECOND) != 0 }
+priv fn open(path: str, rate: u64) -> u64 needs { std.Unsafe, k.Sys } {
     // To write, made if it is not there, emptied if it is.
     let fd = k.open_file(path, if std.os.target() is .MacOs { 0x601 } else { 0x241 }, 0x1b4)
-    if fd < 0 { return false }
+    if fd < 0 { return 0 }
     let b = heap.zalloc(BYTES)
     k.w64(b + FD, fd.to_u64())
     k.w64(b + BEGAN, sched.now())
+    k.w64(b + RATE, rate)
     k.w64(world.FILM, b)
-    true
+    b
+}
+/// Begins to film drawings, so many each second, and not pixels.
+pub fn begin_lists(path: str, fps: u32) -> bool needs { std.Unsafe, k.Sys } {
+    let rate = std.num.max(fps, 1)
+    let b = open(path, rate.to_u64())
+    if b == 0 { return false }
+    k.w64(b + LISTS, 1)
+    keep(b + SENT, (images.Outbox { wants: images.RECIPES }).write())
+    let head = std.bytes.Bytes.new()
+    head.push_str(MARK)
+    head.push_u32_le(rate)
+    for v in [toolkit.WIDTH, toolkit.HEIGHT] { head.push_u32_le(v.to_f32().to_bits()) }
+    write(b, head)
+}
+/// Ends the film. False if not all of it could be written.
+pub fn end() -> bool needs { std.Unsafe, k.Sys } {
+    let b = k.r64(world.FILM)
+    if b == 0 { return false }
+    k.w64(world.FILM, 0)
+    let closed = k.Sys.close(k.r64(b + FD).to_i32()) == 0
+    let whole = closed && k.r64(b + BROKEN) == 0
+    for at in [PIXELS, SENT] { heap.free(k.r64(b + at)) }
+    heap.free(b)
+    whole
 }
 
 pub fn is_on() -> bool needs { std.Unsafe } { k.r64(world.FILM) != 0 }
@@ -47,10 +91,10 @@ pub fn is_on() -> bool needs { std.Unsafe } { k.r64(world.FILM) != 0 }
 pub fn pass(then: u64) needs { std.Unsafe, k.Sys, k.Call } {
     let b = k.r64(world.FILM)
     while b != 0 {
-        let due = k.r64(b + BEGAN) + k.r64(b + TAKEN) * 1_000_000_000 / PER_SECOND
+        let due = k.r64(b + BEGAN) + k.r64(b + TAKEN) * 1_000_000_000 / k.r64(b + RATE)
         if due > then { break }
         if due > sched.now() { sched.run(due) }
-        take(b)
+        if k.r64(b + LISTS) != 0 { take_list(b, due - k.r64(b + BEGAN)) } else { take(b) }
         k.w64(b + TAKEN, k.r64(b + TAKEN) + 1)
     }
     sched.run(then)
@@ -76,13 +120,7 @@ pub fn finger(mut ops: Vec<draw.Op>, at_x: f64, at_y: f64, part: f64) {
 priv fn take(b: u64) needs { std.Unsafe, k.Sys } {
     let list = layer.picture()
     let files = images.shown(list.ops)
-    for i in 0..2u64 {
-        let at = b + FINGERS + i * FINGER_BYTES
-        let goes = k.r64(at + GOES)
-        if goes <= sched.now() { continue }
-        let part = if goes == world.FOREVER { 1.0 } else { (goes - sched.now()).to_f64() / FADES.to_f64() }
-        finger(mut list.ops, k.rf64(at), k.rf64(at + 8), part)
-    }
+    fingers(b, mut list.ops)
     let now = sum(list.encode().into_vec())
     if k.r64(b + PIXELS) == 0 || now != k.r64(b + SHOWED) {
         let r = fonts.own_renderer(list.ops, files)
@@ -95,12 +133,69 @@ priv fn take(b: u64) needs { std.Unsafe, k.Sys } {
         k.put_bytes(k.r64(b + PIXELS), m.pixels)
         k.w64(b + SHOWED, now)
     }
-    let sent: u64 = 0
-    while sent < k.r64(b + SIZE) {
-        let n = k.Sys.write(k.r64(b + FD).to_i32(), k.r64(b + PIXELS) + sent, k.r64(b + SIZE) - sent)
-        if n <= 0 { return }
-        sent += n.to_u64()
+    let _ = write_from(b, k.r64(b + PIXELS), k.r64(b + SIZE))
+}
+priv fn fingers(b: u64, mut ops: Vec<draw.Op>) needs { std.Unsafe } {
+    for i in 0..2u64 {
+        let at = b + FINGERS + i * FINGER_BYTES
+        let goes = k.r64(at + GOES)
+        if goes <= sched.now() { continue }
+        let part = if goes == world.FOREVER { 1.0 } else { (goes - sched.now()).to_f64() / FADES.to_f64() }
+        finger(mut ops, k.rf64(at), k.rf64(at + 8), part)
     }
+}
+
+/// The same as a drawing, after the pictures in it that have not been sent yet.
+priv fn take_list(b: u64, at: u64) needs { std.Unsafe, k.Sys } {
+    let list = layer.picture()
+    let box = images.read_outbox(k.bytes(k.r64(b + SENT), k.r64(b + SENT_SIZE)))
+    for one in box.prepare(mut list.ops) {
+        let recipe = !one.recipe.is_empty()
+        let bytes = if recipe { one.recipe } else { one.file }
+        let head = std.bytes.Bytes.new()
+        head.push_byte(ASSET)
+        head.push_u64_le(one.hash)
+        head.push_byte(if recipe { 1 } else { 0 })
+        head.push_u32_le(bytes.len().to_u32())
+        let _ = write(b, head) && write(b, bytes)
+    }
+    keep(b + SENT, box.write())
+    fingers(b, mut list.ops)
+    let now = list.encode().into_vec()
+    let head = std.bytes.Bytes.new()
+    let same = k.r64(b + PIXELS) != 0 && now == k.bytes(k.r64(b + PIXELS), k.r64(b + SIZE))
+    head.push_byte(if same { REPEAT } else { FRAME })
+    head.push_u64_le(at)
+    if !same {
+        head.push_u32_le(now.len().to_u32())
+        head.push_bytes(now)
+        keep(b + PIXELS, now)
+    }
+    let _ = write(b, head)
+}
+/// Keeps bytes in the app's memory, instead of those that are there: where is at `at`, and how many after that.
+priv fn keep(at: u64, bytes: [u8]) needs { std.Unsafe, k.Sys } {
+    heap.free(k.r64(at))
+    let new = heap.alloc(std.num.max(bytes.len(), 1))
+    k.put_bytes(new, bytes)
+    k.w64(at, new)
+    k.w64(at + 8, bytes.len())
+}
+
+priv fn write(b: u64, bytes: [u8]) -> bool needs { std.Unsafe, k.Sys } {
+    let at = heap.alloc(std.num.max(bytes.len(), 1))
+    k.put_bytes(at, bytes)
+    let done = write_from(b, at, bytes.len())
+    heap.free(at)
+    done
+}
+priv fn write_from(b: u64, at: u64, size: u64) -> bool needs { std.Unsafe, k.Sys } {
+    let sent: u64 = 0
+    while sent < size && k.r64(b + BROKEN) == 0 {
+        let n = k.Sys.write(k.r64(b + FD).to_i32(), at + sent, size - sent)
+        if n <= 0 { k.w64(b + BROKEN, 1) } else { sent += n.to_u64() }
+    }
+    sent == size
 }
 
 /// A number that is another one for other bytes, as good as always.

@@ -430,6 +430,10 @@ int bloody_mac_set_nocldwait(void) {
     return sigaction(SIGCHLD, &act, NULL);
 }
 
+// What macOS calls the quality of service of a thread: that of what somebody interacts with, or the usual one.
+extern int pthread_set_qos_class_self_np(unsigned int qos, int less);
+void bloody_mac_come_first(int on) { (void)pthread_set_qos_class_self_np(on ? 0x21 : 0x15, 0); }
+
 void bloody_mac_die_trap(void) { (void)raise(SIGABRT); }
 
 // Whether somebody has a handler for what `bloody_mac_die_trap` does.
