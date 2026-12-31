@@ -251,8 +251,8 @@ Use your own build command and source folder in the same way.
 ### Run its tests
 
 `./build/bloody xctest MyApp.app MyTests.xctest` runs a bundle of XCTest's that Xcode built for a simulator: `--list`,
-`--only Class/test`, `--skip`, and `--json` for programs. Tests that drive the app (`XCUIApplication`) load, but cannot
-reach it yet.
+`--only Class/test`, `--skip`, and `--json` for programs. UI tests (`XCUIApplication`) drive the app in a
+`bloody daemon`: they find elements, tap, drag, type and take screenshots.
 
 ### See what is missing
 
