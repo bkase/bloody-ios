@@ -1,0 +1,150 @@
+/// Assets that the app loads itself: `AVAssetResourceLoader`. One whose URL has a scheme that nobody else knows is asked of the
+/// loader's delegate, on the loader's queue, in pieces as AVFoundation does: first what it is and how long, together with two
+/// bytes; then the beginning; then, if the description of a film is not there, where that is; and once a player has
+/// it, all the rest.
+///
+/// Whoever wants to know something of such an asset waits for the description, as with any other that is not there yet. A player
+/// has it looked at elsewhere and goes on without.
+namespace kits.film
+
+/// So much is read at first. A film's boxes begin there, and often its description is in it.
+const FIRST_PIECE: u64 = 0x1_0000
+/// The delegate has said that it will answer; that may still take so long.
+const ANSWERS_BY: u64 = 60_000_000_000
+/// A film's description is no longer than this, whatever its box says.
+const MOST_WORDS: u64 = 0x400_0000
+
+/// Is an asset one that its loader's delegate has to be asked for?
+priv fn is_app_s(a: u64) -> bool needs { guest.App } {
+    if get(a, "_url") == 0 || !kits.objects.has(a, "resourceLoader") || get(a, "resourceLoader") == 0 || get(get(a, "resourceLoader"), "delegate") == 0 { return false }
+    let scheme = foundation.text(guest.tell(get(a, "_url"), "scheme", []))
+    scheme != "file" && scheme != "http" && scheme != "https"
+}
+
+/// A request for `n` bytes from `from` on, or for all from there. Retained.
+priv fn new_loading(a: u64, from: u64, n: u64, to_end: bool, first: bool) -> u64 needs { guest.App } {
+    let r = kits.objects.new("AVAssetResourceLoadingRequest")
+    put(r, "request", guest.tell(part.class("NSURLRequest"), "requestWithURL:", [get(a, "_url")]))
+    put(r, "_loader", get(a, "resourceLoader"))
+    if first {
+        let info = kits.objects.new("AVAssetResourceLoadingContentInformationRequest")
+        put(r, "contentInformationRequest", info)
+        objc.release(info)
+    }
+    let d = kits.objects.new("AVAssetResourceLoadingDataRequest")
+    put(d, "requestedOffset", from)
+    put(d, "currentOffset", from)
+    put(d, "requestedLength", n)
+    put(d, "requestsAllDataToEndOfResource", if to_end { 1 } else { 0 })
+    put(r, "dataRequest", d)
+    objc.release(d)
+    let queue = get(get(a, "resourceLoader"), "delegateQueue")
+    dispatch.async_function(if queue == 0 { dispatch.main_queue() } else { queue }, address(.AskLoader), objc.retain(r))
+    r
+}
+
+/// On the loader's queue: gives a request to the delegate.
+priv fn ask_loader(r: u64) needs { guest.App } {
+    let loader = get(r, "_loader")
+    let d = get(loader, "delegate")
+    let message = "resourceLoader:shouldWaitForLoadingOfRequestedResource:"
+    let waits = d != 0 && objc.answers(d, objc.sel(message)) && flagged(guest.tell(d, message, [loader, r]))
+    if !waits && get(r, "finished") == 0 { finish_loading(r, kits.objects.error(FOUNDATION, -11828, "Cannot Open")) }
+    objc.release(r)
+}
+priv fn flagged(x: u64) -> bool { x & 0xff != 0 }
+
+/// The app has said all it has to say. Only the first time counts.
+priv fn finish_loading(r: u64, e: u64) needs { guest.App } {
+    if get(r, "finished") != 0 { return }
+    put(r, "_failure", e)
+    put(r, "finished", 1)
+    let _ = sched.wake(r, world.FOREVER)
+}
+priv fn take_data(d: u64, data: u64) needs { guest.App } {
+    if get(d, "_keeps") != 0 {
+        if get(d, "_data") == 0 {
+            let all = foundation.new_mutable_data(0)
+            put(d, "_data", all)
+            objc.release(all)
+        }
+        let _ = guest.tell(get(d, "_data"), "appendData:", [data])
+    }
+    put(d, "currentOffset", get(d, "currentOffset") + guest.tell(data, "length", []))
+}
+
+/// What came of a request, once it is over. The request itself is for the caller to release.
+priv fn loaded(r: u64) -> Result<Vec<u8>, u64> needs { guest.App } {
+    let by = sched.now() + ANSWERS_BY
+    while get(r, "finished") == 0 && sched.now() < by { let _ = sched.block(r, by) }
+    if get(r, "finished") == 0 { return .Err(kits.objects.error(NET, -1001, "The request timed out.")) }
+    if get(r, "_failure") != 0 { return .Err(get(r, "_failure")) }
+    .Ok(if get(get(r, "dataRequest"), "_data") == 0 { [] } else { foundation.data_bytes(get(get(r, "dataRequest"), "_data")) })
+}
+/// Asks for a piece and waits for it.
+priv fn piece(a: u64, from: u64, n: u64) -> Result<Vec<u8>, u64> needs { guest.App } {
+    let r = new_loading(a, from, n, false, false)
+    put(get(r, "dataRequest"), "_keeps", 1)
+    let got = loaded(r)
+    if got is .Err(e) { let _ = objc.autorelease(objc.retain(e)) }
+    objc.release(r)
+    got
+}
+
+/// What an asset of the app's is described by: a film's own description, or all of anything else. Waits for it.
+priv fn describe(a: u64) -> Result<Vec<u8>, u64> needs { guest.App } {
+    let r = objc.autorelease(new_loading(a, 0, 2, false, true))
+    if loaded(r) is .Err(e) { return .Err(e) }
+    let length = get(get(r, "contentInformationRequest"), "contentLength")
+    if length == 0 { return .Err(kits.objects.error(FOUNDATION, -11828, "Cannot Open")) }
+    put(a, "_bytes", length)
+    let start = match piece(a, 0, std.num.min(length, FIRST_PIECE)) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    if media.is_film(start) {
+        let (at, size) = (0u64, 0u64)
+        let head = start.clone()
+        // From box to box, wherever they are.
+        while at + 8 <= length {
+            if at + 16 > start.len() { head = match piece(a, at, std.num.min(length - at, 16)) { .Ok(b) => b, .Err(e) => return .Err(e) } } else { head = start[at..(at + 16)].to_vec() }
+            let .Some((name, n)) = media.box_head(head, length - at) else { break }
+            if name == "moov" {
+                size = n
+                break
+            }
+            at += n
+        }
+        if size == 0 || size > MOST_WORDS { return .Err(kits.objects.error(FOUNDATION, -11828, "Cannot Open")) }
+        if at + size <= start.len() { return .Ok(start[at..(at + size)].to_vec()) }
+        return piece(a, at, size)
+    }
+    if start.len() >= length { return .Ok(start) }
+    let more = match piece(a, start.len(), length - start.len()) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    start.push_bytes(more)
+    .Ok(start)
+}
+
+/// A player's item goes on when its asset is known, which somebody finds out who can wait.
+priv fn find_out(i: u64) needs { guest.App } {
+    let a = get(i, "asset")
+    know(a)
+    // The player reads on from there; that nobody waits for.
+    if get(a, "_known") == LOOKED && get(a, "_bytes") != 0 { objc.release(new_loading(a, 0, get(a, "_bytes"), true, false)) }
+    dispatch.async_function(dispatch.main_queue(), address(.Ready), i)
+}
+
+/// Looks at an asset of the app's, once: whoever comes while somebody else does waits for them, except on the main thread, which
+/// the app may need to answer.
+priv fn look_with_loader(a: u64) -> Option<Vec<u8>> needs { guest.App } {
+    if get(a, "_asking") != 0 {
+        if sched.current() == world.THREADS { return .None }
+        while get(a, "_known") == 0 { let _ = sched.block(a, world.FOREVER) }
+        return .None
+    }
+    put(a, "_asking", 1)
+    match describe(a) {
+        .Ok(b) => .Some(b)
+        .Err(e) => {
+            lost(a, e)
+            .None
+        }
+    }
+}
