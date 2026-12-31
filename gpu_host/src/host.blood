@@ -1,0 +1,772 @@
+/// Drawing phones with the graphics card.
+///
+///     let h = gpu_host.Host.open(false) ?? { ...no card... }
+///     h.font(0, file)
+///     h.draw([gpu_host.Shot { list, scale: 3.0, background: 0xff, to: .Slice { tier: 4, slice: 0 } }])
+///     let ticket = h.commit(0)
+///
+/// [[Host.draw]] turns lists into plans (`paint.plan`), plans into items (`pack.blood`), and lays the steps of
+/// all phones side by side, so that a hundred of them take little more passes than one. A list that no plan can
+/// be made of is drawn by `draw`, on all processors, and its pixels put into the same place.
+///
+/// Everything that is drawn goes to scratch pages first, and from there to where it is kept. Masks of letters,
+/// shadows and paths come from `draw/src/masks.blood`, each once, and stay on pages of an atlas.
+namespace gpu_host
+
+/// The card, see `native/mac_gpu.h`. Shareable: the thread that owns the [[Host]] may be any.
+pub shareable extern service Gpu {
+    fn open() -> u64 = "bloody_gpu_open";
+    fn close(gpu: u64) = "bloody_gpu_close";
+    fn device_ptr(gpu: u64) -> u64 = "bloody_gpu_device_ptr";
+    fn queue_ptr(gpu: u64) -> u64 = "bloody_gpu_queue_ptr";
+    fn phone_texture(gpu: u64, slot: u32) -> u64 = "bloody_gpu_get_phone_texture";
+    fn texture(gpu: u64, kind: u32, w: u32, h: u32) -> u32 = "bloody_gpu_texture";
+    fn adopt_texture(gpu: u64, texture: u64) -> u32 = "bloody_gpu_adopt_texture";
+    fn drop_texture(gpu: u64, number: u32) = "bloody_gpu_drop_texture";
+    fn lod_reserve(gpu: u64, tier: u32, w: u32, h: u32, slices: u32) -> u32 = "bloody_gpu_lod_reserve";
+    fn corner_tables(gpu: u64, tables: [u16], n: u32) = "bloody_gpu_corner_tables";
+    fn submit(gpu: u64, drawable: u64, words: [u32], items: [u32], extras: [f32], bytes: [u8]) -> u64 = "bloody_gpu_submit";
+    fn wait(gpu: u64, ticket: u64) -> f64 = "bloody_gpu_wait";
+    fn read(gpu: u64, number: u32, slice: u32, x: u32, y: u32, w: u32, h: u32, mut out: [u8]) -> u32 = "bloody_gpu_read";
+    fn diff_rgba(gpu: u64, a: [u8], b: [u8], w: u32, h: u32, at: [u32], mut out: [u64]) -> u32 = "bloody_gpu_diff_rgba";
+}
+
+// ---- masks and pictures ----
+
+const ATLAS: u32 = 2048
+/// Masks and pictures with textures of their own, those too large for the atlas, take at most so many bytes
+/// beyond what the last frame needs.
+const LOOSE_BYTES: u64 = 256_000_000
+/// Rows of the texture with the colors of gradients.
+const RAMPS: u32 = 256
+/// Places of letters that are remembered; then we start over.
+const MOST_RUNS: u64 = 16384
+
+/// One mask of a line of text, counted from the whole pixel the line begins at.
+@derive(Copy)
+priv struct Letters {
+    key: u64
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    is_rgba: bool
+    /// Only the alpha counts, for a picture; for letters there is nothing here.
+    color: u32
+    spot: Spot
+}
+
+/// The masks of a line, and the batch in which they were last seen to be there: as long as that goes on,
+/// nobody takes their places.
+priv struct Run {
+    last: u64
+    all: Vec<Letters>
+}
+
+@derive(Copy)
+priv struct Loose {
+    spot: Spot
+    bytes: u64
+    last: u64
+}
+
+/// A path's mask, counted from the whole pixel its matrix leads to.
+@derive(Copy)
+priv struct Shape {
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+}
+
+/// A shadow without its middle.
+@derive(Copy)
+priv struct Shade {
+    key: u64
+    w: u32
+    h: u32
+    cut_x: i32
+    cut_y: i32
+}
+
+/// Somebody else's texture, shown wherever a list has the picture `hash`.
+@derive(Copy)
+priv struct Outside {
+    texture: u32
+    w: u32
+    h: u32
+}
+
+struct Store {
+    gpu: u64
+    renderer: draw.Renderer
+    masks: paint.AtlasPacker = paint.AtlasPacker.new(ATLAS, 8)
+    pictures: paint.AtlasPacker = paint.AtlasPacker.new(ATLAS, 8)
+    mask_pages: Vec<u32> = []
+    picture_pages: Vec<u32> = []
+    loose: Map<u64, Loose> = Map.new()
+    loose_bytes: u64 = 0
+    runs: Map<u64, Run> = Map.new()
+    shapes: Map<u64, Shape> = Map.new()
+    shades: Map<u64, Shade> = Map.new()
+    held: draw.MaskCache = draw.MaskCache.new()
+    ramp_texture: u32 = 0
+    ramp_rows: Map<u64, u32> = Map.new()
+    ramp_keys: Vec<(u64, u64)> = []
+    outside: Map<u64, Outside> = Map.new()
+    /// Counts batches: what was used in this one has to stay.
+    now: u64 = 1
+}
+
+/// The place of a mask or picture that is there already.
+fn Store.find(mut s: Store, key: u64, w: u32, h: u32, is_rgba: bool) -> Option<Spot> {
+    let at: Option<paint.AtlasRect> = if is_rgba { s.pictures.lookup(key) } else { s.masks.lookup(key) }
+    if at is .Some(_) {
+        let a = (if is_rgba { try s.pictures.acquire(key, w, h, s.now) } else { try s.masks.acquire(key, w, h, s.now) }).ok() ?? return .None
+        let page = a.at.page.to_u64()
+        return .Some(Spot { texture: if is_rgba { s.picture_pages[page] } else { s.mask_pages[page] }, x: a.at.x, y: a.at.y, w: a.at.w, h: a.at.h })
+    }
+    if s.loose.lookup(key) is .Some(l) {
+        if l.last != s.now { s.loose.insert(key, Loose { last: s.now, ..l }) }
+        return .Some(l.spot)
+    }
+    .None
+}
+
+/// Gives a mask (one byte for each pixel) or picture (four) a place, and has it brought there.
+fn Store.put(mut s: Store, mut p: Program, key: u64, w: u32, h: u32, is_rgba: bool, pixels: [u8]) -> Option<Spot> needs { Gpu } {
+    let each: u32 = if is_rgba { 4 } else { 1 }
+    if w == 0 || h == 0 || pixels.len() < w.to_u64() * h.to_u64() * each.to_u64() { return .None }
+    // Large ones would leave no room for others on a page.
+    if w <= ATLAS / 2 && h <= ATLAS / 2 {
+        let a = if is_rgba { try s.pictures.acquire(key, w, h, s.now) } else { try s.masks.acquire(key, w, h, s.now) }
+        if a.ok() is .Some(a) {
+            let page = a.at.page.to_u64()
+            let pages = if is_rgba { s.picture_pages.len() } else { s.mask_pages.len() }
+            if page >= pages {
+                let t = Gpu.texture(s.gpu, if is_rgba { RGBA8 } else { R8 }, ATLAS, ATLAS)
+                if is_rgba { s.picture_pages.push(t) } else { s.mask_pages.push(t) }
+            }
+            let texture = if is_rgba { s.picture_pages[page] } else { s.mask_pages[page] }
+            if texture == 0 { return .None }
+            p.upload(texture, 0, a.at.x, a.at.y, w, h, w * each, pixels)
+            return .Some(Spot { texture, x: a.at.x, y: a.at.y, w, h })
+        }
+    }
+    let texture = Gpu.texture(s.gpu, if is_rgba { RGBA8 } else { R8 }, w, h)
+    if texture == 0 { return .None }
+    p.upload(texture, 0, 0, 0, w, h, w * each, pixels)
+    let l = Loose { spot: Spot { texture, x: 0, y: 0, w, h }, bytes: w.to_u64() * h.to_u64() * each.to_u64(), last: s.now }
+    s.loose_bytes += l.bytes
+    s.loose.insert(key, l)
+    .Some(l.spot)
+}
+
+/// Lets go of large masks nobody used for the longest, if there are too many.
+priv fn Store.tidy(mut s: Store) needs { Gpu } {
+    if s.loose_bytes > LOOSE_BYTES {
+        let old: Vec<(u64, u64)> = []
+        for k in s.loose.keys_view() { if s.loose.lookup(k) is .Some(l) { if l.last < s.now { old.push((l.last, k)) } } }
+        old.sort_by({ a, b => a.0.cmp(b.0) })
+        for (_, k) in old {
+            if s.loose_bytes <= LOOSE_BYTES { break }
+            if s.loose.lookup(k) is .Some(l) {
+                Gpu.drop_texture(s.gpu, l.spot.texture)
+                s.loose_bytes -= l.bytes
+                let _ = s.loose.remove(k)
+            }
+        }
+    }
+    if s.runs.len() > MOST_RUNS { s.runs = Map.new() }
+    if s.shapes.len() > MOST_RUNS { s.shapes = Map.new() }
+}
+
+/// Letters look different from now on.
+priv fn Store.forget_letters(mut s: Store) { s.runs = Map.new() }
+
+/// The masks of a line of text. `key` says everything about it but which whole pixel it begins at, and `m`
+/// leads there from the pixel (0, 0).
+fn Store.letters(mut s: Store, mut p: Program, key: u64, op: draw.Op, m: draw.Matrix) -> Vec<(Spot, i32, i32, bool, u32)> needs { Gpu } {
+    let out: Vec<(Spot, i32, i32, bool, u32)> = []
+    let whole = false
+    if s.runs.get_view(key) is .Some(known) {
+        if known.last == s.now {
+            for i in 0..known.all.len() {
+                let l = known.all[i]
+                out.push((l.spot, l.x, l.y, l.is_rgba, l.color))
+            }
+            return out
+        }
+        let list: Vec<Letters> = []
+        for i in 0..known.all.len() { list.push(known.all[i]) }
+        whole = true
+        for k in 0..list.len() {
+            let l = list[k]
+            let spot = s.find(l.key, l.w, l.h, l.is_rgba) ?? {
+                whole = false
+                break
+            }
+            list[k].spot = spot
+            out.push((spot, l.x, l.y, l.is_rgba, l.color))
+        }
+        if whole { s.runs.insert(key, Run { last: s.now, all: list }) }
+    }
+    if whole { return out }
+    out.clear()
+    // Nothing is kept from it: what we have already is in the atlas, and what is not we need.
+    let cache = draw.MaskCache.new()
+    let run: Vec<Letters> = []
+    for e in s.renderer.text_masks(op, m, draw.Area { x: -8192, y: -8192, w: 16384, h: 16384 }, mut cache) {
+        let here = s.find(e.key, e.w, e.h, e.is_rgba)
+        let spot = if here is .Some(x) { x } else { s.put(mut p, e.key, e.w, e.h, e.is_rgba, e.pixels) ?? continue }
+        run.push(Letters { key: e.key, x: e.x, y: e.y, w: e.w, h: e.h, is_rgba: e.is_rgba, color: e.color, spot })
+        out.push((spot, e.x, e.y, e.is_rgba, e.color))
+    }
+    s.runs.insert(key, Run { last: s.now, all: run })
+    out
+}
+
+/// The mask of a path, and the pixel it begins at. `.None` if it covers nothing.
+fn Store.path(mut s: Store, mut p: Program, path: [f32], stroke: Option<draw.Line>, even_odd: bool, m: draw.Matrix, bounds: paint.Rect) -> Option<Placed> needs { Gpu } {
+    let key = keyed(paint.mask_key_of(path, even_odd, stroke, m), 0x7061)
+    let (left, top) = (m.x.floor().to_i32(), m.y.floor().to_i32())
+    // Usually all of it is kept, so that it can move. Of a very large one only what shows.
+    let b = around(path, m)
+    let more = if stroke is .Some(l) { l.width * m.stretch() * (l.miter + 2.0) } else { 0.0 }
+    let area = draw.Area { x: -8192, y: -8192, w: 16384, h: 16384 }
+    if !(b.x1 - b.x0 + more < 2048.0 && b.y1 - b.y0 + more < 4096.0 && b.x0 - more > -8000.0 && b.y0 - more > -8000.0 && b.x1 + more < 8000.0 && b.y1 + more < 8000.0) {
+        area = draw.Area { x: bounds.x.to_i32(), y: bounds.y.to_i32(), w: bounds.w.to_i32(), h: bounds.h.to_i32() }
+        key = keyed_all(key, [m.x, m.y, bounds.x, bounds.y, bounds.w, bounds.h])
+    }
+    if s.shapes.lookup(key) is .Some(k) {
+        if k.w == 0 { return .None }
+        if s.find(key, k.w, k.h, false) is .Some(spot) { return .Some(Placed { spot, x: left + k.x, y: top + k.y }) }
+    }
+    let mask = s.renderer.path_mask(path, stroke, even_odd, m, area)
+    s.shapes.insert(key, Shape { x: mask.x - left, y: mask.y - top, w: mask.w, h: mask.h })
+    let spot = s.put(mut p, key, mask.w, mask.h, false, mask.alpha) ?? return .None
+    .Some(Placed { spot, x: mask.x, y: mask.y })
+}
+
+/// A rectangle around a path and the points that pull at its curves.
+fn around(path: [f32], m: draw.Matrix) -> draw.Bounds {
+    let out = draw.Bounds { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    let i: u64 = 0
+    while i < path.len() {
+        let n = draw.piece_length(path, i) ?? break
+        let j = i + 1
+        while j + 1 < i + n {
+            let (x, y) = m.apply(path[j], path[j + 1])
+            out = draw.Bounds { x0: std.num.min(out.x0, x), y0: std.num.min(out.y0, y), x1: std.num.max(out.x1, x), y1: std.num.max(out.y1, y) }
+            j += 2
+        }
+        i += n
+    }
+    out
+}
+
+/// A shadow's mask, and the columns and rows of it that repeat.
+fn Store.shadow(mut s: Store, mut p: Program, key: u64, op: draw.Op, m: draw.Matrix) -> Option<(Spot, i32, i32)> needs { Gpu } {
+    if s.shades.lookup(key) is .Some(k) { if s.find(k.key, k.w, k.h, false) is .Some(spot) { return .Some((spot, k.cut_x, k.cut_y)) } }
+    s.held.clear()
+    let k = s.renderer.shadow_mask(op, m, mut s.held) ?? return .None
+    s.shades.insert(key, Shade { key: k.key, w: k.w, h: k.h, cut_x: k.cut_x, cut_y: k.cut_y })
+    let here = s.find(k.key, k.w, k.h, false)
+    let spot = if here is .Some(x) { x } else { s.put(mut p, k.key, k.w, k.h, false, k.alpha) ?? return .None }
+    .Some((spot, k.cut_x, k.cut_y))
+}
+
+/// A picture of the app's at exactly this size.
+fn Store.picture(mut s: Store, mut p: Program, hash: u64, w: u32, h: u32) -> Option<Spot> needs { Gpu } {
+    let key = keyed(keyed(keyed(0x7069, hash), w.to_u64()), h.to_u64())
+    if s.find(key, w, h, true) is .Some(spot) { return .Some(spot) }
+    let sized = {
+        let (iw, ih, pixels) = s.renderer.image_rgba(hash) ?? return .None
+        if iw == w && ih == h { pixels.to_vec() } else { draw.Image { w: iw.to_u64(), h: ih.to_u64(), pixels: pixels.to_vec() }.resized(w.to_u64(), h.to_u64()).pixels }
+    }
+    s.put(mut p, key, w, h, true, sized)
+}
+
+/// The net of colors that `draw` shows as a picture of `w × h` pixels, for points already in those pixels.
+fn Store.net(mut s: Store, mut p: Program, key: u64, w: u32, h: u32, columns: u32, rows: u32, move at: Vec<f32>, colors: Vec<u32>) -> Option<Spot> needs { Gpu } {
+    if s.find(key, w, h, true) is .Some(spot) { return .Some(spot) }
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let list = draw.List { width: fw, height: fh, ops: [.Fill { path: [draw.MOVE, 0.0, 0.0, draw.LINE, fw, 0.0, draw.LINE, fw, fh, draw.LINE, 0.0, fh, draw.CLOSE], even_odd: false, paint: .Mesh { columns, rows, at, colors: colors.clone() } }] }
+    let pixels = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    s.renderer.render_over(list, 1.0, mut pixels)
+    s.put(mut p, key, w, h, true, pixels)
+}
+
+/// The row with the colors of a gradient.
+fn Store.ramp(mut s: Store, mut p: Program, key: u64, stops: [draw.Stop], mixing: u32) -> Option<Spot> needs { Gpu } {
+    if s.ramp_texture == 0 { s.ramp_texture = Gpu.texture(s.gpu, RGBA8, draw.RAMP_STEPS.to_u32(), RAMPS) }
+    let row = s.ramp_rows.lookup(key) ?? {
+        let row = s.ramp_keys.len()
+        if row < RAMPS.to_u64() { s.ramp_keys.push((key, s.now)) } else {
+            row = 0
+            for i in 0..s.ramp_keys.len() { if s.ramp_keys[i].1 < s.ramp_keys[row].1 { row = i } }
+            // All are needed by this batch.
+            if s.ramp_keys[row].1 >= s.now { return .None }
+            let _ = s.ramp_rows.remove(s.ramp_keys[row].0)
+        }
+        s.ramp_rows.insert(key, row.to_u32())
+        let bytes: Vec<u8> = []
+        for v in draw.bake_gradient_ramp(stops, mixing, draw.RAMP_STEPS) { bytes.push_u32_le(v) }
+        p.upload(s.ramp_texture, 0, 0, row.to_u32(), draw.RAMP_STEPS.to_u32(), 1, draw.RAMP_STEPS.to_u32() * 4, bytes)
+        row.to_u32()
+    }
+    s.ramp_keys[row.to_u64()] = (key, s.now)
+    if s.ramp_texture == 0 { return .None }
+    .Some(Spot { texture: s.ramp_texture, x: 0, y: row, w: draw.RAMP_STEPS.to_u32(), h: 1 })
+}
+
+// ---- scratch pages ----
+
+/// Side of a scratch page. One holds more than a hundred phones at the size of thumbnails, or four at three
+/// pixels for each point.
+const SHEET: u32 = 4096
+/// So many pixels of phones are drawn at once; more take their turn.
+const BATCH: u64 = 48_000_000
+
+/// A page to draw on, filled in rows from the top.
+@derive(Copy)
+struct Sheet {
+    texture: u32
+    w: u32
+    h: u32
+    x: u32 = 0
+    y: u32 = 0
+    row: u32 = 0
+    /// How far anything reaches.
+    right: u32 = 0
+    /// Whether something was drawn on it in this batch.
+    begun: bool = false
+}
+
+/// The scratch pages for one purpose. What is drawn on a page never reads from pages of the same purpose.
+struct Sheets {
+    kind: u32
+    all: Vec<Sheet> = []
+}
+
+fn Sheets.take(mut s: Sheets, gpu: u64, w: u32, h: u32) -> Option<Spot> needs { Gpu } {
+    for i in 0..s.all.len() {
+        let p = s.all[i]
+        if p.x + w > p.w {
+            p.x = 0
+            p.y += p.row
+            p.row = 0
+        }
+        if p.x + w > p.w || p.y + h > p.h { continue }
+        let out = Spot { texture: p.texture, x: p.x, y: p.y, w, h }
+        p.x += w
+        p.row = std.num.max(p.row, h)
+        p.right = std.num.max(p.right, p.x)
+        s.all[i] = p
+        return .Some(out)
+    }
+    let (pw, ph) = (std.num.max(w, SHEET), std.num.max(h, SHEET))
+    if pw > 16384 || ph > 16384 { return .None }
+    let texture = Gpu.texture(gpu, s.kind, pw, ph)
+    if texture == 0 { return .None }
+    s.all.push(Sheet { texture, w: pw, h: ph, x: w, row: h, right: w })
+    .Some(Spot { texture, x: 0, y: 0, w, h })
+}
+priv fn Sheets.wipe(mut s: Sheets) { for i in 0..s.all.len() { s.all[i] = Sheet { texture: s.all[i].texture, w: s.all[i].w, h: s.all[i].h } } }
+
+/// Groups in groups deeper than this are left to `draw`.
+const DEEPEST: u64 = 7
+
+struct Scratch {
+    /// Frames, then groups by their depth.
+    pages: Vec<Sheets>
+    /// Flat pictures of what is warped.
+    flat: Sheets = Sheets { kind: PAGE }
+    /// Groups after a filter, in turns.
+    filtered: [Sheets; 2] = [Sheets { kind: WORK }, Sheets { kind: WORK }]
+    blurs: [Sheets; 2] = [Sheets { kind: BLUR }, Sheets { kind: BLUR }]
+}
+
+priv fn Scratch.new() -> Scratch {
+    let pages: Vec<Sheets> = []
+    for _ in 0..DEEPEST + 1 { pages.push(Sheets { kind: PAGE }) }
+    Scratch { pages }
+}
+priv fn Scratch.wipe(mut s: Scratch) {
+    for p in mut s.pages { p.wipe() }
+    s.flat.wipe()
+    for i in 0..2u64 {
+        s.filtered[i].wipe()
+        s.blurs[i].wipe()
+    }
+}
+/// The page with this texture, if things are drawn on it.
+priv fn Scratch.begin(mut s: Scratch, texture: u32) -> Option<(u32, u32, bool)> {
+    for k in 0..s.pages.len() + 1 {
+        let n = if k < s.pages.len() { s.pages[k].all.len() } else { s.flat.all.len() }
+        for i in 0..n {
+            let p = if k < s.pages.len() { s.pages[k].all[i] } else { s.flat.all[i] }
+            if p.texture != texture { continue }
+            let first = !p.begun
+            p.begun = true
+            if k < s.pages.len() { s.pages[k].all[i] = p } else { s.flat.all[i] = p }
+            return .Some((p.right, p.y + p.row, first))
+        }
+    }
+    .None
+}
+
+// ---- the host ----
+
+/// Where a picture of a phone is kept.
+@derive(Copy)
+pub enum Place {
+    /// In the array of a size: `paint.LodTier.index`.
+    Slice { tier: u32, slice: u32 }
+    /// In a texture of its own.
+    Own { texture: u32 }
+}
+
+/// A phone to be drawn.
+pub struct Shot {
+    pub list: draw.List
+    pub scale: f32
+    pub background: u32 = 0x0000_00ff
+    pub to: Place
+}
+
+/// How many pictures of each size there may be: more than a large screen has room for, twice over. All of them
+/// would take 1.7 GB with their smaller copies.
+const MOST_SLICES: [u32; 5] = [2048, 512, 192, 48, 24]
+
+/// What a batch was like.
+@derive(Copy)
+pub struct Tally {
+    pub phones: u64 = 0
+    /// Of them, those that `draw` had to draw.
+    pub by_draw: u64 = 0
+    pub items: u64 = 0
+    pub passes: u64 = 0
+}
+
+pub struct Host {
+    pub gpu: u64
+    store: Store
+    scratch: Scratch
+    pub program: Program = Program.new()
+    pub pool: paint.LodPool = paint.LodPool.new(MOST_SLICES)
+    room: [u32; 5] = [0; 5]
+    /// Draws everything with `draw`, as `--cpu` asks.
+    pub by_draw: bool = false
+    /// Plans only the short operations, as `--fast` asks; other lists are left to `draw`.
+    pub fast: bool = false
+    /// Renderers for lists without a plan, one for each processor, and the files they need.
+    painters: Vec<Painter> = []
+    fonts: Vec<(u64, Vec<u8>)> = []
+    scripts: Vec<(u64, Vec<u8>)> = []
+    images: Vec<(u64, Vec<u8>)> = []
+    /// What the last [[Host.draw]] did, and why the last list had no plan.
+    pub tally: Tally = Tally {}
+    pub reason: str = ""
+}
+
+/// A renderer that has the first so many files of the host.
+priv struct Painter {
+    renderer: draw.Renderer
+    fonts: u64 = 0
+    scripts: u64 = 0
+    images: u64 = 0
+}
+
+/// `.None` if the machine has no graphics card that will do.
+pub fn Host.open() -> Option<Host> needs { Gpu, std.tasks.Tasks } {
+    let gpu = Gpu.open()
+    if gpu == 0 { .None } else { .Some(Host.on(gpu)) }
+}
+/// The host for a card that [[Gpu]] has opened, on whichever thread will draw.
+fn Host.on(gpu: u64) -> Host needs { Gpu, std.tasks.Tasks } {
+    Gpu.corner_tables(gpu, corner_tables(), CORNER_TABLE)
+    Host { gpu, store: Store { gpu, renderer: draw.Renderer.new() }, scratch: Scratch.new() }
+}
+pub fn Host.close(h: Host) needs { Gpu } { Gpu.close(h.gpu) }
+
+/// Takes the font `draw.FILES[i]`.
+pub fn Host.font(mut h: Host, i: u64, move file: Vec<u8>) {
+    if (try h.store.renderer.add_font(i, file.clone())).ok() is .None { return }
+    h.fonts.push((i, file))
+    h.store.forget_letters()
+}
+/// Takes a font for another script, as [[Host.wanted]] asks for.
+pub fn Host.script(mut h: Host, i: u64, move file: Vec<u8>) {
+    h.store.renderer.add_script(i, file.clone())
+    h.scripts.push((i, file))
+    h.store.forget_letters()
+}
+/// The scripts that letters drawn so far need and nobody has brought.
+pub fn Host.wanted(mut h: Host) -> Vec<u64> { [i for i in h.store.renderer.wanted() if !h.scripts.any({ s => s.0 == i })] }
+/// Takes the file of a picture or of an app's font.
+pub fn Host.image(mut h: Host, hash: u64, move file: Vec<u8>) {
+    let _ = try h.store.renderer.add_image(hash, file)
+    h.images.push((hash, file))
+}
+/// Lets go of the files of pictures that are not in `used`.
+pub fn Host.keep_images(mut h: Host, used: Set<u64>) {
+    h.store.renderer.retain_images(used)
+    h.images.retain({ i => used.contains(i.0) || draw.sfnt.is_font(i.1) })
+    // They count what they have by its place in the list.
+    h.painters.clear()
+}
+
+/// Has the lists' picture `hash` shown from an `id<MTLTexture>` of this device, `w × h` pixels with colors
+/// multiplied by alpha. Again with 0 as `texture` it is the file's again. Whoever fills it does so on
+/// [[Host.queue]], before the frame that shows it is committed.
+pub fn Host.adopt(mut h: Host, hash: u64, texture: u64, w: u32, h_: u32) -> bool needs { Gpu } {
+    if h.store.outside.lookup(hash) is .Some(old) {
+        Gpu.drop_texture(h.gpu, old.texture)
+        let _ = h.store.outside.remove(hash)
+    }
+    if texture == 0 { return true }
+    let number = Gpu.adopt_texture(h.gpu, texture)
+    if number == 0 { return false }
+    h.store.outside.insert(hash, Outside { texture: number, w, h: h_ })
+    true
+}
+/// The `id<MTLDevice>` and the `id<MTLCommandQueue>` that everything here is on.
+pub fn Host.device(h: Host) -> u64 needs { Gpu } { Gpu.device_ptr(h.gpu) }
+pub fn Host.queue(h: Host) -> u64 needs { Gpu } { Gpu.queue_ptr(h.gpu) }
+/// The number that `bloody_gpu_get_phone_texture` knows a place by. Textures of their own have none.
+pub fn slot_of(p: Place) -> Option<u32> { if p is .Slice { tier, slice } { .Some(tier << 16 | slice) } else { .None } }
+
+/// The place of the picture `key` in one of the five sizes, and whether it has to be drawn. A thousand phones
+/// that look the same have one place.
+pub fn Host.place(mut h: Host, key: u64, tier: paint.LodTier, now: u64) -> Option<(Place, bool)> needs { Gpu } {
+    let a = (try h.pool.acquire(key, tier, now)).ok() ?? return .None
+    let t = tier.index()
+    if a.slice >= h.room[t] {
+        let (w, h_) = tier.size()
+        let room = std.num.min(std.num.max(std.num.max(h.room[t] * 2, a.slice + 1), 4), MOST_SLICES[t])
+        if Gpu.lod_reserve(h.gpu, t.to_u32(), w, h_, room) == 0 {
+            let _ = h.pool.release(key, tier)
+            return .None
+        }
+        h.room[t] = room
+    }
+    .Some((.Slice { tier: t.to_u32(), slice: a.slice }, a.fresh))
+}
+/// A texture of its own for a picture that no size has room for.
+pub fn Host.own_place(h: Host, w: u32, h_: u32) -> Option<Place> needs { Gpu } {
+    let texture = Gpu.texture(h.gpu, OWN, w, h_)
+    if texture == 0 { .None } else { .Some(.Own { texture }) }
+}
+pub fn Host.drop_place(h: Host, p: Place) needs { Gpu } { if p is .Own { texture } { Gpu.drop_texture(h.gpu, texture) } }
+
+/// The pixels of a place, red first, once everything committed is done.
+pub fn Host.read(h: Host, p: Place, w: u32, h_: u32) -> Vec<u8> needs { Gpu } {
+    let out = std.Vec.zeroed_u8(w.to_u64() * h_.to_u64() * 4)
+    let (texture, slice) = match p {
+        .Slice { tier, slice } => (TIER_TEXTURES + tier, slice)
+        .Own { texture } => (texture, 0u32)
+    }
+    let _ = Gpu.read(h.gpu, texture, slice, 0, 0, w, h_, mut out)
+    out
+}
+
+/// Ends the frame and hands it to the card, with the window's drawable or 0. Returns its ticket.
+pub fn Host.commit(mut h: Host, drawable: u64) -> u64 needs { Gpu } {
+    h.program.flush()
+    let ticket = Gpu.submit(h.gpu, drawable, h.program.words, h.program.items, h.program.extras, h.program.bytes)
+    h.program.clear()
+    ticket
+}
+
+/// Adds the drawing of phones to the frame. None of them may be wider or higher than its place.
+pub fn Host.draw(mut h: Host, shots: [Shot]) needs { Gpu, std.tasks.Tasks } {
+    h.tally = Tally { phones: shots.len() }
+    let plans: Vec<Option<paint.FramePlan>> = []
+    for _ in shots { plans.push(.None) }
+    if !h.by_draw {
+        let caps = if h.fast { paint.Caps { allow_blur: true, ..paint.Caps.fast() } } else { paint.Caps.all() }
+        std.tasks.par_for_chunks_mut(mut plans, 1) { i, mut own => own[0] = .Some(paint.plan(shots[i].list, shots[i].scale, caps, shots[i].background)) }
+    }
+    let left: Vec<u64> = []
+    let i: u64 = 0
+    while i < shots.len() {
+        h.scratch.wipe()
+        h.store.now += 1
+        let phones: Vec<Phone> = []
+        let pixels: u64 = 0
+        while i < shots.len() && (phones.is_empty() || pixels < BATCH) {
+            let done = false
+            if plans[i] is .Some(plan) {
+                if plan.supported {
+                    if pack(mut h.store, mut h.scratch, mut h.program, plan) is .Some(phone) {
+                        phones.push(Phone { to: shots[i].to, ..move phone })
+                        done = true
+                    } else { h.reason = "more than fits" }
+                } else { h.reason = plan.reason.clone() }
+                pixels += plan.width.to_u64() * plan.height.to_u64()
+            }
+            if !done { left.push(i) }
+            i += 1
+        }
+        run(mut h, mut phones)
+        h.store.tidy()
+    }
+    h.tally.items = h.program.count().to_u64()
+    if !left.is_empty() { by_draw(mut h, shots, left) }
+}
+
+// ---- many phones at once ----
+
+/// Puts the steps of all phones into the program. Each phone's own steps stay in their order; what several
+/// are waiting to do is done together.
+priv fn run(mut h: Host, mut phones: Vec<Phone>) needs { Gpu } {
+    h.program.flush()
+    let at: Vec<u64> = [0u64 for _ in phones]
+    loop {
+        // What most of them wait for: a page to draw on, or 0 for kernels.
+        let asked: Vec<(u32, u64)> = []
+        for i in 0..phones.len() {
+            if at[i] >= phones[i].steps.len() { continue }
+            let key = phones[i].steps[at[i]].page()
+            if asked.find_index({ a => a.0 == key }) is .Some(k) { asked[k].1 += 1 } else { asked.push((key, 1)) }
+        }
+        if asked.is_empty() { break }
+        let best: u64 = 0
+        for k in 0..asked.len() { if asked[k].1 > asked[best].1 { best = k } }
+        let page = asked[best].0
+        h.tally.passes += 1
+        if page == 0 {
+            // Stage by stage: within one nobody reads what another one writes.
+            let turn: Vec<u64> = []
+            for i in 0..phones.len() { if at[i] < phones[i].steps.len() && phones[i].steps[at[i]].page() == 0 { turn.push(i) } }
+            let stage: u64 = 0
+            loop {
+                let any = false
+                for i in turn {
+                    if phones[i].steps[at[i]] is .Compute(stages) {
+                        if stage < stages.len() {
+                            for k in stages[stage] { h.program.kernel(k) }
+                            any = true
+                        }
+                    }
+                }
+                if !any { break }
+                h.program.say([OP_BARRIER])
+                stage += 1
+            }
+            for i in turn { at[i] += 1 }
+            continue
+        }
+        let lanes = false
+        for i in 0..phones.len() {
+            let k = at[i]
+            while k < phones[i].steps.len() && phones[i].steps[k].page() == page {
+                if phones[i].steps[k] is .Draw { lanes: l, .. } { lanes = lanes || l }
+                k += 1
+            }
+        }
+        let (w, h_, first) = h.scratch.begin(page) ?? break
+        h.program.say([OP_RENDER, page, w, h_, if first { 0 } else { 1 }, 0, if lanes { 1 } else { 0 }])
+        for i in 0..phones.len() {
+            while at[i] < phones[i].steps.len() {
+                let .Draw { page: on, from, count, .. } = phones[i].steps[at[i]] else { break }
+                if on != page { break }
+                h.program.say([OP_DRAW, from, count])
+                at[i] += 1
+            }
+        }
+        h.program.say([OP_END])
+    }
+    // Copies first, then the smaller ones of each, so that copies need not wait for each other.
+    for p in phones {
+        let (texture, slice) = match p.to {
+            .Slice { tier, slice } => (TIER_TEXTURES + tier, slice)
+            .Own { texture } => (texture, 0u32)
+        }
+        h.program.say([OP_COPY, p.frame.texture, p.frame.x, p.frame.y, p.frame.w, p.frame.h, texture, slice, 0, 0])
+    }
+    for p in phones { h.program.smaller(p.to) }
+}
+
+/// Has a place's smaller copies made.
+priv fn Program.smaller(mut p: Program, to: Place) {
+    match to {
+        .Slice { tier, slice } => p.say([OP_MIPS, TIER_TEXTURES + tier, slice])
+        .Own { texture } => p.say([OP_MIPS, texture, 0])
+    }
+}
+
+// ---- lists without a plan ----
+
+priv struct Drawn {
+    shot: u64
+    w: u32
+    h: u32
+    pixels: Vec<u8>
+}
+
+/// Draws lists with `draw`, on all processors, and puts the pixels where the card would have.
+priv fn by_draw(mut h: Host, shots: [Shot], which: [u64]) needs { std.tasks.Tasks } {
+    h.tally.by_draw = which.len()
+    let work: Vec<Drawn> = [Drawn { shot: i, w: 0, h: 0, pixels: [] } for i in which]
+    let hands = std.num.min(std.num.max(std.tasks.Tasks.width(), 1), work.len())
+    while h.painters.len() < hands { h.painters.push(Painter { renderer: draw.Renderer.new() }) }
+    let painters = std.mem.take(mut h.painters)
+    let (fonts, scripts, images) = (h.fonts.view_of(), h.scripts.view_of(), h.images.view_of())
+    let next = std.sync.Atomic.new(0u64)
+    let done: Vec<(Painter, Vec<Drawn>)> = []
+    for p in move painters { done.push((move p, [])) }
+    std.tasks.par_for_chunks_mut(mut done, 1) { _, mut own =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= which.len() { break }
+            own[0].0.catch_up(fonts, scripts, images)
+            let s = shots[which[i]]
+            let (w, h_) = s.list.pixel_size(s.scale)
+            let pixels = std.Vec.zeroed_u8(w * h_ * 4)
+            own[0].0.renderer.render(s.list, s.scale, s.background, mut pixels)
+            // Places have blue first.
+            for k in 0..pixels.len() / 4 {
+                let red = pixels[k * 4]
+                pixels[k * 4] = pixels[k * 4 + 2]
+                pixels[k * 4 + 2] = red
+            }
+            own[0].1.push(Drawn { shot: which[i], w: w.to_u32(), h: h_.to_u32(), pixels })
+        }
+    }
+    for one in move done {
+        let (painter, drawn) = move one
+        for d in drawn {
+            match shots[d.shot].to {
+                .Slice { tier, slice } => h.program.upload(TIER_TEXTURES + tier, slice, 0, 0, d.w, d.h, d.w * 4, d.pixels)
+                .Own { texture } => h.program.upload(texture, 0, 0, 0, d.w, d.h, d.w * 4, d.pixels)
+            }
+        }
+        h.painters.push(move painter)
+    }
+    h.program.flush()
+    for i in which { h.program.smaller(shots[i].to) }
+}
+
+priv fn Painter.catch_up(mut p: Painter, fonts: [(u64, Vec<u8>)], scripts: [(u64, Vec<u8>)], images: [(u64, Vec<u8>)]) {
+    while p.fonts < fonts.len() {
+        let _ = try p.renderer.add_font(fonts[p.fonts].0, fonts[p.fonts].1.clone())
+        p.fonts += 1
+    }
+    while p.scripts < scripts.len() {
+        p.renderer.add_script(scripts[p.scripts].0, scripts[p.scripts].1.clone())
+        p.scripts += 1
+    }
+    while p.images < images.len() {
+        let _ = try p.renderer.add_image(images[p.images].0, images[p.images].1)
+        p.images += 1
+    }
+}
+
+/// `draw.difference` as the card works it out. `.None` if it cannot.
+pub fn difference(gpu: u64, a: draw.Image, b: draw.Image, x: u64, y: u64, w: u64, h: u64) -> Option<draw.Difference> needs { Gpu } {
+    let out: [u64; 6] = [0; 6]
+    if a.w != b.w || a.h != b.h || Gpu.diff_rgba(gpu, a.pixels, b.pixels, a.w.to_u32(), a.h.to_u32(), [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()], mut out) == 0 { return .None }
+    .Some(draw.Difference { mean: out[0].to_f64() / (std.num.max(w * h, 1) * 3).to_f64(), most: out[1].to_u32(), beyond: out[2].to_u32(), wrong: out[3], x: out[4], y: out[5] })
+}

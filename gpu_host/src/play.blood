@@ -1,0 +1,483 @@
+/// The infinite canvas in a window: `viewer.App` with the graphics card for its pictures and its shapes.
+///
+/// AppKit has the main thread, see `native/mac_shell.m`. [[live]] runs beside it on a thread of its own, wakes
+/// for events, messages of the simulator and refreshes of the display, and draws a frame only if there is
+/// something new. A frame is one call to the card: first the phones whose pictures changed, then the page.
+namespace gpu_host
+
+/// The window, see `native/mac_shell.m`. All but `open` and `run` may be called from any one thread.
+pub shareable extern service Shell {
+    fn open(gpu: u64, url: [u8], w: u32, h: u32) -> u32 = "bloody_gpu_shell_open";
+    fn run() = "bloody_gpu_shell_run";
+    fn stop() = "bloody_gpu_shell_stop";
+    fn wait(ms: f64) -> u32 = "bloody_gpu_shell_wait";
+    fn event(mut out: [f64]) -> u32 = "bloody_gpu_shell_event";
+    fn bytes(mut out: [u8]) = "bloody_gpu_shell_bytes";
+    fn drawable(mut size: [u32]) -> u64 = "bloody_gpu_shell_drawable";
+    fn release(drawable: u64, shown: u32) = "bloody_gpu_shell_release";
+    fn awake(on: u32) = "bloody_gpu_shell_awake";
+    fn cursor(cursor: u32) = "bloody_gpu_shell_cursor";
+    fn connect() = "bloody_gpu_shell_connect";
+    fn send(bytes: [u8]) = "bloody_gpu_shell_send";
+    fn now() -> f64 = "bloody_gpu_shell_now";
+}
+
+// ---- pictures of phones on the page ----
+
+/// An image of the page: where it is, and how much of that place it fills.
+@derive(Copy)
+priv struct Shown {
+    place: Place
+    /// The slice's key and size, to let go of it.
+    key: u64
+    tier: Option<paint.LodTier>
+    w: u32
+    h: u32
+}
+
+/// Beyond three pixels for each point a picture gets a texture of its own, of at most so many pixels.
+const MOST_PIXELS: f64 = 12_000_000.0
+/// So many pixels of phones are drawn in one frame. The rest waits for the next one, the page does not.
+const FRAME_PIXELS: f64 = 24_000_000.0
+/// The same when `draw` does it.
+const FRAME_PIXELS_CPU: f64 = 3_000_000.0
+
+/// Everything [[Canvas.page]] shows, by its number in `viewer.Shape.Image`.
+pub struct Canvas {
+    images: Map<u32, Shown> = Map.new()
+    /// Counts frames, for the pool.
+    now: u64 = 1
+    /// Pictures drawn so far.
+    jobs: u64 = 0
+}
+pub fn Canvas.new() -> Canvas { Canvas {} }
+
+/// The size to keep a picture at, the scale that fills it, and how many pixels that makes.
+priv fn sized_for(w: f32, h: f32, scale: f64) -> (Option<paint.LodTier>, f32) {
+    for t in paint.TIERS {
+        let (tw, th) = t.size()
+        // `draw` rounds a picture's size, so the longer side must not come out a hair too long.
+        let fit = std.num.min(tw.to_f32() / w, th.to_f32() / h)
+        if fit.to_f64() * 1.01 >= scale { return (.Some(t), fit) }
+    }
+    // In few steps, or every bit of a zoom would need another.
+    let most = (MOST_PIXELS / (w.to_f64() * h.to_f64())).sqrt()
+    let s = 0.5
+    while s < scale { s *= 1.5 }
+    (.None, std.f64.min(s, most).to_f32())
+}
+
+/// Has the pictures drawn that the page lacks. Whether there were any: then the page has to be asked again
+/// for its shapes.
+pub fn Canvas.fill(mut c: Canvas, mut h: Host, mut a: viewer.App) -> bool needs { Gpu, std.tasks.Tasks } {
+    c.now += 1
+    c.drop(mut h, a.gallery.dropped)
+    a.gallery.dropped.clear()
+    let shots: Vec<Shot> = []
+    let any = false
+    let pixels: f64 = 0.0
+    let most = if h.by_draw { FRAME_PIXELS_CPU } else { FRAME_PIXELS }
+    while pixels < most {
+        let jobs = a.pending_jobs(1)
+        if jobs.is_empty() { break }
+        for j in jobs {
+            any = true
+            let list = (try draw.decode(j.list)).ok() ?? draw.List { width: 1.0, height: 1.0, ops: [] }
+            let (tier, scale) = sized_for(list.width, list.height, j.scale)
+            let (w, h_) = list.pixel_size(scale)
+            let (place, fresh) = c.room(mut h, j.key, tier, w.to_u32(), h_.to_u32()) ?? {
+                // It would be asked for again at once, and there would be no more room.
+                a.complete_job(j.id, j.key, j.w, j.h)
+                continue
+            }
+            // Of a slice that is there the picture may have been let go and come back.
+            c.images.insert(j.id, Shown { place, key: j.key, tier: if place is .Slice { .. } { tier } else { .None }, w: w.to_u32(), h: h_.to_u32() })
+            if fresh {
+                pixels += (w * h_).to_f64()
+                h.store.renderer.look_for(list.ops)
+                shots.push(Shot { list, scale, background: 0xff, to: place })
+            }
+            a.complete_job(j.id, j.key, w.to_u32(), h_.to_u32())
+        }
+    }
+    if !shots.is_empty() {
+        h.draw(shots)
+        c.jobs += shots.len()
+    }
+    c.drop(mut h, a.gallery.dropped)
+    a.gallery.dropped.clear()
+    any
+}
+
+priv fn Canvas.room(mut c: Canvas, mut h: Host, key: u64, tier: Option<paint.LodTier>, w: u32, h_: u32) -> Option<(Place, bool)> needs { Gpu } {
+    if tier is .Some(t) {
+        let (tw, th) = t.size()
+        if w <= tw && h_ <= th { if h.place(key, t, c.now) is .Some(p) {
+            let _ = h.pool.pin(key, t)
+            return .Some(p)
+        } }
+    }
+    let p = h.own_place(w, h_) ?? return .None
+    .Some((p, true))
+}
+
+priv fn Canvas.drop(mut c: Canvas, mut h: Host, images: [u32]) needs { Gpu } {
+    for i in images {
+        let s = c.images.remove(i) ?? continue
+        if s.tier is .Some(t) { let _ = h.pool.unpin(s.key, t) } else { h.drop_place(s.place) }
+    }
+}
+
+/// Shows one picture as the images 1 to `n`, as so many forks do that have not changed.
+fn Canvas.alike(mut c: Canvas, mut h: Host, list: draw.List, key: u64, n: u64) needs { Gpu, std.tasks.Tasks } {
+    c.now += 1
+    for i in 1..n + 1 { c.drop(mut h, [i.to_u32()]) }
+    let (w, h_) = list.pixel_size(paint.LodTier.Overview.scale())
+    for i in 1..n + 1 {
+        let (place, fresh) = c.room(mut h, key, .Some(.Overview), w.to_u32(), h_.to_u32()) ?? return
+        c.images.insert(i.to_u32(), Shown { place, key, tier: .Some(.Overview), w: w.to_u32(), h: h_.to_u32() })
+        if fresh { h.draw([Shot { list: list.clone(), scale: paint.LodTier.Overview.scale(), background: 0xff, to: place }]) }
+    }
+}
+/// How many different slices the page's images are in.
+fn Canvas.different(c: Canvas) -> u64 {
+    let all: Set<u32> = Set.new()
+    for s in c.images.values_view() { if slot_of(s.place) is .Some(n) { let _ = all.insert(n) } }
+    all.len()
+}
+
+/// How many slices the pictures on the page and those kept for later take.
+pub fn Canvas.slices(c: Canvas, h: Host) -> u64 {
+    let n: u64 = 0
+    for t in paint.TIERS { n += h.pool.used(t) }
+    n
+}
+
+// ---- the page ----
+
+/// What is being drawn, and where nothing outside shows: whole pixels, and the rectangle itself.
+priv struct Pen {
+    density: f64
+    w: f32
+    h: f32
+    clips: Vec<paint.Rect> = []
+}
+
+priv fn Pen.rect(p: Pen, r: viewer.Rect) -> paint.Rect { paint.Rect { x: (r.x * p.density).to_f32(), y: (r.y * p.density).to_f32(), w: (r.w * p.density).to_f32(), h: (r.h * p.density).to_f32() } }
+
+/// Adds an item that covers at most this much, unless all of that is cut off.
+priv fn Pen.put(p: Pen, mut out: Program, mut i: Item, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let b = draw.Bounds { x0: std.num.max(x0.floor(), 0.0), y0: std.num.max(y0.floor(), 0.0), x1: std.num.min(x1.ceil(), p.w), y1: std.num.min(y1.ceil(), p.h) }
+    if !p.clips.is_empty() {
+        let c = p.clips[p.clips.len() - 1]
+        // Inside of it by more than a pixel there is nothing to cut.
+        if x0 < c.x || y0 < c.y || x1 > c.x + c.w || y1 > c.y + c.h { i.clip_round(c, paint.NO_CORNER) }
+        b = draw.Bounds { x0: std.num.max(b.x0, c.x.floor()), y0: std.num.max(b.y0, c.y.floor()), x1: std.num.min(b.x1, (c.x + c.w).ceil()), y1: std.num.min(b.y1, (c.y + c.h).ceil()) }
+    }
+    if !(b.x0 < b.x1 && b.y0 < b.y1) { return }
+    i.box(b.x0, b.y0, b.x1, b.y1)
+    i.back(draw.Matrix.scale(1.0))
+    keep(mut out.items, mut out.one, i)
+}
+
+priv fn round(radius: f64, density: f64, r: paint.Rect) -> paint.Corner {
+    let k = std.num.min((radius * density).to_f32(), std.num.min(r.w, r.h) / 2.0)
+    if k <= 0.0 { paint.NO_CORNER } else { paint.Corner { radius: k, kind: paint.CIRCLE, ease_x: 0.0, ease_y: 0.0 } }
+}
+
+/// The weight that `draw` knows a face by.
+fn weight_of(f: viewer.Face) -> u32 {
+    match f {
+        .Regular => 400
+        .Medium => 500
+        .Bold => 600
+        .Mono => 400 + 2000 * 3
+    }
+}
+
+/// Adds the whole page to the frame, onto texture `to` of `w × h` pixels.
+pub fn Canvas.page(mut c: Canvas, mut h: Host, shapes: [viewer.Shape], density: f64, to: u32, w: u32, h_: u32) needs { Gpu } {
+    h.store.now += 1
+    let from = h.program.count()
+    let pen = Pen { density, w: w.to_f32(), h: h_.to_f32() }
+    for s in shapes {
+        match s {
+            .Fill { at, radius, color } => {
+                let r = pen.rect(at)
+                let i = Item {}
+                i.rect(r.x, r.y, r.w, r.h)
+                i.corner(16, round(radius, density, r))
+                i.ink(color, 0)
+                i.kind(S_ROUND, P_COLOR, 0)
+                i.fade(255, 0)
+                pen.put(mut h.program, mut i, r.x, r.y, r.x + r.w, r.y + r.h)
+            }
+            .Edge { at, radius, width, color } => {
+                let r = pen.rect(at)
+                let line = (width * density).to_f32()
+                let i = Item {}
+                i.rect(r.x, r.y, r.w, r.h)
+                let k = round(radius, density, r)
+                i.corner(16, k)
+                i.corner(20, if k.radius > line { paint.Corner { radius: k.radius - line, ..k } } else { paint.NO_CORNER })
+                i.more(line, 0.0, 0.0, 0.0)
+                i.ink(color, 0)
+                i.kind(S_ROUND, P_COLOR, F_BORDER)
+                i.fade(255, 0)
+                pen.put(mut h.program, mut i, r.x, r.y, r.x + r.w, r.y + r.h)
+            }
+            .Line { x0, y0, x1, y1, bend, width, dash, gap, color } => pen.wire(mut h.program, [x0, y0, x1, y1, bend, width, dash, gap], color)
+            .Text { x, y, size, face, color, text } => words(pen, mut h, x, y, size, face, color, text)
+            .Image { image, at, alpha } => {
+                let known = c.images.lookup(image) ?? continue
+                let r = pen.rect(at)
+                let i = Item {}
+                i.rect(r.x, r.y, r.w, r.h)
+                i.corner(16, round(viewer.corner(at.w, at.h), density, r))
+                let (texture, slice) = match known.place {
+                    .Slice { tier, slice } => (tier, slice)
+                    .Own { texture } => (texture, 0u32)
+                }
+                i.w[40] = texture
+                i.w[41] = slice
+                i.w[42] = known.w | known.h << 16
+                i.kind(S_ROUND, if known.place is .Own { .. } { P_OWN } else { P_LOD }, 0)
+                i.fade(part_of_255(alpha.to_f32()), 0)
+                pen.put(mut h.program, mut i, r.x, r.y, r.x + r.w, r.y + r.h)
+            }
+            .Clip { at } => {
+                let r = pen.rect(at)
+                if !pen.clips.is_empty() {
+                    let c = pen.clips[pen.clips.len() - 1]
+                    let (x, y) = (std.num.max(r.x, c.x), std.num.max(r.y, c.y))
+                    r = paint.Rect { x, y, w: std.num.max(std.num.min(r.x + r.w, c.x + c.w) - x, 0.0), h: std.num.max(std.num.min(r.y + r.h, c.y + c.h) - y, 0.0) }
+                }
+                pen.clips.push(r)
+            }
+            .Unclip => { let _ = try pen.clips.pop() }
+        }
+    }
+    h.program.flush()
+    h.program.say([OP_RENDER, to, w, h_, 0, viewer.BACK, 0, OP_DRAW, from, h.program.count() - from, OP_END])
+}
+
+/// A line in pieces that each own the pixels between two cuts, so that none is covered twice.
+priv fn Pen.wire(p: Pen, mut out: Program, by: [f64; 8], color: u32) {
+    let k = p.density
+    let (x0, y0, x1, y1, bend) = (by[0] * k, by[1] * k, by[2] * k, by[3] * k, by[4] * k)
+    let half = by[5] * k / 2.0
+    // As many as keep the line within a fifth of a pixel of the curve.
+    let n = if bend == 0.0 { 1u64 } else { std.f64.clamp(((bend.abs() + (y1 - y0).abs()) * 3.75).sqrt().ceil(), 1.0, 64.0).to_u64() }
+    let at: Vec<(f64, f64)> = []
+    for i in 0..n + 1 {
+        let t = i.to_f64() / n.to_f64()
+        let u = 1.0 - t
+        let (b, c, d) = (3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        at.push((x0 + (b * bend) + (c + d) * (x1 - x0) - c * bend, y0 + (c + d) * (y1 - y0)))
+    }
+    let way = [direction(at[i], at[i + 1]) for i in 0..n]
+    let gone: f64 = 0.0
+    for i in 0..n {
+        let (a, b) = (at[i], at[i + 1])
+        let first = if i == 0 { way[0] } else { direction((0.0, 0.0), (way[i - 1].0 + way[i].0, way[i - 1].1 + way[i].1)) }
+        let last = if i + 1 == n { way[i] } else { direction((0.0, 0.0), (way[i].0 + way[i + 1].0, way[i].1 + way[i + 1].1)) }
+        let it = Item {}
+        it.rect(a.0.to_f32(), a.1.to_f32(), b.0.to_f32(), b.1.to_f32())
+        it.four(16, first.0.to_f32(), first.1.to_f32(), last.0.to_f32(), last.1.to_f32())
+        it.more(half.to_f32(), gone.to_f32(), (by[6] * k).to_f32(), (by[7] * k).to_f32())
+        it.ink(color, 0)
+        it.kind(S_SEGMENT, P_COLOR, 0)
+        it.fade(255, 0)
+        let more = half + 1.0
+        p.put(mut out, mut it, (std.f64.min(a.0, b.0) - more).to_f32(), (std.f64.min(a.1, b.1) - more).to_f32(), (std.f64.max(a.0, b.0) + more).to_f32(), (std.f64.max(a.1, b.1) + more).to_f32())
+        gone += ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+    }
+}
+priv fn direction(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (x, y) = (b.0 - a.0, b.1 - a.1)
+    let far = (x * x + y * y).sqrt()
+    if far < 1.0e-9 { (1.0, 0.0) } else { (x / far, y / far) }
+}
+
+/// One line of text, with masks from the atlas.
+priv fn words(p: Pen, mut h: Host, x: f64, y: f64, size: f64, face: viewer.Face, color: u32, text: str) needs { Gpu } {
+    let (px, py) = (x * p.density, (y * p.density).round())
+    let tall = size * p.density
+    if px > p.w.to_f64() || py < -tall || py - tall * 1.5 > p.h.to_f64() { return }
+    // Quarters of a pixel: a page that is dragged slowly must not need new masks all the time.
+    let quarters = (px * 4.0).round()
+    let left = (quarters / 4.0).floor()
+    let part = quarters / 4.0 - left
+    let hash = std.hash.Xxh64.new(0x7761)
+    hash.update(text)
+    let key = keyed_all(hash.finish(), [size.to_f32(), p.density.to_f32(), part.to_f32(), weight_of(face).to_f32()])
+    let m = draw.Matrix { x: part.to_f32(), ..draw.Matrix.scale(p.density.to_f32()) }
+    let op: draw.Op = .Text { x: 0.0, y: 0.0, size: size.to_f32(), weight: weight_of(face), color: 0xff, text: text.clone() }
+    for (spot, mx, my, is_rgba, _) in h.store.letters(mut h.program, key, op, m) {
+        let (gx, gy) = (mx + left.to_i32(), my + py.to_i32())
+        let i = Item {}
+        if is_rgba {
+            i.rect(gx.to_f32(), gy.to_f32(), spot.w.to_f32(), spot.h.to_f32())
+            i.source(spot)
+            i.kind(S_FULL, P_PIXELS, 0)
+            i.fade(color & 255, 0)
+        } else {
+            i.shape_mask(spot, gx, gy)
+            i.ink(color, 0)
+            i.kind(S_MASK, P_COLOR, 0)
+            i.fade(255, 0)
+        }
+        p.put(mut h.program, mut i, gx.to_f32(), gy.to_f32(), (gx + spot.w.to_i32()).to_f32(), (gy + spot.h.to_i32()).to_f32())
+    }
+}
+
+/// Tells an app how wide letters are, which a page in a browser measures.
+pub fn measure(mut a: viewer.App) {
+    a.widths.table.clear()
+    for face in [viewer.Face.Regular, .Medium, .Bold, .Mono] {
+        for c in 0..viewer.CHARS.to_u32() {
+            let one = std.text.from_utf8_lossy([(viewer.FIRST_CHAR + c).to_u8()])
+            // At the size most of it is shown in.
+            a.widths.table.push(draw.text_width(one, 12.0, weight_of(face)) / 12.0)
+        }
+    }
+}
+
+// ---- the window ----
+
+// What `bloody_gpu_shell_event` says.
+const MOVED: u32 = 1
+const PRESSED: u32 = 2
+const RELEASED: u32 = 3
+const LEFT: u32 = 4
+const SCROLLED: u32 = 5
+const TURNED: u32 = 6
+const MAGNIFIED: u32 = 7
+const KEY_DOWN: u32 = 8
+const KEY_UP: u32 = 9
+const PASTED: u32 = 10
+const RESIZED: u32 = 11
+const OPENED: u32 = 12
+const LOST: u32 = 13
+const MESSAGE: u32 = 14
+const CLOSING: u32 = 15
+
+/// `viewer.hello`'s bit for lifting the selected node.
+const CAP_LIFT: u32 = 4
+
+/// Runs the app until the window is closed. With a `shot` it saves what it shows after so many ms, and ends.
+fn live(gpu: u64, by_draw: bool, fast: bool, shot: Option<(str, f64)>) needs { Gpu, Shell, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let h = Host.on(gpu)
+    equip(mut h)
+    h.by_draw = by_draw
+    h.fast = fast
+    let a = viewer.App.new(1280.0, 800.0, 2.0)
+    measure(mut a)
+    a.set_gpu_caps(CAP_LIFT)
+    let c = Canvas.new()
+    let began = Shell.now()
+    // Files of the simulator's that nobody may show any more are looked for once there are twice as many.
+    let many: u64 = 64
+    let times: Vec<f64> = []
+    let last: f64 = 0.0
+    let gaps: Vec<f64> = []
+    loop {
+        // Asleep only the app's alarm wakes it; with a picture to take, that does too.
+        let ms = if a.wants_frame() { 1000.0 } else if a.alarm() is .Some(at) { std.f64.clamp(at - Shell.now(), 1.0, 1000.0) } else { 1000.0 }
+        if shot is .Some(_) { ms = std.f64.min(ms, 50.0) }
+        let _ = Shell.wait(ms)
+        if !events(mut h, mut a) { break }
+        if a.alarm() is .Some(at) { if Shell.now() >= at { a.dirty = true } }
+        let size: [u32; 2] = [0; 2]
+        let drawable = Shell.drawable(mut size)
+        if drawable != 0 {
+            let now = Shell.now()
+            let fresh = a.frame(now)
+            let start = std.perf.now_ns()
+            // A picture that is ready now is on the page now.
+            if c.fill(mut h, mut a) { fresh = a.frame(now) || fresh }
+            if fresh {
+                bring_scripts(mut h)
+                c.page(mut h, a.shapes, a.density, SCREEN, size[0], size[1])
+                let _ = h.commit(drawable)
+                times.push((std.perf.now_ns() - start).to_f64() / 1.0e6)
+                if last > 0.0 { gaps.push(now - last) }
+                last = now
+            } else {
+                last = 0.0
+            }
+            Shell.release(drawable, if fresh { 1 } else { 0 })
+            if h.images.len() > many {
+                h.keep_images(a.gallery.active_images())
+                many = std.num.max(h.images.len() * 2, 64)
+            }
+        }
+        if a.connect {
+            a.connect = false
+            Shell.connect()
+        }
+        for m in a.out { Shell.send(m) }
+        a.out.clear()
+        Shell.cursor(a.cursor())
+        Shell.awake(if a.wants_frame() { 1 } else { 0 })
+        if shot is .Some((path, after)) { if Shell.now() - began >= after {
+            save(mut c, mut h, a, path)
+            std.sys.Stdio.eprintln("${times.len()} frames, the app's and the card's commands ${spread(mut times)} ms, from one to the next ${spread(mut gaps)} ms, ${c.jobs} pictures drawn, ${c.slices(h)} slices")
+            break
+        } }
+    }
+    Shell.stop()
+}
+
+/// The middle, and what 95 and 99 of a hundred are not above.
+fn spread(mut all: Vec<f64>) -> str {
+    if all.is_empty() { return "-" }
+    all.sort_by({ a, b => a.cmp(b) })
+    "${part_way(all, 0.5)} / ${part_way(all, 0.95)} / ${part_way(all, 0.99)}"
+}
+fn part_way(all: [f64], part: f64) -> f64 { (all[((all.len() - 1).to_f64() * part).round().to_u64()] * 100.0).round() / 100.0 }
+
+/// Writes the page as a picture.
+priv fn save(mut c: Canvas, mut h: Host, a: viewer.App, path: str) needs { Gpu, std.sys.Fs } {
+    let (w, h_) = ((a.width * a.density).round().to_u32(), (a.height * a.density).round().to_u32())
+    let place = h.own_place(w, h_) ?? return
+    if place is .Own { texture } { c.page(mut h, a.shapes, a.density, texture, w, h_) }
+    let _ = Gpu.wait(h.gpu, h.commit(0))
+    let _ = try std.sys.Fs.write(path, draw.write_png(h.read(place, w, h_), w.to_u64(), h_.to_u64()))
+    h.drop_place(place)
+}
+
+/// Passes on what happened. False when the window is to close.
+priv fn events(mut h: Host, mut a: viewer.App) -> bool needs { Shell } {
+    loop {
+        let e: [f64; 8] = [0.0; 8]
+        let kind = Shell.event(mut e)
+        let bytes = std.Vec.zeroed_u8(e[7].to_u64())
+        if !bytes.is_empty() { Shell.bytes(mut bytes) }
+        let (x, y, mods, now) = (e[0], e[1], e[4].to_u32(), e[6])
+        match kind {
+            0 => return true
+            MOVED => a.move_to(0, false, x, y, now)
+            PRESSED => a.press(0, false, e[2].to_u32(), x, y, mods, now)
+            RELEASED => a.release(0, false, x, y, now)
+            LEFT => a.leave()
+            SCROLLED => a.scroll_precise(x, y, e[2], e[3], mods, now)
+            // A notch of a wheel is a line for AppKit, and may be a fraction of one or many.
+            TURNED => a.turn(x, y, e[2] * 16.0, e[3] * 16.0, if e[3] == 0.0 { 0.0 } else if e[3] > 0.0 { std.f64.clamp(e[3], 1.0, 4.0) } else { std.f64.clamp(e[3], -4.0, -1.0) }, mods, now)
+            MAGNIFIED => a.magnify(x, y, e[2], mods, now)
+            KEY_DOWN => { let _ = a.key_down(e[2].to_u32(), mods) }
+            KEY_UP => a.key_up(e[2].to_u32())
+            PASTED => a.paste(std.text.from_utf8_lossy(bytes))
+            RESIZED => a.resize(x, y, e[2])
+            OPENED => a.connected(true, now)
+            LOST => a.connected(false, now)
+            MESSAGE => {
+                // The host draws with the same files as the app.
+                if !bytes.is_empty() && bytes[0] == 6 { if viewer.read(bytes) is .Some(.Image { hash, file }) { h.image(hash, file) } }
+                a.receive(bytes, now)
+            }
+            _ => return false
+        }
+    }
+    false
+}
