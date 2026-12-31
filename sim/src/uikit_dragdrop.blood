@@ -1,0 +1,476 @@
+/// Drag and drop between UIKit's views: `UIDragInteraction`, `UIDropInteraction` and texts, which take what
+/// is dropped on them without one. SwiftUI's own is [[swiftui_drags.blood]].
+///
+/// A finger that stays on a view with a drag interaction lifts what the delegate says there is; that is
+/// a session, but nobody hears of it before the finger moves on. From then on the view under the finger that
+/// can handle the session hears of every step, and gets the things when the finger is lifted, if that is what
+/// it proposed last. There is one session at a time. It keeps its interaction and view alive: a list may
+/// use the row again that the finger came from.
+namespace uikit
+
+const DRAG_CLASSES: [kits.objects.Class; 6] = [
+    // What the recognizer of an interaction asks and tells.
+    kits.objects.Class { name: "_UIDragLifter", has: "interaction:weak" }
+    kits.objects.Class { name: "_UIDragDropSession", has: "items:copied at:pair allowsMoveOperation:bool=1 restrictedToDraggingApplication:bool" }
+    kits.objects.Class {
+        name: "_UIDragSession", parent: "_UIDragDropSession"
+        has: "localContext:object _interaction:object _view:object _gesture:object _target:object _drop:object _proposal:object _preview:object _float:object _from:pair _grip:pair _phase:int _lift:object"
+    }
+    kits.objects.Class { name: "_UIDropSession", parent: "_UIDragDropSession", has: "localDragSession:weak progressIndicatorStyle:int progress:object" }
+    kits.objects.Class { name: "_UITextDropRequest", has: "dropPosition:object suggestedProposal:object isSameView:bool dropSession:object" }
+    // What the app wants to do along with a picture that moves, and after it.
+    kits.objects.Class { name: "_UIDragAnimator", has: "_after:object" }
+]
+
+@derive(Copy, Eq)
+pub enum DragFn { MayLift, Dragged, Where, HasTypes, CanLoad, Load, Along, After, Over }
+
+/// The session, retained, or 0.
+const DRAG_ROOT: u64 = world.PART_ROOTS + (api.HELD_MENUS - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+
+/// How far a session has come: the app was asked, the thing is lifted, the finger carries it, it is let go.
+const DRAG_ASKED: u64 = 0
+const DRAG_LIFTED: u64 = 1
+const DRAG_CARRIED: u64 = 2
+const DRAG_LET_GO: u64 = 3
+
+/// How long a finger stays before something is lifted, in seconds, and how far it goes to carry it.
+const LIFTS_AFTER: f64 = 0.5
+const CARRIES_AFTER: f64 = 10.0
+/// How long the picture takes to where it goes in the end.
+const LANDS_IN: u64 = 300_000_000
+
+// UIDropOperation, from which on something is dropped, and UIViewAnimatingPosition.
+const DROP_CANCEL: u64 = 0
+const DROP_COPY: u64 = 2
+const DROP_MOVE: u64 = 3
+const AT_END: u64 = 0
+const AT_START: u64 = 1
+
+/// Would a view that proposed this get the things?
+priv fn is_dropped(operation: u64) -> bool { operation == DROP_COPY || operation == DROP_MOVE }
+/// Has a finger that came down at `from` gone far enough to carry what it lifted?
+priv fn carries_from(from: geo.Point, at: geo.Point) -> bool { (at.x - from.x) * (at.x - from.x) + (at.y - from.y) * (at.y - from.y) >= CARRIES_AFTER * CARRIES_AFTER }
+
+priv fn drag_now() -> u64 needs { std.Unsafe } { k.r64(DRAG_ROOT) }
+priv fn drag_phase(s: u64) -> u64 needs { std.Unsafe, k.Sys } { kits.objects.get(s, "_phase") }
+priv fn drag_teller(s: u64) -> (u64, u64) needs { std.Unsafe, k.Sys } {
+    let i = kits.objects.get(s, "_interaction")
+    (kits.objects.get(i, "delegate"), i)
+}
+
+// ---- interactions ----
+
+/// The recognizer for a drag interaction that a view has now. What it tells lives as long as it does.
+priv fn listen_for_drag(v: u64, i: u64) needs { guest.App } {
+    let l = kits.objects.new("_UIDragLifter")
+    kits.objects.put(l, "interaction", i)
+    let g = new_gesture("UILongPressGestureRecognizer", l, "_dragged:")
+    k.wf64(g + G_LEAST, LIFTS_AFTER)
+    // The view keeps its finger until something is carried: it may have a menu of its own.
+    k.w64(g + G_CANCELS, 0)
+    let _ = objc.store_weak(g + G_DELEGATE, l)
+    objc.set_associated(g, l, l, KEEPS)
+    attach_gesture(v, g)
+    objc.release(l)
+    objc.release(g)
+}
+priv fn lifts_things(g: u64) -> bool needs { std.Unsafe, k.Sys } { seq.len(g + G_TARGETS) > 1 && seq.get(g + G_TARGETS, 1) == objc.sel("_dragged:") }
+priv fn holds_menu(g: u64) -> bool needs { std.Unsafe, k.Sys } { seq.len(g + G_TARGETS) > 1 && seq.get(g + G_TARGETS, 1) == objc.sel("_held:") }
+/// A finger may open a menu and lift something at the same time: what it does next decides.
+priv fn lift_and_hold(g: u64, other: u64) -> bool needs { std.Unsafe, k.Sys } { lifts_things(g) && holds_menu(other) || holds_menu(g) && lifts_things(other) }
+
+priv fn stop_listening_for_drag(v: u64, i: u64) needs { guest.App } {
+    for g in seq.items(v + V_GESTURES) { if lifts_things(g) && kits.objects.get(seq.get(g + G_TARGETS, 0), "interaction") == i { detach_gesture(g) } }
+}
+
+// ---- lifting ----
+
+/// The finger has stayed: is there something to lift?
+priv fn may_lift(l: u64, g: u64) -> bool needs { guest.App } {
+    let i = kits.objects.get(l, "interaction")
+    if i == 0 || kits.objects.get(i, "enabled") == 0 || !kits.objects.has(i, "delegate") { return false }
+    if drag_now() != 0 {
+        if drag_phase(drag_now()) != DRAG_ASKED { return false }
+        end_drag(drag_now())
+    }
+    let d = kits.objects.get(i, "delegate")
+    let s = kits.objects.new("_UIDragSession")
+    k.w64(DRAG_ROOT, s)
+    kits.objects.put(s, "_interaction", i)
+    kits.objects.put(s, "_view", k.r64(g + G_VIEW))
+    kits.objects.put(s, "_gesture", g)
+    for name in ["at", "_from"] { geo.write_point(kits.objects.at(s, name), geo.read_point(g + G_AT)) }
+    let items = ask_if(d, "dragInteraction:itemsForBeginningSession:", [i, s])
+    if drag_now() != s { return false }
+    if items == 0 || seq_count(items) == 0 {
+        end_drag(s)
+        return false
+    }
+    kits.objects.put(s, "items", items)
+    for (message, name) in [("dragInteraction:sessionAllowsMoveOperation:", "allowsMoveOperation"), ("dragInteraction:sessionIsRestrictedToDraggingApplication:", "restrictedToDraggingApplication")] {
+        if objc.answers(d, objc.sel(message)) { kits.objects.put(s, name, if flagged(guest.tell(d, message, [i, s])) { 1 } else { 0 }) }
+    }
+    true
+}
+
+/// Asks for what is seen of the first thing, once.
+priv fn ask_for_lift(s: u64) needs { guest.App } {
+    let (d, i) = drag_teller(s)
+    if kits.objects.get(s, "_lift") != 0 { return }
+    let a = objc.autorelease(kits.objects.new("_UIDragAnimator"))
+    kits.objects.put(s, "_lift", a)
+    let preview: u64 = 0
+    if objc.answers(d, objc.sel(LIFT_VIEW)) { preview = guest.tell(d, LIFT_VIEW, [i, first_item(s), s]) } else { preview = preview_of(kits.objects.get(s, "_view")) }
+    if drag_now() != s { return }
+    kits.objects.put(s, "_preview", preview)
+    let _ = ask_if(d, "dragInteraction:willAnimateLiftWithAnimator:session:", [i, a, s])
+}
+const LIFT_VIEW: str = "dragInteraction:previewForLiftingItem:session:"
+priv fn first_item(s: u64) -> u64 needs { guest.App } { foundation.items(kits.objects.get(s, "items"))[0] }
+/// A view as it is, where it is.
+priv fn preview_of(v: u64) -> u64 needs { guest.App } { if window_of(v) == 0 { 0 } else { objc.autorelease(guest.tell(guest.tell(part.class("UITargetedDragPreview"), "alloc", []), "initWithView:", [v])) } }
+/// Has the view a menu for the same finger? Then that is what is seen first.
+priv fn has_menu(v: u64) -> bool needs { std.Unsafe, k.Sys } { seq.items(v + V_GESTURES).any() { g => holds_menu(g) && k.r64(g + G_ENABLED) != 0 } }
+
+/// The finger that lifts and carries has stayed, moves or is gone.
+priv fn drag_goes(l: u64, g: u64) needs { guest.App } {
+    let s = drag_now()
+    if s == 0 || kits.objects.get(s, "_gesture") != g { return }
+    let _ = objc.autorelease(objc.retain(s))
+    let state = k.r64(g + G_STATE)
+    let p = geo.read_point(g + G_AT)
+    let phase = drag_phase(s)
+    if state != G_CANCELLED { geo.write_point(kits.objects.at(s, "at"), p) }
+    if state == G_BEGAN {
+        kits.objects.put(s, "_phase", DRAG_LIFTED)
+        if !has_menu(kits.objects.get(s, "_view")) { ask_for_lift(s) }
+    } else if state == G_CHANGED {
+        if phase == DRAG_LIFTED && carries_from(geo.read_point(kits.objects.at(s, "_from")), p) { begin_drag(s) } else if phase == DRAG_CARRIED { carry_on(s) }
+    } else if phase == DRAG_CARRIED {
+        if state == G_ENDED { carry_on(s) }
+        if drag_now() == s && drag_phase(s) == DRAG_CARRIED { let_drag_go(s, state == G_ENDED) }
+    } else if phase != DRAG_LET_GO {
+        // It was only lifted.
+        finish_dragged(kits.objects.get(s, "_lift"), AT_START, 0)
+        end_drag(s)
+    }
+}
+
+/// The finger moves on with what it lifted: now it is a drag, and no menu and nobody else gets the finger.
+priv fn begin_drag(s: u64) needs { guest.App } {
+    let v = kits.objects.get(s, "_view")
+    let g = kits.objects.get(s, "_gesture")
+    // SwiftUI lifts something of its own for this finger.
+    if swiftui.menus.opener() != 0 || swiftui.drags.is_under_way() { return end_drag(s) }
+    ask_for_lift(s)
+    if drag_now() != s { return }
+    kits.objects.put(s, "_phase", DRAG_CARRIED)
+    for t in seq.items(g + G_TOUCHES) { take_touch(t) }
+    let (d, i) = drag_teller(s)
+    let _ = ask_if(d, "dragInteraction:sessionWillBegin:", [i, s])
+    for o in interactions_of(v) { if part.is(o, "UIContextMenuInteraction") { for panel in lifting(o) { close_menu(panel) } } }
+    if drag_now() != s { return }
+    finish_dragged(kits.objects.get(s, "_lift"), AT_END, 0)
+    show_carried(s)
+    carry_on(s)
+}
+
+// ---- what follows the finger ----
+
+/// Where a preview is meant to be, on the screen: the middle of it.
+priv fn preview_middle(t: u64) -> geo.Point needs { guest.App } {
+    let target = k.r64(t + TG_TARGET)
+    if target != 0 && k.r64(target + LT_HOLDER) != 0 { return between_views(k.r64(target + LT_HOLDER), 0).apply(geo.read_point(target + LT_MIDDLE)) }
+    let v = k.r64(t + TG_VIEW)
+    let b = bounds_of(v)
+    between_views(v, 0).apply(geo.point(b.mid_x(), b.mid_y()))
+}
+
+/// A picture of the preview over everything in the window, which fingers go through. The app may have given
+/// the thing another look meanwhile.
+priv fn show_carried(s: u64) needs { guest.App } {
+    let v = kits.objects.get(s, "_view")
+    let t = kits.objects.get(s, "_preview")
+    let w = window_of(v)
+    if w == 0 || t == 0 { return }
+    let (shown, looks) = (k.r64(t + TG_VIEW), k.r64(t + TG_LOOKS))
+    let provider = kits.objects.get(first_item(s), "previewProvider")
+    if provider != 0 {
+        let own = guest.run_block(provider, 0, 0, 0)
+        if own == 0 { return }
+        shown = kits.objects.get(own, "view")
+        looks = kits.objects.get(own, "parameters")
+    }
+    if shown == 0 { return }
+    let float = snapshot(shown)
+    let size = bounds_of(shown).size()
+    let middle = preview_middle(t)
+    let at = geo.read_point(kits.objects.at(s, "_from"))
+    geo.write_point(kits.objects.at(s, "_grip"), geo.point(middle.x - at.x, middle.y - at.y))
+    set_frame(float, geo.rect(middle.x - size.w / 2.0, middle.y - size.h / 2.0, size.w, size.h))
+    if looks != 0 && k.r64(looks + PL_PATH) != 0 { layer.set_effect(record_of(float), [.Clip { path: graphics.path_of(k.r64(k.r64(looks + PL_PATH) + Z_PATH)).points(false), even_odd: false }], false) }
+    if looks != 0 && k.r64(looks + PL_BACK) != 0 { set_back(float, k.r64(looks + PL_BACK)) }
+    k.w64(float + V_USER, 0)
+    add_view(w, float)
+    kits.objects.put(s, "_float", float)
+    objc.release(float)
+}
+/// Puts the middle of the picture at a point on the screen.
+priv fn move_carried(s: u64, p: geo.Point) needs { guest.App } {
+    let float = kits.objects.get(s, "_float")
+    if float == 0 || parent_of(float) == 0 { return }
+    let q = point_in(p, parent_of(float))
+    let r = frame_in(float)
+    set_frame(float, geo.rect(q.x - r.w / 2.0, q.y - r.h / 2.0, r.w, r.h))
+}
+
+// ---- over who takes it ----
+
+/// The finger is where the session says: tells the one it came from, and who is below it.
+priv fn carry_on(s: u64) needs { guest.App } {
+    let p = geo.read_point(kits.objects.at(s, "at"))
+    let grip = geo.read_point(kits.objects.at(s, "_grip"))
+    move_carried(s, geo.point(p.x + grip.x, p.y + grip.y))
+    let (d, i) = drag_teller(s)
+    let _ = ask_if(d, "dragInteraction:sessionDidMove:", [i, s])
+    if drag_now() != s || drag_phase(s) != DRAG_CARRIED { return }
+    if kits.objects.get(s, "_drop") == 0 { start_drop(s) }
+    let drop = kits.objects.get(s, "_drop")
+    geo.write_point(kits.objects.at(drop, "at"), p)
+    let old = objc.autorelease(objc.retain(kits.objects.get(s, "_target")))
+    let new = drop_target(view_at(p, 0), drop, old)
+    if new != old {
+        if old != 0 { tell_target(old, .Left, drop) }
+        kits.objects.put(s, "_target", new)
+        kits.objects.put(s, "_proposal", 0)
+        if new != 0 { tell_target(new, .Entered, drop) }
+    }
+    if new != 0 { kits.objects.put(s, "_proposal", proposal_of(new, drop)) }
+}
+priv fn start_drop(s: u64) needs { guest.App } {
+    let drop = objc.autorelease(kits.objects.new("_UIDropSession"))
+    for name in ["items", "allowsMoveOperation", "restrictedToDraggingApplication"] { kits.objects.put(drop, name, kits.objects.get(s, name)) }
+    kits.objects.put(drop, "localDragSession", s)
+    kits.objects.put(drop, "progress", guest.tell(part.class("NSProgress"), "discreteProgressWithTotalUnitCount:", [1]))
+    kits.objects.put(s, "_drop", drop)
+}
+
+/// Who takes the things, from a view outwards: an interaction or a text; 0 if nobody does. The one that has
+/// them already is not asked again.
+priv fn drop_target(from: u64, drop: u64, old: u64) -> u64 needs { guest.App } {
+    let v = from
+    while v != 0 {
+        for i in interactions_of(v) {
+            if !part.is(i, "UIDropInteraction") { continue }
+            let d = kits.objects.get(i, "delegate")
+            let asks = "dropInteraction:canHandleSession:"
+            if i == old || !objc.answers(d, objc.sel(asks)) && d != 0 || flagged(ask_if(d, asks, [i, drop])) { return i }
+        }
+        if takes_text_drops(v, drop) { return v }
+        v = parent_of(v)
+    }
+    0
+}
+priv fn text_drop_teller(v: u64) -> u64 needs { guest.App } { guest.tell(v, "textDropDelegate", []) }
+/// A text takes what can be written, and whatever its delegate says that it takes.
+priv fn takes_text_drops(v: u64, drop: u64) -> bool needs { guest.App } {
+    if kind_of(v) != TEXT_VIEW && kind_of(v) != FIELD { return false }
+    let d = text_drop_teller(v)
+    if !flagged(guest.tell(v, "isEditable", [])) && !objc.answers(d, objc.sel("textDroppableView:willBecomeEditableForDrop:")) { return false }
+    let r = text_request(v, drop)
+    let asks = "textDroppableView:willBecomeEditableForDrop:"
+    if objc.answers(d, objc.sel(asks)) && guest.tell(d, asks, [v, r]) == 0 { return false }
+    true
+}
+priv fn has_words(drop: u64) -> bool needs { guest.App } {
+    foundation.items(kits.objects.get(drop, "items")).any() { o => flagged(guest.tell(kits.objects.get(o, "itemProvider"), "canLoadObjectOfClass:", [part.class("NSString")])) }
+}
+priv fn text_request(v: u64, drop: u64) -> u64 needs { guest.App } {
+    let r = objc.autorelease(kits.objects.new("_UITextDropRequest"))
+    let suggests = guest.tell(guest.tell(part.class("UITextDropProposal"), "alloc", []), "initWithDropOperation:", [if has_words(drop) { DROP_COPY } else { DROP_CANCEL }])
+    let p = geo.read_point(kits.objects.at(drop, "at"))
+    let q = point_in(p, v)
+    kits.objects.put(r, "dropPosition", guest.ask(v, objc.sel("closestPositionToPoint:"), [], [q.x, q.y]).x)
+    kits.objects.put(r, "suggestedProposal", suggests)
+    kits.objects.put(r, "dropSession", drop)
+    objc.release(suggests)
+    r
+}
+
+@derive(Copy, Eq)
+priv enum DropStep { Entered, Left, Ended, Concluded }
+priv fn tell_target(o: u64, step: DropStep, drop: u64) needs { guest.App } {
+    if part.is(o, "UIDropInteraction") {
+        let message = match step { .Entered => "dropInteraction:sessionDidEnter:", .Left => "dropInteraction:sessionDidExit:", .Ended => "dropInteraction:sessionDidEnd:", .Concluded => "dropInteraction:concludeDrop:" }
+        let _ = ask_if(kits.objects.get(o, "delegate"), message, [o, drop])
+        return
+    }
+    let message = match step { .Entered => "textDroppableView:dropSessionDidEnter:", .Left => "textDroppableView:dropSessionDidExit:", .Ended => "textDroppableView:dropSessionDidEnd:", .Concluded => "" }
+    if message != "" { let _ = ask_if(text_drop_teller(o), message, [o, drop]) }
+}
+/// What the one below the finger would do with the things.
+priv fn proposal_of(o: u64, drop: u64) -> u64 needs { guest.App } {
+    if part.is(o, "UIDropInteraction") { return ask_if(kits.objects.get(o, "delegate"), "dropInteraction:sessionDidUpdate:", [o, drop]) }
+    let d = text_drop_teller(o)
+    let _ = ask_if(d, "textDroppableView:dropSessionDidUpdate:", [o, drop])
+    let r = text_request(o, drop)
+    let asks = "textDroppableView:proposalForDrop:"
+    if objc.answers(d, objc.sel(asks)) { guest.tell(d, asks, [o, r]) } else { kits.objects.get(r, "suggestedProposal") }
+}
+
+// ---- letting go ----
+
+/// The finger is lifted, or was taken away: who is below it gets the things, or they go back.
+priv fn let_drag_go(s: u64, lifted: bool) needs { guest.App } {
+    kits.objects.put(s, "_phase", DRAG_LET_GO)
+    let (d, i) = drag_teller(s)
+    let (target, drop) = (kits.objects.get(s, "_target"), kits.objects.get(s, "_drop"))
+    let proposal = kits.objects.get(s, "_proposal")
+    let operation = if !lifted || target == 0 || proposal == 0 { DROP_CANCEL } else { kits.objects.get(proposal, "operation") }
+    let animators: Vec<u64> = []
+    let to: u64 = 0
+    let preview = kits.objects.get(s, "_preview")
+    if is_dropped(operation) {
+        perform_drop(target, drop, proposal)
+        if part.is(target, "UIDropInteraction") {
+            let taker = kits.objects.get(target, "delegate")
+            for o in foundation.items(kits.objects.get(s, "items")) {
+                if objc.answers(taker, objc.sel(DROP_VIEW)) && preview != 0 { to = guest.tell(taker, DROP_VIEW, [target, o, preview]) }
+                animators.push(tell_animator(taker, "dropInteraction:item:willAnimateDropWithAnimator:", target, o))
+            }
+        }
+    } else {
+        operation = DROP_CANCEL
+        if target != 0 { tell_target(target, .Left, drop) }
+        to = preview
+        for o in foundation.items(kits.objects.get(s, "items")) {
+            if objc.answers(d, objc.sel(CANCEL_VIEW)) && preview != 0 { to = guest.tell(d, CANCEL_VIEW, [i, o, preview]) }
+            animators.push(tell_animator(d, "dragInteraction:item:willAnimateCancelWithAnimator:", i, o))
+        }
+    }
+    let _ = ask_if(d, "dragInteraction:session:willEndWithOperation:", [i, s, operation])
+    let float = kits.objects.get(s, "_float")
+    if float != 0 {
+        let _ = animate_with(LANDS_IN, 0, 0, .EaseInOut) { =>
+            if to != 0 && k.r64(to + TG_VIEW) != 0 { move_carried(s, preview_middle(to)) } else { graphics.put(record_of(float), layer.OPACITY, 0.0) }
+        }
+        remove_later(float, LANDS_IN)
+    }
+    for a in animators { finish_dragged(a, AT_END, LANDS_IN) }
+    kits.objects.put(s, "_proposal", operation_kept(operation))
+    let _ = runloop.after(LANDS_IN, runloop.FUNCTION, part.address(kits.RARE, RARE_TABLE, RareFn.Drag(.Over)), objc.retain(s), 0)
+}
+const DROP_VIEW: str = "dropInteraction:previewForDroppingItem:withDefault:"
+const CANCEL_VIEW: str = "dragInteraction:previewForCancellingItem:withDefault:"
+/// What became of the session, kept until everything has landed.
+priv fn operation_kept(operation: u64) -> u64 needs { guest.App } { objc.autorelease(guest.tell(guest.tell(part.class("UIDropProposal"), "alloc", []), "initWithDropOperation:", [operation])) }
+
+/// The picture has landed: everybody hears that it is over.
+priv fn drag_landed(s: u64) needs { guest.App } {
+    let operation = kits.objects.get(kits.objects.get(s, "_proposal"), "operation")
+    let (d, i) = drag_teller(s)
+    let (target, drop) = (kits.objects.get(s, "_target"), kits.objects.get(s, "_drop"))
+    if target != 0 {
+        if is_dropped(operation) { tell_target(target, .Concluded, drop) }
+        tell_target(target, .Ended, drop)
+    }
+    let _ = ask_if(d, "dragInteraction:session:didEndWithOperation:", [i, s, operation])
+    if is_dropped(operation) { let _ = ask_if(d, "dragInteraction:sessionDidTransferItems:", [i, s]) }
+    end_drag(s)
+    objc.release(s)
+}
+/// Lets go of a session, wherever it is.
+priv fn end_drag(s: u64) needs { guest.App } {
+    let float = kits.objects.get(s, "_float")
+    if float != 0 && drag_phase(s) != DRAG_LET_GO && parent_of(float) != 0 { remove_view(float) }
+    if drag_now() != s { return }
+    k.w64(DRAG_ROOT, 0)
+    kits.objects.put(s, "_phase", DRAG_LET_GO)
+    let _ = objc.autorelease(s)
+}
+
+/// Gives the things to whoever proposed to take them. A text writes the words itself unless its delegate does.
+priv fn perform_drop(o: u64, drop: u64, proposal: u64) needs { guest.App } {
+    if part.is(o, "UIDropInteraction") {
+        let _ = ask_if(kits.objects.get(o, "delegate"), "dropInteraction:performDrop:", [o, drop])
+        return
+    }
+    let _ = ask_if(text_drop_teller(o), "textDroppableView:willPerformDrop:", [o, text_request(o, drop)])
+    if kits.objects.has(proposal, "dropPerformer") && kits.objects.get(proposal, "dropPerformer") != 0 { return }
+    for item in foundation.items(kits.objects.get(drop, "items")) {
+        let words = words_provided(kits.objects.get(item, "itemProvider"))
+        if !words.is_empty() { let _ = guest.tell(o, "insertText:", [foundation.string(words)]) }
+    }
+}
+
+// ---- animators ----
+
+/// Tells a delegate what moves, with an object that takes what it wants to do along with that. Returns that.
+priv fn tell_animator(d: u64, message: str, i: u64, item: u64) -> u64 needs { guest.App } {
+    let a = objc.autorelease(kits.objects.new("_UIDragAnimator"))
+    let _ = ask_if(d, message, [i, item, a])
+    a
+}
+/// The blocks the app gave run with the position it all came to.
+priv fn finish_dragged(a: u64, position: u64, delay: u64) needs { guest.App } {
+    if a == 0 { return }
+    for b in foundation.items(kits.objects.get(a, "_after")) { if delay == 0 { let _ = guest.run_block(b, position, 0, 0) } else { kits.objects.run_later(delay, b, [position]) } }
+    kits.objects.put(a, "_after", 0)
+}
+
+priv fn drag_call(what: DragFn, f: frame.Frame) needs { guest.App } {
+    let o = f.x(0)
+    match what {
+        .MayLift => f.ret_bool(may_lift(o, f.x(2)))
+        .Dragged => drag_goes(o, f.x(2))
+        .Over => drag_landed(o)
+        .Where => geo.ret_point(f, point_in(geo.read_point(kits.objects.at(o, "at")), f.x(2)))
+        .HasTypes => {
+            let types = foundation.items(f.x(2))
+            f.ret_bool(foundation.items(kits.objects.get(o, "items")).any() { x => types.any() { t => flagged(guest.tell(kits.objects.get(x, "itemProvider"), "hasItemConformingToTypeIdentifier:", [t])) } })
+        }
+        .CanLoad => {
+            let cls = f.x(2)
+            f.ret_bool(foundation.items(kits.objects.get(o, "items")).any() { x => flagged(guest.tell(kits.objects.get(x, "itemProvider"), "canLoadObjectOfClass:", [cls])) })
+        }
+        .Load => f.ret(load_dropped(o, f.x(2), f.x(3)))
+        .Along => {
+            let b = f.x(2)
+            let _ = animate_with(LANDS_IN, 0, 0, .EaseInOut) { => let _ = guest.run_block(b, 0, 0, 0) }
+        }
+        .After => {
+            let all = foundation.items(kits.objects.get(o, "_after"))
+            let b = objc_api.block_copy(f.x(2))
+            all.push(b)
+            kits.objects.put(o, "_after", foundation.array(all))
+            objc_api.block_release(b)
+        }
+    }
+}
+
+/// The words of a provider as a text takes them, or none.
+priv fn words_provided(o: u64) -> str needs { guest.App } {
+    let t = swift.meta.apply("SS", [])
+    let made = made_of(o, t)
+    if made == 0 { return "" }
+    let words = swift.text.at(made)
+    swift.values.drop(made, t)
+    words
+}
+
+/// Hands the objects of a class that the things can be made into to a block, a moment later. What the app
+/// makes only when somebody asks its provider for it is not among them. Returns an NSProgress.
+priv fn load_dropped(s: u64, cls: u64, done: u64) -> u64 needs { guest.App } {
+    let out: Vec<u64> = []
+    for x in foundation.items(kits.objects.get(s, "items")) {
+        if thing_as(kits.objects.get(x, "itemProvider"), cls) is .Some((type_, thing)) {
+            let o = if foundation.family(thing) == foundation.ARRAY || part.is(thing, "NSBlock") { 0 } else { object_as(thing, type_, cls) }
+            if o != 0 { out.push(o) }
+        }
+    }
+    let progress = guest.tell(part.class("NSProgress"), "discreteProgressWithTotalUnitCount:", [1])
+    let _ = guest.tell(progress, "setCompletedUnitCount:", [1])
+    kits.objects.run_later(0, done, [foundation.array(out)])
+    progress
+}
