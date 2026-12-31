@@ -90,6 +90,14 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 | `15` | Client → Daemon | `SET_PASTEBOARD` | `node_id u32, type_len u32, type…, data…` → puts `data` on `UIPasteboard.general` in place of what is there (`public.utf8-plain-text`, `public.png`, …), posts the notification and lets the app come to rest, returns `OK`. An empty type empties it. |
 | `16` | Client → Daemon | `GET_PASTEBOARD` | `node_id u32, type…` → `OK(data…)` of the first thing of that type or a kind of it; a `UIImage` is encoded for `public.png`. `ERR(1)` if there is none. Without a type: a JSON list of the types there are. |
 | `17` | Client → Daemon | `TOUCHES` | `node_id u32`, a JSON list of fingers, each `{"places":[{"ms":0,"x":10,"y":20},…],"up":600}` → makes the gesture and lets the app come to rest, returns `OK` as `ACT` does. For what no `Act` is: a press that turns into a drag, a second finger that comes in between. |
+| `18` | Client → Daemon | `PACE` | `node_id u32`, up to four numbers as text, as `BLOODY_PACE` has them (`250 100 1000`), or nothing for the usual → how long this phone and its copies get after each act from now on, returns `OK`. |
+| `19` | Client → Daemon | `WATCH` | `node_id u32, which u64, folder…` → puts a picture `WHICH-MS.png` into the folder every 50 ms of the app's time from now on, also while a gesture lasts; without a folder no more. Returns `OK(ms u64)`, for how long it does so already. |
+| `20` | Client → Daemon | `END_LIFE` | `node_id u32`, launch arguments as in `RELAUNCH` → the app goes to the background and `OK(life…)` is what it has saved. The phone is of no more use after that. |
+| `21` | Client → Daemon | `BEGIN_LIFE` | `life…` → `OK(node_id u32)` of a phone that goes on from there, also in another daemon, whose environment the app then has. |
+| `22` | Client → Daemon | `GET_FILE` | `node_id u32, path…` → `OK(data…)` of a file the app has written or came with, or `ERR(1)`. |
+| `23` | Client → Daemon | `PUT_FILE` | `node_id u32, path_len u32, path…, size u64, data…` → puts a file of `size` bytes on the phone, `OK`. Of a file that ends in zeros those may be left out. |
+| `24` | Client → Daemon | `SET_DATE` | `node_id u32, ns u64` → the app's date is from now on that many nanoseconds since 1970, as long as it follows this machine's and that is not far off, `OK`. |
+| `25` | Client → Daemon | `LAUNCH_ALONE` | launch arguments as in `LAUNCH` → `OK(node_id u32)` of a phone that is nobody's copy: the connections the app has made while it was launched are still there. Takes as long as a launch does. |
 | `128` | Daemon → Client | `OK` | `body…` |
 | `129` | Daemon → Client | `ERR` | `code u8` (`1=NotFound, 2=Ambiguous, 3=NotSettled, 4=Crashed, 5=Exited, 6=Protocol, 7=HookFailed`) + UTF-8 message. |
 
