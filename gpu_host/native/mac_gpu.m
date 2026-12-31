@@ -586,17 +586,17 @@ enum { MOST_TEXTURES = 8192, FRAMES = 3, TIERS = 5, ITEM_BYTES = 208, TIMES = 25
 // What a program is made of, see `pack.blood`.
 enum { OP_UPLOAD = 1, OP_RENDER, OP_DRAW, OP_END, OP_KERNEL, OP_BARRIER, OP_COPY, OP_MIPS };
 
-@interface BloodyFrame : NSObject {
+@interface VampFrame : NSObject {
     @public
     id<MTLBuffer> buffers[4];
     id<MTLCommandBuffer> work;
     uint64_t ticket;
 }
 @end
-@implementation BloodyFrame
+@implementation VampFrame
 @end
 
-@interface BloodyGpu : NSObject {
+@interface VampGpu : NSObject {
     @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -609,17 +609,17 @@ enum { OP_UPLOAD = 1, OP_RENDER, OP_DRAW, OP_END, OP_KERNEL, OP_BARRIER, OP_COPY
     id<MTLTexture> tiers[TIERS], corners, nothing;
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *views;
     id<MTLTexture> lanes[2];
-    BloodyFrame *frames[FRAMES];
+    VampFrame *frames[FRAMES];
     uint64_t ticket;
     double times[TIMES];
 }
 @end
-@implementation BloodyGpu
+@implementation VampGpu
 @end
 
-static BloodyGpu *of(void *gpu) { return (__bridge BloodyGpu *)gpu; }
+static VampGpu *of(void *gpu) { return (__bridge VampGpu *)gpu; }
 
-static id<MTLTexture> new_texture(BloodyGpu *g, MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger slices, NSUInteger levels, MTLTextureUsage usage) {
+static id<MTLTexture> new_texture(VampGpu *g, MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger slices, NSUInteger levels, MTLTextureUsage usage) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.textureType = slices ? MTLTextureType2DArray : MTLTextureType2D;
     d.pixelFormat = format;
@@ -632,20 +632,20 @@ static id<MTLTexture> new_texture(BloodyGpu *g, MTLPixelFormat format, NSUIntege
     return [g->device newTextureWithDescriptor:d];
 }
 
-static id<MTLRenderPipelineState> pipeline(BloodyGpu *g, id<MTLLibrary> lib, NSString *fragment, int lanes) {
+static id<MTLRenderPipelineState> pipeline(VampGpu *g, id<MTLLibrary> lib, NSString *fragment, int lanes) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"item_vertex"];
     d.fragmentFunction = [lib newFunctionWithName:fragment];
     for (int i = 0; i < lanes; i++) d.colorAttachments[i].pixelFormat = MTLPixelFormatBGRA8Unorm;
     NSError *e = nil;
     id<MTLRenderPipelineState> p = [g->device newRenderPipelineStateWithDescriptor:d error:&e];
-    if (!p) fprintf(stderr, "bloody-gpu: %s\n", e.localizedDescription.UTF8String);
+    if (!p) fprintf(stderr, "vamp-gpu: %s\n", e.localizedDescription.UTF8String);
     return p;
 }
 
-void *bloody_gpu_open(void) {
+void *vamp_gpu_open(void) {
     @autoreleasepool {
-        BloodyGpu *g = [BloodyGpu new];
+        VampGpu *g = [VampGpu new];
         g->device = MTLCreateSystemDefaultDevice();
         // Shaders here read what they draw on, and find textures in a table.
         if (!g->device || ![g->device supportsFamily:MTLGPUFamilyApple7]) return NULL;
@@ -655,7 +655,7 @@ void *bloody_gpu_open(void) {
         how.languageVersion = MTLLanguageVersion3_0;
         id<MTLLibrary> lib = [g->device newLibraryWithSource:[NSString stringWithFormat:@"%s%s", SHADERS_HEAD, SHADERS] options:how error:&e];
         if (!lib) {
-            fprintf(stderr, "bloody-gpu: %s\n", e.localizedDescription.UTF8String);
+            fprintf(stderr, "vamp-gpu: %s\n", e.localizedDescription.UTF8String);
             return NULL;
         }
         g->one = pipeline(g, lib, @"item_fragment", 1);
@@ -671,25 +671,25 @@ void *bloody_gpu_open(void) {
         g->nothing = new_texture(g, MTLPixelFormatBGRA8Unorm, 1, 1, 1, 1, MTLTextureUsageShaderRead);
         g->views = [NSMutableDictionary new];
         g->high = 1;
-        for (int i = 0; i < FRAMES; i++) g->frames[i] = [BloodyFrame new];
+        for (int i = 0; i < FRAMES; i++) g->frames[i] = [VampFrame new];
         return (void *)CFBridgingRetain(g);
     }
 }
 
-void bloody_gpu_close(void *gpu) {
+void vamp_gpu_close(void *gpu) {
     if (!gpu) return;
     @autoreleasepool {
-        BloodyGpu *g = CFBridgingRelease(gpu);
+        VampGpu *g = CFBridgingRelease(gpu);
         for (int i = 0; i < FRAMES; i++) [g->frames[i]->work waitUntilCompleted];
     }
 }
 
-void *bloody_gpu_device_ptr(void *gpu) { return gpu ? (__bridge void *)of(gpu)->device : NULL; }
-void *bloody_gpu_queue_ptr(void *gpu) { return gpu ? (__bridge void *)of(gpu)->queue : NULL; }
+void *vamp_gpu_device_ptr(void *gpu) { return gpu ? (__bridge void *)of(gpu)->device : NULL; }
+void *vamp_gpu_queue_ptr(void *gpu) { return gpu ? (__bridge void *)of(gpu)->queue : NULL; }
 
 // ---- textures ----
 
-static uint32_t numbered(BloodyGpu *g, id<MTLTexture> t) {
+static uint32_t numbered(VampGpu *g, id<MTLTexture> t) {
     if (!t) return 0;
     uint32_t i = 1;
     while (i < g->high && (g->textures[i] || g->dropped[i] > g->ticket)) i++;
@@ -706,42 +706,42 @@ static NSUInteger levels_for(NSUInteger w, NSUInteger h) {
     return n;
 }
 
-uint32_t bloody_gpu_texture(void *gpu, uint32_t kind, uint32_t w, uint32_t h) {
+uint32_t vamp_gpu_texture(void *gpu, uint32_t kind, uint32_t w, uint32_t h) {
     if (!gpu || !w || !h || w > 16384 || h > 16384) return 0;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         MTLTextureUsage read = MTLTextureUsageShaderRead, draw = read | MTLTextureUsageRenderTarget, write = draw | MTLTextureUsageShaderWrite;
         switch (kind) {
-            case BLOODY_GPU_R8: return numbered(g, new_texture(g, MTLPixelFormatR8Unorm, w, h, 0, 1, read));
-            case BLOODY_GPU_RGBA8: return numbered(g, new_texture(g, MTLPixelFormatRGBA8Unorm, w, h, 0, 1, read));
-            case BLOODY_GPU_PAGE: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, 1, draw));
-            case BLOODY_GPU_WORK: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, 1, write));
-            case BLOODY_GPU_OWN: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, levels_for(w, h), draw));
-            case BLOODY_GPU_BLUR: return numbered(g, new_texture(g, MTLPixelFormatRGBA16Float, w, h, 0, 1, read | MTLTextureUsageShaderWrite));
+            case VAMP_GPU_R8: return numbered(g, new_texture(g, MTLPixelFormatR8Unorm, w, h, 0, 1, read));
+            case VAMP_GPU_RGBA8: return numbered(g, new_texture(g, MTLPixelFormatRGBA8Unorm, w, h, 0, 1, read));
+            case VAMP_GPU_PAGE: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, 1, draw));
+            case VAMP_GPU_WORK: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, 1, write));
+            case VAMP_GPU_OWN: return numbered(g, new_texture(g, MTLPixelFormatBGRA8Unorm, w, h, 0, levels_for(w, h), draw));
+            case VAMP_GPU_BLUR: return numbered(g, new_texture(g, MTLPixelFormatRGBA16Float, w, h, 0, 1, read | MTLTextureUsageShaderWrite));
             default: return 0;
         }
     }
 }
 
-uint32_t bloody_gpu_adopt_texture(void *gpu, void *texture) { return gpu && texture ? numbered(of(gpu), (__bridge id<MTLTexture>)texture) : 0; }
+uint32_t vamp_gpu_adopt_texture(void *gpu, void *texture) { return gpu && texture ? numbered(of(gpu), (__bridge id<MTLTexture>)texture) : 0; }
 
-void *bloody_gpu_texture_ptr(void *gpu, uint32_t number) {
+void *vamp_gpu_texture_ptr(void *gpu, uint32_t number) {
     if (!gpu || !number || number >= MOST_TEXTURES) return NULL;
     return (__bridge void *)of(gpu)->textures[number];
 }
 
-void bloody_gpu_drop_texture(void *gpu, uint32_t number) {
+void vamp_gpu_drop_texture(void *gpu, uint32_t number) {
     if (!gpu || !number || number >= MOST_TEXTURES) return;
-    BloodyGpu *g = of(gpu);
+    VampGpu *g = of(gpu);
     // Frames being worked on keep the texture itself; its number has to wait for them.
     g->textures[number] = nil;
     g->dropped[number] = g->ticket + FRAMES + 1;
 }
 
-uint32_t bloody_gpu_lod_reserve(void *gpu, uint32_t tier, uint32_t w, uint32_t h, uint32_t slices) {
+uint32_t vamp_gpu_lod_reserve(void *gpu, uint32_t tier, uint32_t w, uint32_t h, uint32_t slices) {
     if (!gpu || tier >= TIERS || !slices || slices > 2048) return 0;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         id<MTLTexture> old = g->tiers[tier];
         if (old && old.arrayLength >= slices) return 1;
         // Each size is shown at a third of itself at the least, where the next smaller one takes over; only the
@@ -762,7 +762,7 @@ uint32_t bloody_gpu_lod_reserve(void *gpu, uint32_t tier, uint32_t w, uint32_t h
     }
 }
 
-static id<MTLTexture> view_of(BloodyGpu *g, uint32_t tier, uint32_t slice) {
+static id<MTLTexture> view_of(VampGpu *g, uint32_t tier, uint32_t slice) {
     if (tier >= TIERS || !g->tiers[tier] || slice >= g->tiers[tier].arrayLength) return nil;
     NSNumber *key = @(tier << 16 | slice);
     id<MTLTexture> v = g->views[key];
@@ -775,7 +775,7 @@ static id<MTLTexture> view_of(BloodyGpu *g, uint32_t tier, uint32_t slice) {
 }
 
 // One level of a slice; 0 is the picture itself.
-static id<MTLTexture> level_of(BloodyGpu *g, uint32_t tier, uint32_t slice, uint32_t level) {
+static id<MTLTexture> level_of(VampGpu *g, uint32_t tier, uint32_t slice, uint32_t level) {
     if (tier >= TIERS || !g->tiers[tier] || slice >= g->tiers[tier].arrayLength) return nil;
     NSNumber *key = @((level + 1) << 24 | tier << 16 | slice);
     id<MTLTexture> v = g->views[key];
@@ -787,12 +787,12 @@ static id<MTLTexture> level_of(BloodyGpu *g, uint32_t tier, uint32_t slice, uint
     return v;
 }
 
-void *bloody_gpu_get_phone_texture(void *gpu, uint32_t slot_id) { return gpu ? (__bridge void *)view_of(of(gpu), slot_id >> 16, slot_id & 0xffff) : NULL; }
+void *vamp_gpu_get_phone_texture(void *gpu, uint32_t slot_id) { return gpu ? (__bridge void *)view_of(of(gpu), slot_id >> 16, slot_id & 0xffff) : NULL; }
 
-void bloody_gpu_corner_tables(void *gpu, const uint16_t *tables, size_t count, uint32_t n) {
+void vamp_gpu_corner_tables(void *gpu, const uint16_t *tables, size_t count, uint32_t n) {
     if (!gpu || !n || count < (size_t)n * n) return;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         MTLTextureDescriptor *d = [MTLTextureDescriptor new];
         d.textureType = MTLTextureType2DArray;
         d.pixelFormat = MTLPixelFormatR16Float;
@@ -808,33 +808,33 @@ void bloody_gpu_corner_tables(void *gpu, const uint16_t *tables, size_t count, u
 
 // ---- frames ----
 
-static id<MTLBuffer> filled(BloodyGpu *g, BloodyFrame *f, int i, const void *from, size_t n) {
+static id<MTLBuffer> filled(VampGpu *g, VampFrame *f, int i, const void *from, size_t n) {
     if (f->buffers[i].length < n || !f->buffers[i]) f->buffers[i] = [g->device newBufferWithLength:MAX(n + n / 2, (size_t)65536) options:MTLResourceStorageModeShared];
     if (n) memcpy(f->buffers[i].contents, from, n);
     return f->buffers[i];
 }
 
-static id<MTLTexture> numbered_texture(BloodyGpu *g, uint32_t n, id<CAMetalDrawable> drawable) {
-    if (n == BLOODY_GPU_SCREEN) return drawable.texture;
-    if (n >= BLOODY_GPU_TIERS) return n - BLOODY_GPU_TIERS < TIERS ? g->tiers[n - BLOODY_GPU_TIERS] : nil;
+static id<MTLTexture> numbered_texture(VampGpu *g, uint32_t n, id<CAMetalDrawable> drawable) {
+    if (n == VAMP_GPU_SCREEN) return drawable.texture;
+    if (n >= VAMP_GPU_TIERS) return n - VAMP_GPU_TIERS < TIERS ? g->tiers[n - VAMP_GPU_TIERS] : nil;
     return n < MOST_TEXTURES ? g->textures[n] : nil;
 }
 
 // Everything the shaders may find in the table, but for what they draw on.
-static NSUInteger readable(BloodyGpu *g, id<MTLTexture> but, __unsafe_unretained id<MTLResource> *out) {
+static NSUInteger readable(VampGpu *g, id<MTLTexture> but, __unsafe_unretained id<MTLResource> *out) {
     NSUInteger n = 0;
     for (uint32_t i = 1; i < g->high; i++) if (g->textures[i] && g->textures[i] != but) out[n++] = g->textures[i];
     return n;
 }
 
-uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words, size_t word_count, const uint32_t *items, size_t item_count,
+uint64_t vamp_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words, size_t word_count, const uint32_t *items, size_t item_count,
                            const float *extras, size_t extra_count, const uint8_t *bytes, size_t byte_count) {
     if (!gpu) return 0;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_ptr;
         uint64_t ticket = ++g->ticket;
-        BloodyFrame *f = g->frames[ticket % FRAMES];
+        VampFrame *f = g->frames[ticket % FRAMES];
         [f->work waitUntilCompleted];
         id<MTLBuffer> item_buffer = filled(g, f, 0, items, item_count * 4), extra_buffer = filled(g, f, 1, extras, extra_count * 4);
         id<MTLBuffer> byte_buffer = filled(g, f, 2, bytes, byte_count), word_buffer = filled(g, f, 3, words, word_count * 4);
@@ -868,7 +868,7 @@ uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words,
                     if (!t) { whole = false; break; }
                     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor new];
                     // A window may have changed its size since the frame was made: what counts is the drawable.
-                    NSUInteger pw = w[1] == BLOODY_GPU_SCREEN ? t.width : MIN(w[2], t.width), ph = w[1] == BLOODY_GPU_SCREEN ? t.height : MIN(w[3], t.height);
+                    NSUInteger pw = w[1] == VAMP_GPU_SCREEN ? t.width : MIN(w[2], t.width), ph = w[1] == VAMP_GPU_SCREEN ? t.height : MIN(w[3], t.height);
                     d.renderTargetWidth = pw;
                     d.renderTargetHeight = ph;
                     d.colorAttachments[0].texture = t;
@@ -952,7 +952,7 @@ uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words,
                 case OP_MIPS: {
                     if (left < 3) { whole = false; break; }
                     FINISH(compute);
-                    if (w[1] < BLOODY_GPU_TIERS) {
+                    if (w[1] < VAMP_GPU_TIERS) {
                         if (!blit) blit = [work blitCommandEncoder];
                         id<MTLTexture> t = numbered_texture(g, w[1], nil);
                         if (t && t.mipmapLevelCount > 1) [blit generateMipmapsForTexture:t];
@@ -963,8 +963,8 @@ uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words,
                     FINISH(blit);
                     id<MTLComputeCommandEncoder> all = [work computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     [all setComputePipelineState:g->smaller];
-                    for (; i + 3 <= word_count && words[i] == OP_MIPS && words[i + 1] >= BLOODY_GPU_TIERS; i += 3) {
-                        uint32_t tier = words[i + 1] - BLOODY_GPU_TIERS, slice = words[i + 2];
+                    for (; i + 3 <= word_count && words[i] == OP_MIPS && words[i + 1] >= VAMP_GPU_TIERS; i += 3) {
+                        uint32_t tier = words[i + 1] - VAMP_GPU_TIERS, slice = words[i + 2];
                         id<MTLTexture> from = level_of(g, tier, slice, 0);
                         if (!from) continue;
                         [all setTexture:from atIndex:0];
@@ -985,10 +985,10 @@ uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words,
         FINISH(draw);
         FINISH(compute);
         FINISH(blit);
-        if (!whole) fprintf(stderr, "bloody-gpu: a frame's program stops making sense at word %zu\n", i);
+        if (!whole) fprintf(stderr, "vamp-gpu: a frame's program stops making sense at word %zu\n", i);
         if (drawable) {
             [work presentDrawable:drawable];
-            [work addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; bloody_gpu_shell_frame_done(); }];
+            [work addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; vamp_gpu_shell_frame_done(); }];
         }
         [work commit];
         f->work = work;
@@ -997,22 +997,22 @@ uint64_t bloody_gpu_submit(void *gpu, void *drawable_ptr, const uint32_t *words,
     }
 }
 
-double bloody_gpu_wait(void *gpu, uint64_t ticket) {
+double vamp_gpu_wait(void *gpu, uint64_t ticket) {
     if (!gpu || !ticket) return -1;
-    BloodyFrame *f = of(gpu)->frames[ticket % FRAMES];
+    VampFrame *f = of(gpu)->frames[ticket % FRAMES];
     if (f->ticket != ticket) return -1;
     [f->work waitUntilCompleted];
     if (f->work.status != MTLCommandBufferStatusCompleted) {
-        fprintf(stderr, "bloody-gpu: %s\n", f->work.error.localizedDescription.UTF8String);
+        fprintf(stderr, "vamp-gpu: %s\n", f->work.error.localizedDescription.UTF8String);
         return -1;
     }
     return (f->work.GPUEndTime - f->work.GPUStartTime) * 1000;
 }
 
-uint32_t bloody_gpu_read(void *gpu, uint32_t number, uint32_t slice, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t out_count) {
+uint32_t vamp_gpu_read(void *gpu, uint32_t number, uint32_t slice, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out, size_t out_count) {
     if (!gpu || !w || !h || out_count < (size_t)w * h * 4) return 0;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         id<MTLTexture> t = numbered_texture(g, number, nil);
         if (!t || slice >= t.arrayLength || x + w > t.width || y + h > t.height || (t.pixelFormat != MTLPixelFormatBGRA8Unorm && t.pixelFormat != MTLPixelFormatRGBA8Unorm)) return 0;
         id<MTLBuffer> b = [g->device newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
@@ -1035,14 +1035,14 @@ uint32_t bloody_gpu_read(void *gpu, uint32_t number, uint32_t slice, uint32_t x,
     }
 }
 
-uint32_t bloody_gpu_diff_rgba(void *gpu, const uint8_t *a, size_t a_count, const uint8_t *b, size_t b_count, uint32_t w, uint32_t h,
+uint32_t vamp_gpu_diff_rgba(void *gpu, const uint8_t *a, size_t a_count, const uint8_t *b, size_t b_count, uint32_t w, uint32_t h,
                               const uint32_t *at, size_t at_count, uint64_t *out, size_t out_count) {
     size_t bytes = (size_t)w * h * 4;
     if (!gpu || !bytes || a_count < bytes || b_count < bytes || at_count < 4 || out_count < 6 || (uint64_t)at[0] + at[2] > w || (uint64_t)at[1] + at[3] > h) return 0;
     memset(out, 0, 6 * sizeof *out);
     if (!at[2] || !at[3]) return 1;
     @autoreleasepool {
-        BloodyGpu *g = of(gpu);
+        VampGpu *g = of(gpu);
         struct { uint32_t sum, most, beyond, wrong, first; } *found;
         uint32_t across = (at[2] + 15) / 16, down = (at[3] + 15) / 16;
         id<MTLBuffer> ab = [g->device newBufferWithBytes:a length:bytes options:MTLResourceStorageModeShared];

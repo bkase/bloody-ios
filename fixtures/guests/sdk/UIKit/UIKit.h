@@ -1,7 +1,7 @@
 // Declarations of the UIKit, CoreGraphics and QuartzCore interfaces our test apps use, written
 // from the public documentation. Not complete, and not Apple's header.
-#ifndef BLOODY_UIKIT_H
-#define BLOODY_UIKIT_H
+#ifndef VAMP_UIKIT_H
+#define VAMP_UIKIT_H
 
 #if __has_include(<Foundation/Foundation.h>)
 #import <Foundation/Foundation.h>
@@ -201,12 +201,12 @@ typedef NS_ENUM(NSInteger, UILayoutConstraintAxis) { UILayoutConstraintAxisHoriz
 - (NSLayoutConstraint *)constraintGreaterThanOrEqualToConstant:(CGFloat)constant;
 - (NSLayoutConstraint *)constraintEqualToAnchor:(NSLayoutDimension *)anchor multiplier:(CGFloat)multiplier;
 @end
-#define BLOODY_ANCHORS \
+#define VAMP_ANCHORS \
     @property (readonly) NSLayoutXAxisAnchor *leadingAnchor, *trailingAnchor, *leftAnchor, *rightAnchor, *centerXAnchor; \
     @property (readonly) NSLayoutYAxisAnchor *topAnchor, *bottomAnchor, *centerYAnchor; \
     @property (readonly) NSLayoutDimension *widthAnchor, *heightAnchor;
 @interface UILayoutGuide : NSObject
-BLOODY_ANCHORS
+VAMP_ANCHORS
 @property (readonly) CGRect layoutFrame;
 @end
 
@@ -248,7 +248,7 @@ typedef NS_OPTIONS(NSUInteger, UIViewAnimationOptions) { UIViewAnimationOptionRe
 @property (nonatomic, readonly) UIEdgeInsets safeAreaInsets;
 @property (nonatomic, readonly) CGSize intrinsicContentSize;
 @property (nonatomic, readonly) UILayoutGuide *safeAreaLayoutGuide, *layoutMarginsGuide;
-BLOODY_ANCHORS
+VAMP_ANCHORS
 @property (readonly) NSLayoutYAxisAnchor *firstBaselineAnchor, *lastBaselineAnchor;
 + (Class)layerClass;
 - (void)addSubview:(UIView *)view;
@@ -482,7 +482,7 @@ enum { UIStackViewAlignmentFill, UIStackViewAlignmentLeading, UIStackViewAlignme
 @property (nonatomic) BOOL editable;
 @property (nonatomic, weak) id<UITextViewDelegate> delegate;
 @end
-@interface NSIndexPath (BloodyUIKit)
+@interface NSIndexPath (VampUIKit)
 + (NSIndexPath *)indexPathForRow:(NSInteger)row inSection:(NSInteger)section;
 @property (nonatomic, readonly) NSInteger row, section;
 @end
@@ -669,7 +669,7 @@ typedef NS_OPTIONS(NSUInteger, UICollectionViewScrollPosition) { UICollectionVie
 extern NSString *const UICollectionElementKindSectionHeader;
 extern NSString *const UICollectionElementKindSectionFooter;
 extern const CGSize UICollectionViewFlowLayoutAutomaticSize;
-@interface NSIndexPath (BloodyItems)
+@interface NSIndexPath (VampItems)
 + (NSIndexPath *)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
 @property (nonatomic, readonly) NSInteger item;
 @end

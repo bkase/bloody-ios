@@ -78,7 +78,7 @@ static long spin(double x) {
 }
 
 int main(int argc, char **argv) {
-    printf("hello from iOS: argc=%d pi=%.3f hex=%#x '%5d' '%-5s' %lu\n", argc, 3.14159, 255, 42, "ab", 18446744073709551615ul);
+    printf("hello from the mobile OS: argc=%d pi=%.3f hex=%#x '%5d' '%-5s' %lu\n", argc, 3.14159, 255, 42, "ab", 18446744073709551615ul);
     pthread_t t[4];
     for (long i = 0; i < 4; i++) pthread_create(&t[i], 0, worker, (void *)i);
     Counter *c = [Counter new];

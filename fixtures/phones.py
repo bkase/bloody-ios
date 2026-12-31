@@ -1,4 +1,4 @@
-"""Phones of `bloody daemon` for the Python tools in here. Tests of apps are written in Blood, with `nav`:
+"""Phones of `vamp daemon` for the Python tools in here. Tests of apps are written in Blood, with `nav`:
 see docs/NAVIGATION_DSL.md. The frames are described at the top of sim/src/daemon.blood.
 
     with phones.Daemon("Tasks.app") as daemon:
@@ -15,7 +15,7 @@ see docs/NAVIGATION_DSL.md. The frames are described at the top of sim/src/daemo
 """
 import json, os, shutil, socket, struct, subprocess, sys, tempfile, time
 
-BLOODY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build/bloody")
+VAMP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build/vamp")
 LAUNCH, FORK, CLOSE, ACT, TREE, METRICS, SHOT, RELAUNCH, PROBE_SEED, EXPLORE_ACTS, QUIT, SAVE_SNAPSHOT, LAUNCH_SNAPSHOT = range(1, 14)
 OK, ERR = 128, 129
 NOT_FOUND, AMBIGUOUS, NOT_SETTLED, CRASHED, EXITED, PROTOCOL, HOOK_FAILED = range(1, 8)
@@ -77,7 +77,7 @@ class Client:
         return answer[1:]
 
     def launch(self, args=None):
-        """`args` are launch arguments, `["-KEY", "value"]`, instead of those of BLOODY_ARGS."""
+        """`args` are launch arguments, `["-KEY", "value"]`, instead of those of VAMP_ARGS."""
         return Phone(self, struct.unpack("<I", self.ask(LAUNCH, b"\0" if args is None else json.dumps(args).encode()))[0])
 
     def launch_snapshot(self, name):
@@ -86,13 +86,13 @@ class Client:
 
 
 class Daemon(Client):
-    """`bloody daemon` for one app, for as long as the `with` lasts."""
+    """`vamp daemon` for one app, for as long as the `with` lasts."""
 
     def __init__(self, app, env=None):
-        self.folder = tempfile.mkdtemp(prefix="bloody-")
+        self.folder = tempfile.mkdtemp(prefix="vamp-")
         self.said = open(os.path.join(self.folder, "said"), "w+")
         path = self.path = os.path.join(self.folder, "socket")
-        self.process = subprocess.Popen([BLOODY, "daemon", app, "--socket", path], env={**os.environ, **(env or {})},
+        self.process = subprocess.Popen([VAMP, "daemon", app, "--socket", path], env={**os.environ, **(env or {})},
                                         stdin=subprocess.DEVNULL, stdout=self.said, stderr=self.said)
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(90)
@@ -151,7 +151,7 @@ class Phone:
     def candidates(self): return json.loads(self.ask(EXPLORE_ACTS))
 
     def shot(self, path):
-        """A PNG; or, for a name without `.png`, NAME.png and NAME.frames in the folder BLOODY_SHOTS."""
+        """A PNG; or, for a name without `.png`, NAME.png and NAME.frames in the folder VAMP_SHOTS."""
         self.ask(SHOT, path.encode())
 
 

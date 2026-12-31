@@ -30,7 +30,7 @@ int main(void) {
         [c ignoreWord:@"sentense"];
         NSRange other = [c rangeOfMisspelledWordInString:text range:NSMakeRange(0, text.length) startingAt:0 wrap:NO language:@"en_US"];
         printf("after ignoring: %s\n", [text substringWithRange:other].UTF8String);
-        [UITextChecker learnWord:@"bloody-ish"];
+        [UITextChecker learnWord:@"vamp-ish"];
         [UITextChecker learnWord:@"mistaks"];
         printf("learned %d, right now %d\n", [UITextChecker hasLearnedWord:@"mistaks"], isReal(c, @"mistaks"));
         [UITextChecker unlearnWord:@"mistaks"];

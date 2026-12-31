@@ -52,7 +52,7 @@ the node sends again.
 
 Little-endian. A text or other bytes come after their length, a `u32`; so do lists after how many there are.
 Numbers of textures, buffers and so on count from 1, and 0 is none. Constants are those of Metal (`MTLPixelFormat`, `MTLLoadAction` …)
-unless something else is said. First `BLDYRCP1`, then `kind u8`.
+unless something else is said. First `VAMPRCP1`, then `kind u8`.
 
 ### Kind 1: work for a graphics processor
 
@@ -100,8 +100,8 @@ protocol and come before. Kinds of arguments: 0 the view's rectangle `f32 × 4`;
 
 ## Films
 
-`bloody film APP --acts ACTS.json --out STREAM_OR_PIPE [--fps 60]` does the acts, a JSON list of `nav.Act`, in app time, and writes
-what is on the screen for somebody else to draw: `BLDYFLM1, fps u32, width f32, height f32` (in points), then parts:
+`vamp film APP --acts ACTS.json --out STREAM_OR_PIPE [--fps 60]` does the acts, a JSON list of `nav.Act`, in app time, and writes
+what is on the screen for somebody else to draw: `VAMPFLM1, fps u32, width f32, height f32` (in points), then parts:
 
 | Tag u8 | Body |
 |---|---|
@@ -119,11 +119,11 @@ has been tried least often anywhere comes first. Nobody ever has to find a way b
 everything began with is still where it was. Nodes it has found stand still, and cost nothing but
 their memory, until somebody touches them.
 
-`bloody explore APP --out FOLDER` does the same without a canvas and writes down what it found: for each
+`vamp explore APP --out FOLDER` does the same without a canvas and writes down what it found: for each
 screen `NNN.png` and `NNN.blood`, a test that leads there; `screens.json`; and `graph.json`, with every edge,
 also those to screens that were known.
 
-Tests do not use this protocol. They talk to `bloody daemon` over a Unix socket; its frames are in
+Tests do not use this protocol. They talk to `vamp daemon` over a Unix socket; its frames are in
 [NAVIGATION_DSL.md](NAVIGATION_DSL.md) and at the top of `sim/src/daemon.blood`.
 
 ## Hot reload

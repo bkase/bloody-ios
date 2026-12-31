@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests `bloody serve` from the outside, as a browser would use it: real HTTP, a real WebSocket,
+"""Tests `vamp serve` from the outside, as a browser would use it: real HTTP, a real WebSocket,
 real app processes. Only the Python standard library. On Linux and on macOS.
 
     sh fixtures/guests/build.sh tap
@@ -10,7 +10,7 @@ real app processes. Only the Python standard library. On Linux and on macOS.
 import base64, collections, ctypes, hashlib, json, os, random, re, resource, select, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BLOODY = os.path.join(REPO, "build/bloody")
+VAMP = os.path.join(REPO, "build/vamp")
 TAP = os.path.join(REPO, "build/guests/tap")
 DARWIN = sys.platform == "darwin"
 
@@ -39,7 +39,7 @@ def children_of(server):
     if DARWIN:
         # There a node is a child of the one it is a copy of, and of nobody we know when that has ended.
         # But all of them still have the command line of the server.
-        mine = f"{BLOODY} serve {server.app} "
+        mine = f"{VAMP} serve {server.app} "
         rows = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", check=True).stdout
         found = [row.strip().partition(" ") for row in rows.splitlines()]
         return [int(pid) for pid, _, command in found if command.lstrip().startswith(mine) and int(pid) != server.process.pid]
@@ -428,7 +428,7 @@ class Canvas:
 
 
 class Server:
-    """A running `bloody serve`. Unless told where the app is, it gets a copy of `binary` that a
+    """A running `vamp serve`. Unless told where the app is, it gets a copy of `binary` that a
     test may replace."""
 
     running = []
@@ -440,7 +440,7 @@ class Server:
             shutil.copy(binary, self.app)
         self.web = os.path.join(folder, "web")
         os.makedirs(self.web, exist_ok=True)
-        self.process = subprocess.Popen([BLOODY, "serve", self.app, "--port", "0", "--web", self.web, *options],
+        self.process = subprocess.Popen([VAMP, "serve", self.app, "--port", "0", "--web", self.web, *options],
                                         stderr=subprocess.PIPE, env={**os.environ, "TMPDIR": folder})
         Server.running.append(self)
         line = b""
@@ -475,7 +475,7 @@ class Server:
         while left := [p for p in children if is_there(p)]:
             check(time.monotonic() < end, f"no process stays behind: {len(left)}")
             time.sleep(0.01)
-        check(not [f for f in os.listdir(self.folder) if f.startswith("bloody-")], "the server removes its copies of the app")
+        check(not [f for f in os.listdir(self.folder) if f.startswith("vamp-")], "the server removes its copies of the app")
         Server.running.remove(self)
 
 
@@ -487,7 +487,7 @@ def copy_sources(folder, guest="tap"):
     for f in ["build.sh", guest + ".m"]:
         shutil.copy(os.path.join(REPO, "fixtures/guests", f), guests)
     os.symlink(os.path.join(REPO, "fixtures/guests/sdk"), os.path.join(guests, "sdk"))
-    os.symlink(BLOODY, os.path.join(folder, "build/bloody"))
+    os.symlink(VAMP, os.path.join(folder, "build/vamp"))
     return guests
 
 
@@ -1524,7 +1524,7 @@ def test_first_launch_fails(folder):
 
 def test_explore_writes_tests(folder):
     out = os.path.join(folder, "screens")
-    said = subprocess.run([BLOODY, "explore", TAP, "--screens", "20", "--out", out], timeout=60, capture_output=True, text=True,
+    said = subprocess.run([VAMP, "explore", TAP, "--screens", "20", "--out", out], timeout=60, capture_output=True, text=True,
                           env={**os.environ, "TMPDIR": folder})
     check(said.returncode == 0, f"the explorer comes to an end: {said.stderr}")
     files = sorted(os.listdir(out))

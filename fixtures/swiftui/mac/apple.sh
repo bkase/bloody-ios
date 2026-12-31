@@ -3,7 +3,7 @@
 #   apple.sh NAME.app STEPS.txt OUT
 #   apple.sh run NAME.app OUT     only runs the app, for up to 20 s: OUT/apple.txt gets what it
 #                                 printed, OUT/apple.png the screen at the end
-#                                 BLOODY_SECONDS=60 lets it run longer, BLOODY_PAUSE=60 takes
+#                                 VAMP_SECONDS=60 lets it run longer, VAMP_PAUSE=60 takes
 #                                 hardly any pictures meanwhile, for apps that measure time
 #   apple.sh prepare              only builds the player and boots the simulator
 # OUT gets NAME.png and NAME.json for each shot, app.log and result.json. Exits 1 if the steps
@@ -11,16 +11,16 @@
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 here=$(cd "$(dirname "$0")" && pwd)
-work=${BLOODY_WORK:-$here/work}
-device=${BLOODY_DEVICE:-bloody-ref}
+work=${VAMP_WORK:-$here/work}
+device=${VAMP_DEVICE:-vamp-ref}
 kind=com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro
 derived=$work/derived-play
 mkdir -p "$work/logs" "$work/results"
 # One at a time: there is one simulator.
-[ "${BLOODY_LOCKED:-}" = 1 ] || BLOODY_LOCKED=1 exec lockf -k "$work/simulator.lock" "$0" "$@"
+[ "${VAMP_LOCKED:-}" = 1 ] || VAMP_LOCKED=1 exec lockf -k "$work/simulator.lock" "$0" "$@"
 
 udid() { xcrun simctl list devices available | sed -nE "s/^ *$device \(([0-9A-F-]{36})\).*/\1/p" | head -1; }
-# iOS 18 if there is one, otherwise the newest iOS from 17 on.
+# Prefer simulator runtime 18, then the newest available runtime from version 17 onward.
 runtime() {
 	xcrun simctl list runtimes available | sed -nE 's/^iOS ([0-9]+)\.([0-9]+).* - (com[^ ]*).*/\1 \2 \3/p' |
 		awk '$1 >= 17 { n = $1 * 1000 + $2 + ($1 == 18 ? 1000000 : 0); if (n > best) { best = n; id = $3 } } END { print id }'
@@ -65,7 +65,7 @@ if [ "$1" = run ]; then
 	# On a terminal the app's lines come out as they are printed. simctl ends when the app does,
 	# and adds a line of its own with the process id.
 	xcrun simctl launch --console-pty "$id" "$bundle" > >(head -c 5000000 | tr -d '\r' | sed "/^$bundle: [0-9]*$/d" >"$out/apple.txt") 2>&1 </dev/null &
-	launch=$! seconds=${BLOODY_SECONDS:-20} end=$((SECONDS + ${BLOODY_SECONDS:-20}))
+	launch=$! seconds=${VAMP_SECONDS:-20} end=$((SECONDS + ${VAMP_SECONDS:-20}))
 	# Keeps the last picture after which the app was still there, not the home screen it leaves behind.
 	# simctl notices the end of the app late, so this looks for the app's own process.
 	here_still() { pgrep -f "/$id/data/Containers/Bundle/.*/$(basename "$app")/" >/dev/null; }
@@ -73,7 +73,7 @@ if [ "$1" = run ]; then
 	while kill -0 $launch 2>/dev/null && [ $SECONDS -lt $end ]; do
 		picture "$out/next.png"
 		here_still && [ -f "$out/next.png" ] && mv "$out/next.png" "$out/apple.png"
-		sleep "${BLOODY_PAUSE:-0.2}"
+		sleep "${VAMP_PAUSE:-0.2}"
 	done
 	[ -f "$out/next.png" ] && rm "$out/next.png"
 	if kill -0 $launch 2>/dev/null; then

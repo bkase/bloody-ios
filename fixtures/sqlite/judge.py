@@ -4,11 +4,11 @@ errors, changes() and last_insert_rowid().
     python3 -I fixtures/sqlite/judge.py run FILE.sql...        statements of files, see corpus/
     python3 -I fixtures/sqlite/judge.py random [--from N] [--count N] [--steps N]
     python3 -I fixtures/sqlite/judge.py show FILE.sql          what the real one says, as it is compared
-    python3 -I fixtures/sqlite/judge.py lines FILE.sql...      the statements as `bloody sql` and fixtures/swift/DbfSql read them
+    python3 -I fixtures/sqlite/judge.py lines FILE.sql...      the statements as `vamp sql` and fixtures/swift/DbfSql read them
     python3 -I fixtures/sqlite/judge.py lines --from N --count N    the same of random ones
     python3 -I fixtures/sqlite/judge.py apple [FILE.txt...]    against what Apple's 3.43.2 said, see apple/
 
-The real one is the system's libsqlite3, called as an app would call it. Ours is `bloody sql`. When
+The real one is the system's libsqlite3, called as an app would call it. Ours is `vamp sql`. When
 random statements differ, those that do not matter are left out, and the rest is printed: the same
 seed makes the same statements again.
 """
@@ -118,10 +118,10 @@ class Lost(Exception):
 
 
 class Ours:
-    """`bloody sql`."""
+    """`vamp sql`."""
 
-    def __init__(self, bloody, path=":memory:"):
-        self.p = subprocess.Popen([bloody, "sql", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    def __init__(self, vamp, path=":memory:"):
+        self.p = subprocess.Popen([vamp, "sql", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
 
     def close(self):
         self.p.stdin.close()
@@ -250,7 +250,7 @@ def inside_trigger(s):
 
 
 def run_file(a, path, bad):
-    real, ours = Real(), None if a.command == "show" else Ours(a.bloody)
+    real, ours = Real(), None if a.command == "show" else Ours(a.vamp)
     count = 0
     for s in statements(open(path).read()):
         if s == ".new":
@@ -258,7 +258,7 @@ def run_file(a, path, bad):
             real = Real()
             if ours:
                 ours.close()
-                ours = Ours(a.bloody)
+                ours = Ours(a.vamp)
             continue
         want = real.run(s)
         if ours is None:
@@ -270,7 +270,7 @@ def run_file(a, path, bad):
             got = ours.run(s)
         except Lost as e:
             got = [str(e)]
-            ours = Ours(a.bloody)
+            ours = Ours(a.vamp)
         if not alike(s, want, got):
             bad.append(s)
             if len(bad) <= a.most:
@@ -283,14 +283,14 @@ def run_file(a, path, bad):
 
 def run_apple(a, path, bad):
     """A transcript: `> ` and the statements, then the answer, as far as the next one."""
-    ours = Ours(a.bloody)
+    ours = Ours(a.vamp)
     count, name = 0, os.path.basename(path)
     text = (gzip.open if path.endswith(".gz") else open)(path, "rt").read()
     for part in ("\n" + text).split("\n> ")[1:]:
         s, *want = part.rstrip("\n").split("\n")
         if s.startswith("."):
             ours.close()
-            ours = Ours(a.bloody)
+            ours = Ours(a.vamp)
             continue
         s = s.replace("\\\\", "\0").replace("\\n", "\n").replace("\0", "\\")
         count += 1
@@ -298,7 +298,7 @@ def run_apple(a, path, bad):
             got = ours.run(s)
         except Lost as e:
             got = [str(e)]
-            ours = Ours(a.bloody)
+            ours = Ours(a.vamp)
         if not alike(s, want, got):
             bad.append(s)
             if len(bad) <= a.most:
@@ -328,7 +328,7 @@ def maker_for(seed, real):
 
 def random_test(a, seed):
     """Statements until one differs; what is left of them then, or nothing."""
-    real, ours = Real(), Ours(a.bloody)
+    real, ours = Real(), Ours(a.vamp)
     made = []
     m = maker_for(seed, real)
     failed = None
@@ -355,7 +355,7 @@ def random_test(a, seed):
 
 
 def differs(a, made):
-    real, ours = Real(), Ours(a.bloody)
+    real, ours = Real(), Ours(a.vamp)
     try:
         for i, s in enumerate(made):
             want = real.run(s)
@@ -397,7 +397,7 @@ if __name__ == "__main__":
     a.add_argument("--steps", type=int, default=60)
     a.add_argument("--shrink", type=float, default=10, help="seconds to spend on leaving out statements")
     a.add_argument("--most", type=int, default=10, help="stop after so many differences")
-    a.add_argument("--bloody", default=os.path.join(HERE, "../../build/bloody"))
+    a.add_argument("--vamp", default=os.path.join(HERE, "../../build/vamp"))
     a = a.parse_args()
     if a.command == "lines":
         for f in a.files:

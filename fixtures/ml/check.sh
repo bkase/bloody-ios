@@ -15,7 +15,7 @@ to=build/ml-models; rm -rf $to; mkdir -p $to; tar xJf fixtures/ml/models.tar.xz 
 good=0; bad=0
 [ $# -gt 0 ] || set -- $(ls $to/models | sed -n 's/\.mlmodelc$//p')
 for n; do
-    said=$(timeout 20 build/bloody model $to/models/$n.mlmodelc $to/models/$n.txt 2>&1)
+    said=$(timeout 20 build/vamp model $to/models/$n.mlmodelc $to/models/$n.txt 2>&1)
     if [ $? = 0 ]; then good=$((good + 1)); continue; fi
     case $n in
         c_same | c_map | n_packed2k | n_packed4l | n_packed8k | n_packed8l | r_gru | r_lstm) good=$((good + 1)) ;;

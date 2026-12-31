@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Rust test apps for the iOS simulator on Linux, runs them, and compares what they print
+# Builds the Rust test apps for the simulator on Linux, runs them, and compares what they print
 # and how they end with NAME.expected. No Apple SDK: they link against the list of functions the
 # simulator writes, so an app that needs one we do not have fails to link. The exception is
 # unwinding: Rust's library always refers to it, but only a caught panic calls it, and we do not
@@ -23,7 +23,7 @@ if [ ! -d "$root" ]; then
     curl -sSf "https://static.rust-lang.org/dist/$name.tar.xz.sha256" | sha256sum -c - >&2
     tar xf "$name.tar.xz")
 fi
-build/bloody stubs "$sdk/usr/lib/libSystem.tbd"
+build/vamp stubs "$sdk/usr/lib/libSystem.tbd"
 for l in objc iconv c m; do cp "$sdk/usr/lib/libSystem.tbd" "$sdk/usr/lib/lib$l.tbd"; done
 
 late=""
@@ -37,7 +37,7 @@ for source in "$here"/*.rs; do
     SDKROOT=$sdk IPHONEOS_DEPLOYMENT_TARGET=17.0 rustc --edition 2021 --target $target --sysroot "$root" -O -C panic=abort \
         -C linker=ld64.lld -C linker-flavor=ld64.lld $late -o "build/rust/$app" "$source"
     code=0
-    printf 'one\ntwo\n' | timeout 20 build/bloody run "build/rust/$app" >"build/rust/$app.out" 2>&1 || code=$?
+    printf 'one\ntwo\n' | timeout 20 build/vamp run "build/rust/$app" >"build/rust/$app.out" 2>&1 || code=$?
     echo "exit $code" >>"build/rust/$app.out"
     if diff -u "$here/$app.expected" "build/rust/$app.out"; then echo "ok   $app"; else echo "FAIL $app"; failed=1; fi
 done

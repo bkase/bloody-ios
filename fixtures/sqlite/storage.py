@@ -1,8 +1,8 @@
 """Tries the storage of databases (sim/src/sqlite_store.blood and what is behind it) without the
-language: makes random databases through `bloody store`, and lets the real SQLite, which Python has,
+language: makes random databases through `vamp store`, and lets the real SQLite, which Python has,
 judge them. Every test has a number; the same number does the same again.
 
-    python3 -I fixtures/sqlite/storage.py [--from N] [--count N] [--bloody PATH] [--steps N] KIND
+    python3 -I fixtures/sqlite/storage.py [--from N] [--count N] [--vamp PATH] [--steps N] KIND
 
 KIND is one of
     write   ours writes in all page sizes, encodings and modes; the real one checks and reads
@@ -18,7 +18,7 @@ BUSY, CORRUPT, FULL, NOTADB = 5, 11, 13, 26
 
 
 class Ours:
-    """A `bloody store` to talk to."""
+    """A `vamp store` to talk to."""
 
     def __init__(self, path):
         self.path = path
@@ -937,11 +937,11 @@ if __name__ == "__main__":
     a.add_argument("--from", type=int, default=1, dest="first")
     a.add_argument("--count", type=int, default=100)
     a.add_argument("--steps", type=int, default=60)
-    a.add_argument("--bloody", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../build/bloody"))
+    a.add_argument("--vamp", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../build/vamp"))
     a.add_argument("--most", type=int, default=5, help="stop after so many failures")
     a = a.parse_args()
     folder = tempfile.mkdtemp()
-    o = Ours(a.bloody)
+    o = Ours(a.vamp)
     bad = skipped = held = 0
     grown = []
     for seed in range(a.first, a.first + a.count):

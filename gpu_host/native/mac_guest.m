@@ -148,7 +148,7 @@ enum { DEPTH16 = 250, DEPTH32 = 252, STENCIL8 = 253, DEPTH24_STENCIL8 = 255, DEP
     device = d;
     queue = [d newCommandQueue];
     if (!queue) return nil;
-    queue.label = @"bloody guest shaders";
+    queue.label = @"vamp guest shaders";
     libraries = [NSMutableDictionary new];
     pipelines = [NSMutableDictionary new];
     samplers = [NSMutableDictionary new];
@@ -211,12 +211,12 @@ static id<MTLLibrary> load_library(id<MTLDevice> device, Bytes b, NSError **e) {
         b = s;
     }
     if (b.len < 88 || memcmp(b.b, "MTLB", 4) != 0) {
-        if (e) *e = [NSError errorWithDomain:@"bloody" code:1 userInfo:@{NSLocalizedDescriptionKey: @"not a file of compiled shaders"}];
+        if (e) *e = [NSError errorWithDomain:@"vamp" code:1 userInfo:@{NSLocalizedDescriptionKey: @"not a file of compiled shaders"}];
         return nil;
     }
     NSMutableData *d = [NSMutableData dataWithBytes:b.b length:b.len];
     uint8_t *p = d.mutableBytes;
-    // Before iOS 15 a file did not say which system it is for, only that it is not for a Mac.
+    // Before mobile OS version 15, the header only indicated whether the target was a Mac.
     if (p[11] == 0 && (p[5] & 0x80) == 0) p[5] |= 0x80;
     return [device newLibraryWithData:dispatch_data_create(d.bytes, d.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:e];
 }
@@ -249,14 +249,14 @@ static id<MTLLibrary> library_of(BGGuest *g, BGLibrary *l, int32_t *code) {
     id<MTLLibrary> had = g->libraries[l->key];
     if (had) return had;
     if ([g->blacklist containsObject:@(l->hash)]) {
-        *code = [g fail:BLOODY_GUEST_BLACKLISTED because:@"a library that failed before"];
+        *code = [g fail:VAMP_GUEST_BLACKLISTED because:@"a library that failed before"];
         return nil;
     }
     NSError *e = nil;
     id<MTLLibrary> made = l->isSource ? compile_library(g->device, l, &e) : load_library(g->device, l->data, &e);
     if (!made) {
         [g->blacklist addObject:@(l->hash)];
-        *code = [g fail:BLOODY_GUEST_LIBRARY because:e.localizedDescription ?: @"a library that cannot be read"];
+        *code = [g fail:VAMP_GUEST_LIBRARY because:e.localizedDescription ?: @"a library that cannot be read"];
         return nil;
     }
     if (g->libraries.count >= MOST_KEPT) [g->libraries removeAllObjects];
@@ -296,36 +296,36 @@ static int32_t finish(BGGuest *g, id<MTLCommandBuffer> b, NSSet<NSNumber *> *use
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)g->patience * (int64_t)NSEC_PER_MSEC)) != 0) {
         g->stuck = b;
         // Work of others, even of other processes, can keep the processor busy: then this one is not to blame.
-        if (g->begun.signaledValue < g->started) return [g fail:BLOODY_GUEST_RESOURCES because:@"the processor is busy with something else"];
+        if (g->begun.signaledValue < g->started) return [g fail:VAMP_GUEST_RESOURCES because:@"the processor is busy with something else"];
         [g->blacklist unionSet:used];
-        return [g fail:BLOODY_GUEST_FAULT because:@"it takes too long"];
+        return [g fail:VAMP_GUEST_FAULT because:@"it takes too long"];
     }
-    if (b.status == MTLCommandBufferStatusCompleted) return BLOODY_GUEST_OK;
+    if (b.status == MTLCommandBufferStatusCompleted) return VAMP_GUEST_OK;
     // Not every error is the shader's fault.
     switch ((MTLCommandBufferError)b.error.code) {
         case MTLCommandBufferErrorOutOfMemory:
         case MTLCommandBufferErrorNotPermitted:
         case MTLCommandBufferErrorDeviceRemoved:
-            return [g fail:BLOODY_GUEST_RESOURCES because:b.error.localizedDescription];
+            return [g fail:VAMP_GUEST_RESOURCES because:b.error.localizedDescription];
         default:
             [g->blacklist unionSet:used];
-            return [g fail:BLOODY_GUEST_FAULT because:b.error.localizedDescription];
+            return [g fail:VAMP_GUEST_FAULT because:b.error.localizedDescription];
     }
 }
 
 // ---- our own shaders ----
 
 static NSString *const OWN = @"#include <metal_stdlib>\nusing namespace metal;\n"
-"vertex float4 bloody_all(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+"vertex float4 vamp_all(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
 // `how`: whether it is opaque, whether the first row is the lowest one, how high it is.
-"fragment float4 bloody_show(float4 at [[position]], texture2d<float> t [[texture(0)]], constant uint3 &how [[buffer(0)]]) {\n"
+"fragment float4 vamp_show(float4 at [[position]], texture2d<float> t [[texture(0)]], constant uint3 &how [[buffer(0)]]) {\n"
 "    uint2 p = uint2(at.xy);\n"
 "    if (how.y) p.y = how.z - 1 - p.y;\n"
 "    float4 c = clamp(t.read(p), 0.0, 1.0);\n"
 "    return how.x ? float4(c.rgb, 1) : c;\n"
 "}\n"
-"kernel void bloody_copy(device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]], uint i [[thread_position_in_grid]]) { to[i] = from[i]; }\n"
-"kernel void bloody_fill(device uchar *to [[buffer(1)]], constant uint &v [[buffer(2)]], uint i [[thread_position_in_grid]]) { to[i] = uchar(v); }\n";
+"kernel void vamp_copy(device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]], uint i [[thread_position_in_grid]]) { to[i] = from[i]; }\n"
+"kernel void vamp_fill(device uchar *to [[buffer(1)]], constant uint &v [[buffer(2)]], uint i [[thread_position_in_grid]]) { to[i] = uchar(v); }\n";
 
 static id<MTLFunction> own_function(BGGuest *g, NSString *name) {
     if (!g->own) g->own = [g->device newLibraryWithSource:OWN options:nil error:nil];
@@ -343,7 +343,7 @@ static id own_pipeline(BGGuest *g, NSString *name, bool threads) {
         made = [g->device newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:nil];
     } else if (f) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = own_function(g, @"bloody_all");
+        d.vertexFunction = own_function(g, @"vamp_all");
         d.fragmentFunction = f;
         d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         made = [g->device newRenderPipelineStateWithDescriptor:d error:nil];
@@ -743,17 +743,17 @@ static int32_t make_textures(BGWork *w) {
         uint32_t bytes = pixel_bytes(t->format);
         bool many = t->kind == 4 || t->kind == 8, cube = t->kind == 5 || t->kind == 6, deep = t->kind == 7, flat = t->kind < 2;
         bool rows = t->kind == 1 || t->kind == 3 || t->kind == 6 || t->kind == 8;
-        if (!bytes || t->kind > 8) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a kind of texture"];
+        if (!bytes || t->kind > 8) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a kind of texture"];
         uint32_t most = deep ? 2048 : MOST_SIDE, longest = MAX(MAX(t->w, t->h), t->depth);
-        if (!t->w || !t->h || !t->depth || !t->layers || !t->levels || !t->samples || longest > most || faces(t) > 2048) return [g fail:BLOODY_GUEST_MALFORMED because:@"a texture's size"];
-        if ((!deep && t->depth != 1) || (!rows && t->layers != 1) || (cube && t->w != t->h) || (flat && (t->h != 1 || t->levels != 1)) || t->levels > (uint32_t)(32 - __builtin_clz(longest))) return [g fail:BLOODY_GUEST_MALFORMED because:@"a texture's size"];
-        if (many ? t->samples < 2 || t->levels != 1 || t->hasPixels || ![g->device supportsTextureSampleCount:t->samples] : t->samples != 1) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a texture's samples"];
+        if (!t->w || !t->h || !t->depth || !t->layers || !t->levels || !t->samples || longest > most || faces(t) > 2048) return [g fail:VAMP_GUEST_MALFORMED because:@"a texture's size"];
+        if ((!deep && t->depth != 1) || (!rows && t->layers != 1) || (cube && t->w != t->h) || (flat && (t->h != 1 || t->levels != 1)) || t->levels > (uint32_t)(32 - __builtin_clz(longest))) return [g fail:VAMP_GUEST_MALFORMED because:@"a texture's size"];
+        if (many ? t->samples < 2 || t->levels != 1 || t->hasPixels || ![g->device supportsTextureSampleCount:t->samples] : t->samples != 1) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a texture's samples"];
         uint64_t size = 0;
         for (uint32_t l = 0; l < t->levels; l++) size += (uint64_t)smaller(t->w, l) * smaller(t->h, l) * bytes;
         size *= (uint64_t)faces(t) * t->depth;
-        if (t->hasPixels ? t->pixels.len != size || (deep && t->levels > 1) : t->pixels.len != 0) return [g fail:BLOODY_GUEST_MALFORMED because:@"a texture's pixels"];
+        if (t->hasPixels ? t->pixels.len != size || (deep && t->levels > 1) : t->pixels.len != 0) return [g fail:VAMP_GUEST_MALFORMED because:@"a texture's pixels"];
         sum += size * t->samples;
-        if (sum > MOST_BYTES) return [g fail:BLOODY_GUEST_RESOURCES because:@"too many pixels"];
+        if (sum > MOST_BYTES) return [g fail:VAMP_GUEST_RESOURCES because:@"too many pixels"];
 
         MTLTextureDescriptor *d = [MTLTextureDescriptor new];
         d.textureType = (MTLTextureType)t->kind;
@@ -772,7 +772,7 @@ static int32_t make_textures(BGWork *w) {
         // Counting in textures: only in whole numbers of 32 bits.
         if (@available(macOS 14.0, *)) if ((t->usage & 0x20) && (t->format == 53 || t->format == 54)) d.usage |= MTLTextureUsageShaderAtomic;
         t->made = [g->device newTextureWithDescriptor:d];
-        if (!t->made) return [g fail:BLOODY_GUEST_RESOURCES because:@"no memory for a texture"];
+        if (!t->made) return [g fail:VAMP_GUEST_RESOURCES because:@"no memory for a texture"];
         if (!t->hasPixels) continue;
 
         const uint8_t *from = t->pixels.b;
@@ -794,7 +794,7 @@ static int32_t make_textures(BGWork *w) {
                     id<MTLBuffer> b = [g->device newBufferWithLength:each * wide * high options:MTLResourceStorageModeShared];
                     if (!b) {
                         [blit endEncoding];
-                        return [g fail:BLOODY_GUEST_RESOURCES because:@"no memory for a depth"];
+                        return [g fail:VAMP_GUEST_RESOURCES because:@"no memory for a depth"];
                     }
                     uint8_t *to = b.contents;
                     if (!both) memcpy(to, from, whole);
@@ -806,7 +806,7 @@ static int32_t make_textures(BGWork *w) {
         }
         [blit endEncoding];
     }
-    return BLOODY_GUEST_OK;
+    return VAMP_GUEST_OK;
 }
 
 static id<MTLBuffer> buffer_of(BGWork *w, uint32_t number) {
@@ -904,7 +904,7 @@ static id<MTLFunction> function_of(BGWork *w, BGLibrary *l, NSString *name, MTLF
     if (!library) return nil;
     NSError *e = nil;
     id<MTLFunction> f = values ? [library newFunctionWithName:name constantValues:values error:&e] : [library newFunctionWithName:name];
-    if (!f) *code = [w->g fail:BLOODY_GUEST_PIPELINE because:e.localizedDescription ?: [@"no function " stringByAppendingString:name]];
+    if (!f) *code = [w->g fail:VAMP_GUEST_PIPELINE because:e.localizedDescription ?: [@"no function " stringByAppendingString:name]];
     return f;
 }
 
@@ -912,9 +912,9 @@ static id<MTLFunction> function_of(BGWork *w, BGLibrary *l, NSString *name, MTLF
 static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
     BGGuest *g = w->g;
     BGPipeline *p = w->pipelines[@(number)];
-    *code = BLOODY_GUEST_OK;
+    *code = VAMP_GUEST_OK;
     if (!p || p->isCompute != threads) {
-        *code = [g fail:BLOODY_GUEST_MALFORMED because:@"no such pipeline"];
+        *code = [g fail:VAMP_GUEST_MALFORMED because:@"no such pipeline"];
         return nil;
     }
     [w->used addObject:@(p->library->hash)];
@@ -925,7 +925,7 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
     id had = g->pipelines[key];
     if (had) {
         if (had != NSNull.null) return had;
-        *code = [g fail:BLOODY_GUEST_PIPELINE because:@"a pipeline that failed before"];
+        *code = [g fail:VAMP_GUEST_PIPELINE because:@"a pipeline that failed before"];
         return nil;
     }
 
@@ -937,7 +937,7 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
         Bytes b = some(&r);
         // Numbers and up to four of them side by side: from `MTLDataTypeFloat` to `Bool4`, but no matrices, and longs.
         if (!((kind >= 3 && kind <= 6) || (kind >= 16 && kind <= 19) || (kind >= 29 && kind <= 56) || (kind >= 81 && kind <= 88)) || index > 65535 || b.len > 32) {
-            *code = [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a function's constant"];
+            *code = [g fail:VAMP_GUEST_UNSUPPORTED because:@"a function's constant"];
             return nil;
         }
         uint8_t room[64] = {0};
@@ -960,14 +960,14 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
         d.vertexFunction = first;
         if (p->pixelLibrary) {
             d.fragmentFunction = function_of(w, p->pixelLibrary, p->pixelFunction, values, code);
-            if (d.fragmentFunction && d.fragmentFunction.functionType != MTLFunctionTypeFragment) *code = [g fail:BLOODY_GUEST_PIPELINE because:@"not a function for pixels"];
+            if (d.fragmentFunction && d.fragmentFunction.functionType != MTLFunctionTypeFragment) *code = [g fail:VAMP_GUEST_PIPELINE because:@"not a function for pixels"];
         }
         uint32_t attributes = r32(&r);
         MTLVertexDescriptor *v = attributes ? [MTLVertexDescriptor vertexDescriptor] : nil;
         for (uint32_t i = 0; i < attributes; i++) {
             uint32_t index = r32(&r), format = r32(&r), offset = r32(&r), buffer = r32(&r);
             if (index >= 31 || buffer >= 31 || format > 55) {
-                *code = [g fail:BLOODY_GUEST_MALFORMED because:@"a vertex attribute"];
+                *code = [g fail:VAMP_GUEST_MALFORMED because:@"a vertex attribute"];
                 break;
             }
             v.attributes[index].format = (MTLVertexFormat)format;
@@ -977,7 +977,7 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
         for (uint32_t i = 0, n = r32(&r); i < n && !*code; i++) {
             uint32_t index = r32(&r), stride = r32(&r), step = r32(&r), rate = r32(&r);
             if (index >= 31 || step > 2) {
-                *code = [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a layout of vertices"];
+                *code = [g fail:VAMP_GUEST_UNSUPPORTED because:@"a layout of vertices"];
                 break;
             }
             v.layouts[index].stride = stride;
@@ -998,7 +998,7 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
             for (int j = 0; j < 6; j++) f[j] = b >> (8 + 8 * j) & 255;
             // Source, target and operation for the color, then for the alpha.
             if (index >= 8 || f[0] > 18 || f[1] > 18 || f[2] > 4 || f[3] > 18 || f[4] > 18 || f[5] > 4) {
-                *code = [g fail:BLOODY_GUEST_MALFORMED because:@"how a color is mixed"];
+                *code = [g fail:VAMP_GUEST_MALFORMED because:@"how a color is mixed"];
                 break;
             }
             MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[index];
@@ -1017,8 +1017,8 @@ static id pipeline_of(BGWork *w, uint32_t number, bool threads, int32_t *code) {
         d.alphaToCoverageEnabled = p->covers;
         if (!*code && !r.bad) made = [g->device newRenderPipelineStateWithDescriptor:d error:&e];
     }
-    if (!made && !*code) *code = [g fail:BLOODY_GUEST_PIPELINE because:e.localizedDescription ?: @"a function of another kind"];
-    if (made || *code == BLOODY_GUEST_PIPELINE) keep_pipeline(g, key, made);
+    if (!made && !*code) *code = [g fail:VAMP_GUEST_PIPELINE because:e.localizedDescription ?: @"a function of another kind"];
+    if (made || *code == VAMP_GUEST_PIPELINE) keep_pipeline(g, key, made);
     return made;
 }
 
@@ -1033,10 +1033,10 @@ static int32_t begin_pass(BGWork *w, const Command *c) {
         if (!t->texture) continue;
         BGTexture *on = w->textures[@(t->texture)], *to = t->resolved ? w->textures[@(t->resolved)] : nil;
         bool many = on->samples > 1;
-        if (t->level >= on->levels || t->slice >= (on->kind == 7 ? on->depth : faces(on)) || on->kind < 2) return [g fail:BLOODY_GUEST_MALFORMED because:@"a pass onto a part that is not there"];
-        if (w->formats[10] && w->formats[10] != on->samples) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a pass with different samples"];
-        if (i == 8 ? !has_depth(on->format) : i == 9 ? !has_stencil(on->format) : has_depth(on->format) || has_stencil(on->format)) return [g fail:BLOODY_GUEST_MALFORMED because:@"a pass onto a format that does not fit"];
-        if (to && (!many || to->samples != 1 || to->kind < 2 || to->kind == 7 || to->format != on->format || to->w != on->w || to->h != on->h || is_whole(on->format))) return [g fail:BLOODY_GUEST_MALFORMED because:@"where samples go"];
+        if (t->level >= on->levels || t->slice >= (on->kind == 7 ? on->depth : faces(on)) || on->kind < 2) return [g fail:VAMP_GUEST_MALFORMED because:@"a pass onto a part that is not there"];
+        if (w->formats[10] && w->formats[10] != on->samples) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a pass with different samples"];
+        if (i == 8 ? !has_depth(on->format) : i == 9 ? !has_stencil(on->format) : has_depth(on->format) || has_stencil(on->format)) return [g fail:VAMP_GUEST_MALFORMED because:@"a pass onto a format that does not fit"];
+        if (to && (!many || to->samples != 1 || to->kind < 2 || to->kind == 7 || to->format != on->format || to->w != on->w || to->h != on->h || is_whole(on->format))) return [g fail:VAMP_GUEST_MALFORMED because:@"where samples go"];
         w->formats[i] = on->format;
         w->formats[10] = on->samples;
         w->passW = MIN(w->passW, smaller(on->w, t->level));
@@ -1055,22 +1055,22 @@ static int32_t begin_pass(BGWork *w, const Command *c) {
         if (i == 8) d.depthAttachment.clearDepth = t->clear[0] >= 0 && t->clear[0] <= 1 ? t->clear[0] : 1;
         if (i == 9) d.stencilAttachment.clearStencil = t->stencil & 255;
     }
-    if (!w->formats[10]) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a pass onto nothing"];
+    if (!w->formats[10]) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a pass onto nothing"];
     w->drawing = [w->buffer renderCommandEncoderWithDescriptor:d];
-    return w->drawing ? BLOODY_GUEST_OK : [g fail:BLOODY_GUEST_RESOURCES because:@"no pass"];
+    return w->drawing ? VAMP_GUEST_OK : [g fail:VAMP_GUEST_RESOURCES because:@"no pass"];
 }
 
 static int32_t draw(BGWork *w, const Command *c) {
     BGGuest *g = w->g;
     id<MTLRenderCommandEncoder> e = w->drawing;
-    if (!e) return [g fail:BLOODY_GUEST_MALFORMED because:@"drawing outside of a pass"];
+    if (!e) return [g fail:VAMP_GUEST_MALFORMED because:@"drawing outside of a pass"];
     int32_t code = 0;
     id<MTLRenderPipelineState> p = pipeline_of(w, c->pipeline, false, &code);
     if (!p) return code;
     // Only what is in the picture may be asked for.
     uint32_t cut[4] = {0, 0, w->passW, w->passH};
     if (c->hasCut) {
-        if (c->cut[0] >= w->passW || c->cut[1] >= w->passH || !c->cut[2] || !c->cut[3]) return BLOODY_GUEST_OK;
+        if (c->cut[0] >= w->passW || c->cut[1] >= w->passH || !c->cut[2] || !c->cut[3]) return VAMP_GUEST_OK;
         cut[0] = c->cut[0];
         cut[1] = c->cut[1];
         cut[2] = MIN(c->cut[2], w->passW - cut[0]);
@@ -1078,10 +1078,10 @@ static int32_t draw(BGWork *w, const Command *c) {
     }
     MTLViewport view = {0, 0, w->passW, w->passH, 0, 1};
     if (c->hasView) {
-        for (int i = 0; i < 6; i++) if (!(fabs(c->view[i]) <= 65536)) return [g fail:BLOODY_GUEST_MALFORMED because:@"a viewport"];
+        for (int i = 0; i < 6; i++) if (!(fabs(c->view[i]) <= 65536)) return [g fail:VAMP_GUEST_MALFORMED because:@"a viewport"];
         view = (MTLViewport){c->view[0], c->view[1], c->view[2], c->view[3], c->view[4], c->view[5]};
     }
-    if (!c->count || !c->instances) return BLOODY_GUEST_OK;
+    if (!c->count || !c->instances) return VAMP_GUEST_OK;
     [e setRenderPipelineState:p];
     [e setViewport:view];
     [e setScissorRect:(MTLScissorRect){cut[0], cut[1], cut[2], cut[3]}];
@@ -1089,7 +1089,7 @@ static int32_t draw(BGWork *w, const Command *c) {
     [e setFrontFacingWinding:(MTLWinding)c->winding];
     Deep none = {0, 0, 0};
     NSData *deep = c->deep ? w->depths[@(c->deep)] : [NSData dataWithBytes:&none length:sizeof none];
-    if (!deep) return [g fail:BLOODY_GUEST_MALFORMED because:@"no such depth state"];
+    if (!deep) return [g fail:VAMP_GUEST_MALFORMED because:@"no such depth state"];
     id<MTLDepthStencilState> state = depth_of(g, deep);
     if (state) [e setDepthStencilState:state];
     [e setStencilFrontReferenceValue:c->frontRef backReferenceValue:c->backRef];
@@ -1099,18 +1099,18 @@ static int32_t draw(BGWork *w, const Command *c) {
         bool pixels = k & 1;
         if (k <= PIXEL_BUFFERS) {
             id<MTLBuffer> o = buffer_of(w, b.what);
-            if (!o || b.slot >= 31 || b.offset > o.length - 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound buffer"];
+            if (!o || b.slot >= 31 || b.offset > o.length - 16) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound buffer"];
             if (pixels) [e setFragmentBuffer:o offset:b.offset atIndex:b.slot];
             else [e setVertexBuffer:o offset:b.offset atIndex:b.slot];
         } else if (k <= PIXEL_TEXTURES) {
             BGTexture *t = w->textures[@(b.what)];
-            if (!t || b.slot >= 128) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound texture"];
+            if (!t || b.slot >= 128) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound texture"];
             if (pixels) [e setFragmentTexture:t->made atIndex:b.slot];
             else [e setVertexTexture:t->made atIndex:b.slot];
         } else {
             NSNumber *bits = w->samplers[@(b.what)];
             id<MTLSamplerState> s = bits ? sampler_of(g, bits.unsignedLongLongValue) : nil;
-            if (!s || b.slot >= 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound sampler"];
+            if (!s || b.slot >= 16) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound sampler"];
             if (pixels) [e setFragmentSamplerState:s atIndex:b.slot];
             else [e setVertexSamplerState:s atIndex:b.slot];
         }
@@ -1118,14 +1118,14 @@ static int32_t draw(BGWork *w, const Command *c) {
     MTLPrimitiveType shape = (MTLPrimitiveType)c->shape;
     if (!c->indexed) {
         [e drawPrimitives:shape vertexStart:c->start vertexCount:c->count instanceCount:c->instances baseInstance:c->baseInstance];
-        return BLOODY_GUEST_OK;
+        return VAMP_GUEST_OK;
     }
     id<MTLBuffer> o = buffer_of(w, c->indexBuffer);
     uint32_t each = c->wide ? 4 : 2;
-    if (!o || c->indexOffset + (uint64_t)c->count * each > o.length - 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"indices past a buffer's end"];
-    if (c->indexOffset % each) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"where indices start"];
+    if (!o || c->indexOffset + (uint64_t)c->count * each > o.length - 16) return [g fail:VAMP_GUEST_MALFORMED because:@"indices past a buffer's end"];
+    if (c->indexOffset % each) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"where indices start"];
     [e drawIndexedPrimitives:shape indexCount:c->count indexType:(MTLIndexType)c->wide indexBuffer:o indexBufferOffset:c->indexOffset instanceCount:c->instances baseVertex:c->baseVertex baseInstance:c->baseInstance];
-    return BLOODY_GUEST_OK;
+    return VAMP_GUEST_OK;
 }
 
 static id<MTLComputeCommandEncoder> threads_of(BGWork *w) {
@@ -1151,49 +1151,49 @@ static int32_t dispatch(BGWork *w, const Command *c) {
     MTLSize most = g->device.maxThreadsPerThreadgroup;
     uint64_t all = 1;
     for (int i = 0; i < 3; i++) {
-        if (!c->grid[i] || !c->group[i]) return [g fail:BLOODY_GUEST_MALFORMED because:@"no threads"];
-        if (c->group[i] > (i == 0 ? most.width : i == 1 ? most.height : most.depth)) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a group of too many threads"];
+        if (!c->grid[i] || !c->group[i]) return [g fail:VAMP_GUEST_MALFORMED because:@"no threads"];
+        if (c->group[i] > (i == 0 ? most.width : i == 1 ? most.height : most.depth)) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a group of too many threads"];
         all *= c->group[i];
     }
-    if (all > p.maxTotalThreadsPerThreadgroup) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a group of too many threads"];
+    if (all > p.maxTotalThreadsPerThreadgroup) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a group of too many threads"];
     id<MTLComputeCommandEncoder> e = threads_of(w);
-    if (!e) return [g fail:BLOODY_GUEST_RESOURCES because:@"no encoder"];
+    if (!e) return [g fail:VAMP_GUEST_RESOURCES because:@"no encoder"];
     [e setComputePipelineState:p];
     uint64_t shared = 0;
     for (int k = 0; k < 4; k++) for (uint32_t i = 0; i < c->bound[k].n; i++) {
         Bind b = c->bound[k].v[i];
         if (k == 0) {
             id<MTLBuffer> o = buffer_of(w, b.what);
-            if (!o || b.slot >= 31 || b.offset > o.length - 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound buffer"];
+            if (!o || b.slot >= 31 || b.offset > o.length - 16) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound buffer"];
             [e setBuffer:o offset:b.offset atIndex:b.slot];
         } else if (k == 1) {
             BGTexture *t = w->textures[@(b.what)];
-            if (!t || b.slot >= 128) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound texture"];
+            if (!t || b.slot >= 128) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound texture"];
             [e setTexture:t->made atIndex:b.slot];
         } else if (k == 2) {
             NSNumber *bits = w->samplers[@(b.what)];
             id<MTLSamplerState> s = bits ? sampler_of(g, bits.unsignedLongLongValue) : nil;
-            if (!s || b.slot >= 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"a bound sampler"];
+            if (!s || b.slot >= 16) return [g fail:VAMP_GUEST_MALFORMED because:@"a bound sampler"];
             [e setSamplerState:s atIndex:b.slot];
         } else {
             uint64_t n = ((uint64_t)b.what + 15) & ~15ull;
             shared += n;
-            if (b.slot >= 31) return [g fail:BLOODY_GUEST_MALFORMED because:@"a place for shared bytes"];
-            if (shared + p.staticThreadgroupMemoryLength > g->device.maxThreadgroupMemoryLength) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"too many shared bytes"];
+            if (b.slot >= 31) return [g fail:VAMP_GUEST_MALFORMED because:@"a place for shared bytes"];
+            if (shared + p.staticThreadgroupMemoryLength > g->device.maxThreadgroupMemoryLength) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"too many shared bytes"];
             [e setThreadgroupMemoryLength:n atIndex:b.slot];
         }
     }
     MTLSize grid = {c->grid[0], c->grid[1], c->grid[2]}, group = {c->group[0], c->group[1], c->group[2]};
     if (c->byThreads) [e dispatchThreads:grid threadsPerThreadgroup:group];
     else [e dispatchThreadgroups:grid threadsPerThreadgroup:group];
-    return BLOODY_GUEST_OK;
+    return VAMP_GUEST_OK;
 }
 
 // Bytes one by one: Metal on a Mac only copies and fills four at once.
 static int32_t by_bytes(BGWork *w, NSString *name, id<MTLBuffer> from, uint32_t fromOffset, id<MTLBuffer> to, uint32_t toOffset, uint32_t size, uint32_t value) {
     id<MTLComputePipelineState> p = own_pipeline(w->g, name, true);
     id<MTLComputeCommandEncoder> e = p ? threads_of(w) : nil;
-    if (!e) return [w->g fail:BLOODY_GUEST_RESOURCES because:@"no encoder"];
+    if (!e) return [w->g fail:VAMP_GUEST_RESOURCES because:@"no encoder"];
     [e setComputePipelineState:p];
     if (from) [e setBuffer:from offset:fromOffset atIndex:0];
     [e setBuffer:to offset:toOffset atIndex:1];
@@ -1201,7 +1201,7 @@ static int32_t by_bytes(BGWork *w, NSString *name, id<MTLBuffer> from, uint32_t 
     [e dispatchThreads:MTLSizeMake(size, 1, 1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth, 1, 1)];
     // The next ones must not take these for theirs.
     end_encoding(w);
-    return BLOODY_GUEST_OK;
+    return VAMP_GUEST_OK;
 }
 
 static int32_t copy(BGWork *w, const Command *c) {
@@ -1209,44 +1209,44 @@ static int32_t copy(BGWork *w, const Command *c) {
     const uint32_t *v = c->v;
     switch (c->op) {
         case COPY_TEXTURE: {
-            if (!v[10] || !v[11]) return BLOODY_GUEST_OK;
+            if (!v[10] || !v[11]) return VAMP_GUEST_OK;
             BGTexture *t[2] = {w->textures[@(v[0])], w->textures[@(v[5])]};
             for (int i = 0; i < 2; i++) {
                 const uint32_t *at = v + 5 * i + 1;
-                if (at[1] >= t[i]->levels || at[0] >= (t[i]->kind == 7 ? smaller(t[i]->depth, at[1]) : faces(t[i]))) return [g fail:BLOODY_GUEST_MALFORMED because:@"a copy of a part that is not there"];
-                if ((uint64_t)at[2] + v[10] > smaller(t[i]->w, at[1]) || (uint64_t)at[3] + v[11] > smaller(t[i]->h, at[1])) return [g fail:BLOODY_GUEST_MALFORMED because:@"a copy past a texture's border"];
+                if (at[1] >= t[i]->levels || at[0] >= (t[i]->kind == 7 ? smaller(t[i]->depth, at[1]) : faces(t[i]))) return [g fail:VAMP_GUEST_MALFORMED because:@"a copy of a part that is not there"];
+                if ((uint64_t)at[2] + v[10] > smaller(t[i]->w, at[1]) || (uint64_t)at[3] + v[11] > smaller(t[i]->h, at[1])) return [g fail:VAMP_GUEST_MALFORMED because:@"a copy past a texture's border"];
             }
-            if (without_gamma(t[0]->format) != without_gamma(t[1]->format) || t[0]->samples != t[1]->samples) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a copy to another format"];
+            if (without_gamma(t[0]->format) != without_gamma(t[1]->format) || t[0]->samples != t[1]->samples) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a copy to another format"];
             // Of samples, a depth and a stencil only all at once.
-            if ((t[0]->samples > 1 || has_depth(t[0]->format) || has_stencil(t[0]->format)) && (v[3] || v[4] || v[8] || v[9] || v[10] != smaller(t[0]->w, v[2]) || v[11] != smaller(t[0]->h, v[2]) || v[10] != smaller(t[1]->w, v[7]) || v[11] != smaller(t[1]->h, v[7]))) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a copy of a part of a depth"];
+            if ((t[0]->samples > 1 || has_depth(t[0]->format) || has_stencil(t[0]->format)) && (v[3] || v[4] || v[8] || v[9] || v[10] != smaller(t[0]->w, v[2]) || v[11] != smaller(t[0]->h, v[2]) || v[10] != smaller(t[1]->w, v[7]) || v[11] != smaller(t[1]->h, v[7]))) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a copy of a part of a depth"];
             bool deep[2] = {t[0]->kind == 7, t[1]->kind == 7};
             [copies_of(w) copyFromTexture:t[0]->made sourceSlice:deep[0] ? 0 : v[1] sourceLevel:v[2] sourceOrigin:MTLOriginMake(v[3], v[4], deep[0] ? v[1] : 0) sourceSize:MTLSizeMake(v[10], v[11], 1) toTexture:t[1]->made destinationSlice:deep[1] ? 0 : v[6] destinationLevel:v[7] destinationOrigin:MTLOriginMake(v[8], v[9], deep[1] ? v[6] : 0)];
-            return BLOODY_GUEST_OK;
+            return VAMP_GUEST_OK;
         }
         case COPY_BUFFER: {
             id<MTLBuffer> from = buffer_of(w, v[0]), to = buffer_of(w, v[2]);
-            if (!from || !to || (uint64_t)v[1] + v[4] > from.length - 16 || (uint64_t)v[3] + v[4] > to.length - 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"a copy past a buffer's end"];
-            if (!v[4]) return BLOODY_GUEST_OK;
-            if (from == to && v[1] < v[3] + (uint64_t)v[4] && v[3] < v[1] + (uint64_t)v[4]) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a copy onto itself"];
-            if ((v[1] | v[3] | v[4]) & 3) return by_bytes(w, @"bloody_copy", from, v[1], to, v[3], v[4], 0);
+            if (!from || !to || (uint64_t)v[1] + v[4] > from.length - 16 || (uint64_t)v[3] + v[4] > to.length - 16) return [g fail:VAMP_GUEST_MALFORMED because:@"a copy past a buffer's end"];
+            if (!v[4]) return VAMP_GUEST_OK;
+            if (from == to && v[1] < v[3] + (uint64_t)v[4] && v[3] < v[1] + (uint64_t)v[4]) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a copy onto itself"];
+            if ((v[1] | v[3] | v[4]) & 3) return by_bytes(w, @"vamp_copy", from, v[1], to, v[3], v[4], 0);
             [copies_of(w) copyFromBuffer:from sourceOffset:v[1] toBuffer:to destinationOffset:v[3] size:v[4]];
-            return BLOODY_GUEST_OK;
+            return VAMP_GUEST_OK;
         }
         case MAKE_LEVELS: {
             BGTexture *t = w->textures[@(v[0])];
-            if (t->levels == 1) return BLOODY_GUEST_OK;
+            if (t->levels == 1) return VAMP_GUEST_OK;
             // Between whole numbers there is nothing, and not every processor mixes those of 32 bits.
-            if (is_whole(t->format) || has_depth(t->format) || has_stencil(t->format) || ((t->format == 55 || t->format == 105 || t->format == 125) && !g->device.supports32BitFloatFiltering)) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"levels of such a format"];
+            if (is_whole(t->format) || has_depth(t->format) || has_stencil(t->format) || ((t->format == 55 || t->format == 105 || t->format == 125) && !g->device.supports32BitFloatFiltering)) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"levels of such a format"];
             [copies_of(w) generateMipmapsForTexture:t->made];
-            return BLOODY_GUEST_OK;
+            return VAMP_GUEST_OK;
         }
         default: {
             id<MTLBuffer> to = buffer_of(w, v[0]);
-            if (!to || (uint64_t)v[1] + v[2] > to.length - 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"filling past a buffer's end"];
-            if (!v[2]) return BLOODY_GUEST_OK;
-            if ((v[1] | v[2]) & 3) return by_bytes(w, @"bloody_fill", nil, 0, to, v[1], v[2], c->fill);
+            if (!to || (uint64_t)v[1] + v[2] > to.length - 16) return [g fail:VAMP_GUEST_MALFORMED because:@"filling past a buffer's end"];
+            if (!v[2]) return VAMP_GUEST_OK;
+            if ((v[1] | v[2]) & 3) return by_bytes(w, @"vamp_fill", nil, 0, to, v[1], v[2], c->fill);
             [copies_of(w) fillBuffer:to range:NSMakeRange(v[1], v[2]) value:c->fill];
-            return BLOODY_GUEST_OK;
+            return VAMP_GUEST_OK;
         }
     }
 }
@@ -1258,7 +1258,7 @@ static int32_t encode(BGWork *w) {
     NSMutableData *room = [NSMutableData dataWithLength:sizeof(Command)];
     Command *c = room.mutableBytes;
     for (uint32_t i = 0; i < w->count && !code; i++) {
-        if (!read_command(&r, c)) code = BLOODY_GUEST_MALFORMED;
+        if (!read_command(&r, c)) code = VAMP_GUEST_MALFORMED;
         else if (c->op == PASS) code = begin_pass(w, c);
         else if (c->op == DRAW) code = draw(w, c);
         else if (c->op == DISPATCH) code = dispatch(w, c);
@@ -1273,18 +1273,18 @@ static int32_t encode(BGWork *w) {
 static int32_t run_metal(BGGuest *g, In r, uint8_t *out, uint64_t cap, uint32_t *outW, uint32_t *outH, void **kept) {
     BGWork *w = [BGWork new];
     w->g = g;
-    if (!read_work(w, &r) || !scan(w)) return [g fail:BLOODY_GUEST_MALFORMED because:@"not a recipe"];
+    if (!read_work(w, &r) || !scan(w)) return [g fail:VAMP_GUEST_MALFORMED because:@"not a recipe"];
     BGTexture *t = w->textures[@(w->output)];
-    if (w->width != t->w || w->height != t->h || !t->w || !t->h || t->w > MOST_SIDE || t->h > MOST_SIDE) return [g fail:BLOODY_GUEST_MALFORMED because:@"a picture of another size"];
-    if (t->samples != 1 || t->kind < 2 || t->kind == 7 || is_whole(t->format) || has_depth(t->format) || has_stencil(t->format)) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a picture of such a format"];
+    if (w->width != t->w || w->height != t->h || !t->w || !t->h || t->w > MOST_SIDE || t->h > MOST_SIDE) return [g fail:VAMP_GUEST_MALFORMED because:@"a picture of another size"];
+    if (t->samples != 1 || t->kind < 2 || t->kind == 7 || is_whole(t->format) || has_depth(t->format) || has_stencil(t->format)) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a picture of such a format"];
     if (outW) *outW = t->w;
     if (outH) *outH = t->h;
-    if (out && cap < (uint64_t)t->w * t->h * 4) return [g fail:BLOODY_GUEST_TOO_SMALL because:@"no room for the picture"];
-    for (BGLibrary *l in w->libraries.allValues) if ([g->blacklist containsObject:@(l->hash)]) return [g fail:BLOODY_GUEST_BLACKLISTED because:@"a library that failed before"];
+    if (out && cap < (uint64_t)t->w * t->h * 4) return [g fail:VAMP_GUEST_TOO_SMALL because:@"no room for the picture"];
+    for (BGLibrary *l in w->libraries.allValues) if ([g->blacklist containsObject:@(l->hash)]) return [g fail:VAMP_GUEST_BLACKLISTED because:@"a library that failed before"];
 
-    if (is_stuck(g)) return [g fail:BLOODY_GUEST_RESOURCES because:@"the processor is stuck"];
+    if (is_stuck(g)) return [g fail:VAMP_GUEST_RESOURCES because:@"the processor is stuck"];
     w->buffer = begin(g);
-    if (!w->buffer) return [g fail:BLOODY_GUEST_RESOURCES because:@"no command buffer"];
+    if (!w->buffer) return [g fail:VAMP_GUEST_RESOURCES because:@"no command buffer"];
     int32_t code;
     @try {
         code = encode(w);
@@ -1298,10 +1298,10 @@ static int32_t run_metal(BGGuest *g, In r, uint8_t *out, uint64_t cap, uint32_t 
     bool direct = !out && !w->opaque && !w->flip && t->kind == 2 && t->levels == 1 && (t->format == 70 || t->format == 80);
     if (!direct) {
         if (t->kind != 2 || t->levels != 1 || without_gamma(t->format) != t->format) shown = [shown newTextureViewWithPixelFormat:(MTLPixelFormat)without_gamma(t->format) textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
-        id<MTLRenderPipelineState> p = own_pipeline(g, @"bloody_show", false);
+        id<MTLRenderPipelineState> p = own_pipeline(g, @"vamp_show", false);
         id<MTLTexture> to = plain_texture(g, t->w, t->h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
         id<MTLRenderCommandEncoder> e = p && to && shown ? [w->buffer renderCommandEncoderWithDescriptor:onto(to)] : nil;
-        if (!e) return [g fail:BLOODY_GUEST_RESOURCES because:@"no memory for the picture"];
+        if (!e) return [g fail:VAMP_GUEST_RESOURCES because:@"no memory for the picture"];
         uint32_t how[4] = {w->opaque, w->flip, t->h, 0};
         [e setRenderPipelineState:p];
         [e setFragmentTexture:shown atIndex:0];
@@ -1330,15 +1330,15 @@ enum { HEAD_NUMBERS = 5 };
 static NSString *wrapper_source(uint8_t mode, NSArray<NSString *> *types, NSArray<NSString *> *given, NSArray<NSString *> *takes) {
     NSMutableString *s = [NSMutableString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%@", LAYER];
     // Each argument goes through one of these on its way: so the linker knows ours and compares them with the app's.
-    [types enumerateObjectsUsingBlock:^(NSString *t, NSUInteger i, BOOL *_) { [s appendFormat:@"[[stitchable]] %@ bloody_take%lu(%@ x) { return x; }\n", t, (unsigned long)i, t]; }];
+    [types enumerateObjectsUsingBlock:^(NSString *t, NSUInteger i, BOOL *_) { [s appendFormat:@"[[stitchable]] %@ vamp_take%lu(%@ x) { return x; }\n", t, (unsigned long)i, t]; }];
     NSString *gives = mode == DISTORTION_EFFECT ? @"float2" : @"half4";
-    [s appendFormat:@"[[stitchable]] %@ bloody_give(%@ x) { return x; }\n", gives, gives];
-    [s appendFormat:@"[[visible]] %@ bloody_guest(%@);\n", gives, [types componentsJoinedByString:@", "]];
-    [s appendString:@"vertex float4 bloody_all(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"];
-    [s appendFormat:@"fragment float4 bloody_shade(float4 at [[position]], constant float4 *n [[buffer(0)]], texture2d<half> source [[texture(0)]]%@) {\n    float2 place = n[0].xy + at.xy / n[0].z;\n", [takes componentsJoinedByString:@""]];
+    [s appendFormat:@"[[stitchable]] %@ vamp_give(%@ x) { return x; }\n", gives, gives];
+    [s appendFormat:@"[[visible]] %@ vamp_guest(%@);\n", gives, [types componentsJoinedByString:@", "]];
+    [s appendString:@"vertex float4 vamp_all(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"];
+    [s appendFormat:@"fragment float4 vamp_shade(float4 at [[position]], constant float4 *n [[buffer(0)]], texture2d<half> source [[texture(0)]]%@) {\n    float2 place = n[0].xy + at.xy / n[0].z;\n", [takes componentsJoinedByString:@""]];
     if (mode == COLOR_EFFECT) [s appendString:@"    half4 color = source.read(uint2(at.xy));\n"];
     if (mode == LAYER_EFFECT) [s appendString:@"    SwiftUI::Layer layer = {source, n[2].xy, n[2].zw, n[3].xy, n[3].zw, n[4].xy};\n"];
-    NSString *call = [NSString stringWithFormat:@"bloody_guest(%@)", [given componentsJoinedByString:@", "]];
+    NSString *call = [NSString stringWithFormat:@"vamp_guest(%@)", [given componentsJoinedByString:@", "]];
     if (mode == DISTORTION_EFFECT) {
         // Far outside is outside, and nothing is there.
         [s appendFormat:@"    constexpr sampler smooth(filter::linear, address::clamp_to_zero);\n    float2 to = clamp((%@ - n[0].xy) / n[1].xy, -2.0, 3.0);\n    return float4(source.sample(smooth, to));\n}\n", call];
@@ -1351,7 +1351,7 @@ static id<MTLRenderPipelineState> make_shader(BGGuest *g, BGLibrary *l, NSString
     if (!library) return nil;
     id<MTLFunction> guest = [library newFunctionWithName:name];
     if (!guest || guest.functionType != MTLFunctionTypeVisible) {
-        *code = [g fail:BLOODY_GUEST_PIPELINE because:[@"no stitchable function " stringByAppendingString:name]];
+        *code = [g fail:VAMP_GUEST_PIPELINE because:[@"no stitchable function " stringByAppendingString:name]];
         return nil;
     }
     NSError *e = nil;
@@ -1368,24 +1368,24 @@ static id<MTLRenderPipelineState> make_shader(BGGuest *g, BGLibrary *l, NSString
     // `float` or a `half4` for a `float2`: that gives wrong colors, but reads nothing that it should not.
     NSMutableArray *functions = [NSMutableArray arrayWithObject:guest], *nodes = [NSMutableArray new];
     for (NSUInteger i = 0; own && i < arguments; i++) {
-        NSString *take = [NSString stringWithFormat:@"bloody_take%lu", (unsigned long)i];
+        NSString *take = [NSString stringWithFormat:@"vamp_take%lu", (unsigned long)i];
         [functions addObject:[own newFunctionWithName:take]];
         [nodes addObject:[[MTLFunctionStitchingFunctionNode alloc] initWithName:take arguments:@[[[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:i]] controlDependencies:@[]]];
     }
     id<MTLRenderPipelineState> made = nil;
     if (own) {
-        [functions addObject:[own newFunctionWithName:@"bloody_give"]];
+        [functions addObject:[own newFunctionWithName:@"vamp_give"]];
         MTLFunctionStitchingFunctionNode *call = [[MTLFunctionStitchingFunctionNode alloc] initWithName:name arguments:[nodes copy] controlDependencies:@[]];
         [nodes addObject:call];
-        MTLFunctionStitchingFunctionNode *give = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"bloody_give" arguments:@[call] controlDependencies:@[]];
+        MTLFunctionStitchingFunctionNode *give = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"vamp_give" arguments:@[call] controlDependencies:@[]];
         MTLStitchedLibraryDescriptor *d = [MTLStitchedLibraryDescriptor new];
         d.functions = functions;
-        d.functionGraphs = @[[[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"bloody_guest" nodes:nodes outputNode:give attributes:@[[MTLFunctionStitchingAttributeAlwaysInline new]]]];
-        id<MTLFunction> stitched = [[g->device newLibraryWithStitchedDescriptor:d error:&e] newFunctionWithName:@"bloody_guest"];
+        d.functionGraphs = @[[[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"vamp_guest" nodes:nodes outputNode:give attributes:@[[MTLFunctionStitchingAttributeAlwaysInline new]]]];
+        id<MTLFunction> stitched = [[g->device newLibraryWithStitchedDescriptor:d error:&e] newFunctionWithName:@"vamp_guest"];
         if (stitched) {
             MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-            p.vertexFunction = [own newFunctionWithName:@"bloody_all"];
-            p.fragmentFunction = [own newFunctionWithName:@"bloody_shade"];
+            p.vertexFunction = [own newFunctionWithName:@"vamp_all"];
+            p.fragmentFunction = [own newFunctionWithName:@"vamp_shade"];
             p.fragmentLinkedFunctions = [MTLLinkedFunctions linkedFunctions];
             p.fragmentLinkedFunctions.functions = @[stitched];
             MTLRenderPipelineColorAttachmentDescriptor *c = p.colorAttachments[0];
@@ -1396,7 +1396,7 @@ static id<MTLRenderPipelineState> make_shader(BGGuest *g, BGLibrary *l, NSString
             made = [g->device newRenderPipelineStateWithDescriptor:p error:&e];
         }
     }
-    if (!made) *code = [g fail:BLOODY_GUEST_PIPELINE because:e.localizedDescription];
+    if (!made) *code = [g fail:VAMP_GUEST_PIPELINE because:e.localizedDescription];
     return made;
 }
 
@@ -1448,13 +1448,13 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
     l->macros = (Bytes){none, 4};
     NSString *name = text_of(some(&r));
     float fw = roundf(area[2] * scale), fh = roundf(area[3] * scale);
-    if (r.bad || mode > SHADER_PAINT || !name.length || !(scale > 0) || !(fw >= 1 && fh >= 1)) return [g fail:BLOODY_GUEST_MALFORMED because:@"not a recipe"];
-    if (!(fw <= MOST_SIDE && fh <= MOST_SIDE)) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"a picture too large"];
+    if (r.bad || mode > SHADER_PAINT || !name.length || !(scale > 0) || !(fw >= 1 && fh >= 1)) return [g fail:VAMP_GUEST_MALFORMED because:@"not a recipe"];
+    if (!(fw <= MOST_SIDE && fh <= MOST_SIDE)) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"a picture too large"];
     uint32_t w = fw, h = fh;
-    if (out && cap < (uint64_t)w * h * 4) return [g fail:BLOODY_GUEST_TOO_SMALL because:@"no room for the picture"];
-    if ([g->blacklist containsObject:@(l->hash)]) return [g fail:BLOODY_GUEST_BLACKLISTED because:@"a library that failed before"];
+    if (out && cap < (uint64_t)w * h * 4) return [g fail:VAMP_GUEST_TOO_SMALL because:@"no room for the picture"];
+    if ([g->blacklist containsObject:@(l->hash)]) return [g fail:VAMP_GUEST_BLACKLISTED because:@"a library that failed before"];
     uint32_t parts = mode == SHADER_PAINT ? 1 : srcH / h;
-    if (mode != SHADER_PAINT && (!src || srcW != w || srcH % h || !parts || (mode != COLOR_EFFECT && parts != 1))) return [g fail:BLOODY_GUEST_MALFORMED because:@"a drawing of another size"];
+    if (mode != SHADER_PAINT && (!src || srcW != w || srcH % h || !parts || (mode != COLOR_EFFECT && parts != 1))) return [g fail:VAMP_GUEST_MALFORMED because:@"a drawing of another size"];
     l->key = key_of(l);
 
     NSMutableArray<NSString *> *types = [NSMutableArray arrayWithObject:@"float2"], *given = [NSMutableArray arrayWithObject:@"place"], *takes = [NSMutableArray new];
@@ -1497,8 +1497,8 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
             case COLOR:
             case FLOATS: {
                 static const char *const vectors[4] = {"float", "float2", "float3", "float4"}, *const parts_[4] = {"x", "xy", "xyz", "xyzw"};
-                if (b.len % 4 || !b.len || (kind != FLOATS && b.len != 16)) return [g fail:BLOODY_GUEST_MALFORMED because:@"an argument"];
-                if (b.len > 16) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"an argument of more than four numbers"];
+                if (b.len % 4 || !b.len || (kind != FLOATS && b.len != 16)) return [g fail:VAMP_GUEST_MALFORMED because:@"an argument"];
+                if (b.len > 16) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"an argument of more than four numbers"];
                 float row[4] = {0};
                 memcpy(row, b.b, b.len);
                 [numbers appendBytes:row length:16];
@@ -1509,13 +1509,13 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
             }
             case FLOAT_ARRAY: {
                 uint32_t m = count_of(&a, 4);
-                if (a.bad || a.len - a.at != m * 4ull) return [g fail:BLOODY_GUEST_MALFORMED because:@"an argument"];
+                if (a.bad || a.len - a.at != m * 4ull) return [g fail:VAMP_GUEST_MALFORMED because:@"an argument"];
                 list(@"device const float *", a.b + a.at, m * 4ul, (int32_t)m);
                 break;
             }
             case COLOR_ARRAY: {
                 uint32_t m = count_of(&a, 16);
-                if (a.bad || a.len - a.at != m * 16ull) return [g fail:BLOODY_GUEST_MALFORMED because:@"an argument"];
+                if (a.bad || a.len - a.at != m * 16ull) return [g fail:VAMP_GUEST_MALFORMED because:@"an argument"];
                 // Shaders read colors as four small numbers.
                 NSMutableData *small = [NSMutableData dataWithLength:m * 8ul];
                 __fp16 *to = small.mutableBytes;
@@ -1528,10 +1528,10 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
                 break;
             case IMAGE: {
                 uint64_t hash = r64(&a);
-                if (b.len != 16) return [g fail:BLOODY_GUEST_MALFORMED because:@"an argument"];
+                if (b.len != 16) return [g fail:VAMP_GUEST_MALFORMED because:@"an argument"];
                 id<MTLTexture> t = nil;
                 for (uint32_t j = 0; j < images.n && !t; j++) if (images.hashes[j] == hash) t = texture_with(g, images.rgbas[j], images.ws[j], images.hs[j]);
-                if (!t) return [g fail:BLOODY_GUEST_RESOURCES because:@"an image that is not there"];
+                if (!t) return [g fail:VAMP_GUEST_RESOURCES because:@"an image that is not there"];
                 [textures addObject:t];
                 [types addObject:@"texture2d<half>"];
                 [given addObject:[NSString stringWithFormat:@"t%lu", (unsigned long)textures.count]];
@@ -1539,21 +1539,21 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
                 break;
             }
             default:
-                return [g fail:BLOODY_GUEST_MALFORMED because:@"an argument"];
+                return [g fail:VAMP_GUEST_MALFORMED because:@"an argument"];
         }
     }
     some(&r);
-    if (r.bad || r.at != r.len) return [g fail:BLOODY_GUEST_MALFORMED because:@"not a recipe"];
-    if (buffers.count > 30 || textures.count > 100) return [g fail:BLOODY_GUEST_UNSUPPORTED because:@"too many arguments"];
+    if (r.bad || r.at != r.len) return [g fail:VAMP_GUEST_MALFORMED because:@"not a recipe"];
+    if (buffers.count > 30 || textures.count > 100) return [g fail:VAMP_GUEST_UNSUPPORTED because:@"too many arguments"];
 
     NSString *source = wrapper_source(mode, types, given, takes);
     NSData *key = [[NSString stringWithFormat:@"shader\n%@\n%@\n%@", l->key, name, source] dataUsingEncoding:NSUTF8StringEncoding];
     id<MTLRenderPipelineState> p = g->pipelines[key];
-    if ((id)p == NSNull.null) return [g fail:BLOODY_GUEST_PIPELINE because:@"a pipeline that failed before"];
+    if ((id)p == NSNull.null) return [g fail:VAMP_GUEST_PIPELINE because:@"a pipeline that failed before"];
     if (!p) {
         int32_t code = 0;
         p = make_shader(g, l, name, source, types.count, &code);
-        if (p || code == BLOODY_GUEST_PIPELINE) keep_pipeline(g, key, p);
+        if (p || code == VAMP_GUEST_PIPELINE) keep_pipeline(g, key, p);
         if (!p) return code;
     }
 
@@ -1568,15 +1568,15 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
             const uint8_t *from = src + (uint64_t)w * h * 4 * i;
             if (mode == COLOR_EFFECT && !inked(from, w, h, &cut)) continue;
             id<MTLTexture> t = texture_with(g, from, w, h);
-            if (!t) return [g fail:BLOODY_GUEST_RESOURCES because:@"no memory for the drawing"];
+            if (!t) return [g fail:VAMP_GUEST_RESOURCES because:@"no memory for the drawing"];
             [drawings addObject:t];
         }
         [cuts addObject:[NSValue valueWithBytes:&cut objCType:@encode(MTLScissorRect)]];
     }
-    if (is_stuck(g)) return [g fail:BLOODY_GUEST_RESOURCES because:@"the processor is stuck"];
+    if (is_stuck(g)) return [g fail:VAMP_GUEST_RESOURCES because:@"the processor is stuck"];
     id<MTLCommandBuffer> b = begin(g);
     id<MTLRenderCommandEncoder> e = to && uniforms ? [b renderCommandEncoderWithDescriptor:onto(to)] : nil;
-    if (!e) return [g fail:BLOODY_GUEST_RESOURCES because:@"no memory for the picture"];
+    if (!e) return [g fail:VAMP_GUEST_RESOURCES because:@"no memory for the picture"];
     [e setRenderPipelineState:p];
     [e setFragmentBuffer:uniforms offset:0 atIndex:0];
     [buffers enumerateObjectsUsingBlock:^(id<MTLBuffer> o, NSUInteger i, BOOL *_) { [e setFragmentBuffer:o offset:0 atIndex:i + 1]; }];
@@ -1598,75 +1598,75 @@ static int32_t run_swiftui(BGGuest *g, In r, const uint8_t *src, uint32_t srcW, 
 
 static In body_of(const uint8_t *b, uint64_t n, uint8_t kind) {
     In r = {b, 9, n, false};
-    if (!b || n < 9 || memcmp(b, "BLDYRCP1", 8) != 0 || b[8] != kind) r.bad = true;
+    if (!b || n < 9 || memcmp(b, "VAMPRCP1", 8) != 0 || b[8] != kind) r.bad = true;
     return r;
 }
 
-void *bloody_gpu_guest_create(void *device) {
+void *vamp_gpu_guest_create(void *device) {
     @autoreleasepool {
         id<MTLDevice> d = device ? (__bridge id<MTLDevice>)device : MTLCreateSystemDefaultDevice();
         BGGuest *g = d ? [[BGGuest alloc] initWithDevice:d] : nil;
         return g ? (void *)CFBridgingRetain(g) : NULL;
     }
 }
-void bloody_gpu_guest_destroy(void *ctx) {
+void vamp_gpu_guest_destroy(void *ctx) {
     if (!ctx) return;
     @autoreleasepool { CFRelease(ctx); }
 }
 
-int32_t bloody_gpu_guest_run_metal(void *ctx, const uint8_t *b, uint64_t n, uint8_t *out, uint64_t cap, uint32_t *outW, uint32_t *outH, void **kept) {
+int32_t vamp_gpu_guest_run_metal(void *ctx, const uint8_t *b, uint64_t n, uint8_t *out, uint64_t cap, uint32_t *outW, uint32_t *outH, void **kept) {
     if (kept) *kept = NULL;
-    if (!ctx) return BLOODY_GUEST_RESOURCES;
+    if (!ctx) return VAMP_GUEST_RESOURCES;
     @autoreleasepool {
         BGGuest *g = (__bridge BGGuest *)ctx;
         @synchronized(g) {
             In r = body_of(b, n, 1);
-            if (r.bad) return [g fail:BLOODY_GUEST_MALFORMED because:@"not a recipe"];
+            if (r.bad) return [g fail:VAMP_GUEST_MALFORMED because:@"not a recipe"];
             int32_t code;
             @try {
                 code = run_metal(g, r, out, cap, outW, outH, kept);
             } @catch (NSException *e) {
-                code = [g fail:BLOODY_GUEST_UNSUPPORTED because:e.reason];
+                code = [g fail:VAMP_GUEST_UNSUPPORTED because:e.reason];
             }
             return code;
         }
     }
 }
 
-int32_t bloody_gpu_guest_run_swiftui(void *ctx, const uint8_t *b, uint64_t n, const uint8_t *src, uint32_t srcW, uint32_t srcH, const uint64_t *hashes, const uint32_t *ws, const uint32_t *hs, const uint8_t *const *rgbas, uint32_t count, uint8_t *out, uint64_t cap, void **kept) {
+int32_t vamp_gpu_guest_run_swiftui(void *ctx, const uint8_t *b, uint64_t n, const uint8_t *src, uint32_t srcW, uint32_t srcH, const uint64_t *hashes, const uint32_t *ws, const uint32_t *hs, const uint8_t *const *rgbas, uint32_t count, uint8_t *out, uint64_t cap, void **kept) {
     if (kept) *kept = NULL;
-    if (!ctx) return BLOODY_GUEST_RESOURCES;
+    if (!ctx) return VAMP_GUEST_RESOURCES;
     @autoreleasepool {
         BGGuest *g = (__bridge BGGuest *)ctx;
         @synchronized(g) {
             In r = body_of(b, n, 2);
-            if (r.bad) return [g fail:BLOODY_GUEST_MALFORMED because:@"not a recipe"];
+            if (r.bad) return [g fail:VAMP_GUEST_MALFORMED because:@"not a recipe"];
             int32_t code;
             @try {
                 code = run_swiftui(g, r, src, srcW, srcH, (Images){hashes, ws, hs, rgbas, count}, out, cap, kept);
             } @catch (NSException *e) {
-                code = [g fail:BLOODY_GUEST_UNSUPPORTED because:e.reason];
+                code = [g fail:VAMP_GUEST_UNSUPPORTED because:e.reason];
             }
             return code;
         }
     }
 }
 
-int32_t bloody_gpu_guest_is_blacklisted(void *ctx, uint64_t hash) {
+int32_t vamp_gpu_guest_is_blacklisted(void *ctx, uint64_t hash) {
     if (!ctx) return 0;
     BGGuest *g = (__bridge BGGuest *)ctx;
     @synchronized(g) { return [g->blacklist containsObject:@(hash)]; }
 }
-void bloody_gpu_guest_set_patience(void *ctx, uint32_t ms) {
+void vamp_gpu_guest_set_patience(void *ctx, uint32_t ms) {
     if (!ctx) return;
     BGGuest *g = (__bridge BGGuest *)ctx;
     @synchronized(g) { g->patience = ms; }
 }
-uint64_t bloody_gpu_guest_address(const uint8_t *bytes) { return (uint64_t)bytes; }
-void bloody_gpu_guest_release_texture(void *t) {
+uint64_t vamp_gpu_guest_address(const uint8_t *bytes) { return (uint64_t)bytes; }
+void vamp_gpu_guest_release_texture(void *t) {
     if (t) CFRelease(t);
 }
-uint64_t bloody_gpu_guest_last_error(void *ctx, uint8_t *out, uint64_t cap) {
+uint64_t vamp_gpu_guest_last_error(void *ctx, uint8_t *out, uint64_t cap) {
     if (!ctx) return 0;
     @autoreleasepool {
         BGGuest *g = (__bridge BGGuest *)ctx;

@@ -1,7 +1,7 @@
 // The window: AppKit on the main thread, and a list of what happened for the app to pick up.
 //
 // The app runs on a thread of its own (`play.blood`). Nothing here ever calls it: events, messages of the simulator and
-// the display's ticks go into lists behind one lock, and `bloody_gpu_shell_wait` wakes it. So the canvas goes on
+// the display's ticks go into lists behind one lock, and `vamp_gpu_shell_wait` wakes it. So the canvas goes on
 // moving while AppKit is busy resizing the window or following a menu.
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -11,21 +11,21 @@
 
 // Kinds of events, as `play.blood` knows them.
 enum { MOVED = 1, PRESSED, RELEASED, LEFT, SCROLLED, TURNED, MAGNIFIED, KEY_DOWN, KEY_UP, PASTED, RESIZED, OPENED, LOST, MESSAGE, CLOSING };
-// What `bloody_gpu_shell_wait` says.
+// What `vamp_gpu_shell_wait` says.
 enum { HAS_EVENTS = 1, HAS_DRAWABLE = 2 };
 enum { FRAMES_IN_FLIGHT = 3 };
 
-@interface BloodyEvent : NSObject {
+@interface VampEvent : NSObject {
     @public
     uint32_t kind;
     double v[7];
     NSData *bytes;
 }
 @end
-@implementation BloodyEvent
+@implementation VampEvent
 @end
 
-@class BloodyView, BloodySocket;
+@class VampView, VampSocket;
 
 static struct {
     pthread_mutex_t lock;
@@ -33,22 +33,22 @@ static struct {
     bool awake, stopped;
     int cursor;
 } S = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, true, false, 0 };
-static NSMutableArray<BloodyEvent *> *events;
+static NSMutableArray<VampEvent *> *events;
 static NSData *payload;
 static id<CAMetalDrawable> ready;
 static dispatch_semaphore_t in_flight;
 static NSWindow *window;
-static BloodyView *view;
+static VampView *view;
 static CAMetalDisplayLink *display_link;
-static BloodySocket *socket_;
+static VampSocket *socket_;
 static NSURL *address;
 
-double bloody_gpu_shell_now(void) { return CACurrentMediaTime() * 1000; }
+double vamp_gpu_shell_now(void) { return CACurrentMediaTime() * 1000; }
 
 static void tell(uint32_t kind, NSData *bytes, double a, double b, double c, double d, double e, double f) {
-    BloodyEvent *n = [BloodyEvent new];
+    VampEvent *n = [VampEvent new];
     n->kind = kind;
-    double v[7] = { a, b, c, d, e, f, bloody_gpu_shell_now() };
+    double v[7] = { a, b, c, d, e, f, vamp_gpu_shell_now() };
     memcpy(n->v, v, sizeof v);
     n->bytes = bytes;
     pthread_mutex_lock(&S.lock);
@@ -61,7 +61,7 @@ static void tell(uint32_t kind, NSData *bytes, double a, double b, double c, dou
 
 // ---- the simulator ----
 
-@interface BloodySocket : NSObject <NSURLSessionWebSocketDelegate> {
+@interface VampSocket : NSObject <NSURLSessionWebSocketDelegate> {
     NSURLSession *session;
     NSURLSessionWebSocketTask *task;
     bool over;
@@ -71,7 +71,7 @@ static void tell(uint32_t kind, NSData *bytes, double a, double b, double c, dou
 - (void)close;
 @end
 
-@implementation BloodySocket
+@implementation VampSocket
 - (void)open {
     NSURLSessionConfiguration *how = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     // The simulator is on this machine or one we were pointed at: never through a proxy.
@@ -139,10 +139,10 @@ static NSCursor *cursor_for(int n) {
     }
 }
 
-@interface BloodyView : NSView <CAMetalDisplayLinkDelegate, NSWindowDelegate, NSApplicationDelegate>
+@interface VampView : NSView <CAMetalDisplayLinkDelegate, NSWindowDelegate, NSApplicationDelegate>
 @end
 
-@implementation BloodyView
+@implementation VampView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
@@ -244,7 +244,7 @@ static NSCursor *cursor_for(int n) {
 
 static NSMenu *menu(void) {
     NSMenu *bar = [NSMenu new], *app = [NSMenu new], *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [app addItemWithTitle:@"Quit Bloody" action:@selector(terminate:) keyEquivalent:@"q"];
+    [app addItemWithTitle:@"Quit Vamp" action:@selector(terminate:) keyEquivalent:@"q"];
     [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     for (NSMenu *m in @[ app, edit ]) {
         NSMenuItem *i = [NSMenuItem new];
@@ -255,7 +255,7 @@ static NSMenu *menu(void) {
 }
 
 /// Opens the window, on the main thread. `url` is where the simulator listens. 0 if there can be none.
-uint32_t bloody_gpu_shell_open(void *gpu, const uint8_t *url, size_t url_count, uint32_t w, uint32_t h) {
+uint32_t vamp_gpu_shell_open(void *gpu, const uint8_t *url, size_t url_count, uint32_t w, uint32_t h) {
     if (!gpu || !NSThread.isMainThread) return 0;
     if (@available(macOS 14.0, *)) {} else return 0;
     @autoreleasepool {
@@ -267,15 +267,15 @@ uint32_t bloody_gpu_shell_open(void *gpu, const uint8_t *url, size_t url_count, 
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSApp.mainMenu = menu();
         window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-        window.title = @"Bloody";
+        window.title = @"Vamp";
         window.releasedWhenClosed = NO;
         window.contentMinSize = NSMakeSize(320, 240);
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        view = [[BloodyView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        view = [[VampView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
         view.wantsLayer = YES;
         view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         CAMetalLayer *layer = (CAMetalLayer *)view.layer;
-        layer.device = (__bridge id<MTLDevice>)bloody_gpu_device_ptr(gpu);
+        layer.device = (__bridge id<MTLDevice>)vamp_gpu_device_ptr(gpu);
         // Colors are mixed as they are stored, so never a format that turns them into light.
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -300,8 +300,8 @@ uint32_t bloody_gpu_shell_open(void *gpu, const uint8_t *url, size_t url_count, 
     }
 }
 
-/// Runs AppKit until `bloody_gpu_shell_stop`, on the main thread.
-void bloody_gpu_shell_run(void) {
+/// Runs AppKit until `vamp_gpu_shell_stop`, on the main thread.
+void vamp_gpu_shell_run(void) {
     @autoreleasepool {
         if (S.stopped) return;
         [window makeKeyAndOrderFront:nil];
@@ -312,8 +312,8 @@ void bloody_gpu_shell_run(void) {
         [window orderOut:nil];
     }
 }
-/// Ends `bloody_gpu_shell_run`, from any thread.
-void bloody_gpu_shell_stop(void) {
+/// Ends `vamp_gpu_shell_run`, from any thread.
+void vamp_gpu_shell_stop(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         S.stopped = true;
         [NSApp stop:nil];
@@ -323,7 +323,7 @@ void bloody_gpu_shell_stop(void) {
 }
 
 /// Waits for something to do, at most so many ms: 1 for events, 2 for a drawable, 3 for both.
-uint32_t bloody_gpu_shell_wait(double ms) {
+uint32_t vamp_gpu_shell_wait(double ms) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     int64_t ns = until.tv_nsec + (int64_t)(MIN(MAX(ms, 0), 1e6) * 1e6);
@@ -337,12 +337,12 @@ uint32_t bloody_gpu_shell_wait(double ms) {
 }
 
 /// Takes the next event: its kind or 0, and in `out` x, y, dx, dy, modifiers, nothing, its time in ms, and how many
-/// bytes come with it, for `bloody_gpu_shell_bytes`. A key's code is in dx, and so is what to magnify by; a new
+/// bytes come with it, for `vamp_gpu_shell_bytes`. A key's code is in dx, and so is what to magnify by; a new
 /// size is width, height and density.
-uint32_t bloody_gpu_shell_event(double *out, size_t count) {
+uint32_t vamp_gpu_shell_event(double *out, size_t count) {
     @autoreleasepool {
         pthread_mutex_lock(&S.lock);
-        BloodyEvent *e = events.firstObject;
+        VampEvent *e = events.firstObject;
         if (e) [events removeObjectAtIndex:0];
         pthread_mutex_unlock(&S.lock);
         if (!e || count < 8) return 0;
@@ -352,14 +352,14 @@ uint32_t bloody_gpu_shell_event(double *out, size_t count) {
         return e->kind;
     }
 }
-void bloody_gpu_shell_bytes(uint8_t *out, size_t count) {
+void vamp_gpu_shell_bytes(uint8_t *out, size_t count) {
     memcpy(out, payload.bytes, MIN(count, payload.length));
     payload = nil;
 }
 
-/// The drawable that waits, and its size in pixels. It must go to `bloody_gpu_submit`, and in any case to
-/// `bloody_gpu_shell_release`.
-void *bloody_gpu_shell_drawable(uint32_t *size, size_t count) {
+/// The drawable that waits, and its size in pixels. It must go to `vamp_gpu_submit`, and in any case to
+/// `vamp_gpu_shell_release`.
+void *vamp_gpu_shell_drawable(uint32_t *size, size_t count) {
     pthread_mutex_lock(&S.lock);
     id<CAMetalDrawable> d = ready;
     ready = nil;
@@ -371,33 +371,33 @@ void *bloody_gpu_shell_drawable(uint32_t *size, size_t count) {
     }
     return (void *)CFBridgingRetain(d);
 }
-/// `shown`: it went to `bloody_gpu_submit`, which says when the frame is done.
-void bloody_gpu_shell_release(void *drawable, uint32_t shown) {
+/// `shown`: it went to `vamp_gpu_submit`, which says when the frame is done.
+void vamp_gpu_shell_release(void *drawable, uint32_t shown) {
     if (!drawable) return;
     @autoreleasepool { CFBridgingRelease(drawable); }
     if (!shown) dispatch_semaphore_signal(in_flight);
 }
 /// The card is done with a frame of the window's.
-void bloody_gpu_shell_frame_done(void) { if (in_flight) dispatch_semaphore_signal(in_flight); }
+void vamp_gpu_shell_frame_done(void) { if (in_flight) dispatch_semaphore_signal(in_flight); }
 
 /// Whether ticks of the display are wanted. A canvas at rest costs nothing.
-void bloody_gpu_shell_awake(uint32_t on) {
+void vamp_gpu_shell_awake(uint32_t on) {
     pthread_mutex_lock(&S.lock);
     bool same = S.awake == (on != 0);
     S.awake = on != 0;
     pthread_mutex_unlock(&S.lock);
     if (!same) dispatch_async(dispatch_get_main_queue(), ^{ display_link.paused = !S.awake; });
 }
-void bloody_gpu_shell_cursor(uint32_t n) {
+void vamp_gpu_shell_cursor(uint32_t n) {
     if (S.cursor == (int)n) return;
     S.cursor = (int)n;
     dispatch_async(dispatch_get_main_queue(), ^{ if (window.isKeyWindow && NSPointInRect([view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil], view.bounds)) [cursor_for(S.cursor) set]; });
 }
-void bloody_gpu_shell_connect(void) {
+void vamp_gpu_shell_connect(void) {
     @autoreleasepool {
         [socket_ close];
-        socket_ = [BloodySocket new];
+        socket_ = [VampSocket new];
         [socket_ open];
     }
 }
-void bloody_gpu_shell_send(const uint8_t *bytes, size_t count) { @autoreleasepool { [socket_ send:[NSData dataWithBytes:bytes length:count]]; } }
+void vamp_gpu_shell_send(const uint8_t *bytes, size_t count) { @autoreleasepool { [socket_ send:[NSData dataWithBytes:bytes length:count]]; } }

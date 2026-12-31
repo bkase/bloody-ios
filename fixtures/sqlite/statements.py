@@ -21,7 +21,7 @@ FUNCTIONS = [
     ("json_insert", "JPe"), ("json_replace", "JPe"), ("json_remove", "JP"), ("json_patch", "JJ"), ("floor", "n"), ("ceil", "n"), ("trunc", "n"),
     ("mod", "nn"), ("sqrt", "n"), ("pow", "ni"),
 ]
-# These are in the real one that judges, but not in 3.43, which iOS 18.6 has.
+# The system SQLite used for comparison has these, but the target platform ships SQLite 3.43 in version 18.6.
 TOO_NEW = {"concat", "concat_ws", "octet_length"}
 FUNCTIONS = [f for f in FUNCTIONS if f[0] not in TOO_NEW]
 DATES = ["'2024-02-29'", "'2023-12-31 23:59:59'", "'2000-01-01T12:00'", "2451545.0", "0", "'12:30:45.678'", "1704067200", "'2024-02-30'", "'nonsense'"]

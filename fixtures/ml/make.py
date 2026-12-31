@@ -161,7 +161,7 @@ def classes():
     @mb.program(input_specs=[mb.TensorSpec(shape=(1, 3, 8, 8))], opset_version=ct.target.iOS16)
     def prog(image): return net(image)
     m = ct.convert(prog, convert_to='mlprogram', minimum_deployment_target=ct.target.iOS16, compute_units=ct.ComputeUnit.CPU_ONLY, inputs=[ct.ImageType(name='image', shape=(1, 3, 8, 8), scale=1 / 127.5, bias=[-1, -1, -.5], color_layout=ct.colorlayout.RGB)], classifier_config=ct.ClassifierConfig(['cat', 'dog', 'bird']))
-    m.short_description = 'What animal it is.'; m.author = 'bloody'; m.version = '2'; m.user_defined_metadata['made'] = 'here'
+    m.short_description = 'What animal it is.'; m.author = 'vamp'; m.version = '2'; m.user_defined_metadata['made'] = 'here'
     compile_(m, 'classes'); write('classes', {'image': np.float32([8, 8])}, m.predict({'image': picture(8, 8)}))
 attempt('classes', classes)
 def painted():

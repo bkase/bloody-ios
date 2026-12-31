@@ -37,11 +37,11 @@ You need arm64 Linux or an Apple Silicon Mac, and Blood 0.0.22.
 
 ```sh
 blood pkg fetch
-blood build bloody.main -o build/bloody     # add --lto thin to measure: slower to build, faster to run
+blood build vamp.main -o build/vamp         # add --lto thin to measure: slower to build, faster to run
 sh web/build.sh                             # the canvas
 
 blood test                                  # unit tests
-blood test nav_examples                     # whole apps, in forks; needs build/bloody
+blood test nav_examples                     # whole apps, in forks; needs build/vamp
 sh fixtures/guests/check.sh                 # Objective-C, C and C++ apps; needs LLVM 20 in ~/.local/llvm-20
 python3 -I fixtures/serve_test.py           # the server
 ```
@@ -51,8 +51,8 @@ the app's memory, never in Blood values kept between calls, or a fork would not 
 
 ## How to implement a missing Apple symbol
 
-1. Run `./build/bloody missing MyApp.app`. It lists imports nobody has; `(optional)` ones the app can do without.
-2. Run the app with `BLOODY_STRICT=1` to stop at the first missing function it really calls. Missing Objective-C *methods*
+1. Run `./build/vamp missing MyApp.app`. It lists imports nobody has; `(optional)` ones the app can do without.
+2. Run the app with `VAMP_STRICT=1` to stop at the first missing function it really calls. Missing Objective-C *methods*
    are not imports: they show up as `unrecognized selector` when they are sent.
 3. Find out what it should do, from the documentation or a probe app of your own.
 4. Can it be one row? Constants and calls that are a single message go into `sim/src/rare_names.blood` (sorted by name),
@@ -63,7 +63,7 @@ the app's memory, never in Blood values kept between calls, or a fork would not 
 7. Answer it in the file's `match` (`view_call`, `call_url` …). For a method `f.x(0)` is self and `f.x(2)` the first
    argument, `f.d(0)` the first double; `f.ret(v)` and `f.ret_d(v)` answer.
 8. Add a test: `*_tests.blood` for plain logic, or an app in `fixtures/guests` with an `.expected` file.
-9. Run `blood test`, build, and run `bloody missing` again: the name is gone.
+9. Run `blood test`, build, and run `vamp missing` again: the name is gone.
 
 A new file with a table is a new library. Give it a number in `sim/src/api.blood` and check that `h_gate` and `name` there
 cover it. A part of UIKit also needs its arms in `part_name` and `part_call` and its `part.define` and `part.bind` in

@@ -2,7 +2,7 @@
 
     python3 -I fixtures/guests/arriving.py COMMAND...
 
-runs the command with BLOODY_HOST_LOOPBACK=1, and with the server's address in the app's environment as PEER.
+runs the command with VAMP_HOST_LOOPBACK=1, and with the server's address in the app's environment as PEER.
 """
 import os, socket, subprocess, sys, threading, time
 
@@ -43,6 +43,6 @@ s = socket.create_server(("127.0.0.1", 0))
 def go():
     while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
 threading.Thread(target=go, daemon=True).start()
-env = dict(os.environ, BLOODY_HOST_LOOPBACK="1", BLOODY_ENV=f"PEER=http://localhost:{s.getsockname()[1]}\nTWO=two words\nEMPTY=\n")
+env = dict(os.environ, VAMP_HOST_LOOPBACK="1", VAMP_ENV=f"PEER=http://localhost:{s.getsockname()[1]}\nTWO=two words\nEMPTY=\n")
 sys.stdout.flush()
 os._exit(subprocess.run(sys.argv[1:], env=env).returncode)

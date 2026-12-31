@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs commands, all at the same time, whose phones begin where an app has been brought once: one `bloody daemon`,
+"""Runs commands, all at the same time, whose phones begin where an app has been brought once: one `vamp daemon`,
 with snapshots in it. Only the Python standard library.
 
     python3 -I fixtures/pinned.py APP [--pin NAME[:FROM]=ACTS.json]... [--setup CMD] [--run NAME=CMD]...
@@ -10,11 +10,11 @@ with snapshots in it. Only the Python standard library.
 
 `--pin` does the acts of a file, a JSON list of `nav.Act`s, to a new phone or to a copy of the snapshot FROM, and keeps
 the phone as NAME. For what a list of acts cannot do, such as pairing with a server, `--setup` runs a command first,
-with BLOODY_DAEMON set: a test with `nav_sim.Pins.Daemon` that calls `nav_sim.save_snapshot`. Then each `--run` gets
-BLOODY_DAEMON and BLOODY_SNAPSHOT=NAME, so that `nav_sim.Daemon(APP)` begins at that snapshot. Exits with 1 if one of
+with VAMP_DAEMON set: a test with `nav_sim.Pins.Daemon` that calls `nav_sim.save_snapshot`. Then each `--run` gets
+VAMP_DAEMON and VAMP_SNAPSHOT=NAME, so that `nav_sim.Daemon(APP)` begins at that snapshot. Exits with 1 if one of
 them fails.
 
-The daemon has the environment of this program, such as BLOODY_HOST_LOOPBACK, and ends with it.
+The daemon has the environment of this program, such as VAMP_HOST_LOOPBACK, and ends with it.
 """
 import argparse, json, os, subprocess, sys, time
 
@@ -38,8 +38,8 @@ def main():
     a = p.parse_args()
     with phones.Daemon(a.app) as daemon:
         # What `blood test` remembers of a verdict does not know what is in the daemon.
-        env = {**os.environ, "BLOODY_DAEMON": daemon.path, "BLOOD_NO_VERDICT_CACHE": "1"}
-        env.pop("BLOODY_SNAPSHOT", None)
+        env = {**os.environ, "VAMP_DAEMON": daemon.path, "BLOOD_NO_VERDICT_CACHE": "1"}
+        env.pop("VAMP_SNAPSHOT", None)
         for name, path in a.pin:
             name, _, before = name.partition(":")
             phone = daemon.launch_snapshot(before) if before else daemon.launch()
@@ -52,7 +52,7 @@ def main():
             print("pinned: the setup failed", file=sys.stderr)
             return 1
         t0 = time.monotonic()
-        running = [(name, cmd, subprocess.Popen(cmd, shell=True, env={**env, "BLOODY_SNAPSHOT": name})) for name, cmd in a.run]
+        running = [(name, cmd, subprocess.Popen(cmd, shell=True, env={**env, "VAMP_SNAPSHOT": name})) for name, cmd in a.run]
         bad = 0
         for name, cmd, process in running:
             code = process.wait()

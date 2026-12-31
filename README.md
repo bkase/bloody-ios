@@ -2,9 +2,9 @@
 
 <img src="assets/avatar.png" width="160" height="160" alt="A vampire bat whose body and wings are phones">
 
-# bloody-ios
+# vamp
 
-**Run a compiled iOS app on Linux or macOS (arm64). Fork it 3,000 times. See every copy on one infinite canvas.**
+**Run a compiled mobile app on Linux or macOS (arm64). Fork it 3,000 times. See every copy on one infinite canvas.**
 
 [Try it](#try-it) · [What runs](#what-runs) · [Compatibility & limits](#compatibility--limits) · [How it works](#how-it-works) · [Docs](#docs)
 
@@ -14,7 +14,7 @@
 
 <p align="center"><sub>One app exploring itself. Every phone is a live process you can tap in, inspect and fork again.</sub></p>
 
-bloody-ios runs the app that `xcodebuild` made, unmodified, on **Linux (arm64)** or **macOS (Apple Silicon)**.
+vamp runs the app that `xcodebuild` made, unmodified, on **Linux (arm64)** or **macOS (Apple Silicon)**.
 Its arm64 machine code runs natively on the CPU. Everything it calls (libSystem, the Objective-C and Swift
 runtimes, Foundation, UIKit, SwiftUI and more) is written from scratch here, in
 [Blood](https://github.com/anomalyco/blood). No Mac, no Xcode and no Apple code are needed at run time.
@@ -59,8 +59,8 @@ read the app's log.
 - **Languages:** Swift, Objective-C, C, C++, Rust and React Native apps, as release or debug builds.
 - **Frameworks:** SwiftUI, UIKit, Foundation, Swift Charts, SwiftData, Core Data, SQLite, Metal, Core ML,
   web views, widgets and app extensions, and more, each as far as apps have needed it.
-- **Extensions** run as phones of their own: `bloody run MyApp.app/PlugIns/Widgets.appex`.
-- **Builds:** anything for `arm64-apple-ios-simulator`, and released apps whose `.ipa` is not encrypted.
+- **Extensions** run as phones of their own: `vamp run MyApp.app/PlugIns/Widgets.appex`.
+- **Builds:** arm64 builds for Apple's simulator and unencrypted `.ipa` files.
 
 These are open-source apps as their authors published them:
 
@@ -89,41 +89,41 @@ No Blood install is required.
 **Homebrew**
 
 ```sh
-brew install bkase/tap/bloody-ios
-bloody serve MyApp.app
+brew install bkase/tap/vamp
+vamp serve MyApp.app
 ```
 
-**Tarball.** Take `bloody-ios-VERSION-macos-arm64.tar.gz` or `bloody-ios-VERSION-linux-arm64.tar.gz` (Linux needs
-glibc 2.38 or newer, e.g. Ubuntu 24.04+) and `SHA256SUMS.txt` from [Releases](https://github.com/bkase/bloody-ios/releases):
+**Tarball.** Take `vamp-VERSION-macos-arm64.tar.gz` or `vamp-VERSION-linux-arm64.tar.gz` (Linux needs
+glibc 2.38 or newer, e.g. Ubuntu 24.04+) and `SHA256SUMS.txt` from [Releases](https://github.com/bkase/vamp/releases):
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloody-ios-*-arm64.tar.gz
-./bloody-ios-*-arm64/bloody serve MyApp.app
+tar -xzf vamp-*-arm64.tar.gz
+./vamp-*-arm64/vamp serve MyApp.app
 ```
 
-The binary is not notarized by Apple. If a browser downloaded it, macOS says that `bloody` was not opened, and
+The binary is not notarized by Apple. If a browser downloaded it, macOS says that `vamp` was not opened, and
 the command hangs until that is answered. Take the mark of the download off before you unpack it:
 
 ```sh
-xattr -d com.apple.quarantine bloody-ios-*-macos-arm64.tar.gz
+xattr -d com.apple.quarantine vamp-*-macos-arm64.tar.gz
 ```
 
-If you have unpacked it already, `xattr -dr com.apple.quarantine bloody-ios-*-macos-arm64` does the same for the folder.
+If you have unpacked it already, `xattr -dr com.apple.quarantine vamp-*-macos-arm64` does the same for the folder.
 `curl`, `gh` and Homebrew leave no such mark.
 
-Keep `web` and `fonts` next to `bloody`; it looks for them there. A link to it from your `PATH` is fine.
+Keep `web` and `fonts` next to `vamp`; it looks for them there. A link to it from your `PATH` is fine.
 
 **Docker**, on an arm64 machine. The image is built from this repository and brings a test app along:
 
 ```sh
-git clone --depth 1 https://github.com/bkase/bloody-ios && cd bloody-ios
-docker build -t bloody-ios .
-docker run --rm --init -p 127.0.0.1:8123:8123 bloody-ios
+git clone --depth 1 https://github.com/bkase/vamp && cd vamp
+docker build -t vamp .
+docker run --rm --init -p 127.0.0.1:8123:8123 vamp
 
 # or with an app of yours
 docker run --rm --init -p 127.0.0.1:8123:8123 -v "$PWD/MyApp.app:/MyApp.app:ro" \
-    bloody-ios serve --listen 0.0.0.0 /MyApp.app
+    vamp serve --listen 0.0.0.0 /MyApp.app
 ```
 
 Then open http://localhost:8123. Whoever reaches the port controls the app, so keep it on 127.0.0.1.
@@ -136,16 +136,16 @@ This was built with Blood 0.0.22; Blood is young, and other versions may not com
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-git clone --depth 1 https://github.com/bkase/bloody-ios && cd bloody-ios
+git clone --depth 1 https://github.com/bkase/vamp && cd vamp
 blood pkg fetch
-blood build bloody.main -o build/bloody --lto thin     # a few minutes
+blood build vamp.main -o build/vamp --lto thin         # a few minutes
 sh web/build.sh                                        # the canvas
 
-./build/bloody serve fixtures/swiftui/Tasks/release/Tasks.app
+./build/vamp serve fixtures/swiftui/Tasks/release/Tasks.app
 ```
 
-The examples below use `./build/bloody` and the test apps of a clone. With a prebuilt binary, write `bloody` instead, and
-set `BLOODY_BIN` to its path for tests.
+The examples below use `./build/vamp` and the test apps of a clone. With a prebuilt binary, write `vamp` instead, and
+set `VAMP_BIN` to its path for tests.
 
 ### On the canvas
 
@@ -159,7 +159,7 @@ the `.app` over and give its path instead.
 
 ### Write tests that fork
 
-Tests are written in Blood with [`nav`](nav). A test asks `bloody daemon` for a phone, says what to do and what
+Tests are written in Blood with [`nav`](nav). A test asks `vamp daemon` for a phone, says what to do and what
 must hold, and forks the phone where things can go two ways:
 
 ```rust
@@ -208,24 +208,24 @@ writes it to a lockfile. Time is virtual, so nothing waits for an animation.
 | Package | What it does |
 |---|---|
 | [`nav`](nav) | The language: what is on the screen, what to do, laws, graphs. No FFI. |
-| [`nav_sim`](nav_sim) | Phones of `bloody daemon`, for compiled apps; an explorer; lockfiles |
+| [`nav_sim`](nav_sim) | Phones of `vamp daemon`, for compiled apps; an explorer; lockfiles |
 | [`nav_ui`](nav_ui) | The same for apps written with Blood's own UI, inside the test's process |
-| [`examples`](examples) | Live E2E, temporal logic, Adverse Twin, Angelic hole & Go-Explore suites for `Tasks`, `Settings`, `Weather`, `Tiles`, `Shapes`, plus **Astral Observatory** (a native Blood `pkg/ui` iOS app) |
+| [`examples`](examples) | Live E2E, temporal logic, Adverse Twin, Angelic hole & Go-Explore suites for `Tasks`, `Settings`, `Weather`, `Tiles`, `Shapes`, plus **Astral Observatory** (a mobile app built with Blood's `pkg/ui`) |
 
 ```sh
-blood test nav_examples          # runs all compiled iOS app + Blood pkg/ui suites
+blood test nav_examples          # runs the compiled app and Blood pkg/ui suites
 blood run nav_examples.main      # runs the live Tasks + Astral Observatory CLI showcase
 ```
 
 A package of yours needs `nav` and `nav_sim` in its `deps`, the latter with `allow_ffi: true`, as in
-[`examples/package.blood`](examples/package.blood). Tests start `build/bloody`, or what `BLOODY_BIN` names.
+[`examples/package.blood`](examples/package.blood). Tests start `build/vamp`, or what `VAMP_BIN` names.
 [NAVIGATION_DSL.md](docs/NAVIGATION_DSL.md) has the whole design.
 
 ### Play it in thousands of copies
 
 ```sh
 T=fixtures/swiftui/Tasks
-./build/bloody stress $T/release/Tasks.app 3000 play $T/acts.json
+./build/vamp stress $T/release/Tasks.app 3000 play $T/acts.json
 ```
 
 Every copy does all of the acts, a JSON list of `nav.Act`, and all must end up with the same screen.
@@ -233,7 +233,7 @@ Every copy does all of the acts, a JSON list of `nav.Act`, and all must end up w
 ### Find every screen
 
 ```sh
-./build/bloody explore $T/release/Tasks.app --screens 200 --out screens
+./build/vamp explore $T/release/Tasks.app --screens 200 --out screens
 ```
 
 Each copy tries one thing there is to do on a screen. You get a picture of every new screen, a test in Blood that
@@ -243,21 +243,21 @@ leads there (`001.blood`), and `graph.json`: all screens and what leads from one
 
 ```sh
 sh fixtures/guests/build.sh tap         # needs LLVM 20 in ~/.local/llvm-20
-./build/bloody serve build/guests/tap --build "sh fixtures/guests/build.sh tap" --watch fixtures/guests
+./build/vamp serve build/guests/tap --build "sh fixtures/guests/build.sh tap" --watch fixtures/guests
 ```
 
 Use your own build command and source folder in the same way.
 
 ### Run its tests
 
-`./build/bloody xctest MyApp.app MyTests.xctest` runs a bundle of XCTest's that Xcode built for a simulator: `--list`,
+`./build/vamp xctest MyApp.app MyTests.xctest` runs a bundle of XCTest's that Xcode built for a simulator: `--list`,
 `--only Class/test`, `--skip`, and `--json` for programs. UI tests (`XCUIApplication`) drive the app in a
-`bloody daemon`: they find elements, tap, drag, type and take screenshots.
+`vamp daemon`: they find elements, tap, drag, type and take screenshots.
 
 ### See what is missing
 
-`./build/bloody missing MyApp.app` lists what an app imports that is not written yet. Such a function
-answers zero and is reported when it is called; `BLOODY_STRICT=1` stops there. More switches are in
+`./build/vamp missing MyApp.app` lists what an app imports that is not written yet. Such a function
+answers zero and is reported when it is called; `VAMP_STRICT=1` stops there. More switches are in
 [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## How it works
@@ -272,7 +272,7 @@ flowchart LR
     C -- "freeze, then fork()" --> C
 ```
 
-- **No emulator.** Each function an app imports from iOS is pointed at ours, with Apple's binary interface.
+- **No emulator.** vamp routes each system function the app imports to our implementation, using Apple's binary interface.
 - **All state lives in the app's own memory**, ours included. That is why an ordinary `fork()` copies a whole
   phone, and why a copy costs only the pages it writes to.
 - **Phones never draw pixels.** They send what is on the screen as a list, and the browser draws it.
@@ -299,13 +299,13 @@ This is a prototype. "Runs" means as far as apps have needed it, not that all of
 |---|---|---|
 | **Languages** | Swift, Objective-C, C, C++, Rust, React Native | arm64 only |
 | **Builds** | Release and debug builds for the simulator; `.ipa` files that are not encrypted | Encrypted apps from the App Store are refused |
-| **UI** | SwiftUI, UIKit, Swift Charts | One phone, 402 by 874 points, with iOS 18's looks; no iPad or other sizes |
-| **Letters and symbols** | Text is laid out with the widths of iOS | Drawn with Inter, not San Francisco, and symbols of our own: no match pixel for pixel |
+| **UI** | SwiftUI, UIKit, Swift Charts | One phone, 402 by 874 points, with the look of OS 18; no iPad or other sizes |
+| **Letters and symbols** | Text layout uses character widths measured on Apple's simulator | Drawn with Inter, not San Francisco, and symbols of our own: no match pixel for pixel |
 | **System and data** | Foundation, SwiftData, Core Data, SQLite | Hundreds of rarely used system functions are missing |
 | **Graphics and models** | Metal, Core ML | Only what apps have needed so far |
 | **Web views** | Pages with scripts, modules, workers, canvas, WebGL and WebAssembly, in an engine of our own | It is smaller than a real browser's, and pages from the internet do not load; those of a server at `127.0.0.1` do |
 | **Extensions** | Widgets and app extensions, each as a phone of its own | They do not share an app group with their app |
-| **Network** | An app can talk to a server inside itself, and with `BLOODY_HOST_LOOPBACK=1` over HTTP and web sockets to one at `127.0.0.1`, also in web views | No internet: requests fail as they do offline. Services that need an account, such as CloudKit, refuse |
+| **Network** | An app can talk to a server inside itself, and with `VAMP_HOST_LOOPBACK=1` over HTTP and web sockets to one at `127.0.0.1`, also in web views | No internet: requests fail as they do offline. Services that need an account, such as CloudKit, refuse |
 
 It is for tests before a merge and for feedback while you or an agent work. Signing, final QA on a real iPhone and
 App Store submission still need Apple's tools.
@@ -335,10 +335,10 @@ compatibility is reached; [CONTRIBUTING.md](CONTRIBUTING.md) has the rules for c
 [Apache 2.0](LICENSE) covers everything written here. See [NOTICE](NOTICE) for third-party open data and font
 attributions (SCOWL, Unicode 16.0, and the open fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts)),
 and [SECURITY.md](SECURITY.md) for guidance on sandboxing untrusted apps.
-iOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
+macOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
 
 ## Managed CI & Design Partners
 
 Everything here is Apache 2.0 and stays so. If your mobile team or your agent or RL pipeline spends too much on Mac CI and
 you want to pilot managed exploration on Linux arm64, deterministic replays or priority coverage of a framework, run
-`bloody missing YourApp.app` and [open an issue](https://github.com/bkase/bloody-ios/issues) with what it lists, or reach out.
+`vamp missing YourApp.app` and [open an issue](https://github.com/bkase/vamp/issues) with what it lists, or reach out.

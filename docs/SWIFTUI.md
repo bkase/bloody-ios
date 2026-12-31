@@ -253,7 +253,7 @@ Toggle(isOn:label:)                  makes: "7SwiftUI6ToggleVyxG", takes: "isOn 
 Toggle("…", isOn:)                   makes: "7SwiftUI6ToggleVyAA4TextVG", takes: "label:7SwiftUI18LocalizedStringKeyV isOn", of: "0", does: .Create
 ```
 
-`EnvironmentSetting` puts a value under a key of ours that the app cannot name. `bloody tables`
+`EnvironmentSetting` puts a value under a key of ours that the app cannot name. `vamp tables`
 works out all rows and stops at one that names a type or field that does not exist.
 
 What a row cannot say is written by hand in `call`: fill a block with the modifier's fields and give
@@ -475,7 +475,7 @@ What is over everything takes all touches; raise `swiftui.items.THROUGH` for som
 Preferences of what is in there do not reach the page.
 
 Only one thing is presented at a time at each level: whoever comes second waits (`is_free`,
-`call_next`), as on iOS.
+`call_next`), as on a phone.
 
 | file | what |
 |---|---|
@@ -658,17 +658,17 @@ the update. `fixtures/swift/CoreOrder.swift` prints all of this on Apple's side.
 ## 15. Finding names, testing, comparing with Apple
 
 ```
-build/bloody missing APP         names the app imports that we do not have
-build/bloody tables              checks all rows of MAKERS
-BLOODY_STRICT=1 build/bloody …   stops with the name at the first thing that is not there
-build/bloody daemon APP --socket PATH   phones for tests, which are written with nav (NAVIGATION_DSL.md)
+build/vamp missing APP           names the app imports that we do not have
+build/vamp tables                checks all rows of MAKERS
+VAMP_STRICT=1 build/vamp …       stops with the name at the first thing that is not there
+build/vamp daemon APP --socket PATH     phones for tests, which are written with nav (NAVIGATION_DSL.md)
 sh fixtures/swift/check.sh       runs the probes and compares with what Apple printed
 python3 fixtures/swiftui/compare.py Tasks     uses an app and compares places and pictures
 ```
 
 `xcrun swift-demangle` or `~/.local/llvm-20/bin/llvm-cxxfilt` do not know Swift's rules on Linux;
 read a mangled name with `Mangling.rst` of the Swift repository beside it, or copy one that is
-imported by an app: `bloody missing` on a debug build is the best source, as nearly every modifier is
+imported by an app: `vamp missing` on a debug build is the best source, as nearly every modifier is
 a function there.
 
 **Probes** (`fixtures/swift/Core*.swift`) are small apps that print what happens; Apple's simulator
@@ -696,7 +696,7 @@ Mistakes that cost time:
   further in than Apple's, the wheels of a `UIPickerView` keep their order, and of the 113 symbols for which
   Apple has another drawing there we show the mirrored one, clocks and digits included.
 - Motion: symbol effects move as measured, but the parts of a symbol are those of our drawings.
-  `rotation nan` that iOS sends for exactly a quarter turn of two fingers is a number here. A
+  For an exact quarter turn with two fingers, a phone sends `rotation nan`. Here the app gets a number. A
   `phaseAnimator` around an `Animatable` modifier of the app's waits two to four times as long
   between phases on Apple's. The first row of a lazy stack that becomes the last leaves over the top
   edge there, and over the lower one here; rows that go far away start or end up to one row from
@@ -715,12 +715,12 @@ Mistakes that cost time:
   a swipe from the edge or by pulling it down, not by pinching; how small it gets under the finger is
   a guess. `navigationSubtitle` and `ToolbarSpacer` are accepted, `navigationDocument` draws nothing.
   A `.status` beside nothing but a `Spacer` and a button is 5 points off. Closures of `userActivity` run once when a view appears, on Apple's three times.
-- Lists and scrolling: `sectionIndexLabel` is an API of iOS 26. A `Table` shows its first column, as on
+- Lists and scrolling: `sectionIndexLabel` arrived in OS 26. A `Table` shows its first column, as on
   any iPhone; columns side by side, for a wide screen, are missing, and with them sorting and hiding by
   the titles (`TableColumnCustomization` can be written down, in a form of ours). A single `TableRow`
   takes nothing that is dropped on it. Indicators show how far a scroll view is and cannot be dragged.
-  iOS keeps a few rows above the screen that VoiceOver could read; ours are gone when they are out of
-  sight. A `ScrollTargetBehavior` of the app's is not asked for its `properties` (iOS 18.4), and
+  On a phone, VoiceOver can still read a few rows above the screen; ours are gone when they are out of
+  sight. A `ScrollTargetBehavior` of the app's is not asked for its `properties` (OS 18.4), and
   `accessibilityScrollAction` is never called. A lazy stack with sections that starts at an id in the
   middle guesses where that is on Apple's and can be a hundred points off; ours is exact.
 - What is shown over something else: files and photos cannot be picked or saved (the sheets say so,
@@ -1191,7 +1191,7 @@ Rules that were measured, and that are easy to break:
 - What a style of the app's puts into a box of its own is in a box, too: a `GroupBox` in it is white.
 - A slider's track keeps the color it had at first when the phone turns dark.
 - Dates elsewhere: a compact picker writes the date in the `.medium` style of the locale, times of 24 hours
-  have digits of one width, and a week begins as in the country of the locale. `BLOODY_NOW` (seconds since
+  have digits of one width, and a week begins as in the country of the locale. `VAMP_NOW` (seconds since
   1970) sets the day, to compare with a picture of a calendar that was taken on another one.
 - The page of a `.navigationLink` picker has a small title, and choosing what is chosen already stays there.
 
@@ -1290,8 +1290,8 @@ Rules that were measured, and that are easy to break:
 
 ## 22. Symbols
 
-`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all that we
-found iOS 18.6 to have. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
+`Image(systemName:)`, `UIImage(systemName:)` and `Label(_:systemImage:)` know 6,147 names, all the names we
+found on OS 18.6. Every one is measured and drawn: 2,424 have a drawing (or share one), 3,723 are
 made of those. The drawings are ours: they suggest what the name says, and nothing in them is traced
 from Apple's or compared with their outlines. Measured are only frames, the edges of the ink and of each
 level, how much of it is covered, colors, steps and labels.
@@ -1311,7 +1311,7 @@ What to call:
 - `symbols.measure(name, size, weight, scale)` is the frame with the baseline, exact to the pixel in text
   of 17 points and within one elsewhere. `symbols.Drawn { name, size, … }.ops(…)` are the drawing
   operations, `.parts(…)` the same one part at a time, for what moves by itself or shows a value.
-- `symbols.exists(name)`: is there such a symbol? An unknown name is as on iOS: `UIImage(systemName:)`
+- `symbols.exists(name)`: is there such a symbol? For an unknown name, as on a phone, `UIImage(systemName:)`
   is `nil`, an `Image` is empty and takes no room but the space beside it in a `Label`, and the program
   says `No symbol named 'x' found in system symbol set` once.
 - `symbols.variant(name, fill, …)` is what `symbolVariant` makes of a name, `symbols.said(name)` what
@@ -1321,7 +1321,7 @@ What to call:
 **A new drawing** is a row in `ART`, such as `("trash", "s M 4 6 L 20 6 …")`: words for how something is
 drawn, then outlines, in a box of 24 by 24 that is then fitted into the measured edges. Other symbols can
 be parts of it. Filled, circled, slashed and badged ones and those with a half filled come by
-themselves; look at how they come out before you draw one by itself. A symbol that iOS got later needs
+themselves; look at how they come out before you draw one by itself. A symbol added after OS 18.6 needs
 a row in `SIZES` first, from a probe on the Mac that draws `UIImage(systemName:)` at 100 points.
 
 **Looking at them** needs no app:

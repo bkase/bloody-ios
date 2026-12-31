@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests what an app gets from servers of this machine with BLOODY_HOST_LOOPBACK=1, and that it gets nothing without:
+"""Tests what an app gets from servers of this machine with VAMP_HOST_LOOPBACK=1, and that it gets nothing without:
 a real server for HTTP and web sockets, and an app that asks it. Only the Python standard library.
 
     sh fixtures/guests/build.sh loopback web_loopback
@@ -11,7 +11,7 @@ import base64, hashlib, os, re, socket, struct, subprocess, sys, tempfile, threa
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phones
 
-APP = os.path.join(os.path.dirname(phones.BLOODY), "guests/loopback")
+APP = os.path.join(os.path.dirname(phones.VAMP), "guests/loopback")
 WEB = APP.replace("loopback", "web_loopback")
 # Pages of the server's: what a web view shows, with what they bring along.
 PAGES = {
@@ -127,8 +127,8 @@ class Server:
 
 
 def run(server, what, allowed=True):
-    env = {**os.environ, "BLOODY_HOST_LOOPBACK": "1"} if allowed else {k: v for k, v in os.environ.items() if k != "BLOODY_HOST_LOOPBACK"}
-    done = subprocess.run([phones.BLOODY, "run", APP, str(server.port), what], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    env = {**os.environ, "VAMP_HOST_LOOPBACK": "1"} if allowed else {k: v for k, v in os.environ.items() if k != "VAMP_HOST_LOOPBACK"}
+    done = subprocess.run([phones.VAMP, "run", APP, str(server.port), what], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     check(done.returncode == 0, f"ended with {done.returncode}: {done.stdout[-500:]}{done.stderr[-2000:]}")
     return done.stdout.splitlines()
 
@@ -197,7 +197,7 @@ class Talker:
     def fork(self): return Talker(self.phone.fork(), self.mark)
 
 
-def daemon(server, what="stay", **more): return phones.Daemon(APP, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{server.port} {what}", **more})
+def daemon(server, what="stay", **more): return phones.Daemon(APP, {"VAMP_HOST_LOOPBACK": "1", "VAMP_ARGS": f"{server.port} {what}", **more})
 
 
 def a_fork_loses_the_connection_and_the_original_keeps_it():
@@ -254,7 +254,7 @@ def forks_have_their_own_luck_and_the_date_of_today():
 def with_a_seed_and_a_date_forks_are_the_same_in_every_run():
     seen = []
     for _ in range(2):
-        with Server() as s, daemon(s, BLOODY_SEED="7", BLOODY_NOW="1798191660") as d:
+        with Server() as s, daemon(s, VAMP_SEED="7", VAMP_NOW="1798191660") as d:
             one = Talker(d.launch())
             one.goes_on(500)
             before = len(s.talks)
@@ -339,7 +339,7 @@ def labels(phone, role): return [n["label"] for n in phone.tree()["nodes"] if n[
 
 
 def a_web_view_shows_its_pages_and_follows_their_links():
-    with Server() as s, phones.Daemon(WEB, {"BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": str(s.port)}) as d:
+    with Server() as s, phones.Daemon(WEB, {"VAMP_HOST_LOOPBACK": "1", "VAMP_ARGS": str(s.port)}) as d:
         phone = d.launch()
         phone.act(phones.advance(500))
         log = phone.metrics()["log_text"]
@@ -364,7 +364,7 @@ def a_web_view_shows_its_pages_and_follows_their_links():
 
 
 def without_leave_a_web_view_shows_nothing():
-    with Server() as s, phones.Daemon(WEB, {"BLOODY_HOST_LOOPBACK": "", "BLOODY_ARGS": str(s.port)}) as d:
+    with Server() as s, phones.Daemon(WEB, {"VAMP_HOST_LOOPBACK": "", "VAMP_ARGS": str(s.port)}) as d:
         phone = d.launch()
         phone.act(phones.advance(500))
         log = phone.metrics()["log_text"]
@@ -380,8 +380,8 @@ def a_crowd_gets_in_through_a_narrow_door():
 
 def on_the_canvas_the_clock_is_the_real_one():
     with Server() as s, tempfile.TemporaryFile() as said:
-        env = {**os.environ, "BLOODY_HOST_LOOPBACK": "1", "BLOODY_ARGS": f"{s.port} stay"}
-        p = subprocess.Popen([phones.BLOODY, "serve", APP, "--port", "0"], env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said)
+        env = {**os.environ, "VAMP_HOST_LOOPBACK": "1", "VAMP_ARGS": f"{s.port} stay"}
+        p = subprocess.Popen([phones.VAMP, "serve", APP, "--port", "0"], env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said)
         try:
             until = time.monotonic() + 20
             while not any(len(t["heard"]) > 2 for t in s.talks) and time.monotonic() < until:

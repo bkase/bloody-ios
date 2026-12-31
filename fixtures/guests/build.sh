@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds test apps as real iOS-simulator binaries, on Linux or macOS, with LLVM's compiler and linker.
+# Builds test apps as simulator binaries, on Linux or macOS, with LLVM's compiler and linker.
 # There is no Apple SDK here: headers in sdk/ declare just what the tests use, and the library to
 # link against is written by the simulator itself, from the list of what it implements.
 #
@@ -27,7 +27,7 @@ mkdir -p "$out/sdk/usr/lib"
 #                              strings comes last (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT) the headers know
 #                              by themselves from the target;
 #   sdk/c                      the C library's headers, written here;
-#   -D_LIBCPP_DISABLE_AVAILABILITY  or the headers refuse what an old iOS did not have.
+#   -D_LIBCPP_DISABLE_AVAILABILITY  allows APIs introduced after the deployment target.
 cxx="-std=c++20 -nostdinc++ -nostdlibinc -isystem sdk/c/c++config -isystem $llvm/include/c++/v1 -isystem sdk/c -D_LIBCPP_DISABLE_AVAILABILITY"
 
 if [ "${1:-}" = --linux ]; then
@@ -39,7 +39,7 @@ if [ "${1:-}" = --linux ]; then
     exit
 fi
 
-../../build/bloody stubs "$out/sdk/usr/lib/libSystem.tbd"
+../../build/vamp stubs "$out/sdk/usr/lib/libSystem.tbd"
 target="-target arm64-apple-ios17.0-simulator -O2 -Wno-everything"
 objc="-fno-objc-arc -fblocks -fobjc-runtime=ios-17.0 -Isdk"
 if [ $# = 0 ]; then set -- $(find . -maxdepth 1 -name '*.m' -o -maxdepth 1 -name '*.cpp' -o -maxdepth 1 -name '*.mm' | sed 's|^\./||; s|\.[a-z]*$||'); fi
@@ -49,7 +49,7 @@ for g in "$@"; do
     else
         source="$g.cpp" flags="$cxx"
         [ -f "$g.mm" ] && source="$g.mm" flags="$cxx $objc"
-        [ -f "$out/sdk/usr/lib/libc++.tbd" ] && [ "$out/sdk/usr/lib/libc++.tbd" -nt ../../build/bloody ] || ../../build/bloody stubs "$out/sdk/usr/lib/libc++.tbd" libc++.1.dylib
+        [ -f "$out/sdk/usr/lib/libc++.tbd" ] && [ "$out/sdk/usr/lib/libc++.tbd" -nt ../../build/vamp ] || ../../build/vamp stubs "$out/sdk/usr/lib/libc++.tbd" libc++.1.dylib
         libraries="-lc++ -lSystem"
     fi
     extra=""
@@ -66,14 +66,14 @@ for g in "$@"; do
             also="$also -l$l" ;;
         # Kits whose names are not among ours all the time have a list of their own.
         XCTest)
-            ../../build/bloody stubs "$out/sdk/$l.tbd" "$l"
+            ../../build/vamp stubs "$out/sdk/$l.tbd" "$l"
             sed -i.old "s|/usr/lib/$l'|/System/Library/Frameworks/$l.framework/$l'|" "$out/sdk/$l.tbd"
             also="$also -needed_library $out/sdk/$l.tbd" ;;
         *)
             printf -- "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios-simulator ]\ninstall-name: '/System/Library/Frameworks/%s.framework/%s'\n...\n" "$l" "$l" >"$out/sdk/$l.tbd"
             also="$also -needed_library $out/sdk/$l.tbd" ;;
     esac; done
-    # A line `// tests: …` says that it has no `main`: a bundle for `bloody xctest`.
+    # A line `// tests: …` says that it has no `main`: a bundle for `vamp xctest`.
     kind=""
     grep -q '^// tests: ' "$source" && kind=-bundle
     ld64.lld $kind -arch arm64 -platform_version ios-simulator 17.0 17.0 -syslibroot "$out/sdk" -fixup_chains $also $libraries "$out/$g.o" -o "$out/$g"

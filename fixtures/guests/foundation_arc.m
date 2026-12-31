@@ -1,6 +1,6 @@
 // flags: -fobjc-arc
 // Foundation and Grand Central Dispatch the way apps use them today: with ARC, blocks, queues,
-// timers and threads. The order of lines is one that iOS guarantees. Run by check.sh.
+// timers and threads. The target platform guarantees this order of lines. Run by check.sh.
 #import <Foundation/Foundation.h>
 
 static const char *yn(BOOL b) { return b ? "yes" : "no"; }

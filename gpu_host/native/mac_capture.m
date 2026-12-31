@@ -100,36 +100,36 @@ typedef struct {
 } Args;
 
 /// What is kept for a device: made once, never let go.
-@interface BloodyCapGpu : NSObject
+@interface VampCapGpu : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLComputePipelineState> nv12;
 @property(nonatomic, strong) id<MTLComputePipelineState> pngRows;
 @end
-@implementation BloodyCapGpu
+@implementation VampCapGpu
 @end
 
-static BloodyCapGpu *gpu_for(id<MTLDevice> device) {
-    static NSMutableDictionary<NSNumber *, BloodyCapGpu *> *all;
+static VampCapGpu *gpu_for(id<MTLDevice> device) {
+    static NSMutableDictionary<NSNumber *, VampCapGpu *> *all;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ all = [NSMutableDictionary new]; });
     if (!device) return nil;
     @synchronized(all) {
-        BloodyCapGpu *g = all[@(device.registryID)];
+        VampCapGpu *g = all[@(device.registryID)];
         if (g) return g;
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:SHADERS options:nil error:&error];
         if (!library) {
-            NSLog(@"bloody_gpu_cap: %@", error);
+            NSLog(@"vamp_gpu_cap: %@", error);
             return nil;
         }
-        g = [BloodyCapGpu new];
+        g = [VampCapGpu new];
         g.device = device;
         g.queue = [device newCommandQueue];
         g.nv12 = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"nv12"] error:&error];
         g.pngRows = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"png_rows"] error:&error];
         if (!g.queue || !g.nv12 || !g.pngRows) {
-            NSLog(@"bloody_gpu_cap: %@", error);
+            NSLog(@"vamp_gpu_cap: %@", error);
             return nil;
         }
         all[@(device.registryID)] = g;
@@ -166,19 +166,19 @@ static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
 /// Pictures between the caller and the encoder at any one time.
 #define DEPTH 4
 
-@interface BloodyCapSample : NSObject {
+@interface VampCapSample : NSObject {
 @public
     NSData *bytes;
     uint64_t pts, dur;
     bool key;
 }
 @end
-@implementation BloodyCapSample
+@implementation VampCapSample
 @end
 
-@interface BloodyCapVideo : NSObject {
+@interface VampCapVideo : NSObject {
 @public
-    BloodyCapGpu *gpu;
+    VampCapGpu *gpu;
     // Of the pictures that come, and of those that are coded.
     uint32_t width, height, codedWidth, codedHeight;
     bool hevc, realtime, finished;
@@ -204,13 +204,13 @@ static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
     int32_t error;
     CMFormatDescriptionRef format;
     NSMutableArray<NSData *> *sets[3];
-    NSMutableArray<BloodyCapSample *> *samples;
+    NSMutableArray<VampCapSample *> *samples;
     // How many of `samples` have been taken.
     NSUInteger taken;
 }
 @end
 
-@implementation BloodyCapVideo
+@implementation VampCapVideo
 - (void)dealloc {
     if (session) {
         VTCompressionSessionInvalidate(session);
@@ -223,12 +223,12 @@ static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState>
 }
 @end
 
-static void fail_with(BloodyCapVideo *v, int32_t error) {
+static void fail_with(VampCapVideo *v, int32_t error) {
     pthread_mutex_lock(&v->lock);
     if (!v->error) v->error = error;
     pthread_mutex_unlock(&v->lock);
 }
-static int32_t error_of(BloodyCapVideo *v) {
+static int32_t error_of(VampCapVideo *v) {
     pthread_mutex_lock(&v->lock);
     int32_t e = v->error;
     pthread_mutex_unlock(&v->lock);
@@ -238,15 +238,15 @@ static int32_t error_of(BloodyCapVideo *v) {
 static uint64_t ns_of(CMTime t) { return CMTIME_IS_NUMERIC(t) ? (uint64_t)CMTimeConvertScale(t, 1000000000, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value : 0; }
 
 /// Copies the parameter sets out of a format. With `lock` held.
-static int32_t keep_format(BloodyCapVideo *v, CMFormatDescriptionRef format) {
-    if (v->format) return v->format == format || CMFormatDescriptionEqual(v->format, format) ? 0 : BLOODY_GPU_CAP_ENCODER_FAILED;
+static int32_t keep_format(VampCapVideo *v, CMFormatDescriptionRef format) {
+    if (v->format) return v->format == format || CMFormatDescriptionEqual(v->format, format) ? 0 : VAMP_GPU_CAP_ENCODER_FAILED;
     size_t count = 0;
     int length = 0;
     OSStatus s = v->hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, &length)
                          : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &length);
     if (s) return s;
     // The files say that lengths have four bytes.
-    if (length != 4) return BLOODY_GPU_CAP_ENCODER_FAILED;
+    if (length != 4) return VAMP_GPU_CAP_ENCODER_FAILED;
     for (size_t i = 0; i < count; i++) {
         const uint8_t *bytes = NULL;
         size_t size = 0;
@@ -264,19 +264,19 @@ static int32_t keep_format(BloodyCapVideo *v, CMFormatDescriptionRef format) {
 
 static void encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef buffer) {
     (void)frame;
-    BloodyCapVideo *v = (__bridge BloodyCapVideo *)context;
+    VampCapVideo *v = (__bridge VampCapVideo *)context;
     if (status) return fail_with(v, status);
     if (!buffer || (flags & kVTEncodeInfo_FrameDropped)) {
         // An encoder that has to keep up may do that: the picture before stays longer.
-        if (!v->realtime) fail_with(v, BLOODY_GPU_CAP_ENCODER_FAILED);
+        if (!v->realtime) fail_with(v, VAMP_GPU_CAP_ENCODER_FAILED);
         return;
     }
     @autoreleasepool {
         CMBlockBufferRef block = CMSampleBufferGetDataBuffer(buffer);
         size_t size = block ? CMBlockBufferGetDataLength(block) : 0;
         NSMutableData *bytes = [NSMutableData dataWithLength:size];
-        if (size == 0 || CMBlockBufferCopyDataBytes(block, 0, size, bytes.mutableBytes)) return fail_with(v, BLOODY_GPU_CAP_ENCODER_FAILED);
-        BloodyCapSample *s = [BloodyCapSample new];
+        if (size == 0 || CMBlockBufferCopyDataBytes(block, 0, size, bytes.mutableBytes)) return fail_with(v, VAMP_GPU_CAP_ENCODER_FAILED);
+        VampCapSample *s = [VampCapSample new];
         s->bytes = bytes;
         s->pts = ns_of(CMSampleBufferGetPresentationTimeStamp(buffer));
         s->dur = ns_of(CMSampleBufferGetDuration(buffer));
@@ -295,9 +295,9 @@ static void encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFla
 }
 
 static _Thread_local int32_t open_error;
-int32_t bloody_gpu_cap_video_open_error(void) { return open_error; }
+int32_t vamp_gpu_cap_video_open_error(void) { return open_error; }
 
-static OSStatus set_up(BloodyCapVideo *v, uint32_t fps, float quality) {
+static OSStatus set_up(VampCapVideo *v, uint32_t fps, float quality) {
     NSDictionary *which = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
     NSDictionary *pixels = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
@@ -336,14 +336,14 @@ static OSStatus set_up(BloodyCapVideo *v, uint32_t fps, float quality) {
     return CVMetalTextureCacheCreate(NULL, NULL, v->gpu.device, (__bridge CFDictionaryRef)usage, &v->cache);
 }
 
-void *bloody_gpu_cap_video_open(void *device, uint32_t width, uint32_t height, uint32_t fps, uint32_t codec_hevc, uint32_t realtime, float quality) {
+void *vamp_gpu_cap_video_open(void *device, uint32_t width, uint32_t height, uint32_t fps, uint32_t codec_hevc, uint32_t realtime, float quality) {
     @autoreleasepool {
-        open_error = BLOODY_GPU_CAP_BAD_ARGUMENT;
+        open_error = VAMP_GPU_CAP_BAD_ARGUMENT;
         if (width == 0 || height == 0 || width > 16384 || height > 16384 || fps == 0 || fps > 100000 || !(quality >= 0 && quality <= 1)) return NULL;
-        BloodyCapGpu *gpu = gpu_for(device_or_default(device));
-        open_error = BLOODY_GPU_CAP_NO_DEVICE;
+        VampCapGpu *gpu = gpu_for(device_or_default(device));
+        open_error = VAMP_GPU_CAP_NO_DEVICE;
         if (!gpu) return NULL;
-        BloodyCapVideo *v = [BloodyCapVideo new];
+        VampCapVideo *v = [VampCapVideo new];
         pthread_mutex_init(&v->lock, NULL);
         v->gpu = gpu;
         v->width = width;
@@ -355,7 +355,7 @@ void *bloody_gpu_cap_video_open(void *device, uint32_t width, uint32_t height, u
         // One that is let go below its first count ends the process, so it starts with none.
         v->places = dispatch_semaphore_create(0);
         for (int i = 0; i < DEPTH; i++) dispatch_semaphore_signal(v->places);
-        v->line = dispatch_queue_create("bloody.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        v->line = dispatch_queue_create("vamp.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         v->samples = [NSMutableArray new];
         for (int i = 0; i < 3; i++) v->sets[i] = [NSMutableArray new];
         open_error = set_up(v, fps, quality);
@@ -363,11 +363,11 @@ void *bloody_gpu_cap_video_open(void *device, uint32_t width, uint32_t height, u
     }
 }
 
-uint32_t bloody_gpu_cap_video_width(void *p) { return ((__bridge BloodyCapVideo *)p)->codedWidth; }
-uint32_t bloody_gpu_cap_video_height(void *p) { return ((__bridge BloodyCapVideo *)p)->codedHeight; }
+uint32_t vamp_gpu_cap_video_width(void *p) { return ((__bridge VampCapVideo *)p)->codedWidth; }
+uint32_t vamp_gpu_cap_video_height(void *p) { return ((__bridge VampCapVideo *)p)->codedHeight; }
 
 /// Hands on all pictures whose turn it is. On `line`.
-static void hand_on(BloodyCapVideo *v) {
+static void hand_on(VampCapVideo *v) {
     while (v->isReady[v->next % DEPTH]) {
         uint64_t i = v->next % DEPTH;
         CVPixelBufferRef picture = v->ready[i];
@@ -385,21 +385,21 @@ static void hand_on(BloodyCapVideo *v) {
     }
 }
 
-static id<MTLTexture> plane(BloodyCapVideo *v, CVPixelBufferRef picture, size_t i, MTLPixelFormat format, CVMetalTextureRef *keep) {
+static id<MTLTexture> plane(VampCapVideo *v, CVPixelBufferRef picture, size_t i, MTLPixelFormat format, CVMetalTextureRef *keep) {
     CVReturn r = CVMetalTextureCacheCreateTextureFromImage(NULL, v->cache, picture, NULL, format, CVPixelBufferGetWidthOfPlane(picture, i), CVPixelBufferGetHeightOfPlane(picture, i), i, keep);
     return r ? nil : CVMetalTextureGetTexture(*keep);
 }
 
-static int32_t may_push(BloodyCapVideo *v, uint64_t pts) {
+static int32_t may_push(VampCapVideo *v, uint64_t pts) {
     int32_t e = error_of(v);
     if (e) return e;
-    if (v->finished || pts > INT64_MAX || (v->pushed > 0 && pts <= v->lastPts)) return BLOODY_GPU_CAP_BAD_TIME;
+    if (v->finished || pts > INT64_MAX || (v->pushed > 0 && pts <= v->lastPts)) return VAMP_GPU_CAP_BAD_TIME;
     return 0;
 }
 
 /// Converts a texture and sends it on its way. The caller has taken a place, which this gives back
 /// if it fails, and `hand_on` if not.
-static int32_t convert(BloodyCapVideo *v, id<MTLTexture> from, Args args, uint64_t pts, uint64_t dur, bool wait) {
+static int32_t convert(VampCapVideo *v, id<MTLTexture> from, Args args, uint64_t pts, uint64_t dur, bool wait) {
     CVPixelBufferRef picture = NULL;
     CVMetalTextureRef keep_y = NULL, keep_uv = NULL;
     int32_t e = CVPixelBufferPoolCreatePixelBuffer(NULL, v->pool, &picture);
@@ -421,7 +421,7 @@ static int32_t convert(BloodyCapVideo *v, id<MTLTexture> from, Args args, uint64
             dispatch(c, v->gpu.nv12, v->codedWidth / 2, v->codedHeight / 2);
             [c endEncoding];
         } else {
-            e = BLOODY_GPU_CAP_GPU_FAILED;
+            e = VAMP_GPU_CAP_GPU_FAILED;
         }
     }
     if (e) {
@@ -438,7 +438,7 @@ static int32_t convert(BloodyCapVideo *v, id<MTLTexture> from, Args args, uint64
         CFRelease(keep_y);
         CFRelease(keep_uv);
         bool good = done.status == MTLCommandBufferStatusCompleted;
-        if (!good) fail_with(v, BLOODY_GPU_CAP_GPU_FAILED);
+        if (!good) fail_with(v, VAMP_GPU_CAP_GPU_FAILED);
         dispatch_async(v->line, ^{
             // A picture that failed still has its turn, or those behind it would wait forever.
             v->ready[i] = good ? picture : NULL;
@@ -454,10 +454,10 @@ static int32_t convert(BloodyCapVideo *v, id<MTLTexture> from, Args args, uint64
     return 0;
 }
 
-int32_t bloody_gpu_cap_video_push_rgba(void *p, const uint8_t *rgba, uint32_t stride, uint32_t is_premul, uint64_t pts, uint64_t dur) {
+int32_t vamp_gpu_cap_video_push_rgba(void *p, const uint8_t *rgba, uint32_t stride, uint32_t is_premul, uint64_t pts, uint64_t dur) {
     @autoreleasepool {
-        BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
-        if (!v || !rgba || stride < v->width * 4) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+        VampCapVideo *v = (__bridge VampCapVideo *)p;
+        if (!v || !rgba || stride < v->width * 4) return VAMP_GPU_CAP_BAD_ARGUMENT;
         int32_t e = may_push(v, pts);
         if (e) return e;
         dispatch_semaphore_wait(v->places, DISPATCH_TIME_FOREVER);
@@ -474,7 +474,7 @@ int32_t bloody_gpu_cap_video_push_rgba(void *p, const uint8_t *rgba, uint32_t st
             v->uploads[i] = [v->buffers[i] newTextureWithDescriptor:d offset:0 bytesPerRow:v->uploadStride];
             if (!v->uploads[i]) {
                 dispatch_semaphore_signal(v->places);
-                return BLOODY_GPU_CAP_NO_MEMORY;
+                return VAMP_GPU_CAP_NO_MEMORY;
             }
         }
         uint8_t *to = v->buffers[i].contents;
@@ -488,12 +488,12 @@ int32_t bloody_gpu_cap_video_push_rgba(void *p, const uint8_t *rgba, uint32_t st
     }
 }
 
-int32_t bloody_gpu_cap_video_push_texture(void *p, void *texture, uint32_t is_bgra, uint32_t is_premul, uint64_t pts, uint64_t dur) {
+int32_t vamp_gpu_cap_video_push_texture(void *p, void *texture, uint32_t is_bgra, uint32_t is_premul, uint64_t pts, uint64_t dur) {
     @autoreleasepool {
-        BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
+        VampCapVideo *v = (__bridge VampCapVideo *)p;
         uint32_t swap = 0;
         id<MTLTexture> t = readable(texture, is_bgra, &swap);
-        if (!v || !t || t.device.registryID != v->gpu.device.registryID || t.width != v->width || t.height != v->height) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+        if (!v || !t || t.device.registryID != v->gpu.device.registryID || t.width != v->width || t.height != v->height) return VAMP_GPU_CAP_BAD_ARGUMENT;
         int32_t e = may_push(v, pts);
         if (e) return e;
         dispatch_semaphore_wait(v->places, DISPATCH_TIME_FOREVER);
@@ -502,17 +502,17 @@ int32_t bloody_gpu_cap_video_push_texture(void *p, void *texture, uint32_t is_bg
 }
 
 /// Waits until the encoder has been given everything.
-static void settle(BloodyCapVideo *v) {
+static void settle(VampCapVideo *v) {
     for (int i = 0; i < DEPTH; i++) dispatch_semaphore_wait(v->places, DISPATCH_TIME_FOREVER);
     for (int i = 0; i < DEPTH; i++) dispatch_semaphore_signal(v->places);
     // The last place comes back before its block has ended.
     dispatch_sync(v->line, ^{});
 }
 
-int32_t bloody_gpu_cap_video_finish(void *p) {
+int32_t vamp_gpu_cap_video_finish(void *p) {
     @autoreleasepool {
-        BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
-        if (!v) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+        VampCapVideo *v = (__bridge VampCapVideo *)p;
+        if (!v) return VAMP_GPU_CAP_BAD_ARGUMENT;
         if (!v->finished) {
             v->finished = true;
             settle(v);
@@ -523,46 +523,46 @@ int32_t bloody_gpu_cap_video_finish(void *p) {
     }
 }
 
-static NSData *parameter_set(BloodyCapVideo *v, uint32_t kind, uint32_t i) {
+static NSData *parameter_set(VampCapVideo *v, uint32_t kind, uint32_t i) {
     if (kind > 2) return nil;
     pthread_mutex_lock(&v->lock);
     NSData *d = i < v->sets[kind].count ? v->sets[kind][i] : nil;
     pthread_mutex_unlock(&v->lock);
     return d;
 }
-uint32_t bloody_gpu_cap_video_set_count(void *p, uint32_t kind) {
-    BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
+uint32_t vamp_gpu_cap_video_set_count(void *p, uint32_t kind) {
+    VampCapVideo *v = (__bridge VampCapVideo *)p;
     if (kind > 2) return 0;
     pthread_mutex_lock(&v->lock);
     uint32_t n = (uint32_t)v->sets[kind].count;
     pthread_mutex_unlock(&v->lock);
     return n;
 }
-uint64_t bloody_gpu_cap_video_set_size(void *p, uint32_t kind, uint32_t i) {
-    @autoreleasepool { return parameter_set((__bridge BloodyCapVideo *)p, kind, i).length; }
+uint64_t vamp_gpu_cap_video_set_size(void *p, uint32_t kind, uint32_t i) {
+    @autoreleasepool { return parameter_set((__bridge VampCapVideo *)p, kind, i).length; }
 }
-int32_t bloody_gpu_cap_video_set_copy(void *p, uint32_t kind, uint32_t i, uint8_t *to, uint64_t cap) {
+int32_t vamp_gpu_cap_video_set_copy(void *p, uint32_t kind, uint32_t i, uint8_t *to, uint64_t cap) {
     @autoreleasepool {
-        NSData *d = parameter_set((__bridge BloodyCapVideo *)p, kind, i);
-        if (!d || d.length > cap) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+        NSData *d = parameter_set((__bridge VampCapVideo *)p, kind, i);
+        if (!d || d.length > cap) return VAMP_GPU_CAP_BAD_ARGUMENT;
         memcpy(to, d.bytes, d.length);
         return 0;
     }
 }
 
-int32_t bloody_gpu_cap_video_peek(void *p, bloody_gpu_cap_sample *out) {
-    BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
+int32_t vamp_gpu_cap_video_peek(void *p, vamp_gpu_cap_sample *out) {
+    VampCapVideo *v = (__bridge VampCapVideo *)p;
     pthread_mutex_lock(&v->lock);
-    BloodyCapSample *s = v->taken < v->samples.count ? v->samples[v->taken] : nil;
+    VampCapSample *s = v->taken < v->samples.count ? v->samples[v->taken] : nil;
     pthread_mutex_unlock(&v->lock);
     if (!s) return 0;
-    *out = (bloody_gpu_cap_sample){s->pts, s->dur, s->bytes.length, s->key, 0};
+    *out = (vamp_gpu_cap_sample){s->pts, s->dur, s->bytes.length, s->key, 0};
     return 1;
 }
-int32_t bloody_gpu_cap_video_take(void *p, uint8_t *to, uint64_t cap) {
+int32_t vamp_gpu_cap_video_take(void *p, uint8_t *to, uint64_t cap) {
     @autoreleasepool {
-        BloodyCapVideo *v = (__bridge BloodyCapVideo *)p;
-        BloodyCapSample *s = nil;
+        VampCapVideo *v = (__bridge VampCapVideo *)p;
+        VampCapSample *s = nil;
         pthread_mutex_lock(&v->lock);
         if (v->taken < v->samples.count && v->samples[v->taken]->bytes.length <= cap) {
             s = v->samples[v->taken++];
@@ -572,7 +572,7 @@ int32_t bloody_gpu_cap_video_take(void *p, uint8_t *to, uint64_t cap) {
             }
         }
         pthread_mutex_unlock(&v->lock);
-        if (!s) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+        if (!s) return VAMP_GPU_CAP_BAD_ARGUMENT;
         memcpy(to, s->bytes.bytes, s->bytes.length);
         // Its bytes are not needed any more, even if the list still has it.
         s->bytes = nil;
@@ -580,10 +580,10 @@ int32_t bloody_gpu_cap_video_take(void *p, uint8_t *to, uint64_t cap) {
     }
 }
 
-void bloody_gpu_cap_video_close(void *p) {
+void vamp_gpu_cap_video_close(void *p) {
     if (!p) return;
     @autoreleasepool {
-        BloodyCapVideo *v = (__bridge_transfer BloodyCapVideo *)p;
+        VampCapVideo *v = (__bridge_transfer VampCapVideo *)p;
         // Work under way uses the session, and the session calls back with `v`.
         settle(v);
         VTCompressionSessionCompleteFrames(v->session, kCMTimeInvalid);
@@ -662,13 +662,13 @@ static size_t store_plain(uint8_t *to, const uint8_t *from, size_t n) {
 }
 
 /// The file around rows that have been filtered.
-static int32_t write_file(bloody_gpu_cap_png_job *job, const uint8_t *rows, size_t size, bool opaque) {
+static int32_t write_file(vamp_gpu_cap_png_job *job, const uint8_t *rows, size_t size, bool opaque) {
     // Enough for data that does not get smaller.
     size_t cap = size + 5 * (size / 65535 + 1);
     // The length of a piece has 31 bits.
-    if (cap > 0x7fff0000) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+    if (cap > 0x7fff0000) return VAMP_GPU_CAP_BAD_ARGUMENT;
     uint8_t *png = malloc(cap + 128);
-    if (!png) return BLOODY_GPU_CAP_NO_MEMORY;
+    if (!png) return VAMP_GPU_CAP_NO_MEMORY;
     memcpy(png, "\x89PNG\r\n\x1a\n", 8);
     uint8_t *p = png + 8;
     put32(put32(p + 8, job->width), job->height);
@@ -690,7 +690,7 @@ static int32_t write_file(bloody_gpu_cap_png_job *job, const uint8_t *rows, size
     return 0;
 }
 
-static bool is_opaque(const bloody_gpu_cap_png_job *j) {
+static bool is_opaque(const vamp_gpu_cap_png_job *j) {
     for (uint32_t y = 0; y < j->height; y++) {
         const uint8_t *p = j->pixels + (size_t)y * j->stride;
         uint32_t x = 0;
@@ -780,18 +780,18 @@ static void filter_row(uint8_t *to, const uint8_t *row, const uint8_t *above, si
     for (; i < n; i++) to[i] = (uint8_t)(row[i] - guess[i]);
 }
 
-int32_t bloody_gpu_cap_png_encode(bloody_gpu_cap_png_job *j) {
-    if (!j) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+int32_t vamp_gpu_cap_png_encode(vamp_gpu_cap_png_job *j) {
+    if (!j) return VAMP_GPU_CAP_BAD_ARGUMENT;
     j->png = NULL;
     j->png_size = 0;
-    j->error = BLOODY_GPU_CAP_BAD_ARGUMENT;
+    j->error = VAMP_GPU_CAP_BAD_ARGUMENT;
     if (!j->pixels || j->width == 0 || j->height == 0 || j->width > 0xffffff || j->height > 0xffffff || j->stride < j->width * 4) return j->error;
     bool opaque = is_opaque(j);
     size_t step = opaque ? 3 : 4, n = j->width * step, size = (n + 1) * j->height;
     uint8_t *rows = malloc(size);
     // This row and the one before it, with zeros before each.
     uint8_t *two = calloc(2, n + 16);
-    j->error = BLOODY_GPU_CAP_NO_MEMORY;
+    j->error = VAMP_GPU_CAP_NO_MEMORY;
     if (rows && two) {
         uint8_t *row = two + 16, *above = two + n + 32;
         for (uint32_t y = 0; y < j->height; y++) {
@@ -809,29 +809,29 @@ int32_t bloody_gpu_cap_png_encode(bloody_gpu_cap_png_job *j) {
     return j->error;
 }
 
-int32_t bloody_gpu_cap_png_encode_batch(bloody_gpu_cap_png_job *jobs, size_t count) {
+int32_t vamp_gpu_cap_png_encode_batch(vamp_gpu_cap_png_job *jobs, size_t count) {
     if (count == 0) return 0;
-    if (!jobs) return BLOODY_GPU_CAP_BAD_ARGUMENT;
-    dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { bloody_gpu_cap_png_encode(&jobs[i]); });
+    if (!jobs) return VAMP_GPU_CAP_BAD_ARGUMENT;
+    dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { vamp_gpu_cap_png_encode(&jobs[i]); });
     for (size_t i = 0; i < count; i++) if (jobs[i].error) return jobs[i].error;
     return 0;
 }
 
-int32_t bloody_gpu_cap_png_from_texture(void *texture, bloody_gpu_cap_png_job *j) {
-    if (!j) return BLOODY_GPU_CAP_BAD_ARGUMENT;
+int32_t vamp_gpu_cap_png_from_texture(void *texture, vamp_gpu_cap_png_job *j) {
+    if (!j) return VAMP_GPU_CAP_BAD_ARGUMENT;
     j->png = NULL;
     j->png_size = 0;
     @autoreleasepool {
         uint32_t swap = 0;
         id<MTLTexture> t = readable(texture, j->is_bgra, &swap);
-        if (!t) return j->error = BLOODY_GPU_CAP_BAD_ARGUMENT;
-        BloodyCapGpu *gpu = gpu_for(t.device);
-        if (!gpu) return j->error = BLOODY_GPU_CAP_NO_DEVICE;
+        if (!t) return j->error = VAMP_GPU_CAP_BAD_ARGUMENT;
+        VampCapGpu *gpu = gpu_for(t.device);
+        if (!gpu) return j->error = VAMP_GPU_CAP_NO_DEVICE;
         j->width = (uint32_t)t.width;
         j->height = (uint32_t)t.height;
         id<MTLBuffer> rows = [gpu.device newBufferWithLength:((size_t)j->width * 4 + 1) * j->height options:MTLResourceStorageModeShared];
         id<MTLBuffer> clear = [gpu.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        if (!rows || !clear) return j->error = BLOODY_GPU_CAP_NO_MEMORY;
+        if (!rows || !clear) return j->error = VAMP_GPU_CAP_NO_MEMORY;
         // Almost every screenshot is opaque. If this one is not, it is done again with alpha.
         uint32_t channels = 3;
         for (;;) {
@@ -847,7 +847,7 @@ int32_t bloody_gpu_cap_png_from_texture(void *texture, bloody_gpu_cap_png_job *j
             [c endEncoding];
             [work commit];
             [work waitUntilCompleted];
-            if (work.status != MTLCommandBufferStatusCompleted) return j->error = BLOODY_GPU_CAP_GPU_FAILED;
+            if (work.status != MTLCommandBufferStatusCompleted) return j->error = VAMP_GPU_CAP_GPU_FAILED;
             if (channels == 4 || *(uint32_t *)clear.contents == 0) break;
             channels = 4;
         }
@@ -855,12 +855,12 @@ int32_t bloody_gpu_cap_png_from_texture(void *texture, bloody_gpu_cap_png_job *j
     }
 }
 
-void bloody_gpu_cap_free(void *p) { free(p); }
+void vamp_gpu_cap_free(void *p) { free(p); }
 
-uint64_t bloody_gpu_cap_address(const uint8_t *bytes) { return (uint64_t)(uintptr_t)bytes; }
-void bloody_gpu_cap_copy(const void *from, uint8_t *to, uint64_t size) { memcpy(to, from, size); }
+uint64_t vamp_gpu_cap_address(const uint8_t *bytes) { return (uint64_t)(uintptr_t)bytes; }
+void vamp_gpu_cap_copy(const void *from, uint8_t *to, uint64_t size) { memcpy(to, from, size); }
 
-void *bloody_gpu_cap_texture_new(void *device, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t is_bgra) {
+void *vamp_gpu_cap_texture_new(void *device, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t is_bgra) {
     @autoreleasepool {
         id<MTLDevice> d = device_or_default(device);
         if (!d || !pixels || width == 0 || height == 0 || width > 16384 || height > 16384 || stride < width * 4) return NULL;
@@ -872,6 +872,6 @@ void *bloody_gpu_cap_texture_new(void *device, const uint8_t *pixels, uint32_t w
         return (__bridge_retained void *)made;
     }
 }
-void bloody_gpu_cap_texture_free(void *texture) {
+void vamp_gpu_cap_texture_free(void *texture) {
     @autoreleasepool { (void)(__bridge_transfer id<MTLTexture>)texture; }
 }

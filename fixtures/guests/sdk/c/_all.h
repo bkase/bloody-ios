@@ -1,4 +1,4 @@
-// C's library as a program for iOS sees it, as far as LLVM's C++ headers ask for it: written from the C and
+// C's library as a program for the target platform sees it, as far as LLVM's C++ headers ask for it: written from the C and
 // POSIX standards, with the sizes and numbers of Apple's public ABI. For test apps only.
 #pragma once
 #include <stdarg.h>

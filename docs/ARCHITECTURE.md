@@ -1,4 +1,4 @@
-# How bloody-ios works
+# How vamp works
 
 ## The idea
 
@@ -10,10 +10,10 @@ interpreter. Runs on arm64 Linux and arm64 macOS (Apple Silicon) hosts.
 
 | Package | What it is |
 |---|---|
-| `sim` | The simulator: a native program, `build/bloody`. The only package that touches raw memory. |
+| `sim` | The simulator: a native program, `build/vamp`. The only package that touches raw memory. |
 | `draw` | Display lists, fonts, and turning lists into pixels. Plain Blood, no C, so it also runs in the browser. |
 | `nav` | The language for tests: the screen as a tree, acts, temporal logic, graphs. Plain Blood, no C. |
-| `nav_sim` | `nav`'s phones as copies in a `bloody daemon`; the explorer for tests, and lockfiles. |
+| `nav_sim` | `nav`'s phones as copies in a `vamp daemon`; the explorer for tests, and lockfiles. |
 | `nav_ui` | `nav`'s phones for apps written with Blood's own `pkg/ui`, in the test's process, without the simulator. |
 | `examples` | An app for `nav_ui`, Astral Observatory, and tests that use all that `nav` has. |
 | `viewer` | The infinite canvas, compiled to WebAssembly. |
@@ -45,7 +45,7 @@ changes one word on it, and then has 4 KB of its own. So:
 - To find something that is never freed, repeat an act and see whether `nav.Phone.metric("heap_bytes")`
   grows. `python3 fixtures/swift/leaks.py NAME…` does so with everything there is to do on an app's first
   screen, or with a list of acts.
-- `blood build bloody.main --symbols -o build/bloody-symbols` names the functions in the backtrace of a
+- `blood build vamp.main --symbols -o build/vamp-symbols` names the functions in the backtrace of a
   crash.
 
 ## The gate (`stubs.blood`, `api.blood`, `frame.blood`)
@@ -96,18 +96,18 @@ file is a library of its own for the gate (from `api.FOUNDATION_PARTS` on).
 - `new_…` answers an object the caller owns, the plain name (`string`, `array`) an autoreleased one.
 - CoreFoundation's functions work on the same objects.
 - The app reads its own folder from the host; everything it writes stays in its memory, so a fork
-  has its own files. There is no network but the one between an app and itself, unless `BLOODY_HOST_LOOPBACK=1`: then
+  has its own files. There is no network but the one between an app and itself, unless `VAMP_HOST_LOOPBACK=1`: then
   `NSURLSession`, and nothing else, also reaches servers of this machine at 127.0.0.1 (`fnd_host_links.blood`). While such
   a connection is open, runs cannot be repeated exactly. The app's clock goes no faster than the real one as long as a server has
   something to answer: a request, a web socket that opens, or, for up to 100 ms, one that was just sent something. While `nav.advance` lets
   time pass, every open connection counts, as whoever asks for time may be waiting for news from a server; and so does having no network under
-  `BLOODY_HOST_LOOPBACK=1`. After every other act of a test, a web socket or a `text/event-stream` that is only open holds up
+  `VAMP_HOST_LOOPBACK=1`. After every other act of a test, a web socket or a `text/event-stream` that is only open holds up
   nothing: the clock jumps to the next timer as ever, once what has arrived is heard (`foundation.pace`). A fork closes
   its descriptors at once, so the original keeps its connections and the copy finds that it has lost them.
-  Servers also look at dates and at numbers that are to be used once. So with `BLOODY_HOST_LOOPBACK=1` the app's date
-  is this machine's, unless `BLOODY_NOW` says another: it is put right at every fork and before every act, for the clock
+  Servers also look at dates and at numbers that are to be used once. So with `VAMP_HOST_LOOPBACK=1` the app's date
+  is this machine's, unless `VAMP_NOW` says another: it is put right at every fork and before every act, for the clock
   of a phone nobody touches stands still. Then the phone is in this machine's time zone, too (`TZ`, or `/etc/localtime`), so
-  that "today" is the same day for both; otherwise it is in GMT. Both the first launch and each fork draw fresh random numbers; with `BLOODY_SEED` they depend
+  that "today" is the same day for both; otherwise it is in GMT. Both the first launch and each fork draw fresh random numbers; with `VAMP_SEED` they depend
   only on that and on which fork it is.
 - Queues other than the main one run on a few app threads that are used again. The main queue,
   timers and delayed messages are work in the main thread's run loop.
@@ -136,7 +136,7 @@ What modifiers say of a layer lies over what it says of itself, and can be taken
 
 ## The server (`serve.blood`, `node.blood`, `session.blood`)
 
-`bloody serve APP` is one process with one loop that never blocks. Every node is a process of its
+`vamp serve APP` is one process with one loop that never blocks. Every node is a process of its
 own, a fork of the node it came from, and talks to the server over a Unix socket (`link.blood`);
 the browser only ever talks to the server ([PROTOCOL.md](PROTOCOL.md)). All of them are children of
 the server, whoever they were forked from, so it learns how each ended.
@@ -158,7 +158,7 @@ layers. If it puts a `draw.Op.Image` in a layer it must give the file to `images
 
 ## Servers on this machine (`fnd_host_links.blood`, `fnd_arriving.blood`)
 
-An app that talks to a server can be run against one on the host, with `BLOODY_HOST_LOOPBACK=1`. Without it nothing
+An app that talks to a server can be run against one on the host, with `VAMP_HOST_LOOPBACK=1`. Without it nothing
 here is reached. It is for `NSURLSession` and what Swift makes of it, and for the pages of web views with all they bring
 along, which are fetched with that; over `http` and `ws`, to `localhost` and `127.0.0.1`
 exactly; those are never looked up, and a redirect is asked the same question. A server within the app comes first. BSD
@@ -178,7 +178,7 @@ its own.
   rest after an act, the clock leaps. `nav.advance` may be somebody waiting for the server: then the clock is at most 400 ms
   ahead of the real one, and a word from the server ends the wait at once. After 3 seconds without an event (comments are none)
   it leaps there, too. After 30 seconds of the app's without a word from a stream, the server gets up to 6 real ones to show
-  that it is alive, or apps would give up a healthy stream. Where nobody says what time passes for, as in `bloody run` and on
+  that it is alive, or apps would give up a healthy stream. Where nobody says what time passes for, as in `vamp run` and on
   the canvas, every connection counts and time is real.
 - **The door.** Python's servers let five wait, and the kernel tries the others again after 200 ms or a second. So no more than
   four connections at a time are new to a server, and one that is not let in within 5 ms knocks again.
@@ -192,20 +192,20 @@ its own.
 Tests are Blood programs of their own, which know nothing of `sim` and so compile at once. They say what they
 want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains it and has the frames of the socket.
 
-- `xctest.blood` is `bloody xctest APP TESTS`: loads a bundle of compiled tests, whose main thread then runs
+- `xctest.blood` is `vamp xctest APP TESTS`: loads a bundle of compiled tests, whose main thread then runs
   `xctest_runner.blood`, in the app's own time. `xctest_names.blood` has the names of XCTest, `xctest_asserts.blood` the
   assertions of Swift. The classes that drive an app are in `xcui_actions.blood`; `xcui_client.blood` is their connection
-  to a `bloody daemon` with the app, and `xcui_query.blood` makes the elements of its tree and finds them.
-- `daemon.blood` is `bloody daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
+  to a `vamp daemon` with the app, and `xcui_query.blood` makes the elements of its tree and finds them.
+- `daemon.blood` is `vamp daemon APP --socket PATH`: one process that keeps the app as it was after its launch,
   frozen, and passes requests on. Every phone is a fork of that or of another phone, in a process of its own, so a
   crash ends one phone and not the test, and a test can hold several. Named snapshots in it are for tests in other
   processes to begin from, at the same time. An app gets 40 seconds of computing for an act.
-- `hand.blood` does one `nav.Act` to the app in its process and lets it come to rest. `bloody stress … play`
+- `hand.blood` does one `nav.Act` to the app in its process and lets it come to rest. `vamp stress … play`
   uses it as well.
 - `semtree.blood` puts together what is on the screen: SwiftUI's layers, UIKit's views, elements that a view only
   tells about (`accessibilityElements`), pages. `nav`'s locators find things in it. A tree is made in a fork that is
   thrown away, so asking an app changes nothing in it.
-- `probe.blood` is the way in for apps that want to tell more: `dlsym` finds `bloody_probe_v1`, a table of functions
+- `probe.blood` is the way in for apps that want to tell more: `dlsym` finds `vamp_probe_v1`, a table of functions
   for the route, facts, numbers and seeds. On a real phone there is no such symbol.
 - `gesture.blood` moves fingers, presses keys, lets time pass and takes pictures. `session.blood` writes down what
   was done, for reloads.
@@ -213,9 +213,9 @@ want in the language of `nav`; [NAVIGATION_DSL.md](NAVIGATION_DSL.md) explains i
 In `nav`, a phone is the service `Phone`, and what a test wants besides is a layer around it: `Phone.Monitor` checks
 laws after each act, `Phone.Adverse` disturbs, `Phone.Traced` writes down. `nav.tl` has the laws: about one run (past
 and future), about the graph of all runs, about margins, and about twins. `nav_sim.Daemon` is a `Phone` over the socket.
-`nav_ui` makes one of a `ui.ios.Surface`, for apps in Blood, so the same tests run without a simulator.
+For mobile apps built with Blood's `pkg/ui`, `nav_ui` drives the app's `ui.Scene` as a `Phone`, so the same tests run without a simulator.
 
-`bloody explore --out` writes such tests (`NNN.blood`) and the graph of what it found (`graph.json`).
+`vamp explore --out` writes such tests (`NNN.blood`) and the graph of what it found (`graph.json`).
 
 ## UIKit and QuartzCore
 
@@ -239,8 +239,8 @@ is a library number from `api.PARTS` on; the list is at the top of `uikit.blood`
   sources) is in `uikit_structs.blood`, `uikit_overlay.blood` and `uikit_diffing.blood`; section 17 of
   `SWIFTUI.md` says how they belong together.
 
-`fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps. `./build/bloody serve
-build/guests/uikit_demo` shows one, and `./build/bloody explore build/guests/uikit_demo` goes through it.
+`fixtures/guests/uikit_demo.m` and `uikit_gallery.m` are the test apps. `./build/vamp serve
+build/guests/uikit_demo` shows one, and `./build/vamp explore build/guests/uikit_demo` goes through it.
 
 ## Extensions (`extension.blood`, `kit_widget_home.blood`, `kit_widget_live.blood`)
 
@@ -252,7 +252,7 @@ is not shared here.
   a record, and a page shows a tile for each family it supports. Timelines run by the virtual clock, with their
   reload policy (five minutes at least). Controls and Live Activities follow. An activity needs data that only the
   app has: the app's phone says it as JSON when it calls `Activity.request`, and the extension is started with that
-  text (`BLOODY_ARGS='{"attributes":…,"state":…}'`).
+  text (`VAMP_ARGS='{"attributes":…,"state":…}'`).
 - Share and action extensions: the class or storyboard named in `Info.plist` is shown as a sheet above a page that
   stands for another app. It gets one `NSExtensionItem` with what the phone was started with (an address, the path of
   a file, or words), or else with something its activation rule takes. Once it has called
@@ -285,7 +285,7 @@ Core Image's kernels of an app's own (`kit_picture_kernels.blood`) run in the sa
 SwiftUI's shaders (`shaders.blood`, `swiftui_shaders.blood`) work on what a layer shows. A display list has a
 picture instead of it, whose record holds the drawings and the shader; the pixels are made when somebody
 looks. `colorEffect` goes over each drawing by itself and `distortionEffect` and `layerEffect` over all together, none
-beyond the edges of the view, as on a phone. `bloody shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
+beyond the edges of the view, as on a phone. `vamp shaders FILE` says what becomes of a `.metallib` or a `.metal` file.
 
 ## OpenGL ES (`kit_gl.blood`, `gpu_glsl.blood`)
 
@@ -376,7 +376,7 @@ Combine is a chain of *steps* (`swift.flow`), one per operator; values go down i
 up. Whoever needs to know that an `ObservableObject` is about to change calls
 `swift.flow.watch_object(object, code, me)`, and `unwatch` when it no longer matters.
 
-What an app logs is dropped unless `BLOODY_LOG=1` is set, which writes it to stderr.
+What an app logs is dropped unless `VAMP_LOG=1` is set, which writes it to stderr.
 
 ### What apps keep (`predicates*.blood`, `store*.blood`, `swiftdata*.blood`, `coredata*.blood`)
 
@@ -407,10 +407,10 @@ differ now and then. What apps of the world need that small tests do not:
   a constant, or `.` when `rare_*.blood` does something. `props.blood` and `late.blood` do the same for
   properties. Start there before writing a new file.
 - **Missing functions** get a stand-in that answers zero and says so once (`api.missing`), because
-  most of what an app imports it never calls. `bloody missing` lists them, `BLOODY_STRICT=1` stops.
+  most of what an app imports it never calls. `vamp missing` lists them, `VAMP_STRICT=1` stops.
 - **What the app overrides.** UIKit asks an object by message for what an app may have changed: `loadView`
   asks for `nibName`. Reading our own field instead works in every test and fails in the next app.
-- **Finding out.** `bloody explore APP --screens 300 --out FOLDER` walks through an app and names what
+- **Finding out.** `vamp explore APP --screens 300 --out FOLDER` walks through an app and names what
   crashed, with the way there. That is the quickest way to learn what an unknown app lacks.
 
 Libraries can come and go while the app runs. `dlopen` (`loader.blood`, `link_late`) maps a file of the
@@ -435,31 +435,31 @@ of its target.
 ## Trying things
 
 ```sh
-blood check && blood test && blood build bloody.main -o build/bloody
+blood check && blood test && blood build vamp.main -o build/vamp
 sh fixtures/guests/build.sh workers                    # compile a test app on Linux
 sh fixtures/guests/check.sh                            # run test apps with known output
 blood test nav_examples                                # tests with nav; yours can use nav_sim.Daemon("APP")
 python3 -I fixtures/serve_test.py                      # test the server like a browser would
 python3 -I fixtures/loopback_test.py                   # test an app that talks to a server of this machine
-BLOODY_TRACE=1 …    # print every call the app makes
-BLOODY_LOG=1 …      # print what the app writes to Apple's log
-BLOODY_STRICT=1 …   # stop at the first missing function instead of answering zero
-BLOODY_ARGS="-demo" … # launch arguments, as a scheme in Xcode gives them
-BLOODY_ENV="A=1 B=2" … # the app's environment; for values with spaces a line each, the last one ending in a newline
-BLOODY_NOW=1798191660 … # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
-                    # (or, with BLOODY_HOST_LOOPBACK=1, now)
-BLOODY_HOST_LOOPBACK=1 … # `NSURLSession` may load from http:// and ws:// servers at 127.0.0.1 or localhost
-BLOODY_FILES=a:b …  # files and folders of this machine's that are to be on the phone
-BLOODY_SHOTS=dir …  # where `nav.shot("NAME")` puts NAME.png and NAME.frames
-BLOODY_BIN=path …   # the `bloody` that tests start; BLOODY_DAEMON=socket: a daemon that runs already
+VAMP_TRACE=1 …      # print every call the app makes
+VAMP_LOG=1 …        # print what the app writes to Apple's log
+VAMP_STRICT=1 …     # stop at the first missing function instead of answering zero
+VAMP_ARGS="-demo" …   # launch arguments, as a scheme in Xcode gives them
+VAMP_ENV="A=1 B=2" …   # the app's environment; for values with spaces a line each, the last one ending in a newline
+VAMP_NOW=1798191660 …   # the app starts at that second after 1970, not on 1 January 2026, 9:41 UTC
+                    # (or, with VAMP_HOST_LOOPBACK=1, now)
+VAMP_HOST_LOOPBACK=1 …   # `NSURLSession` may load from http:// and ws:// servers at 127.0.0.1 or localhost
+VAMP_FILES=a:b …    # files and folders of this machine's that are to be on the phone
+VAMP_SHOTS=dir …    # where `nav.shot("NAME")` puts NAME.png and NAME.frames
+VAMP_BIN=path …     # the `vamp` that tests start; VAMP_DAEMON=socket: a daemon that runs already
                     # (`nav_sim.Daemon.WithArgs(APP, ARGS)`: a phone in it with launch arguments of its own)
-BLOODY_SNAPSHOT=name … # with BLOODY_DAEMON: phones of `nav_sim.Daemon` are copies of this snapshot in it, not launches
+VAMP_SNAPSHOT=name …   # with VAMP_DAEMON: phones of `nav_sim.Daemon` are copies of this snapshot in it, not launches
                     # (`nav_sim.save_snapshot`; `python3 -I fixtures/pinned.py -h` does all of it)
-BLOODY_PACE="250 100 1000" … # after each act of a test: at least so many ms, until nothing moves for so many, at most so many (500 250 2000)
-BLOODY_SEED=7 …     # other random numbers; the same seed gives the same ones again
+VAMP_PACE="250 100 1000" …   # after each act of a test: at least so many ms, until nothing moves for so many, at most so many (500 250 2000)
+VAMP_SEED=7 …       # other random numbers; the same seed gives the same ones again
 ```
 
-`bloody stress APP COPIES` forks that many copies at once and says what each costs; with `play FILE` every
+`vamp stress APP COPIES` forks that many copies at once and says what each costs; with `play FILE` every
 copy does the acts in that file, a JSON list of `nav.Act`, and answers that differ from the first copy's are counted. All are
 there from the start, but only twice as many as there are processors play at a time: a copy needs
 several times more memory while it plays than when it waits.

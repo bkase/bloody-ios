@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Uses an app here, on a phone of `bloody daemon`, and compares its screen with Apple's simulator's at the
+"""Uses an app here, on a phone of `vamp daemon`, and compares its screen with Apple's simulator's at the
 moments that WAYS names.
 
     compare.py Tasks            the release build
     compare.py Tasks debug
     compare.py Tasks --shots F  look at the pictures already in folder F, such as those that a test in Blood
-                                has made there: BLOODY_SHOTS=F, and `nav.shot("list")`
+                                has made there: VAMP_SHOTS=F, and `nav.shot("list")`
 
 Apple's side is build/apple/NAME/SHOT.{json,png}: what accessibility says is where, and a picture.
 For each labelled thing there, the nearest one here with the same label must be in the same place.
@@ -94,7 +94,7 @@ WAYS = {
 def play(name, app, shots):
     """Goes the whole way, and says what was not as it should be. Leaves NAME.png and NAME.frames of each moment."""
     ok = True
-    with phones.Daemon(app, {"BLOODY_SHOTS": shots}) as daemon:
+    with phones.Daemon(app, {"VAMP_SHOTS": shots}) as daemon:
         phone = daemon.launch()
         for step in WAYS[name]:
             try:

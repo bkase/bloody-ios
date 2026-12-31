@@ -128,7 +128,7 @@ final class Play: XCTestCase {
         }
     }
 
-    /// While a password is being typed, iOS leaves the keyboard and the field out of pictures taken
+    /// While a password is being typed, the mobile OS leaves the keyboard and the field out of pictures taken
     /// from the inside. apple.sh waits for NAME.want and then takes one from the outside.
     private func askMac(for name: String) -> Bool {
         let want = out.appendingPathComponent(name + ".want").path

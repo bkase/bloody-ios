@@ -55,20 +55,20 @@
 
 // ---- files ----
 
-int bloody_mac_open(const char *path, int flags, int mode) { return open(path, flags, mode); }
+int vamp_mac_open(const char *path, int flags, int mode) { return open(path, flags, mode); }
 
 // For files that are only watched: it does not keep their volume from being ejected.
-int bloody_mac_open_evtonly(const char *path) { return open(path, O_EVTONLY | O_CLOEXEC); }
+int vamp_mac_open_evtonly(const char *path) { return open(path, O_EVTONLY | O_CLOEXEC); }
 
-int bloody_mac_fcntl(int fd, int command, int64_t argument) { return fcntl(fd, command, (long)argument); }
+int vamp_mac_fcntl(int fd, int command, int64_t argument) { return fcntl(fd, command, (long)argument); }
 
-int bloody_mac_snprintf_f64(char *to, uint64_t cap, const char *fmt, double v) {
+int vamp_mac_snprintf_f64(char *to, uint64_t cap, const char *fmt, double v) {
     return snprintf(to, (size_t)cap, fmt, v);
 }
 
 // The names in a folder, each with a NUL behind it. Gives how many bytes that is, -1 if the folder
 // cannot be read and -2 if `cap` is too small.
-int64_t bloody_mac_readdir(const char *path, char *buf, uint64_t cap) {
+int64_t vamp_mac_readdir(const char *path, char *buf, uint64_t cap) {
     DIR *dir = opendir(path);
     if (dir == NULL) return -1;
     uint64_t used = 0;
@@ -94,7 +94,7 @@ int64_t bloody_mac_readdir(const char *path, char *buf, uint64_t cap) {
 }
 
 // The path of the running program with a NUL behind it. Gives its length without that, or -1.
-int64_t bloody_mac_exe_path(char *buf, uint64_t cap) {
+int64_t vamp_mac_exe_path(char *buf, uint64_t cap) {
     char raw[PATH_MAX];
     char real[PATH_MAX];
     uint32_t room = sizeof raw;
@@ -118,23 +118,23 @@ static uint64_t reserve(uint64_t at, uint64_t bytes, vm_prot_t now) {
     return kr == KERN_SUCCESS ? addr : UINT64_MAX;
 }
 
-uint64_t bloody_mac_reserve(uint64_t at, uint64_t bytes) { return reserve(at, bytes, VM_PROT_READ | VM_PROT_WRITE); }
+uint64_t vamp_mac_reserve(uint64_t at, uint64_t bytes) { return reserve(at, bytes, VM_PROT_READ | VM_PROT_WRITE); }
 
-uint64_t bloody_mac_reserve_none(uint64_t at, uint64_t bytes) { return reserve(at, bytes, VM_PROT_NONE); }
+uint64_t vamp_mac_reserve_none(uint64_t at, uint64_t bytes) { return reserve(at, bytes, VM_PROT_NONE); }
 
 // `MADV_DONTNEED` leaves the old bytes here, so whole pages become zero by being mapped again.
-int bloody_mac_empty(uint64_t at, uint64_t bytes) {
+int vamp_mac_empty(uint64_t at, uint64_t bytes) {
     void *got = mmap((void *)(uintptr_t)at, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     return got == MAP_FAILED ? -1 : 0;
 }
 
-void bloody_mac_icache_invalidate(uint64_t at, uint64_t bytes) {
+void vamp_mac_icache_invalidate(uint64_t at, uint64_t bytes) {
     sys_icache_invalidate((void *)(uintptr_t)at, (size_t)bytes);
 }
 
 // The same pages a second time, at `dst`, in place of whatever is there.
-int bloody_mac_vm_remap_alias(uint64_t dst, uint64_t src, uint64_t len) {
+int vamp_mac_vm_remap_alias(uint64_t dst, uint64_t src, uint64_t len) {
     mach_vm_address_t d = dst;
     vm_prot_t cur = VM_PROT_NONE;
     vm_prot_t max = VM_PROT_NONE;
@@ -144,14 +144,14 @@ int bloody_mac_vm_remap_alias(uint64_t dst, uint64_t src, uint64_t len) {
 }
 
 // Copies memory that may not be there. Gives how many bytes it copied, or -1.
-int64_t bloody_mac_vm_read(uint64_t src, uint64_t dst, uint64_t len) {
+int64_t vamp_mac_vm_read(uint64_t src, uint64_t dst, uint64_t len) {
     mach_vm_size_t got = 0;
     kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), src, len, dst, &got);
     return kr == KERN_SUCCESS ? (int64_t)got : -1;
 }
 
 // How much of a range this process has copies of its own of.
-uint64_t bloody_mac_copied_kb(uint64_t from, uint64_t bytes) {
+uint64_t vamp_mac_copied_kb(uint64_t from, uint64_t bytes) {
     enum { CHUNK_PAGES = 4096 };  // 64 MB
     int found[CHUNK_PAGES];
     uint64_t copied = 0;
@@ -173,11 +173,11 @@ uint64_t bloody_mac_copied_kb(uint64_t from, uint64_t bytes) {
     return copied * (PAGE_BYTES / 1024);
 }
 
-void bloody_mac_malloc_trim(void) { (void)malloc_zone_pressure_relief(NULL, 0); }
+void vamp_mac_malloc_trim(void) { (void)malloc_zone_pressure_relief(NULL, 0); }
 
 // ---- the machine ----
 
-int bloody_mac_proc_rusage(int pid, uint64_t *phys_kb, uint64_t *user_ns) {
+int vamp_mac_proc_rusage(int pid, uint64_t *phys_kb, uint64_t *user_ns) {
     struct rusage_info_v4 info;
     memset(&info, 0, sizeof info);
     if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) return -1;
@@ -189,7 +189,7 @@ int bloody_mac_proc_rusage(int pid, uint64_t *phys_kb, uint64_t *user_ns) {
     return 0;
 }
 
-uint64_t bloody_mac_sysctl_u64(const char *name) {
+uint64_t vamp_mac_sysctl_u64(const char *name) {
     uint64_t wide = 0;
     size_t size = sizeof wide;
     if (sysctlbyname(name, &wide, &size, NULL, 0) != 0) return 0;
@@ -203,7 +203,7 @@ uint64_t bloody_mac_sysctl_u64(const char *name) {
 
 // How many processes this user has, or 0 if nobody says. Without a buffer the answer would be the room
 // that the processes of all users need, and some more, so they have to be listed.
-uint64_t bloody_mac_uid_procs(void) {
+uint64_t vamp_mac_uid_procs(void) {
     uint32_t user = (uint32_t)getuid();
     int room = proc_listpids(PROC_UID_ONLY, user, NULL, 0);
     if (room <= 0) return 0;
@@ -214,8 +214,8 @@ uint64_t bloody_mac_uid_procs(void) {
     return bytes > 0 ? (uint64_t)bytes / sizeof(pid_t) : 0;
 }
 
-int bloody_mac_host_mem_kb(uint64_t *avail_kb, uint64_t *total_kb) {
-    uint64_t total = bloody_mac_sysctl_u64("hw.memsize");
+int vamp_mac_host_mem_kb(uint64_t *avail_kb, uint64_t *total_kb) {
+    uint64_t total = vamp_mac_sysctl_u64("hw.memsize");
     if (total == 0) return -1;
     vm_statistics64_data_t info;
     memset(&info, 0, sizeof info);
@@ -234,14 +234,14 @@ int bloody_mac_host_mem_kb(uint64_t *avail_kb, uint64_t *total_kb) {
     return 0;
 }
 
-int bloody_mac_getrandom(void *buf, uint64_t len) {
+int vamp_mac_getrandom(void *buf, uint64_t len) {
     arc4random_buf(buf, (size_t)len);
     return (int)len;
 }
 
 // ---- descriptors ----
 
-int bloody_mac_set_fd_flags(int fd, int nonblock, int cloexec) {
+int vamp_mac_set_fd_flags(int fd, int nonblock, int cloexec) {
     int status = fcntl(fd, F_GETFL);
     int own = fcntl(fd, F_GETFD);
     if (status < 0 || own < 0) return -1;
@@ -251,15 +251,15 @@ int bloody_mac_set_fd_flags(int fd, int nonblock, int cloexec) {
 }
 
 // There is no `MSG_NOSIGNAL`: sockets are told once.
-int bloody_mac_set_nosigpipe(int fd) {
+int vamp_mac_set_nosigpipe(int fd) {
     int one = 1;
     return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 }
 
-int bloody_mac_socketpair(int *out_pair) {
+int vamp_mac_socketpair(int *out_pair) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, out_pair) != 0) return -1;
     for (int i = 0; i < 2; i++) {
-        if (fcntl(out_pair[i], F_SETFD, FD_CLOEXEC) < 0 || bloody_mac_set_nosigpipe(out_pair[i]) != 0) {
+        if (fcntl(out_pair[i], F_SETFD, FD_CLOEXEC) < 0 || vamp_mac_set_nosigpipe(out_pair[i]) != 0) {
             close(out_pair[0]);
             close(out_pair[1]);
             return -1;
@@ -268,7 +268,7 @@ int bloody_mac_socketpair(int *out_pair) {
     return 0;
 }
 
-void bloody_mac_close_from(int min_fd) {
+void vamp_mac_close_from(int min_fd) {
     int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
     if (bytes > 0) {
         // Room for some more, should there be any by the second call.
@@ -288,7 +288,7 @@ void bloody_mac_close_from(int min_fd) {
 
 // Who is at the other end of a local connection. The token names that very process, also after its
 // number went to another one.
-int bloody_mac_peer_info(int fd, int *pid_out, uint32_t *uid_out, uint8_t token_out[32]) {
+int vamp_mac_peer_info(int fd, int *pid_out, uint32_t *uid_out, uint8_t token_out[32]) {
     pid_t pid = 0;
     socklen_t size = sizeof pid;
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0) return -1;
@@ -308,7 +308,7 @@ int bloody_mac_peer_info(int fd, int *pid_out, uint32_t *uid_out, uint8_t token_
 // ---- waiting ----
 
 // Below zero waits for as long as it takes.
-int bloody_mac_kevent_wait(int kq, const void *changelist, int nchanges, void *eventlist, int nevents,
+int vamp_mac_kevent_wait(int kq, const void *changelist, int nchanges, void *eventlist, int nevents,
                            int64_t timeout_ns) {
     struct timespec time = {0, 0};
     if (timeout_ns >= 0) {
@@ -321,7 +321,7 @@ int bloody_mac_kevent_wait(int kq, const void *changelist, int nchanges, void *e
 
 // Waits until there is something to read, or the other end is gone: above zero then, 0 if the time is
 // over, below zero for an error.
-int bloody_mac_pselect_read(int fd, int64_t timeout_ns) {
+int vamp_mac_pselect_read(int fd, int64_t timeout_ns) {
     if (fd < 0) {
         errno = EBADF;
         return -1;
@@ -355,7 +355,7 @@ typedef int (*ulock_wait_fn)(uint32_t, void *, uint64_t, uint32_t);
 typedef int (*ulock_wake_fn)(uint32_t, void *, uint64_t);
 
 // Sleeps while the word at `addr`, which other processes may share, is `val`. May wake for no reason.
-int bloody_mac_futex_wait(uint64_t addr, uint32_t val) {
+int vamp_mac_futex_wait(uint64_t addr, uint32_t val) {
     void *at = (void *)(uintptr_t)addr;
     sync_wait_fn wait = (sync_wait_fn)dlsym(RTLD_DEFAULT, "os_sync_wait_on_address");
     if (wait != NULL) return wait(at, val, sizeof val, SYNC_SHARED) < 0 ? -1 : 0;
@@ -366,7 +366,7 @@ int bloody_mac_futex_wait(uint64_t addr, uint32_t val) {
     return 0;
 }
 
-int bloody_mac_futex_wake_all(uint64_t addr) {
+int vamp_mac_futex_wake_all(uint64_t addr) {
     void *at = (void *)(uintptr_t)addr;
     int got = 0;
     sync_wake_fn wake = (sync_wake_fn)dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_all");
@@ -384,7 +384,7 @@ int bloody_mac_futex_wake_all(uint64_t addr) {
 
 typedef int (*signal_token_fn)(audit_token_t *, int);
 
-int bloody_mac_kill_token(const uint8_t token[32], int sig) {
+int vamp_mac_kill_token(const uint8_t token[32], int sig) {
     audit_token_t who;
     memcpy(&who, token, sizeof who);
     signal_token_fn send = (signal_token_fn)dlsym(RTLD_DEFAULT, "proc_signal_with_audittoken");
@@ -402,7 +402,7 @@ static void parent_is_gone(int sig) {
 // Ends this process when the last writing end of the pipe `read_fd` is closed, even while the app
 // spins and never looks. Nobody may ever write to that pipe, and this process has to have closed its
 // own copy of the writing end.
-int bloody_mac_arm_lifeline(int read_fd) {
+int vamp_mac_arm_lifeline(int read_fd) {
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_handler = parent_is_gone;
@@ -421,7 +421,7 @@ int bloody_mac_arm_lifeline(int read_fd) {
     return 0;
 }
 
-int bloody_mac_set_nocldwait(void) {
+int vamp_mac_set_nocldwait(void) {
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_handler = SIG_DFL;
@@ -432,17 +432,17 @@ int bloody_mac_set_nocldwait(void) {
 
 // What macOS calls the quality of service of a thread: that of what somebody interacts with, or the usual one.
 extern int pthread_set_qos_class_self_np(unsigned int qos, int less);
-void bloody_mac_come_first(int on) { (void)pthread_set_qos_class_self_np(on ? 0x21 : 0x15, 0); }
+void vamp_mac_come_first(int on) { (void)pthread_set_qos_class_self_np(on ? 0x21 : 0x15, 0); }
 
-void bloody_mac_die_trap(void) { (void)raise(SIGABRT); }
+void vamp_mac_die_trap(void) { (void)raise(SIGABRT); }
 
-// Whether somebody has a handler for what `bloody_mac_die_trap` does.
-int bloody_mac_catches_abort(void) {
+// Whether somebody has a handler for what `vamp_mac_die_trap` does.
+int vamp_mac_catches_abort(void) {
     struct sigaction act;
     if (sigaction(SIGABRT, NULL, &act) != 0) return 0;
     return (act.sa_flags & SA_SIGINFO) != 0 || (act.sa_handler != SIG_DFL && act.sa_handler != SIG_IGN);
 }
 
 #else
-typedef int bloody_mac_only_on_macos;
+typedef int vamp_mac_only_on_macos;
 #endif

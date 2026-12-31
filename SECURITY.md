@@ -2,16 +2,16 @@
 
 ## Execution Trust Model
 
-`bloody-ios` executes the target iOS app's arm64 machine code directly on the
+`vamp` executes the target app's arm64 machine code directly on the
 host CPU in the simulator process with the caller's privileges. **It is not a
-sandbox or security boundary.** Running an `.app` bundle under `bloody-ios`
+sandbox or security boundary.** Running an `.app` bundle under `vamp`
 carries the same trust assumptions as running any native executable on your
 host machine.
 
 ## Running Untrusted `.app` Bundles
 
 If you run untrusted, third-party, or user-submitted `.app` bundles, always
-place `bloody-ios` inside an explicit isolation boundary:
+place `vamp` inside an explicit isolation boundary:
 
 - **Linux namespaces / Bubblewrap:** run under `bwrap --unshare-all` with a
   read-only root filesystem, an isolated writable temp directory, no network

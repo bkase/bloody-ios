@@ -112,7 +112,7 @@ UIKit's own side of it (`UIAccessibility.isReduceMotionEnabled`, `post(notificat
 - An app's own symbols, content, plottable types and scroll behaviours work through the protocols that
   `charts.blood` declares; nothing has to be added for them.
 
-`build/bloody missing APP.app` says which functions an app wants that are not there.
+`build/vamp missing APP.app` says which functions an app wants that are not there.
 
 ## How fast it is
 
@@ -123,7 +123,7 @@ changed costs nothing.
 
 ## What is not there
 
-- `Chart3D` and `SurfacePlot`, which came with iOS 26.
+- `Chart3D` and `SurfacePlot`, which came with OS 26.
 - `compositingLayer(style:)` inside another layer: it is drawn without the style (and reported).
 - A label of an axis that is a view, not a text, does not take part in `chartXAxisStyle`.
 - The elements that are told for functions (`LinePlot(x:y:) { x in … }`) have Apple's names and places, but

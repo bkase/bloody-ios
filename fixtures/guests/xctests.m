@@ -1,6 +1,6 @@
 // flags: -fobjc-arc -fobjc-exceptions -fexceptions
 // links: XCTest XCUIAutomation
-// tests: a bundle for `bloody xctest`. xctests.xctest beside this is what it was built to, for xctest_tests.blood.
+// tests: a bundle for `vamp xctest`. xctests.xctest beside this is what it was built to, for xctest_tests.blood.
 // args: --skip FatalTests
 // args: --only FatalTests/testCrash
 // args: --only FatalTests/testExit

@@ -1,15 +1,15 @@
 #!/bin/bash
-# Turns a folder of Swift files into an app for the iOS Simulator.
+# Turns a folder of Swift files into an app for the simulator.
 #   build.sh FOLDER OUT [Release] [Debug]
 # The app is named after the folder and lands in OUT/release/ and OUT/debug/ (both by default).
-# Only *.swift is taken from the folder. The app targets iOS 17.0, or 18.0 or 26.0 if the folder
+# Only *.swift is taken from the folder. The app targets OS version 17.0, or 18.0 or 26.0 if the folder
 # holds a file TARGET18 or TARGET26. Compiler messages go to stdout. Exits 1 if a build
 # fails; OUT then keeps what it had for that configuration.
-# Builds that run at the same time need a different BLOODY_SLOT each.
+# Builds that run at the same time need a different VAMP_SLOT each.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 here=$(cd "$(dirname "$0")" && pwd)
-work=${BLOODY_WORK:-$here/work}
+work=${VAMP_WORK:-$here/work}
 folder=${1%/} out=$2; shift 2
 [ $# -gt 0 ] || set -- Release Debug
 name=$(basename "$folder")
@@ -31,7 +31,7 @@ INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 INFOPLIST_KEY_UIUserInterfaceStyle = Light;
 LD_RUNPATH_SEARCH_PATHS = (\"\$(inherited)\", \"@executable_path/Frameworks\");
-PRODUCT_BUNDLE_IDENTIFIER = dev.bloody.$(low "$name"); PRODUCT_NAME = \"\$(TARGET_NAME)\";
+PRODUCT_BUNDLE_IDENTIFIER = dev.vamp.$(low "$name"); PRODUCT_NAME = \"\$(TARGET_NAME)\";
 SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;
 "
 # A UIKit app that makes its window without a scene is only seen if it does not claim to have scenes.
@@ -48,7 +48,7 @@ pbx=$project/$name.xcodeproj/project.pbxproj
 
 # Each configuration has its own derived data, so that both can build at once.
 one() {
-	local derived=$work/derived-$2${BLOODY_SLOT:+-$BLOODY_SLOT}
+	local derived=$work/derived-$2${VAMP_SLOT:+-$VAMP_SLOT}
 	perl -e 'alarm 180; exec @ARGV' xcodebuild -quiet -project "$project/$name.xcodeproj" -scheme "$name" -configuration "$1" \
 		-destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" \
 		CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build >"$work/logs/$name-$2.log" 2>&1 </dev/null || return 1

@@ -1,4 +1,4 @@
-// An app for testing `bloody serve`: it counts taps, and has a row of buttons for each thing an
+// An app for testing `vamp serve`: it counts taps, and has a row of buttons for each thing an
 // app may do that a server has to live with. Drawn with the functions in sim/src/bare.blood.
 #include <stddef.h>
 int printf(const char *, ...);
