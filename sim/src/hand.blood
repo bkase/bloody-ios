@@ -152,6 +152,90 @@ pub fn has_wake(a: nav.Act) -> bool {
     }
 }
 
+// ---- whole gestures ----
+
+/// Where a finger is, so many milliseconds after the gesture has begun.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Place { pub ms: f64, pub x: f64, pub y: f64 }
+
+/// What one finger does in a gesture of one or more: it comes down at the first place, is at the others in their
+/// time, rests at each until it moves on, and goes up at `up` where it is then.
+@derive(Eq, Show, std.Json)
+pub struct Path { pub places: Vec<Place>, pub up: f64 }
+
+/// A hand has so many fingers, and nobody waits longer for a gesture, in milliseconds.
+const FINGERS: u64 = 10
+const LONGEST_GESTURE: f64 = 120_000.0
+
+/// The events of a gesture, each with the nanoseconds since it has begun. A finger has the lowest number that no
+/// other has while it is down, so taps one after the other are all the first finger's.
+pub fn events_of(all: [Path]) -> Vec<(u64, events.Event)> fails { nav.NavError } {
+    if all.is_empty() { fail nav.NavError.Protocol("a gesture without a finger") }
+    for p in all {
+        if p.places.is_empty() { fail nav.NavError.Protocol("a finger that is nowhere") }
+        let before = 0.0
+        for at in p.places {
+            // What is no number is not at least anything.
+            if !(at.ms >= before && at.x.abs() <= 1.0e6 && at.y.abs() <= 1.0e6) { fail nav.NavError.Protocol("a finger at ${at.x}, ${at.y} after ${at.ms} ms") }
+            before = at.ms
+        }
+        if !(p.up >= before && p.up <= LONGEST_GESTURE) { fail nav.NavError.Protocol("a finger that goes up after ${p.up} ms") }
+    }
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => if all[a].places[0].ms < all[b].places[0].ms || all[a].places[0].ms == all[b].places[0].ms && a < b { .Less } else if a == b { .Equal } else { .Greater } }
+    // When each finger is free again.
+    let free: Vec<f64> = []
+    let out: Vec<(u64, u64, events.Event)> = []
+    for i in order {
+        let p = all[i]
+        let finger = free.find_index({ t => t <= p.places[0].ms }) ?? free.len()
+        if finger == FINGERS { fail nav.NavError.Protocol("more than $FINGERS fingers at once") }
+        if finger == free.len() { free.push(p.up) } else { free[finger] = p.up }
+        for j in 0..p.places.len() {
+            let at = p.places[j]
+            // It goes up there.
+            if j > 0 && at.ms == p.up { continue }
+            out.push((nanoseconds(at.ms), out.len(), events.Event { kind: if j == 0 { events.TOUCH_DOWN } else { events.TOUCH_MOVE }, x: at.x, y: at.y, finger }))
+        }
+        let last = p.places[p.places.len() - 1]
+        out.push((nanoseconds(p.up), out.len(), events.Event { kind: events.TOUCH_UP, x: last.x, y: last.y, finger }))
+    }
+    out.sort_by { a, b => if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.1 == b.1 { .Equal } else { .Greater } }
+    [(e.0, e.2) for e in out]
+}
+fn nanoseconds(ms: f64) -> u64 { (ms * 1.0e6).round().to_u64() }
+
+/// The way of a finger that presses for `pressed` milliseconds, moves to another point in `ms` as [[gesture.moves]]
+/// has it, and stays there for `rest` before it goes up.
+pub fn press_and_drag(x0: f64, y0: f64, x1: f64, y1: f64, pressed: f64, ms: u64, rest: f64) -> Path {
+    let places: Vec<Place> = [Place { ms: 0.0, x: x0, y: y0 }]
+    let up = pressed
+    for (ns, e) in gesture.moves(x0, y0, x1, y1, ms) {
+        if e.kind == events.TOUCH_DOWN { continue }
+        up = pressed + ns.to_f64() / 1.0e6
+        places.push(Place { ms: up, x: e.x, y: e.y })
+    }
+    Path { places, up: up + rest }
+}
+
+/// Makes a gesture, and lets the app go on by itself while it lasts: what waits for a finger to rest hears of that.
+/// Does not wait for what comes of it, see [[rest]].
+pub fn play(h: Hand, all: [Path]) needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
+    still_there()?
+    if h.down is .Some(_) { fail nav.NavError.HookFailed("a finger is on the screen already") }
+    let began = sched.now()
+    for (ns, e) in events_of(all)? {
+        gesture.reach(began + ns)
+        still_there()?
+        // The app takes no more than so many events at a time.
+        if !events.has_room() { gesture.settle(0) }
+        film.touch(e)
+        if session.is_kept() { let _ = session.give(e) } else { events.push(e) }
+    }
+    gesture.settle(0)
+    still_there()?
+}
+
 /// Lets time pass until nothing moves any more. False if that did not happen.
 pub fn rest() -> bool needs { std.Unsafe, k.Sys, k.Call } {
     let (person, quiet, longest) = pace()
@@ -291,4 +375,46 @@ test "a pace says what it says, and the rest is as usual" {
     assert unpacked(0) == (PERSON, QUIET, LONGEST)
     assert unpacked(250 | 100 << 16 | 1000 << 32) == (250, 100, 1000)
     assert unpacked(100 << 16) == (PERSON, 100, LONGEST)
+}
+
+test "a finger presses, moves and rests" {
+    let p = press_and_drag(10.0, 20.0, 110.0, 20.0, 600.0, 100, 50.0)
+    let all = events_of([p])?
+    assert all[0].0 == 0 && all[0].1.kind == events.TOUCH_DOWN && all[0].1.x == 10.0
+    // It stays where it is until then.
+    assert all[1].0 > 600_000_000 && all[1].1.kind == events.TOUCH_MOVE && all[1].1.x > 10.0
+    let (last, up) = (all[all.len() - 2], all[all.len() - 1])
+    assert last.1.kind == events.TOUCH_MOVE && last.1.x == 110.0
+    assert up.1.kind == events.TOUCH_UP && up.1.x == 110.0 && up.0 - last.0 == 50_000_000
+    // One that does not rest goes up at the end of its way, still moving.
+    let quick = events_of([press_and_drag(10.0, 20.0, 110.0, 20.0, 0.0, 100, 0.0)])?
+    let n = quick.len()
+    assert quick[n - 1].1.kind == events.TOUCH_UP && quick[n - 1].1.x == 110.0 && quick[n - 2].1.x < 110.0
+    assert [e.1.kind for e in quick] == [e.1.kind for e in gesture.moves(10.0, 20.0, 110.0, 20.0, 100)]
+}
+
+fn at(ms: f64) -> Place { Place { ms, x: 1.0, y: 2.0 } }
+fn tap(ms: f64, up: f64) -> Path { Path { places: [at(ms)], up } }
+test "fingers have the lowest numbers there are" {
+    // Taps one after the other, in whatever order they are told.
+    let taps = events_of([tap(100.0, 150.0), tap(0.0, 100.0)])?
+    assert [(e.0 / 1_000_000, e.1.kind, e.1.finger) for e in taps] == [(0, events.TOUCH_DOWN, 0), (100, events.TOUCH_UP, 0), (100, events.TOUCH_DOWN, 0), (150, events.TOUCH_UP, 0)]
+    // One that comes down while another is there.
+    let two = events_of([tap(0.0, 100.0), tap(50.0, 80.0), tap(90.0, 120.0)])?
+    assert [e.1.finger for e in two] == [0, 1, 1, 1, 0, 1]
+}
+
+test "a gesture that nobody can make is refused" {
+    let eleven = [tap(0.0, 10.0) for _ in 0..11]
+    let bad: Vec<Vec<Path>> = [
+        []
+        [Path { places: [], up: 1.0 }]
+        [Path { places: [at(5.0), at(4.0)], up: 6.0 }]
+        [tap(5.0, 4.0)]
+        [tap(-1.0, 4.0)]
+        [Path { places: [Place { ms: 0.0, x: 0.0 / 0.0, y: 0.0 }], up: 4.0 }]
+        [tap(0.0, 1.0e9)]
+        eleven
+    ]
+    for one in bad { assert (try events_of(one)) is .Err(.Protocol { .. }) }
 }

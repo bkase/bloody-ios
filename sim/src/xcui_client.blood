@@ -39,6 +39,8 @@ const NAMED: u64 = ROOT + 80
 const FRONT: u64 = ROOT + 88
 /// 1 while a question is under way: one connection has room for one.
 const ASKING: u64 = ROOT + 96
+/// What the pasteboard had when the test's and the phone's were last the same: [[Board.mark]].
+const BOARD: u64 = ROOT + 128
 
 // A daemon: the next one, the hash of the environment, the socket's path, the connection and the process it
 // belongs to, and the daemon's process if we have started it.
@@ -130,11 +132,6 @@ fn environment_key(env: [(str, str)]) -> u64 { if env.is_empty() { 0 } else { ob
 fn node_body(node: u64) -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_u32_le(node.to_u32())
-    b
-}
-fn act_body(node: u64, a: nav.Act) -> std.bytes.Bytes {
-    let b = node_body(node)
-    b.push_str(nav.encode_act(a))
     b
 }
 fn words_body(args: [str]) -> str { std.json.encode(args.to_vec()) }
@@ -358,7 +355,15 @@ priv fn drop_phone(s: u64) needs { guest.App } {
 /// these arguments and this environment is kept in the daemon under [[snapshot_key]].
 pub fn launch(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
     let began = std.perf.now_ns()
+    // A pasteboard outlives the apps that use it.
+    fetch_board()
     launch_now(s, args, env, again)?
+    let theirs = board_on(s)?
+    if !theirs.all.is_empty() {
+        // The app has put something there itself, or its phone still has what was there.
+        k.w64(BOARD, theirs.mark())
+        uikit.replace_board(theirs.all)
+    } else if uikit.board_best() is .Some(_) { put_board_on(s)? } else { k.w64(BOARD, 1) }
     tell("launched, ${(std.perf.now_ns() - began) / MS} ms, with ${std.text.join(args.to_vec(), " ")}, ${std.text.join(["${e.0}=${e.1}" for e in env], " ")}")
 }
 priv fn launch_now(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
@@ -372,14 +377,14 @@ priv fn launch_now(s: u64, args: [str], env: [(str, str)], again: bool) needs { 
             let body = node_body(node)
             body.push_str(words_body(args))
             let new = node_of(exchange(fd, daemon.RELAUNCH, body.view_of())?)?
-            use_phone(s, d, watch(fd, new)?)
+            use_phone(s, d, new)
             return
         }
         api.note("XCUIApplication.launch() with another environment than before: the app begins anew, without what it had saved")
     }
     drop_phone(s)
     if !shares() {
-        use_phone(s, d, watch(fd, node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?)?)
+        use_phone(s, d, node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?)
         return
     }
     let key = std.slice.to_vec(std.bytes.of_str(snapshot_key(bundle, args, env)))
@@ -388,7 +393,7 @@ priv fn launch_now(s: u64, args: [str], env: [(str, str)], again: bool) needs { 
         use_phone(s, d, node_of(b)?)
         return
     }
-    let node = watch(fd, node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?)?
+    let node = node_of(exchange(fd, daemon.LAUNCH, std.bytes.of_str(words_body(args)))?)?
     use_phone(s, d, node)
     let body = node_body(node)
     body.push_bytes(key)
@@ -405,9 +410,12 @@ priv fn running(s: u64) needs { std.Unsafe } fails { nav.NavError } {
 /// An app that has crashed runs no longer.
 priv fn heard(s: u64, e: nav.NavError) needs { std.Unsafe } { if e is .Crashed { .. } | .Exited { .. } { become(s, NOT_RUNNING) } }
 
-priv fn perform(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
+/// Has the phone do what a request says whose answer is an `ACT`'s. `more` is what follows the phone's number.
+priv fn perform(s: u64, kind: u8, more: [u8]) needs { guest.App } fails { nav.NavError } {
     let (fd, node) = phone(s)?
-    let b = try { exchange(fd, daemon.ACT, act_body(node, a).view_of())? } catch { e => {
+    let body = node_body(node)
+    body.push_bytes(more)
+    let b = try { exchange(fd, kind, body.view_of())? } catch { e => {
         heard(s, e)
         fail e
     } }
@@ -427,7 +435,9 @@ priv fn catch_up_to(s: u64, then: u64) needs { guest.App } fails { nav.NavError 
     if ms == 0 { return }
     let at = k.r64(s + S_CLOCK) + ms * MS
     let (fd, node) = phone(s)?
-    let b = try { exchange(fd, daemon.ACT, act_body(node, .Advance(ms)).view_of())? } catch { e => {
+    let body = node_body(node)
+    body.push_str(nav.encode_act(.Advance(ms)))
+    let b = try { exchange(fd, daemon.ACT, body.view_of())? } catch { e => {
         heard(s, e)
         fail e
     } }
@@ -450,15 +460,19 @@ pub fn follow(then: u64) needs { guest.App } {
 }
 
 /// Does something to the phone.
-pub fn act(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
+pub fn act(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } { make(s, daemon.ACT, nav.encode_act(a), !(a is .Advance { .. }))? }
+/// Makes a gesture of one finger or several. It is over when this returns.
+pub fn touch(s: u64, all: [hand.Path]) needs { guest.App } fails { nav.NavError } { make(s, daemon.TOUCHES, std.json.encode(all.to_vec()), true)? }
+
+priv fn make(s: u64, kind: u8, what: str, told: bool) needs { guest.App } fails { nav.NavError } {
     running(s)?
     catch_up(s)?
     let began = std.perf.now_ns()
-    try { perform(s, a)? } catch { e => {
-        tell("${nav.encode_act(a)}: ${e.message()}")
+    try { perform(s, kind, std.bytes.of_str(what))? } catch { e => {
+        tell("$what: ${e.message()}")
         fail e
     } }
-    if !(a is .Advance { .. }) { tell("${nav.encode_act(a)}, ${(std.perf.now_ns() - began) / MS} ms") }
+    if told { tell("$what, ${(std.perf.now_ns() - began) / MS} ms") }
 }
 
 // ---- for who wants to know why a test fails ----
@@ -495,13 +509,13 @@ pub fn pass(s: u64, ms: u64) needs { guest.App } fails { nav.NavError } {
     act(s, .Advance(ms))?
 }
 
-/// What is on the screen.
+/// What is on the screen, and beside it: see [[daemon.ALL]].
 pub fn tree(s: u64) -> nav.SemTree needs { guest.App } fails { nav.NavError } {
     running(s)?
     catch_up(s)?
     let (fd, node) = phone(s)?
     let body = node_body(node)
-    body.push_byte(0)
+    body.push_byte(daemon.ALL)
     let b = try { exchange(fd, daemon.TREE, body.view_of())? } catch { e => {
         heard(s, e)
         fail e
@@ -509,32 +523,80 @@ pub fn tree(s: u64) -> nav.SemTree needs { guest.App } fails { nav.NavError } {
     nav.decode_tree(std.text.from_utf8_lossy(b))?
 }
 
-/// The screen as a PNG file.
-pub fn shot(s: u64) -> Vec<u8> needs { guest.App } fails { nav.NavError } {
+/// The screen as a PNG file, at the phone's three pixels to a point, or the part of it in a rectangle.
+pub fn shot(s: u64, part: Option<nav.Rect>) -> Vec<u8> needs { guest.App } fails { nav.NavError } {
     running(s)?
     catch_up(s)?
     let (fd, node) = phone(s)?
-    let path = own_path(".png")
     let body = node_body(node)
-    body.push_str(path)
-    let _ = exchange(fd, daemon.SHOT, body.view_of())?
-    let got = k.file(path)
-    remove(path)
-    match got {
-        .Some(b) => b
-        .None => fail nav.NavError.Protocol("the picture $path is not there")
-    }
+    if part is .Some(r) { for v in [r.x, r.y, r.w, r.h] { body.push_u64_le(v.to_bits()) } }
+    exchange(fd, daemon.SCREENSHOT, body.view_of())?
 }
 
-/// Takes away a file of this machine's, which the test itself could not: it lives in a world with files of its
-/// own. macOS has no such call for us; there the picture stays in the folder for temporary files.
-priv fn remove(path: str) needs { std.Unsafe, k.Sys } {
-    if std.os.target() is .MacOs { return }
-    let at = heap.alloc(path.len() + 1)
-    k.put_cstr(at, path)
-    // unlinkat, from AT_FDCWD.
-    let _ = k.Sys.syscall6(35, 0xffff_ffff_ffff_ff9c, at, 0, 0, 0, 0)
-    heap.free(at)
+// ---- the pasteboard ----
+
+// All apps on a phone share the general pasteboard, and a UI test is one of them. Here the test and the phone each have
+// one, so what one of them puts there is brought to the other: the test's at once, the phone's when the test looks.
+
+/// What is on the phone's pasteboard: the types and their bytes.
+priv struct Board { all: Vec<(str, Vec<u8>)> }
+/// A number that is another for other things, and never 0; 1 if there is nothing.
+priv fn Board.mark(b: Board) -> u64 {
+    let n: u64 = 1
+    for (type_, data) in b.all { n = n.wrapping_mul(31).wrapping_add(objc.hash_of(std.bytes.of_str(type_))).wrapping_mul(31).wrapping_add(objc.hash_of(data)) | 2 }
+    n
+}
+priv fn board_on(s: u64) -> Board needs { guest.App } fails { nav.NavError } {
+    let (fd, node) = phone(s)?
+    let said = exchange(fd, daemon.GET_PASTEBOARD, node_body(node).view_of())?
+    let types = try { std.json.decode<Vec<str>>(std.text.from_utf8_lossy(said))? } catch { e => fail nav.NavError.Protocol("types on the pasteboard: ${e.format()}") }
+    let all: Vec<(str, Vec<u8>)> = []
+    for t in uikit.worth_having(types) {
+        let body = node_body(node)
+        body.push_str(t)
+        // A thing may have no bytes of a type that it says it has.
+        if (try exchange(fd, daemon.GET_PASTEBOARD, body.view_of())) is .Ok(b) { all.push((t.clone(), b)) }
+    }
+    Board { all }
+}
+
+/// The session whose pasteboard is the test's as well, or 0.
+priv fn sharing() -> u64 needs { std.Unsafe } {
+    let s = k.r64(FRONT)
+    if s == 0 || k.r64(ASKING) != 0 || k.r64(s + S_NODE) == 0 { 0 } else { s }
+}
+/// The test is about to look at the general pasteboard. Does nothing in an app.
+pub fn fetch_board() needs { guest.App } {
+    let s = sharing()
+    if s == 0 { return }
+    let _ = try {
+        if state(s) != NOT_RUNNING { catch_up(s)? }
+        let b = board_on(s)?
+        let mark = b.mark()
+        if mark == k.r64(BOARD) { return }
+        k.w64(BOARD, mark)
+        uikit.replace_board(b.all)
+    } catch { e => tell("the phone's pasteboard: ${e.message()}") }
+}
+/// The test has put something on the general pasteboard. Does nothing in an app.
+pub fn send_board() needs { guest.App } {
+    let s = sharing()
+    if s == 0 || state(s) == NOT_RUNNING { return }
+    let _ = try {
+        catch_up(s)?
+        put_board_on(s)?
+    } catch { e => tell("the pasteboard: ${e.message()}") }
+}
+priv fn put_board_on(s: u64) needs { guest.App } fails { nav.NavError } {
+    let (type_, data) = uikit.board_best() ?? ("", [])
+    let (fd, node) = phone(s)?
+    let body = node_body(node)
+    body.push_u32_le(type_.len().to_u32())
+    body.push_str(type_)
+    body.push_bytes(data)
+    let _ = exchange(fd, daemon.SET_PASTEBOARD, body.view_of())?
+    k.w64(BOARD, board_on(s)?.mark())
+    tell("${data.len()} bytes of ${if type_.is_empty() { "nothing" } else { type_ }} on the pasteboard")
 }
 
 /// The home button: the app goes to the background.

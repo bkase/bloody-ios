@@ -77,7 +77,7 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 | `2` | Client → Daemon | `FORK` | `node_id u32` → forks `node_id` (~91 µs CoW), returns `OK(child_id u32)`. |
 | `3` | Client → Daemon | `CLOSE` | `node_id u32` → closes process, returns `OK`. |
 | `4` | Client → Daemon | `ACT` | `node_id u32, act_json…` → executes structured `Act` (resolving semantic `Locator` inside the node, advancing virtual time, logging to Session Log v2), returns `OK(now_ns u64, settled u8)` or `ERR(code u8, msg…)`. |
-| `5` | Client → Daemon | `TREE` | `node_id u32, probe_fork u8` → extracts unified `SemTree` JSON (in a throwaway ~90 µs probe fork when `probe_fork == 1` so getter side effects are discarded), including `route`, `facts`, and `metrics`. |
+| `5` | Client → Daemon | `TREE` | `node_id u32, probe_fork u8` → extracts unified `SemTree` JSON (in a throwaway ~90 µs probe fork when `probe_fork == 1` so getter side effects are discarded), including `route`, `facts`, and `metrics`. `2`, for UI tests, tells also of what is off the screen or cut off by a list, with the trait `unseen`, and of what lies behind something, with the trait `covered`; it leaves out what the app says of itself, and has the keyboard's place in `metrics`. |
 | `6` | Client → Daemon | `METRICS` | `node_id u32, log_mark u64` → returns `private_kb`, `now_ns`, `new_log_mark`, `log_text`, `heap_bytes`, `route`, `facts`, `metrics`. |
 | `7` | Client → Daemon | `SHOT` | `node_id u32, path…` → renders PNG (+ `.frames` if no `.png` suffix) in a child fork. |
 | `8` | Client → Daemon | `RELAUNCH` | `node_id u32, args_json…` → saves persisted state (`end_life`: all files incl. `tmp/`, defaults, keychain), starts fresh launch with `begin_life`, returns `OK(new_node_id u32)`. `args_json` is a list as for `LAUNCH`; without it the app has the arguments again that it had. `Act.RelaunchWith` does the same and keeps the node. |
@@ -89,6 +89,7 @@ Length-prefixed frames over a local Unix domain socket (`u32 LE` payload length 
 | `14` | Client → Daemon | `SCREENSHOT` | `node_id u32` → the screen as a PNG file, `OK(png…)`, 3 pixels to a point, drawn in a throwaway fork. With `x f64, y f64, w f64, h f64` behind it, only that part, in points and as far as it is on the screen; `ERR(7)` if nothing of it is. |
 | `15` | Client → Daemon | `SET_PASTEBOARD` | `node_id u32, type_len u32, type…, data…` → puts `data` on `UIPasteboard.general` in place of what is there (`public.utf8-plain-text`, `public.png`, …), posts the notification and lets the app come to rest, returns `OK`. An empty type empties it. |
 | `16` | Client → Daemon | `GET_PASTEBOARD` | `node_id u32, type…` → `OK(data…)` of the first thing of that type or a kind of it; a `UIImage` is encoded for `public.png`. `ERR(1)` if there is none. Without a type: a JSON list of the types there are. |
+| `17` | Client → Daemon | `TOUCHES` | `node_id u32`, a JSON list of fingers, each `{"places":[{"ms":0,"x":10,"y":20},…],"up":600}` → makes the gesture and lets the app come to rest, returns `OK` as `ACT` does. For what no `Act` is: a press that turns into a drag, a second finger that comes in between. |
 | `128` | Daemon → Client | `OK` | `body…` |
 | `129` | Daemon → Client | `ERR` | `code u8` (`1=NotFound, 2=Ambiguous, 3=NotSettled, 4=Crashed, 5=Exited, 6=Protocol, 7=HookFailed`) + UTF-8 message. |
 
