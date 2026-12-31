@@ -14,10 +14,10 @@
 namespace kits.xcui
 
 /// This kit's library number.
-pub const LIB: u64 = 300
+pub const LIB: u64 = kits.XCUI
 
 /// Our words in the test's memory, see `kits.root`.
-const ROOT: u64 = world.PART_ROOTS + (LIB - api.SWIFT_PARTS) * world.PART_ROOT_BYTES
+const ROOT: u64 = kits.root(LIB)
 /// Strings (`NSString`): the app's bundle, its identifier, and the socket of a daemon that runs already.
 const APP: u64 = ROOT
 const BUNDLE: u64 = ROOT + 8
@@ -37,6 +37,8 @@ const PLACE: u64 = ROOT + 72
 const NAMED: u64 = ROOT + 80
 /// The session that was in front last.
 const FRONT: u64 = ROOT + 88
+/// 1 while a question is under way: one connection has room for one.
+const ASKING: u64 = ROOT + 96
 
 // A daemon: the next one, the hash of the environment, the socket's path, the connection and the process it
 // belongs to, and the daemon's process if we have started it.
@@ -143,6 +145,15 @@ fn node_of(b: [u8]) -> u64 fails { nav.NavError } {
 
 /// Asks and waits for the answer.
 priv fn exchange(fd: i32, kind: u8, body: [u8]) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
+    k.w64(ASKING, 1)
+    let b = try { answer_to(fd, kind, body)? } catch { e => {
+        k.w64(ASKING, 0)
+        fail e
+    } }
+    k.w64(ASKING, 0)
+    b
+}
+priv fn answer_to(fd: i32, kind: u8, body: [u8]) -> Vec<u8> needs { std.Unsafe, k.Sys, k.Call } fails { nav.NavError } {
     if !socket.send_all(fd, daemon.frame(kind, body).view_of()) { fail nav.NavError.Protocol("the daemon is gone") }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let tries: u64 = 0
@@ -346,6 +357,11 @@ priv fn drop_phone(s: u64) needs { guest.App } {
 /// anew, and if [[shares]] says so it is a copy of the last one that began like that: the first launch with
 /// these arguments and this environment is kept in the daemon under [[snapshot_key]].
 pub fn launch(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
+    let began = std.perf.now_ns()
+    launch_now(s, args, env, again)?
+    tell("launched, ${(std.perf.now_ns() - began) / MS} ms, with ${std.text.join(args.to_vec(), " ")}, ${std.text.join(["${e.0}=${e.1}" for e in env], " ")}")
+}
+priv fn launch_now(s: u64, args: [str], env: [(str, str)], again: bool) needs { guest.App } fails { nav.NavError } {
     let bundle = foundation.text(k.r64(s + S_BUNDLE))
     if !is_ours(bundle) { fail nav.NavError.Protocol("the app $bundle is not installed") }
     let d = daemon_for(env)?
@@ -405,8 +421,9 @@ priv fn perform(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
 }
 
 /// Lets the time go by on the phone that has gone by for the test.
-priv fn catch_up(s: u64) needs { guest.App } fails { nav.NavError } {
-    let ms = (sched.now() - std.num.min(k.r64(s + S_CLOCK), sched.now())) / MS
+priv fn catch_up(s: u64) needs { guest.App } fails { nav.NavError } { catch_up_to(s, sched.now())? }
+priv fn catch_up_to(s: u64, then: u64) needs { guest.App } fails { nav.NavError } {
+    let ms = then.saturating_sub(k.r64(s + S_CLOCK)) / MS
     if ms == 0 { return }
     let at = k.r64(s + S_CLOCK) + ms * MS
     let (fd, node) = phone(s)?
@@ -418,11 +435,52 @@ priv fn catch_up(s: u64) needs { guest.App } fails { nav.NavError } {
     if b.len() >= 8 { k.w64(s + S_PHONE, std.bytes.load_u64_le(b, 0)) }
 }
 
+/// So much later than the phone's the test's clock may be, before the phone hears of it by itself.
+const LAG: u64 = 50 * MS
+/// The test's clock is about to jump to `then`. The phone goes there first: a test that only waits, or asks the
+/// server they both know, expects the app to do its work meanwhile. For the host, while the test is parked.
+pub fn follow(then: u64) needs { guest.App } {
+    let s = k.r64(FRONT)
+    if s == 0 || k.r64(ASKING) != 0 || then == world.FOREVER || state(s) == NOT_RUNNING || k.r64(s + S_NODE) == 0 || then < k.r64(s + S_CLOCK) + LAG { return }
+    // What goes wrong is told to whoever asks for something next.
+    let _ = try { catch_up_to(s, then)? } catch { _ => {} }
+}
+
 /// Does something to the phone.
 pub fn act(s: u64, a: nav.Act) needs { guest.App } fails { nav.NavError } {
     running(s)?
     catch_up(s)?
-    perform(s, a)?
+    let began = std.perf.now_ns()
+    try { perform(s, a)? } catch { e => {
+        tell("${nav.encode_act(a)}: ${e.message()}")
+        fail e
+    } }
+    if !(a is .Advance { .. }) { tell("${nav.encode_act(a)}, ${(std.perf.now_ns() - began) / MS} ms") }
+}
+
+// ---- for who wants to know why a test fails ----
+
+/// With `BLOODY_XCUI_LOG=FOLDER` everything that a test does to the phone is told on stderr, with the test's time, and
+/// for each failure the folder gets the screen as a picture and in words.
+priv fn tell(what: str) needs { std.Unsafe, k.Sys } {
+    if setting("BLOODY_XCUI_LOG").is_empty() { return }
+    let _ = k.Sys.write_bytes(2, std.bytes.of_str("xcui ${sched.now() / MS}: $what\n"))
+}
+/// A test has failed.
+pub fn failed(why: str) needs { guest.App } {
+    let folder = setting("BLOODY_XCUI_LOG")
+    let s = k.r64(FRONT)
+    if folder.is_empty() { return }
+    tell("failed: $why")
+    if s == 0 || k.r64(ASKING) != 0 || state(s) == NOT_RUNNING { return }
+    k.w64(NAMED, k.r64(NAMED) + 1)
+    let _ = try {
+        let (fd, node) = phone(s)?
+        let body = node_body(node)
+        body.push_str(std.path.join(folder, "failure-${k.Sys.getpid()}-${k.r64(NAMED)}.png"))
+        let _ = exchange(fd, daemon.SHOT, body.view_of())?
+        tell("failure-${k.Sys.getpid()}-${k.r64(NAMED)}.png shows\n${screen_of(tree(s)?, app_name(), keyboard.full_height()).outline(0)}")
+    } catch { _ => {} }
 }
 
 /// Lets time pass, for the phone and the test alike.
