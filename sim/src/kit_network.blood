@@ -5,6 +5,9 @@
 /// of the app and talks to them, in memory: so a copy of the app has its own connections in the same
 /// state. Other hosts are not found, as without a name server, and no service is found nearby.
 ///
+/// The process of an XCUI test is no phone: what listens there listens at 127.0.0.1 of this machine, so that the app
+/// under test, which may connect to servers of this machine's, finds it. See [[pump]].
+///
 /// The classes are records, see [[swift.records]]; names and types are in kit_network_names.blood.
 /// Handlers are called on the queue the app gave to `start`.
 namespace kits.network
@@ -28,6 +31,8 @@ const ROOT: u64 = world.PART_ROOTS + (LIB - api.SWIFT_PARTS) * world.PART_ROOT_B
 const LISTENERS: u64 = ROOT
 const NEXT_PORT: u64 = ROOT + 8
 const FIRST_PORT: u64 = 49152
+/// 1 in the process of a test: see [[open_doors]].
+const OPEN: u64 = ROOT + 16
 /// `NWListener.InfiniteConnectionLimit`.
 const ENDLESS: u64 = 0x7fff_ffff_ffff_ffff
 
@@ -403,9 +408,11 @@ fn fill_parameters(o: u64, transport: u64, tls: u64) needs { guest.App } {
 }
 /// Does a connection with these parameters carry messages, not a stream of bytes?
 fn has_messages(parameters: u64) -> bool needs { guest.App } {
+    let transport = swift.records.get(swift.records.get(parameters, "defaultProtocolStack"), "transportProtocol")
+    transport != 0 && swift.records.class_name(transport).starts_with(PROTOCOLS[UDP]) || has_web_sockets(parameters)
+}
+fn has_web_sockets(parameters: u64) -> bool needs { guest.App } {
     let stack = swift.records.get(parameters, "defaultProtocolStack")
-    let transport = swift.records.get(stack, "transportProtocol")
-    if transport != 0 && swift.records.class_name(transport).starts_with(PROTOCOLS[UDP]) { return true }
     let above = swift.records.get(stack, "applicationProtocols")
     for i in 0..swift.arrays.count(above) {
         if swift.records.class_name(k.r64(swift.arrays.element(above, meta("7Network17NWProtocolOptionsC"), i))).starts_with(PROTOCOLS[4]) { return true }
@@ -536,7 +543,9 @@ const S_DATA: u64 = 0
 const S_SOME: u64 = 16
 const S_LAST: u64 = 24
 const S_COMPLETION: u64 = 32
-const S_BYTES: u64 = 40
+/// For a web socket: 1 if the bytes are text.
+const S_TEXT: u64 = 40
+const S_BYTES: u64 = 48
 
 /// Sends what the app has asked to send so far, if the connection is there.
 fn flush(o: u64) needs { guest.App } {
@@ -550,6 +559,12 @@ fn flush(o: u64) needs { guest.App } {
         if !gone && peer != 0 {
             if k.r64(s + S_SOME) != 0 { keep(swift.records.at(peer, "_came"), swift.data.bytes(k.r64(s), k.r64(s + 8)), true) }
             if k.r64(s + S_LAST) != 0 { k.w64(swift.records.at(peer, "_ended"), 1) }
+        }
+        if !gone && swift.records.get(o, "_wire") != 0 && k.r64(s + S_SOME) != 0 {
+            let v = swift.data.bytes(k.r64(s), k.r64(s + 8))
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !is_web_socket(o) { out.push_bytes(v) } else if k.r64(s + S_TEXT) != 0 { websocket.text(mut out, v) } else { websocket.binary(mut out, v) }
+            write_wire(o, out)
         }
         if k.r64(s + S_SOME) != 0 { swift.data.release(k.r64(s), k.r64(s + 8)) }
         processed(k.r64(s + S_COMPLETION), if gone { CANCELLED } else { 0 })
@@ -587,12 +602,14 @@ fn aim(o: u64) -> (str, u64) needs { guest.App } {
 }
 /// The next step of a connection that is on its way.
 fn connect(o: u64) needs { guest.App } {
-    if state_is(o, "ready") {
+    if state_is(o, "ready") || state_is(o, "failed") {
         flush(o)
         feed(o)
     } else if state_is(o, "preparing") {
         // One that came from a listener has its other end already.
-        if swift.records.get(o, "_peer") != 0 { is_ready(o) } else {
+        if swift.records.get(o, "_peer") != 0 { is_ready(o) } else if swift.records.get(o, "_wire") != 0 {
+            if swift.records.get(o, "_spoke") != 0 { is_ready(o) }
+        } else {
             let (host, port) = aim(o)
             let l = if is_here(host) { listener_on(port) } else { 0 }
             if l != 0 {
@@ -635,6 +652,14 @@ fn prepare(o: u64) needs { guest.App } {
 fn cancel(o: u64) needs { guest.App } {
     if state_is(o, "cancelled") { return }
     set_state(o, "cancelled", FINE)
+    if swift.records.get(o, "_wire") != 0 {
+        if is_web_socket(o) && swift.records.get(o, "_spoke") != 0 {
+            let bye: std.bytes.Bytes = std.bytes.Bytes.new()
+            websocket.close(mut bye, GOING)
+            write_wire(o, bye)
+        }
+        drop_wire(o)
+    }
     let peer = swift.records.get(o, "_peer")
     if peer != 0 {
         k.w64(swift.records.at(o, "_peer"), 0)
@@ -648,6 +673,164 @@ fn cancel(o: u64) needs { guest.App } {
     }
     flush(o)
     feed(o)
+}
+
+// ---- connections from outside, in the process of a test ----
+
+/// What a web socket says when its end is cancelled.
+const GOING: u16 = 1001
+const RESET: i64 = 54
+/// No more than this waits to be read, and no message is longer.
+const LONGEST: u64 = 1u64 << 24
+/// How often, a millisecond apart, somebody who does not read is given another chance.
+const PATIENCE: u64 = 2000
+
+/// From now on listeners are there for the whole machine, at 127.0.0.1.
+pub fn open_doors() needs { std.Unsafe } { k.w64(OPEN, 1) }
+/// Is there something for [[pump]] to do now and then?
+pub fn is_open() -> bool needs { guest.App } { k.r64(OPEN) != 0 && seq.len(LISTENERS) > 0 }
+
+fn is_web_socket(o: u64) -> bool needs { guest.App } { has_web_sockets(swift.records.get(o, "parameters")) }
+/// Does somebody who sends with this context say that it is text?
+fn says_text(context: u64) -> bool needs { guest.App } {
+    let list = swift.records.get(context, "protocolMetadata")
+    if list == 0 { return false }
+    for i in 0..swift.arrays.count(list) {
+        let m = k.r64(swift.arrays.element(list, meta("7Network18NWProtocolMetadataC"), i))
+        if swift.records.class_name(m).starts_with(PROTOCOLS[4]) { return k.r8(swift.records.at(m, "opcode")) == 1 }
+    }
+    false
+}
+fn wire_fd(o: u64) -> i32 needs { guest.App } { (swift.records.get(o, "_wire") - 1).to_i32() }
+fn hang_up(at: u64) needs { std.Unsafe, k.Sys } {
+    let _ = k.Sys.close((k.r64(at) - 1).to_i32())
+    k.w64(at, 0)
+}
+/// The connection is no more. It was retained as long as it had a wire.
+fn drop_wire(o: u64) needs { guest.App } {
+    hang_up(swift.records.at(o, "_wire"))
+    let raw = swift.records.at(o, "_raw")
+    if k.r64(raw) != 0 { heap.free(k.r64(raw)) }
+    k.w64(raw, 0)
+    let _ = seq.remove(WIRED, o)
+    let _ = objc.autorelease(o)
+}
+fn write_wire(o: u64, b: [u8]) needs { guest.App } {
+    let done: u64 = 0
+    let tries: u64 = 0
+    while done < b.len() && tries < PATIENCE {
+        let .Some(n) = socket.send_some(wire_fd(o), b[done..]) else { return }
+        done += n
+        if n == 0 {
+            tries += 1
+            let _ = k.Sys.usleep(1000)
+        }
+    }
+}
+/// The connections with a wire.
+const WIRED: u64 = ROOT + 24
+
+/// Lets in who is at the door, and takes what has arrived. For the host, between two turns of the app: the handlers
+/// run in the app's own time.
+pub fn pump() needs { guest.App } {
+    if k.r64(OPEN) == 0 || seq.len(LISTENERS) + seq.len(WIRED) == 0 { return }
+    let before = sched.enter_main()
+    let pool = objc.pool_push()
+    for l in seq.items(LISTENERS) {
+        while swift.records.get(l, "_wire") != 0 {
+            let .Some(fd) = socket.accept(wire_fd(l)) else { break }
+            socket.prompt(fd)
+            let from = swift.values.room(meta(ENDPOINT))
+            put_host(from, "127.0.0.1")
+            k.w16(from + swift.abi.size(meta(HOST)), 0)
+            swift.values.set_case(from, 0, meta(ENDPOINT))
+            let o = swift.records.create(CONNECTION)
+            fill_connection(o, from, swift.records.get(l, "parameters"))
+            k.w64(swift.records.at(o, "_wire"), fd.to_u32().to_u64() + 1)
+            if !is_web_socket(o) { k.w64(swift.records.at(o, "_spoke"), 1) }
+            seq.push(WIRED, objc.retain(o))
+            let room = swift.values.room(meta(CONNECTION))
+            k.w64(room, o)
+            tell(l, "newConnectionHandler", room, meta(CONNECTION))
+        }
+    }
+    for o in seq.items(WIRED) { take_in(o) }
+    objc.pool_pop(pool)
+    sched.leave_main(before)
+}
+/// What has arrived on a wire goes to those who wait for it.
+fn take_in(o: u64) needs { guest.App } {
+    let raw = swift.records.at(o, "_raw")
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    if k.r64(raw) != 0 { all.push_bytes(k.bytes(k.r64(raw) + 8, k.r64(k.r64(raw)))) }
+    let had = all.len()
+    let over = false
+    while all.len() < LONGEST {
+        match socket.read(wire_fd(o), mut all) {
+            .Some => {}
+            .Nothing => break
+            .End => {
+                over = true
+                break
+            }
+        }
+    }
+    if all.len() == had && !over { return }
+    let news = false
+    if !is_web_socket(o) {
+        if all.len() > 0 { keep(swift.records.at(o, "_came"), all, false) }
+        all = std.bytes.Bytes.new()
+        news = true
+    }
+    if is_web_socket(o) && swift.records.get(o, "_spoke") == 0 {
+        let head = std.text.from_utf8_lossy(all).split("\r\n\r\n")
+        if head.len() > 1 {
+            match websocket.answer_to(head[0]) {
+                .Some(answer) => {
+                    write_wire(o, std.bytes.of_str(answer))
+                    k.w64(swift.records.at(o, "_spoke"), 1)
+                    all.consume(head[0].len() + 4)
+                    news = true
+                }
+                .None => over = true
+            }
+        }
+    }
+    while is_web_socket(o) && swift.records.get(o, "_spoke") != 0 && all.len() > 0 {
+        let r = websocket.Reader.of_client(LONGEST)
+        r.feed(all)
+        match r.next() {
+            .Message(v) | .Text(v) => {
+                keep(swift.records.at(o, "_came"), v, true)
+                news = true
+            }
+            .Ping(v) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                websocket.pong(mut out, v)
+                write_wire(o, out)
+            }
+            .Pong(_) => {}
+            .More => break
+            _ => {
+                over = true
+                break
+            }
+        }
+        all.consume(all.len() - r.left())
+    }
+    if k.r64(raw) != 0 { heap.free(k.r64(raw)) }
+    k.w64(raw, 0)
+    if all.len() > 0 {
+        k.w64(raw, heap.alloc(all.len() + 8))
+        k.w64(k.r64(raw), all.len())
+        k.put_bytes(k.r64(raw) + 8, all)
+    }
+    if over {
+        drop_wire(o)
+        if !state_is(o, "cancelled") { set_state(o, "failed", (POSIX, RESET)) }
+        news = true
+    }
+    if news && swift.records.get(o, "queue") != 0 { dispatch.async_function(swift.records.get(o, "queue"), code(.Connect), objc.retain(o)) }
 }
 
 /// The object an `init` makes: `fC` makes one, `fc` fills the one it gets.
@@ -856,6 +1039,7 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
             k.w64(s + S_SOME, if some { 1 } else { 0 })
             // Only the last message of a stream ends it.
             k.w64(s + S_LAST, if k.r8(swift.records.at(context, "isFinal")) != 0 { 1 } else { 0 })
+            k.w64(s + S_TEXT, if says_text(context) { 1 } else { 0 })
             k.w64(s + S_COMPLETION, swift.values.copied(completion, meta("7Network12NWConnectionC14SendCompletionO")))
             seq.push(swift.records.at(f.x20(), "_unsent"), s)
             if !state_is(f.x20(), "setup") && swift.records.get(f.x20(), "queue") != 0 && !state_is(f.x20(), "preparing") {
@@ -889,6 +1073,11 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
             put_queue(o, f.x(0))
             let port = swift.records.get(o, "_wants")
             if port != 0 && listener_on(port) != 0 { return set_state(o, "failed", (POSIX, 48)) }
+            if k.r64(OPEN) != 0 {
+                let fd = socket.listen_tcp("127.0.0.1", port.to_u16()) catch { _ => return set_state(o, "failed", (POSIX, 48)) }
+                k.w64(swift.records.at(o, "_wire"), fd.to_u32().to_u64() + 1)
+                port = socket.port_of(fd).to_u64()
+            }
             if port == 0 {
                 port = std.num.max(k.r64(NEXT_PORT), FIRST_PORT)
                 k.w64(NEXT_PORT, port + 1)
@@ -902,6 +1091,7 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         .ListenerCancel => {
             if state_is(f.x20(), "cancelled") { return }
             set_state(f.x20(), "cancelled", FINE)
+            if swift.records.get(f.x20(), "_wire") != 0 { hang_up(swift.records.at(f.x20(), "_wire")) }
             if seq.remove(LISTENERS, f.x20()) { objc.release(f.x20()) }
         }
         .Endless => f.ret(ENDLESS)
