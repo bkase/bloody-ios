@@ -27,6 +27,11 @@ pub struct Renderer {
     priv joined: Vec<u8>
     priv shades: Vec<Shade>
     priv images: Map<u64, Image>
+    /// When each was last added or drawn, counted by `clock`; see [[Renderer.prune_images]].
+    priv image_used: Map<u64, u64>
+    priv clock: u64
+    /// Goes up whenever a font of the system's comes, which may change what letters look like.
+    priv edition: u64
     /// Fonts for other scripts: where each is, and those that nobody has brought yet.
     priv scripts: Map<u64, u64>
     priv wants: Vec<u64>
@@ -135,6 +140,9 @@ pub fn Renderer.new() -> Renderer {
         joined: []
         shades: []
         images: Map.new()
+        image_used: Map.new()
+        clock: 0
+        edition: 0
         scripts: Map.new()
         wants: []
         emoji: Map.new()
@@ -164,6 +172,7 @@ pub fn Renderer.add_font(mut r: Renderer, i: u64, move file: Vec<u8>) fails { Ma
 }
 
 priv fn forget_letters(mut r: Renderer) {
+    r.edition += 1
     r.cuts.clear()
     r.cut_of = Map.new()
     r.known = Map.new()
@@ -182,7 +191,7 @@ pub fn Renderer.add_image(mut r: Renderer, hash: u64, file: [u8]) fails { Malfor
         return
     }
     if !is_list(file) {
-        r.images.insert(hash, read_picture(file)?)
+        keep_image(mut r, hash, read_picture(file)?)
         return
     }
     let list = decode(file)?
@@ -193,7 +202,57 @@ pub fn Renderer.add_image(mut r: Renderer, hash: u64, file: [u8]) fails { Malfor
     if w == 0 || h == 0 || w * h > MOST_SIZED.to_u64() * 2 { fail Malformed {} }
     let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
     r.render(list, scale, 0, mut pixels)
-    r.images.insert(hash, Image { w, h, pixels })
+    keep_image(mut r, hash, Image { w, h, pixels })
+}
+
+priv fn keep_image(mut r: Renderer, hash: u64, move image: Image) {
+    r.images.insert(hash, image)
+    touch_image(mut r, hash)
+}
+
+/// Notes that a picture is in use.
+priv fn touch_image(mut r: Renderer, hash: u64) {
+    r.clock += 1
+    r.image_used.insert(hash, r.clock)
+}
+
+/// Forgets every picture not in `keep`, at all sizes. A list that shows one of them later draws nothing
+/// in its place until [[Renderer.add_image]] brings it again. Fonts stay, and so do the emoji, which
+/// come from a font.
+pub fn Renderer.retain_images(mut r: Renderer, keep: Set<u64>) {
+    let gone = [h for h in r.images.keys_view() if !keep.contains(h) && !is_emoji_name(h)]
+    for h in gone { forget_image(mut r, h) }
+}
+
+/// Forgets pictures not in `keep`, those first that have not been drawn for the longest, until all
+/// together take at most `max_bytes`. Those in `keep` stay, even if they alone take more. Returns
+/// what was forgotten, but for emoji: those come back by themselves.
+pub fn Renderer.prune_images(mut r: Renderer, keep: Set<u64>, max_bytes: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bytes = r.image_bytes()
+    if bytes <= max_bytes { return out }
+    let old = [(r.image_used.get_cloned(h) ?? 0, h) for h in r.images.keys_view() if !keep.contains(h)]
+    old.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, h) in old {
+        if bytes <= max_bytes { break }
+        bytes -= if r.images.get_view(h) is .Some(m) { m.pixels.len() } else { 0 }
+        forget_image(mut r, h)
+        if !is_emoji_name(h) { out.push(h) }
+    }
+    out
+}
+
+/// How much memory all pictures take as they came, without copies at other sizes: those are limited.
+pub fn Renderer.image_bytes(r: Renderer) -> u64 {
+    let sum: u64 = 0
+    for m in r.images.values_view() { sum += m.pixels.len() }
+    sum
+}
+
+priv fn forget_image(mut r: Renderer, hash: u64) {
+    let _ = r.images.remove(hash)
+    let _ = r.image_used.remove(hash)
+    r.sized.retain({ s => s.hash != hash })
 }
 
 pub fn Renderer.has_image(r: Renderer, hash: u64) -> bool { r.images.contains(hash) }
@@ -223,6 +282,14 @@ pub fn Renderer.render_over(mut r: Renderer, list: List, scale: f32, mut to: [u8
 }
 
 priv fn draw_over(mut r: Renderer, list: List, scale: f32, area: Area, mut to: [u8]) {
+    trim_caches(mut r)
+    r.corners.clear()
+    let s = State { m: Matrix.scale(scale), x0: area.x, y0: area.y, x1: area.x + area.w, y1: area.y + area.h, alpha: 255, round: false }
+    play(mut r, list.ops, 0, list.ops.len(), s, area, mut to)
+}
+
+/// Empties caches that have grown too large. Not in the middle of anything that uses them.
+priv fn trim_caches(mut r: Renderer) {
     if r.atlas.len() > ATLAS_BYTES {
         r.glyphs = Map.new()
         r.atlas.clear()
@@ -230,9 +297,6 @@ priv fn draw_over(mut r: Renderer, list: List, scale: f32, area: Area, mut to: [
     let bytes: u64 = 0
     for s in r.sized { bytes += s.image.pixels.len() }
     if bytes > SIZED_BYTES { r.sized.clear() }
-    r.corners.clear()
-    let s = State { m: Matrix.scale(scale), x0: area.x, y0: area.y, x1: area.x + area.w, y1: area.y + area.h, alpha: 255, round: false }
-    play(mut r, list.ops, 0, list.ops.len(), s, area, mut to)
 }
 
 // ---- walking the list ----
@@ -578,12 +642,7 @@ priv fn inside_of(mut r: Renderer, s: State, path: [f32], even_odd: bool, paint:
 /// stretched one way stretches the line with it. So edges are found before that, at a size near
 /// the final one.
 priv fn along(mut r: Renderer, s: State, path: [f32], line: Line, paint: Paint, area: Area, mut px: [u8]) {
-    let size = s.m.stretch()
-    if !(size > 1.0e-6) { return }
-    let here = line.scaled(size)
-    let even = (s.m.a - s.m.d).abs() + (s.m.b + s.m.c).abs() < 1.0e-3 * size
-    if even { r.outline.set_for_line(path, s.m, here.width / 2.0) } else { r.outline.set_for_line(path, Matrix.scale(size), here.width / 2.0) }
-    r.outline.stroked(here, if even { Matrix.scale(1.0) } else { s.m.then_inside(Matrix.scale(1.0 / size)) }, mut r.edge)
+    if !line_edge(path, line, s.m, mut r.outline, mut r.edge) { return }
     let b = r.edge.bounds(0.0)
     if !begin(mut r, s, b) { return }
     let ink = ink_for(mut r, paint, s, b, area, px) ?? return
@@ -591,8 +650,19 @@ priv fn along(mut r: Renderer, s: State, path: [f32], line: Line, paint: Paint, 
     paint_cells(mut r, s, ink, area, mut px)
 }
 
+/// Puts the area of a line along a path into `edge`. False if there is none.
+priv fn line_edge(path: [f32], line: Line, m: Matrix, mut outline: Outline, mut edge: Outline) -> bool {
+    let size = m.stretch()
+    if !(size > 1.0e-6) { return false }
+    let here = line.scaled(size)
+    let even = (m.a - m.d).abs() + (m.b + m.c).abs() < 1.0e-3 * size
+    if even { outline.set_for_line(path, m, here.width / 2.0) } else { outline.set_for_line(path, Matrix.scale(size), here.width / 2.0) }
+    outline.stroked(here, if even { Matrix.scale(1.0) } else { m.then_inside(Matrix.scale(1.0 / size)) }, mut edge)
+    true
+}
+
 /// The line of an [[Op.Path]], which knows two kinds.
-priv fn plain_line(path: [f32], width: f32) -> Line {
+pub fn plain_line(path: [f32], width: f32) -> Line {
     let round = !path.is_empty() && path[0] == ROUND
     Line { cap: if round { ROUND_CAP } else { BUTT }, join: if round { ROUND_JOIN } else { MITER }, ..Line.of(width) }
 }

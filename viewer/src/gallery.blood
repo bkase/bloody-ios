@@ -2,7 +2,8 @@
 /// size they are looked at.
 ///
 /// Drawing pixels is the only slow thing the viewer does, so it is cut into short steps: a frame
-/// is shown first, and [[Gallery.step]] uses what is left of its time.
+/// is shown first, and [[Gallery.step]] uses what is left of its time. A host that has something faster
+/// takes [[Job]]s instead, as many at once as it likes, and never calls `step`.
 namespace viewer
 
 /// Sharper than this is not worth the memory: three pixels for each of a phone's own.
@@ -20,6 +21,9 @@ pub struct Raster {
     pub image: u32
     pub w: u32
     pub h: u32
+    /// The size it was wanted at, which a host may round to one it has room for.
+    priv for_w: u32
+    priv for_h: u32
     /// When it was last on the page, counted in frames.
     priv seen: u64
 }
@@ -32,6 +36,8 @@ pub struct Picture {
     pub w: f64
     pub h: f64
     priv list: Vec<u8>
+    /// The files it shows, once somebody has asked.
+    priv images: Option<Vec<u64>> = .None
     /// Stays while a sharper one is being drawn, and is then replaced by it.
     priv raster: Option<Raster> = .None
 }
@@ -45,7 +51,32 @@ pub struct Rows {
     pub pixels: Vec<u8>
 }
 
-priv struct Job {
+/// A picture for the host to draw by itself. When it is there, [[App.complete_job]] is told, and from
+/// then on every [[Shape.Image]] with this number means what was drawn; until the number is in
+/// [[Gallery.dropped]]. The screen's corners are the host's to round as well: see [[corner]].
+pub struct Job {
+    /// The number of the image to be, never used before.
+    pub id: u32
+    /// The hash of `list`.
+    pub key: u64
+    /// Its size in pixels, and how many of them there are for a point of the list.
+    pub w: u32
+    pub h: u32
+    pub scale: f64
+    /// An encoded `draw.List`.
+    pub list: Vec<u8>
+}
+
+/// A [[Job]] somebody has taken.
+@derive(Copy)
+priv struct Taken {
+    id: u32
+    key: u64
+    w: u32
+    h: u32
+}
+
+priv struct Drawing {
     key: u64
     image: u32
     list: draw.List
@@ -59,7 +90,10 @@ pub struct Gallery {
     priv renderer: Renderer
     priv pictures: Vec<Picture> = []
     priv index: Map<u64, u64> = Map.new<u64, u64>()
-    priv job: Option<Job> = .None
+    priv job: Option<Drawing> = .None
+    /// What [[Gallery.next_jobs]] gives out, the most urgent first, each with its scale.
+    priv wanted_next: Vec<(u64, f64)> = []
+    priv taken: Vec<Taken> = []
     /// Rows to draw in one step; follows how fast this machine turns out to be.
     priv pace: u64 = 32
     priv images: u32 = 0
@@ -72,7 +106,7 @@ pub fn Gallery.new() -> Gallery { Gallery { renderer: Renderer.new() } }
 /// Takes a font. What has been drawn before it came is drawn again, when its turn comes.
 pub fn Gallery.font(mut g: Gallery, name: str, move file: Vec<u8>) {
     g.renderer.font(name, move file)
-    for p in mut g.pictures { if p.raster is .Some(r) { p.raster = .Some(Raster { w: 0, ..r }) } }
+    for p in mut g.pictures { if p.raster is .Some(r) { p.raster = .Some(Raster { for_w: 0, ..r }) } }
 }
 pub fn Gallery.wanted(mut g: Gallery) -> Vec<u64> { g.renderer.wanted() }
 pub fn Gallery.image(mut g: Gallery, hash: u64, move file: Vec<u8>) { g.renderer.image(hash, move file) }
@@ -104,7 +138,7 @@ pub fn Gallery.keep(mut g: Gallery, used: Set<u64>) {
     let i: u64 = 0
     while i < g.pictures.len() {
         let key = g.pictures[i].key
-        if used.contains(key) || g.job is .Some(j) && j.key == key {
+        if used.contains(key) || g.job is .Some(j) && j.key == key || g.awaited(key) {
             i += 1
             continue
         }
@@ -113,6 +147,87 @@ pub fn Gallery.keep(mut g: Gallery, used: Set<u64>) {
         let _ = try g.pictures.swap_remove(i)
         if i < g.pictures.len() { g.index.insert(g.pictures[i].key, i) }
     }
+    // Looking into every list takes a while, and is mostly not needed.
+    if g.renderer.full() {
+        let shown = g.active_images()
+        g.renderer.forget_images(shown)
+    }
+}
+
+/// The hashes of all files, pictures and fonts, that the lists here show. A host may let go of what it
+/// made of any other.
+pub fn Gallery.active_images(mut g: Gallery) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for p in mut g.pictures { if p.images.is_none() { p.images = .Some(shown_by(p.list)) } }
+    for p in g.pictures { if p.images is .Some(all) { for h in all { let _ = out.insert(h) } } }
+    out
+}
+
+/// The encoded list of a picture.
+pub fn Gallery.picture_list(g: Gallery, key: u64) -> Option<[u8]> {
+    let p = g.find(key) ?? return .None
+    .Some(p.list.view_of())
+}
+
+/// Which picture an image shows, by the number in [[Shape.Image]] or [[Job]].
+pub fn Gallery.key_of(g: Gallery, image: u32) -> Option<u64> {
+    for p in g.pictures { if p.raster is .Some(r) && r.image == image { return .Some(p.key) } }
+    .None
+}
+
+/// Whether so many files have come with pictures that it is time for [[Gallery.keep]].
+pub fn Gallery.heavy(g: Gallery) -> bool { g.renderer.heavy() }
+
+/// Width, height and pixels of a file of the simulator's that is a picture, for a host that draws by itself.
+pub fn Gallery.image_rgba(mut g: Gallery, hash: u64) -> Option<(u32, u32, [u8])> {
+    if !g.renderer.bring(hash) { return .None }
+    g.renderer.image_rgba(hash)
+}
+
+// ---- drawing elsewhere ----
+
+/// Says what should be drawn next, the most urgent first, instead of what was said before.
+pub fn Gallery.want(mut g: Gallery, move next: Vec<(u64, f64)>) { g.wanted_next = next }
+
+/// Whether somebody has taken this picture and is not done with it.
+pub fn Gallery.awaited(g: Gallery, key: u64) -> bool { g.taken.any({ t => t.key == key }) }
+
+/// Takes at most `limit` of the pictures that [[Gallery.want]] named, of each only one at a time.
+pub fn Gallery.next_jobs(mut g: Gallery, limit: u64) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for (key, scale) in std.mem.take(mut g.wanted_next) {
+        if out.len() >= limit { break }
+        if g.awaited(key) || g.job is .Some(j) && j.key == key { continue }
+        let i = g.at(key) ?? continue
+        let (w, h, s) = size(g.pictures[i].w, g.pictures[i].h, scale)
+        g.images += 1
+        let t = Taken { id: g.images, key, w: w.to_u32(), h: h.to_u32() }
+        g.taken.push(t)
+        out.push(Job { id: t.id, key, w: t.w, h: t.h, scale: s, list: g.pictures[i].list.clone() })
+    }
+    out
+}
+
+/// Takes in that a job is done, with an image of `w` by `h` pixels. False if nobody waits for it any
+/// more; its image is then in [[Gallery.dropped]].
+pub fn Gallery.complete(mut g: Gallery, id: u32, key: u64, w: u32, h: u32, frame: u64) -> bool {
+    let i = g.taken.find_index({ t => t.id == id && t.key == key }) ?? {
+        // Said twice, it is on the page already.
+        if g.key_of(id).is_none() && !g.dropped.contains(id) { g.dropped.push(id) }
+        return false
+    }
+    let t = g.taken[i]
+    let _ = try g.taken.swap_remove(i)
+    g.put(key, Raster { image: id, w, h, for_w: t.w, for_h: t.h, seen: frame })
+    true
+}
+
+/// Gives a job back undone. Returns its key.
+pub fn Gallery.give_back(mut g: Gallery, id: u32) -> Option<u64> {
+    let i = g.taken.find_index({ t => t.id == id }) ?? return .None
+    let key = g.taken[i].key
+    let _ = try g.taken.swap_remove(i)
+    .Some(key)
 }
 
 pub fn Gallery.len(g: Gallery) -> u64 { g.pictures.len() }
@@ -150,16 +265,17 @@ pub fn Gallery.sharp(g: Gallery, key: u64, scale: f64) -> bool {
     let p = g.find(key) ?? return true
     let (w, h, _) = size(p.w, p.h, scale)
     let r = p.raster ?? return false
-    r.w == w && r.h == h
+    r.for_w == w && r.for_h == h
 }
 
 /// Starts drawing a picture at `scale`. One that cannot be read counts as drawn, and stays blank.
 pub fn Gallery.start(mut g: Gallery, key: u64, scale: f64) {
     let i = g.at(key) ?? return
     let list = draw.decode(g.pictures[i].list) ?? draw.List { width: 1.0, height: 1.0, ops: [] }
+    for h in draw.pictures(list.ops) { let _ = g.renderer.bring(h) }
     let (w, h, s) = size(g.pictures[i].w, g.pictures[i].h, scale)
     g.images += 1
-    g.job = .Some(Job { key, image: g.images, list, scale: s, w, h })
+    g.job = .Some(Drawing { key, image: g.images, list, scale: s, w, h })
 }
 
 /// Draws the next few rows of the picture that was started.
@@ -174,14 +290,20 @@ pub fn Gallery.step(mut g: Gallery, frame: u64) -> Option<Rows> {
     .Some(out)
 }
 
-priv fn Gallery.finish(mut g: Gallery, j: Job, frame: u64) {
-    let i = g.at(j.key) ?? {
-        g.dropped.push(j.image)
+priv fn Gallery.finish(mut g: Gallery, j: Drawing, frame: u64) {
+    let (w, h) = (j.w.to_u32(), j.h.to_u32())
+    g.put(j.key, Raster { image: j.image, w, h, for_w: w, for_h: h, seen: frame })
+}
+
+/// Gives a picture its image, in place of the one it had.
+priv fn Gallery.put(mut g: Gallery, key: u64, made: Raster) {
+    let i = g.at(key) ?? {
+        g.dropped.push(made.image)
         return
     }
     if g.pictures[i].raster is .Some(r) { g.dropped.push(r.image) }
-    g.pictures[i].raster = .Some(Raster { image: j.image, w: j.w.to_u32(), h: j.h.to_u32(), seen: frame })
-    g.trim(frame)
+    g.pictures[i].raster = .Some(made)
+    g.trim(made.seen)
 }
 
 /// Lets go of pixels that have been out of view the longest, beyond what is worth keeping.

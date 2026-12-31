@@ -1,0 +1,419 @@
+/// Masks for whoever paints without us, such as a graphics processor: how much of each pixel letters,
+/// shadows and paths cover, made by the same code that [[Renderer.render]] uses, so that both ways
+/// look the same. Also the exact shape of round corners, and the colors of gradients.
+///
+///     let cache = draw.MaskCache.new()
+///     for e in r.text_masks(op, m, area, mut cache) {
+///         if !e.pixels.is_empty() { atlas.put(e.key, e.w, e.h, e.pixels) }     // not seen before
+///         page.draw(e.key, e.x, e.y, e.color)
+///     }
+///
+/// Matrices lead from the points of an operation to pixels of the page. Colors are `0xRRGGBBAA` as in
+/// a list, not multiplied by alpha; pixels of pictures and ramps are red first and multiplied.
+namespace draw
+
+/// What the caller has already. Masks it holds come without their pixels. The keys are those of one
+/// [[Renderer]]: do not share a cache between several.
+pub struct MaskCache { priv held: Set<u64> }
+
+pub fn MaskCache.new() -> MaskCache { MaskCache { held: Set.new() } }
+pub fn MaskCache.holds(c: MaskCache, key: u64) -> bool { c.held.contains(key) }
+pub fn MaskCache.len(c: MaskCache) -> u64 { c.held.len() }
+/// The caller let go of a mask, or had no room for it: its pixels come again when it is needed.
+pub fn MaskCache.forget(mut c: MaskCache, key: u64) { let _ = c.held.remove(key) }
+pub fn MaskCache.clear(mut c: MaskCache) { c.held = Set.new() }
+
+/// True once for each key: whoever asks makes the pixels.
+priv fn MaskCache.lacks(mut c: MaskCache, key: u64) -> bool { c.held.insert(key) }
+
+/// Something to lay over the page at pixel (x, y).
+pub struct MaskEntry {
+    pub key: u64
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+    /// The color of the letters. For a picture, white with the alpha to fade it by.
+    pub color: u32
+    /// Four bytes for each pixel: an emoji. Otherwise one, how much of the color shows.
+    pub is_rgba: bool
+    /// Empty if the [[MaskCache]] held it.
+    pub pixels: Vec<u8>
+}
+
+/// Adds a number to a key.
+@inline @overflow(wrap)
+priv fn keyed(key: u64, v: u64) -> u64 { (key ^ (key >> 29) ^ v) * 0x9e37_79b9_7f4a_7c15 }
+
+/// Adds a matrix whose result begins at the whole pixel (x, y): moved by whole pixels it is the same.
+priv fn keyed_matrix(key: u64, m: Matrix, x: i32, y: i32) -> u64 {
+    let out = key
+    for v in [m.a, m.b, m.c, m.d, m.x - x.to_f32(), m.y - y.to_f32()] { out = keyed(out, v.to_bits().to_u64()) }
+    out
+}
+
+// The first number of each key, for its kind.
+const LETTERS: u64 = 1
+const LETTER_SHAPE: u64 = 2
+const EMOJI_COPY: u64 = 3
+const EMOJI_TURNED: u64 = 4
+const STAND_IN: u64 = 5
+const SHADE: u64 = 6
+
+/// A letter of a run: its place, its name in the cache of glyphs, and that of its cut.
+@derive(Copy)
+priv struct Member {
+    glyph: Glyph
+    key: u64
+    cut: u64
+}
+
+priv fn state_of(m: Matrix, area: Area) -> State { State { m, x0: area.x, y0: area.y, x1: area.x + area.w, y1: area.y + area.h, alpha: 255, round: false } }
+
+/// What an [[Op.Text]] or [[Op.Glyphs]] puts on the page, in the order to paint it; what does not touch
+/// `area` is left out. Nothing for other operations.
+///
+/// Letters that touch become one mask, or their edges would show as thin lines: see [[beside]].
+/// Letters that are turned or very large are cut to `area`.
+pub fn Renderer.text_masks(mut r: Renderer, op: Op, m: Matrix, area: Area, mut cache: MaskCache) -> Vec<MaskEntry> {
+    let out: Vec<MaskEntry> = []
+    let (color, asked) = match op {
+        .Text { color, size, .. } | .Glyphs { color, size, .. } => (color, size)
+        _ => return out
+    }
+    if (color & 255) == 0 || !(asked > 0.0 && asked < FAR) { return out }
+    trim_caches(mut r)
+    let line: Vec<Placed> = []
+    let (cut, x, y, size) = line_of(mut r, op, mut line) ?? return out
+    if !near(m.moved(x, y)) { return out }
+    let s = state_of(m, area)
+    let small = from_atlas(m, size)
+    let start = m.apply(x, y)
+    let run: Vec<Member> = []
+    for g in line {
+        if g.glyph >= PICTURE {
+            if emoji_mask(mut r, s, g.glyph - PICTURE, x + g.x, y, size * g.by, color, mut cache) is .Some(e) { out.push(e) }
+            continue
+        }
+        if g.glyph >= MISSING {
+            if stand_in_mask(mut r, s, g.glyph - MISSING, x + g.x, y, size, color, mut cache) is .Some(e) { out.push(e) }
+            continue
+        }
+        if !small {
+            if shape_mask(mut r, s, g, cut, size, x, y, color, mut cache) is .Some(e) { out.push(e) }
+            continue
+        }
+        let (glyph, key) = on_line(mut r, g, cut, size, m, start)
+        if glyph.w == 0 { continue }
+        if !run.is_empty() && !touch(run[run.len() - 1].glyph, glyph) { end_run(mut r, s, mut run, color, mut cache, mut out) }
+        run.push(Member { glyph, key, cut: r.cuts[cut_in(g, cut)].name })
+    }
+    end_run(mut r, s, mut run, color, mut cache, mut out)
+    out
+}
+
+/// Whether the boxes of two glyphs share a pixel.
+priv fn touch(a: Glyph, b: Glyph) -> bool { a.left < b.left + b.w && b.left < a.left + a.w && a.top < b.top + b.h && b.top < a.top + a.h }
+
+/// Makes one mask of the letters in `run`, and empties it.
+@overflow(wrap)
+priv fn end_run(mut r: Renderer, s: State, mut run: Vec<Member>, color: u32, mut cache: MaskCache, mut out: Vec<MaskEntry>) {
+    if run.is_empty() { return }
+    let first = run[0].glyph
+    let (x0, y0, x1, y1) = (first.left, first.top, first.left + first.w, first.top + first.h)
+    for g in run {
+        x0 = std.num.min(x0, g.glyph.left)
+        y0 = std.num.min(y0, g.glyph.top)
+        x1 = std.num.max(x1, g.glyph.left + g.glyph.w)
+        y1 = std.num.max(y1, g.glyph.top + g.glyph.h)
+    }
+    if x0 >= s.x1 || y0 >= s.y1 || x1 <= s.x0 || y1 <= s.y0 {
+        run.clear()
+        return
+    }
+    let key = keyed(LETTERS, r.edition)
+    for g in run { for v in [g.cut, g.key, (g.glyph.left - x0).to_u64() << 32 | (g.glyph.top - y0).to_u64()] { key = keyed(key, v) } }
+    let pixels: Vec<u8> = []
+    if cache.lacks(key) {
+        if run.len() == 1 { pixels.push_bytes(r.atlas.view_of()[first.at..first.at + (first.w * first.h).to_u64()]) } else {
+            let width = (x1 - x0).to_u64()
+            pixels = Vec.filled(width * (y1 - y0).to_u64(), 0)
+            for i in 0..run.len() {
+                let g = run[i].glyph
+                // As the letters are painted one after the other in an opaque color.
+                if i > 0 { beside(mut r, g, run[i - 1].glyph, 255) } else {
+                    r.joined.clear()
+                    r.joined.push_bytes(r.atlas.view_of()[g.at..g.at + (g.w * g.h).to_u64()])
+                }
+                let n: u64 = 0
+                for row in 0..g.h.to_u64() {
+                    let at = ((g.top - y0).to_u64() + row) * width + (g.left - x0).to_u64()
+                    for column in 0..g.w.to_u64() {
+                        let more = r.joined[n].to_u32()
+                        n += 1
+                        if more != 0 { pixels[at + column] = (more + by_255(pixels[at + column].to_u32(), 255 - more)).to_u8() }
+                    }
+                }
+            }
+        }
+    }
+    out.push(MaskEntry { key, x: x0, y: y0, w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), color, is_rgba: false, pixels })
+    run.clear()
+}
+
+/// A letter that does not come from the atlas.
+priv fn shape_mask(mut r: Renderer, s: State, g: Placed, cut: u64, size: f32, x: f32, y: f32, color: u32, mut cache: MaskCache) -> Option<MaskEntry> {
+    let to = set_letter(mut r, g, cut, size, s.m, x, y)
+    let (x0, y0, x1, y1) = seen(s, r.outline.bounds(0.0))
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let key = keyed(keyed(LETTER_SHAPE, r.edition), r.cuts[cut_in(g, cut)].name)
+    key = keyed_matrix(keyed(keyed(key, g.glyph.to_u64()), (x1 - x0).to_u64() << 32 | (y1 - y0).to_u64()), to, x0, y0)
+    let pixels: Vec<u8> = []
+    if cache.lacks(key) {
+        r.cells.start(x0, y0, x1, y1)
+        r.outline.fill(mut r.cells)
+        r.cells.sort()
+        cell_bytes(r.cells, mut r.row, mut pixels)
+    }
+    .Some(MaskEntry { key, x: x0, y: y0, w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), color, is_rgba: false, pixels })
+}
+
+priv fn emoji_mask(mut r: Renderer, s: State, g: u32, x: f32, y: f32, room: f32, color: u32, mut cache: MaskCache) -> Option<MaskEntry> {
+    let (hash, left, top, w, h) = emoji_box(mut r, g, x, y, room) ?? return .None
+    let (sx0, sy0, sx1, sy1) = seen(s, s.m.bounds(left, top, w, h))
+    if sx0 >= sx1 || sy0 >= sy1 || !(w > 0.0 && h > 0.0) { return .None }
+    let white = 0xffff_ff00 | (color & 255)
+    let key = keyed(keyed(EMOJI_COPY, r.edition), hash)
+    if copied_box(s.m, left, top, w, h) is .Some((x0, y0, iw, ih)) {
+        key = keyed(keyed(key, iw.to_u64()), ih.to_u64())
+        let pixels: Vec<u8> = []
+        if cache.lacks(key) {
+            let index = sized_for(mut r, hash, iw.to_u64(), ih.to_u64()) ?? return .None
+            pixels.push_bytes(r.sized[index].image.pixels)
+        }
+        return .Some(MaskEntry { key, x: x0, y: y0, w: iw.to_u32(), h: ih.to_u32(), color: white, is_rgba: true, pixels })
+    }
+    let own = Area { x: sx0, y: sy0, w: sx1 - sx0, h: sy1 - sy0 }
+    key = keyed_matrix(keyed(keyed(key, EMOJI_TURNED), own.w.to_u64() << 32 | own.h.to_u64()), s.m.then_inside(Matrix { a: w, b: 0.0, c: 0.0, d: h, x: left, y: top }), sx0, sy0)
+    let pixels: Vec<u8> = []
+    if cache.lacks(key) {
+        pixels = Vec.filled(own.w.to_u64() * own.h.to_u64() * 4, 0)
+        picture(mut r, state_of(s.m, own), left, top, w, h, hash, own, mut pixels)
+    }
+    .Some(MaskEntry { key, x: sx0, y: sy0, w: own.w.to_u32(), h: own.h.to_u32(), color: white, is_rgba: true, pixels })
+}
+
+/// A character that no font has: see [[stand_in]].
+priv fn stand_in_mask(mut r: Renderer, s: State, c: u32, x: f32, y: f32, size: f32, color: u32, mut cache: MaskCache) -> Option<MaskEntry> {
+    // A pixel more on all sides, for edges that are moved to whole ones.
+    let (x0, y0, x1, y1) = seen(s, grown(s.m.bounds(x, y - size * BOX_TOP, size, size * (BOX_TOP + BOX_BOTTOM)), 1.0))
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let own = Area { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    // All that are not blocks look the same.
+    let kind = if block_parts(c) is .Some(_) { c.to_u64() } else { 0 }
+    let key = keyed(keyed(STAND_IN, kind), own.w.to_u64() << 32 | own.h.to_u64())
+    key = keyed_matrix(key, s.m.then_inside(Matrix { a: size, b: 0.0, c: 0.0, d: size, x, y }), x0, y0)
+    let pixels: Vec<u8> = []
+    if cache.lacks(key) {
+        let drawn: Vec<u8> = Vec.filled(own.w.to_u64() * own.h.to_u64() * 4, 0)
+        stand_in(mut r, state_of(s.m, own), c, x, y, size, 0xffff_ffff, own, mut drawn)
+        for i in 0..drawn.len() / 4 { pixels.push(drawn[i * 4 + 3]) }
+    }
+    .Some(MaskEntry { key, x: x0, y: y0, w: own.w.to_u32(), h: own.h.to_u32(), color, is_rgba: false, pixels })
+}
+
+// ---- shadows ----
+
+/// The blurred silhouette of a rounded rectangle, with the middle taken out of large ones: column
+/// `cut_x` and row `cut_y` repeat until the full size is reached. Shapes of all sizes with the same
+/// corners and blur then share one mask.
+pub struct ShadowMask {
+    pub key: u64
+    pub w: u32
+    pub h: u32
+    /// How far the shadow reaches past the shape, in pixels of the mask.
+    pub pad: i32
+    /// From every edge this many pixels are never stretched; for a side of less than twice that, half
+    /// of the side. That is the same as `cut_x` and `cut_y`.
+    pub corner: i32
+    pub cut_x: i32
+    pub cut_y: i32
+    /// One byte for each pixel, or empty if the [[MaskCache]] held it.
+    pub alpha: Vec<u8>
+    pub color: u32
+    /// The size of the whole shadow in pixels of the mask, and from those, counted from its top left,
+    /// to the page.
+    pub full_w: f32
+    pub full_h: f32
+    pub to: Matrix
+}
+
+/// The mask of an [[Op.Shadow]]. None for other operations, if nothing shows, and if it is blurred by
+/// less than [[SHARP_SHADOW]] pixels: then it is an [[Op.Rect]] of the same size, radius and color.
+pub fn Renderer.shadow_mask(mut r: Renderer, op: Op, m: Matrix, mut cache: MaskCache) -> Option<ShadowMask> {
+    let .Shadow { x, y, w, h, radius, blur, color } = op else { return .None }
+    if (color & 255) == 0 { return .None }
+    let c = cast(m, x, y, w, h, radius, blur) ?? return .None
+    let corner = bend(c.w, c.h, c.radius)
+    let (sw, sh) = (without_middle(c.w, corner, c.sigma), without_middle(c.h, corner, c.sigma))
+    let key = SHADE
+    for v in [sw, sh, c.radius, c.sigma] { key = keyed(key, v.to_bits().to_u64()) }
+    let pad = shadow_reach(c.sigma)
+    let (kept_w, kept_h) = (sw.to_i32() + 2 * pad, sh.to_i32() + 2 * pad)
+    let alpha: Vec<u8> = []
+    if cache.lacks(key) {
+        let index = shade_for(mut r, c.w, c.h, c.radius, c.sigma)
+        alpha.push_bytes(r.shades[index].cover)
+    }
+    let room = 2.0 * pad.to_f32()
+    .Some(ShadowMask {
+        key, w: kept_w.to_u32(), h: kept_h.to_u32(), pad, corner: std.num.max(kept_w, kept_h) / 2, cut_x: kept_w / 2, cut_y: kept_h / 2
+        alpha, color, full_w: c.w + room, full_h: c.h + room, to: c.to
+    })
+}
+
+// ---- paths ----
+
+/// How much a path covers of `w × h` pixels from (x, y) on, one byte for each. Empty if of none.
+pub struct PathMask {
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+    pub alpha: Vec<u8>
+}
+
+/// No page is larger; what a path does further away is cut off.
+const PAGES: Area = Area { x: -8192, y: -8192, w: 16384, h: 16384 }
+
+/// The area inside a path, or that of a line along it, for `transform` drawn at `scale` pixels for each
+/// point. `even_odd` counts only without a line. For the line of an [[Op.Path]], see [[plain_line]].
+///
+/// Of a path much larger than the page this makes all: [[Renderer.path_mask]] stops at the border.
+pub fn rasterize_path_mask(path: [f32], stroke: Option<Line>, even_odd: bool, scale: f32, transform: Matrix) -> PathMask {
+    let cells = Cells.new()
+    let outline = Outline.new()
+    let edge = Outline.new()
+    let row: Vec<Span> = []
+    mask_of(path, stroke, even_odd, Matrix.scale(scale).then_inside(transform), PAGES, mut cells, mut outline, mut edge, mut row)
+}
+
+/// The same for the pixels of `area` only, with a matrix that leads to pixels.
+pub fn Renderer.path_mask(mut r: Renderer, path: [f32], stroke: Option<Line>, even_odd: bool, m: Matrix, area: Area) -> PathMask {
+    mask_of(path, stroke, even_odd, m, area, mut r.cells, mut r.outline, mut r.edge, mut r.row)
+}
+
+priv fn mask_of(path: [f32], stroke: Option<Line>, even_odd: bool, m: Matrix, area: Area, mut cells: Cells, mut outline: Outline, mut edge: Outline, mut row: Vec<Span>) -> PathMask {
+    let out = PathMask { x: 0, y: 0, w: 0, h: 0, alpha: [] }
+    if stroke is .Some(line) { if !line_edge(path, line, m, mut outline, mut edge) { return out } } else { outline.set(path, m) }
+    let b = if stroke is .Some(_) { edge.bounds(0.0) } else { outline.bounds(0.0) }
+    let (x0, y0, x1, y1) = seen(state_of(m, area), b)
+    if x0 >= x1 || y0 >= y1 { return out }
+    cells.start(x0, y0, x1, y1)
+    if stroke is .Some(_) { edge.fill(mut cells) } else {
+        cells.even_odd = even_odd
+        outline.fill(mut cells)
+    }
+    cells.sort()
+    cell_bytes(cells, mut row, mut out.alpha)
+    out.x = x0
+    out.y = y0
+    out.w = (x1 - x0).to_u32()
+    out.h = (y1 - y0).to_u32()
+    out
+}
+
+// ---- colors ----
+
+/// `len` pixels from the first stop at 0 to the last at 1, both included, as gradients use them: red in
+/// the lowest byte, multiplied by alpha. With a `len` of [[RAMP_STEPS]] they are the very same.
+pub fn bake_gradient_ramp(stops: [Stop], mixing: u32, len: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !stops.is_empty() && len > 0 { ramp_into(mut out, stops, mixing, len) }
+    out
+}
+
+/// Width, height and pixels of a picture the renderer has.
+pub fn Renderer.image_rgba(r: Renderer, hash: u64) -> Option<(u32, u32, [u8])> {
+    let m = r.images.get_view(hash) ?? return .None
+    .Some((m.w.to_u32(), m.h.to_u32(), m.pixels.view_of()))
+}
+
+// ---- round corners ----
+
+/// How far from the corner, in radiuses, a side with enough room begins to bend.
+pub const CORNER_REACH: f32 = 1.0 + EASE
+
+/// A rounded rectangle to measure distances to: the same shape as [[add_rounded]] makes.
+pub struct Squircle {
+    /// Its top left quarter, from the middle of the top to that of the left side.
+    priv points: Vec<Point>
+    priv half_w: f32
+    priv half_h: f32
+}
+
+pub fn Squircle.new(w: f32, h: f32, radius: f32) -> Squircle {
+    let half_w = std.num.max(w, 0.0) / 2.0
+    let half_h = std.num.max(h, 0.0) / 2.0
+    let points: Vec<Point> = [Point { x: half_w, y: 0.0 }]
+    let b = bend_of(half_w * 2.0, half_h * 2.0, std.num.max(radius, 0.0))
+    // Finer than any picture of it: a radius counts a thousand pixels.
+    if b.r > 0.0 { points.append_copy(corner_points(b, 1024.0 / b.r)) } else { points.push(Point { x: 0.0, y: 0.0 }) }
+    points.push(Point { x: 0.0, y: half_h })
+    Squircle { points, half_w, half_h }
+}
+
+/// How far a point, counted from the top left of the rectangle, is from its edge: less than 0 inside.
+pub fn Squircle.distance(s: Squircle, x: f32, y: f32) -> f32 {
+    // All quarters are the same.
+    let u = s.half_w - (x - s.half_w).abs()
+    let v = s.half_h - (y - s.half_h).abs()
+    let near = f32.from_bits(0x7f80_0000)
+    let inside = false
+    for i in 1..s.points.len() {
+        let (a, b) = (s.points[i - 1], s.points[i])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let long = dx * dx + dy * dy
+        let t = if long > 0.0 { std.num.clamp(((u - a.x) * dx + (v - a.y) * dy) / long, 0.0, 1.0) } else { 0.0 }
+        let (ex, ey) = (u - a.x - dx * t, v - a.y - dy * t)
+        near = std.num.min(near, ex * ex + ey * ey)
+        if (a.y < v) != (b.y < v) && a.x + (v - a.y) / dy * dx < u { inside = !inside }
+    }
+    if inside { -near.sqrt() } else { near.sqrt() }
+}
+
+/// The bend of a corner at (0, 0) with sides to the right and down, from the one to the other.
+priv fn corner_points(b: Bend, fine: f32) -> Vec<Point> {
+    let path: Vec<f32> = [
+        MOVE, b.level[0], 0.0, CURVE, b.level[1], 0.0, b.level[2], b.off, b.turn[0], b.turn[1]
+        CURVE, b.turn[2], b.turn[3], b.turn[3], b.turn[2], b.turn[1], b.turn[0]
+        CURVE, b.off, b.upright[2], 0.0, b.upright[1], 0.0, b.upright[0]
+    ]
+    let o = Outline.new()
+    o.set(path, Matrix.scale(fine))
+    [Point { x: p.x / fine, y: p.y / fine } for p in o.points]
+}
+
+/// The corner of a large rectangle as the points that are drawn for a radius of `r` pixels, from
+/// (r · [[CORNER_REACH]], 0) to (0, r · [[CORNER_REACH]]); the corner itself is (0, 0).
+pub fn squircle_corner_points(r: f32) -> Vec<Point> {
+    if !(r > 0.0) { return [Point { x: 0.0, y: 0.0 }] }
+    corner_points(bend_of(r * 8.0, r * 8.0, r), 1.0)
+}
+
+/// How far a point is from the edge of a rounded rectangle at (0, 0): less than 0 inside. For many
+/// points of the same one, keep a [[Squircle]].
+pub fn squircle_sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 { Squircle.new(w, h, r).distance(x, y) }
+
+/// The same for a corner at (0, 0) of a large rectangle, everything in radiuses.
+pub fn squircle_corner_sdf(u: f32, v: f32) -> f32 { Squircle.new(8.0, 8.0, 1.0).distance(u, v) }
+
+/// [[squircle_corner_sdf]] for `n × n` points, row by row: the first is at (0, 0) and the last at
+/// ([[CORNER_REACH]], [[CORNER_REACH]]), each on the middle of its pixel of a texture.
+pub fn squircle_corner_lut(n: u64) -> Vec<f32> {
+    let s = Squircle.new(8.0, 8.0, 1.0)
+    let step = CORNER_REACH / (std.num.max(n, 2) - 1).to_f32()
+    let out: Vec<f32> = []
+    for j in 0..n { for i in 0..n { out.push(s.distance(i.to_f32() * step, j.to_f32() * step)) } }
+    out
+}
