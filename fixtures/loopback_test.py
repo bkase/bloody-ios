@@ -343,7 +343,8 @@ def a_web_view_shows_its_pages_and_follows_their_links():
         phone = d.launch()
         phone.act(phones.advance(500))
         log = phone.metrics()["log_text"]
-        check("may it open /pages/article\nstarted\narrived\nfinished /pages/article, 'An article', back 0\nlinks 1" in log, f"the app heard {log!r}")
+        check("may it open /pages/article\nstarted\narrived\nfinished /pages/article, 'An article', back 0\n" in log and "links 1\n" in log, f"the app heard {log!r}")
+        check("covered 40 and 30, at -40\n" in log and "another app has it: 0\n" in log, f"the app heard {log!r}")
         check([p for p, _ in s.asked][:1] == ["/pages/article"] and {"/pages/look.css", "/pages/words"} <= {p for p, _ in s.asked}, f"the server was asked for {s.asked}")
         nodes = phone.tree()["nodes"]
         said = " ".join(n["label"] for n in nodes)
