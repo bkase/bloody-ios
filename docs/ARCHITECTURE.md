@@ -303,6 +303,7 @@ compared with what the driver of a Linux machine draws.
 | `kit_samples.blood` | Core Media's buffers and samples | nothing yet (`samples`) |
 | `kit_ml*.blood`, `kit_vision.blood` | Core ML and Vision | a Mac (`fixtures/ml`) |
 | `kit_pencil.blood` | PencilKit; its data format is our own | nothing yet (`uikit_pencil`, `uikit_picker`) |
+| `kit_speech.blood` | `SpeechAnalyzer`, transcribers, languages: none is installed | nothing yet; its functions are called in unit tests |
 
 ## Web pages (`kit_pages.blood`, `js_*.blood`, `css_*.blood`, `web_*.blood`)
 
