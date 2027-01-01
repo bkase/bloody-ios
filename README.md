@@ -1,26 +1,30 @@
 <div align="center">
 
-<img src="assets/avatar.png" width="160" height="160" alt="A vampire bat whose body and wings are phones">
+<a href="https://vamp.build"><img src="docs/pictures/launch.jpg" width="100%" alt="vamp: a vampire bat made of phones, in a crimson cave full of sleeping phones"></a>
 
 # vamp
 
-**Run a compiled mobile app on Linux or macOS (arm64). Fork it 3,000 times. See every copy on one infinite canvas.**
+**Run compiled iPhone apps on Linux or Mac, fast. Built in Blood.**
+
+Fork a running app 3,000 times. See every copy on one infinite canvas. Go hunt a bug.
+
+### [Get early access at vamp.build](https://vamp.build)
 
 [Try it](#try-it) · [What runs](#what-runs) · [Compatibility & limits](#compatibility--limits) · [How it works](#how-it-works) · [Docs](#docs)
 
 </div>
-
-![69 live copies of one app on the canvas, each on a different screen it found by itself](docs/pictures/explore.png)
-
-<p align="center"><sub>One app exploring itself. Every phone is a live process you can tap in, inspect and fork again.</sub></p>
 
 vamp runs the app that `xcodebuild` made, unmodified, on **Linux (arm64)** or **macOS (Apple Silicon)**.
 Its arm64 machine code runs natively on the CPU. Everything it calls (libSystem, the Objective-C and Swift
 runtimes, Foundation, UIKit, SwiftUI and more) is written from scratch here, in
 [Blood](https://github.com/anomalyco/blood). No Mac, no Xcode and no Apple code are needed at run time.
 
-We saw the [Peach](https://peachsim.com/why) announcement and wanted to know how far we could get by
-building the idea ourselves. This is an independent project with no connection to Peach or Apple.
+- **[Fork everything](#fork-everything):** copy a running app in well under a millisecond, thousands of times.
+- **[One infinite canvas](#one-infinite-canvas):** every copy is live. Tap it, inspect it, fork it again.
+- **[A native window on your Mac](#a-native-window-on-your-mac):** hundreds of copies side by side, drawn with Metal at up to 120 Hz.
+- **[Fast end-to-end tests](#end-to-end-tests-45-times-faster):** 45 times faster on a real open-source suite.
+- **[Bug hunting](#lets-hunt-a-bug):** state a rule, change the timing in every fork, replay what breaks.
+- **[Hot reload](#hot-reload-that-keeps-its-place)** that keeps every phone where it was.
 
 ## Fork everything
 
@@ -37,6 +41,54 @@ One end-to-end test of the Tasks app, played in 3,000 live copies at once:
 | Memory | about 1.4 MB per copy |
 
 <sub>Measured on an NVIDIA GB10 (arm64, 128 GB), limited to 8 cores. The command is [below](#play-it-in-thousands-of-copies).</sub>
+
+## One infinite canvas
+
+![69 live copies of one app on the canvas, each on a different screen it found by itself](docs/pictures/explore.png)
+
+One app exploring itself. Every phone is a live process you can tap in, inspect and fork again. The canvas runs in a
+browser, so the phones can be on another machine.
+
+## A native window on your Mac
+
+![One app in hundreds of live copies side by side in the Mac window, each in a different state](docs/pictures/mac-window.jpg)
+
+The same canvas in a window of its own, drawn by your Mac's graphics processor. Try something different in each copy.
+
+<sub>On an M4 Max with 1,201 live phones, 300 of them busy and the canvas moving, the median time between frames was 8.33 ms,
+which is 120 Hz. With nearly idle phones we measured about 60 Hz. [How to open it](#in-a-window-of-your-mac).</sub>
+
+## End-to-end tests, 45 times faster
+
+On a real open-source app's end-to-end suite, hundreds of UI tests:
+
+| | |
+|---|---|
+| One Apple Simulator | about 3.5 hours (estimated) |
+| vamp, with forks | **4 min 36 s** |
+
+Tests that begin the same way share their beginning: do it once, then fork a live phone for each test. Time is virtual, so nothing
+waits for an animation.
+
+<sub>The suite was ported to [`nav`](nav), our language for tests. 538 of its 575 cases passed in that run; the time does not
+mean that all did. Measured with 28 workers on one Linux arm64 machine, without 11 s of warm-up. Compiled XCTest bundles [run too](#run-its-tests), less quickly.</sub>
+
+## Let's hunt a bug
+
+Forks this cheap make new ways of testing practical. Say what must always hold, fork the moment before it matters, and change the
+timing in every copy.
+
+> One tap on Pay, one charge: **□ (charges ≤ taps)**
+
+![A coffee app with $20.00 before Pay; beside it a copy that ends with $15.00 and one charge, and one with $10.00 and two charges](docs/pictures/hunt.jpg)
+
+Here is a small coffee app of ours with a common mistake in it: when the bank is slow to answer, the app asks again. Of 120 copies,
+each with a bank and a timing of its own, 2 were charged twice. Forked from the same moment with the same timing, both
+did it again in 10 of 10 replays.
+
+In [`nav`](nav) you write such rules as [laws](#write-tests-that-fork) that are checked after every step.
+[Twins](#write-tests-that-fork) repeat a test with a disruption after each one, and
+[the explorer](#find-every-screen) goes looking by itself.
 
 ## Hot reload that keeps its place
 
@@ -152,6 +204,18 @@ set `VAMP_BIN` to its path for tests.
 Open the address it prints. Tap in the phone, press `F` to fork it, `E` to let it explore itself, `I` to
 inspect and `?` for the rest. To run an app of yours, build it with `xcodebuild -sdk iphonesimulator`, copy
 the `.app` over and give its path instead.
+
+### In a window of your Mac
+
+`vamp-gpu` shows the canvas of a running `vamp serve` in a native window. It is not in the prebuilt downloads yet, so build it in a clone:
+
+```sh
+blood build vamp_gpu.main -o build/vamp-gpu
+./build/vamp serve fixtures/swiftui/Shapes/release/Shapes.app      # in one terminal
+./build/vamp-gpu                                                 # in another
+```
+
+It connects to `ws://127.0.0.1:8123/ws`; give another address if `serve` prints one.
 
 > [!WARNING]
 > **An app runs with your rights.** This is no sandbox: the app's code runs natively in a process of yours.
@@ -275,7 +339,7 @@ flowchart LR
 - **No emulator.** vamp routes each system function the app imports to our implementation, using Apple's binary interface.
 - **All state lives in the app's own memory**, ours included. That is why an ordinary `fork()` copies a whole
   phone, and why a copy costs only the pages it writes to.
-- **Phones never draw pixels.** They send what is on the screen as a list, and the browser draws it.
+- **Phones never draw pixels.** They send what is on the screen as a list, and the browser or the Mac's graphics processor draws it.
 - **It is all Blood**: simulator, renderer and canvas, apart from a small JavaScript shim for the browser and
   helper scripts for tests.
 
@@ -289,6 +353,7 @@ The prebuilt binaries need no Blood toolchain to run.
 | [`nav`](nav), [`nav_sim`](nav_sim), [`nav_ui`](nav_ui), [`examples`](examples) | The language for tests, and the phones it drives |
 | [`draw`](draw) | Fonts, display lists and turning them into pixels |
 | [`viewer`](viewer), [`web`](web) | The canvas and its page |
+| [`paint`](paint), [`gpu_host`](gpu_host) | The canvas drawn with Metal, in a window of the Mac's own |
 | [`fixtures`](fixtures) | Test apps with their source, some of them compiled, and what they should print |
 
 ## Compatibility & Limits
@@ -335,10 +400,12 @@ compatibility is reached; [CONTRIBUTING.md](CONTRIBUTING.md) has the rules for c
 [Apache 2.0](LICENSE) covers everything written here. See [NOTICE](NOTICE) for third-party open data and font
 attributions (SCOWL, Unicode 16.0, and the open fonts in [`fonts`](fonts) and [`fixtures/fonts`](fixtures/fonts)),
 and [SECURITY.md](SECURITY.md) for guidance on sandboxing untrusted apps.
-macOS, Xcode, SwiftUI and UIKit are trademarks of Apple Inc.
+iPhone, Mac, macOS, Metal, Xcode, SwiftUI and UIKit are trademarks of Apple Inc. This is an independent project with no connection to Apple.
 
-## Managed CI & Design Partners
+## Get early access
 
-Everything here is Apache 2.0 and stays so. If your mobile team or your agent or RL pipeline spends too much on Mac CI and
-you want to pilot managed exploration on Linux arm64, deterministic replays or priority coverage of a framework, run
-`vamp missing YourApp.app` and [open an issue](https://github.com/bkase/vamp/issues) with what it lists, or reach out.
+Everything here is Apache 2.0 and stays so. We are also building services on top of it: fast CI on Linux arm64, and bug hunts that run
+for you. **[Sign up at vamp.build](https://vamp.build)**, or fork it right here.
+
+Does your app need something that is not there yet? Run `vamp missing YourApp.app` and
+[open an issue](https://github.com/bkase/vamp/issues) with what it lists.
