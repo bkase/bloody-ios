@@ -20,14 +20,24 @@ accept=no
 if [ "${1:-}" = --accept ]; then accept=yes; shift; fi
 if [ $# = 0 ]; then set -- $(cd "$here" && find . -maxdepth 1 -name '*.expected' | sed 's|^\./||; s|\.expected$||' | sort); fi
 
-# Runs an app once: its output, then how it ended. Where an object lies is nobody's business.
+# Some versions of macOS ship Perl but no timeout.
+run_with_limit() {
+    if command -v timeout >/dev/null; then
+        timeout 30 "$@"
+    else
+        perl -e 'alarm 30; exec @ARGV or die $!' "$@"
+    fi
+}
+
+# Collect the app's output and exit status. Ignore heap addresses on both hosts.
+# world.HEAP starts at 0x30_0000_0000 on Linux and 0xa0_0000_0000 on macOS.
 once() { # app, arguments
     app="build/guests/$1"
     [ -d "$root/$app.app" ] && app="$app.app"
     peer=$(sed -n "s|^// peer: |$here/|p" "$here/$1.m" 2>/dev/null)
     how=${RUN-build/vamp run}
     grep -q '^// tests: ' "$here/$1.m" 2>/dev/null && how="build/vamp xctest build/guests"
-    { cd "$root" && timeout 30 ${peer:+python3 -I "$peer"} $how "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x30[0-9a-f]\{8\}/0x…/g'
+    { cd "$root" && run_with_limit ${peer:+python3 -I "$peer"} $how "$app${ENDING-}" $2 </dev/null 2>&1; echo "exit $?"; } | sed 's/0x[3a]0[0-9a-f]\{8\}/0x…/g'
 }
 
 run() {
@@ -37,7 +47,7 @@ run() {
     if [ -n "$most" ]; then
         how=${RUN-build/vamp run}
     grep -q '^// tests: ' "$here/$1.m" 2>/dev/null && how="build/vamp xctest build/guests"
-    { cd "$root" && timeout 30 build/vamp explore "build/guests/$1" --screens "$most" </dev/null 2>&1; echo "exit $?"; } | grep -v ' is at http\|^each try' | sed 's/ in [0-9]* ms.*//'
+    { cd "$root" && run_with_limit build/vamp explore "build/guests/$1" --screens "$most" </dev/null 2>&1; echo "exit $?"; } | grep -v ' is at http\|^each try' | sed 's/ in [0-9]* ms.*//'
     elif grep -q '^// args: ' "$source"; then
         grep '^// args: ' "$source" | sed 's|^// args: ||' | while read -r args; do
             echo "-- $args"

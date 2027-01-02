@@ -1,7 +1,9 @@
 """Uses the canvas like a person would, in a real browser against the fake simulator, and checks
 what the simulator was told. Leaves screenshots to look at.
 
-    sh web/build.sh && python3 -I web/test/run.py [folder for screenshots]"""
+    sh web/build.sh && python3 -I web/test/run.py [folder for screenshots]
+
+Modified to check the contents of a rendered phone."""
 import json, math, os, subprocess, sys, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,8 +130,13 @@ def main(b):
     check("the first phone is watched", received() == [{"kind": "watch", "node": 1, "on": True}])
     shot("01-start")
 
-    # Touching the app.
     v = View(*ONE)
+    # An unreadable list still has a size and accepts touches. Look inside the blue button.
+    x, y = v.page(40, 355)
+    color = b.run(f"Array.from(document.querySelector('canvas').getContext('2d').getImageData({x}, {y}, 1, 1).data)")
+    check("the counter is drawn", color == [0, 122, 255, 255], color)
+
+    # Touching the app.
     b.click(*v.page(107, 355))
     e = received("event")
     check("a tap arrives in app points", [m["event"] for m in e] == ["down", "up"] and all(near((m["x"], m["y"]), (107, 355)) for m in e), e)

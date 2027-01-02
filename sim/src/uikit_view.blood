@@ -1,5 +1,7 @@
+/// Modified to deliver appearance callbacks to independently embedded controller views.
 /// UIResponder and UIView. A view is an object of the app's; what shows is its CALayer, whose
 /// record in `layer.blood` is the only place its position and looks are kept.
+/// Modified to keep pending property updates and their Observation watches on the view.
 namespace uikit
 
 pub const V_LAYER: u64 = 8
@@ -62,10 +64,11 @@ const V_ADJUSTS: u64 = 368
 const V_TRAITED: u64 = 376
 /// The last few answers for the constraints that are solved from this view: see [[solved]].
 const V_SOLVED: u64 = 384
+const V_PROPERTY_WATCH: u64 = 392
 pub const V_BYTES: u64 = 400
 
 const NEEDS_LAYOUT: u64 = 1
-/// Something below needs layout, constraints or the safe area looked at.
+/// Something below needs properties, layout, constraints or the safe area looked at.
 const CHILD_NEEDS: u64 = 2
 const NEEDS_DISPLAY: u64 = 4
 const CHILD_DISPLAY: u64 = 8
@@ -101,6 +104,9 @@ const LAYING: u64 = 524288
 const HAD_BACK: u64 = 2097152
 /// It has been in a window: see [[enters]].
 const HAS_ENTERED: u64 = 1048576
+/// A view and its controller share one request, independent of layout.
+const NEEDS_PROPERTIES: u64 = 1 << 22
+const UPDATING_PROPERTIES: u64 = 1 << 23
 
 /// What a view is to us, whatever class the app made from it.
 const VIEW: u64 = 0
@@ -184,14 +190,15 @@ const NO_METRIC: f64 = -1.0
 pub enum ViewFn {
     Describe, Init, InitPlain, InitCoder, Dealloc, LayerClass, Layer, Frame, SetFrame, Bounds, SetBounds, Center, SetCenter, Transform, SetTransform,
     Super, Subs, Window, Add, InsertAt, InsertAbove, InsertBelow, Remove, Front, Back, Exchange, Descends, WithTag, NeedsLayout, LayoutNow, LayoutSubs,
-    NeedsDisplay, Nothing, Fits, FitNow, Intrinsic, BackColor, SetBackColor, Alpha, SetAlpha, Hidden, SetHidden, Clips, SetClips, Tint, SetTint, TintMode, SetTintMode,
+    NeedsProperties, PropertiesNow, PropertiesChanged, NeedsDisplay, Nothing, Fits, FitNow, Intrinsic, BackColor, SetBackColor, Alpha, SetAlpha, Hidden, SetHidden, Clips, SetClips, Tint, SetTint, TintMode, SetTintMode,
     HitTest, HeardAt, Inside, PointTo, PointFrom, RectTo, RectFrom, GestureAdd, GestureRemove, Gestures, SetGestures, Style, SetStyle, Next, Traits, Snapshot, DrawHere,
     IsFirst, Become, Resign, Yes, No, Direction, DirectionOf,
     TouchUp, EndEditing, CanPerform, Follow, Undo, UndoHere,
     EffectInit, EffectContent, EffectNew, VibrantNew, VibrantPlain, VibrantWidget, EffectCopy, EffectSame
 }
 
-const VIEW_TABLE: [(str, ViewFn); 110] = [
+const VIEW_TABLE: [(str, ViewFn); 113] = [
+    ("", .PropertiesChanged)
     ("-[UIView initWithFrame:]", .Init)
     ("-[UIView init]", .InitPlain)
     ("-[UIView initWithCoder:]", .InitCoder)
@@ -234,7 +241,9 @@ const VIEW_TABLE: [(str, ViewFn); 110] = [
     ("-[UIView layoutMarginsDidChange]", .Nothing)
     ("-[UIView safeAreaInsetsDidChange]", .Nothing)
     ("-[UIView traitCollectionDidChange:]", .Nothing)
-    ("-[UIView setNeedsUpdateProperties]", .NeedsLayout)
+    ("-[UIView setNeedsUpdateProperties]", .NeedsProperties)
+    ("-[UIView updatePropertiesIfNeeded]", .PropertiesNow)
+    ("-[UIView updateProperties]", .Nothing)
     ("-[UIView encodeWithCoder:]", .Nothing)
     ("-[UIView prepareForInterfaceBuilder]", .Nothing)
     ("-[UIView addMotionEffect:]", .Nothing)
@@ -391,7 +400,7 @@ priv fn start_view(v: u64, r: geo.Rect) needs { guest.App } {
     k.w64(l + graphics.L_VIEW, v)
     graphics.own(l, v)
     k.w64(record_of(v) + layer.NAME, objc.name_at(cls))
-    k.w64(v + V_FLAGS, NEEDS_LAYOUT | NEEDS_DISPLAY | CHECK_SAFE)
+    k.w64(v + V_FLAGS, NEEDS_PROPERTIES | NEEDS_LAYOUT | NEEDS_DISPLAY | CHECK_SAFE)
     if overrides(v, "UIView", "drawRect:") || graphics.draws_view(l, v) { mark(v, DRAWS) }
     k.w64(v + V_USER, if kind == LABEL || kind == IMAGE { 0 } else { 1 })
     k.w64(v + V_RESIZES, 1)
@@ -427,6 +436,7 @@ priv fn start_kind(v: u64, kind: u64) needs { guest.App } {
 }
 
 priv fn dealloc_view(v: u64) needs { guest.App } {
+    swift.observation.cancel(k.r64(v + V_PROPERTY_WATCH))
     if k.r64(FOCUS) == v { k.w64(FOCUS, 0) }
     let _ = seq.remove(MOVING, v)
     forget_touches(v)
@@ -452,6 +462,33 @@ priv fn dealloc_view(v: u64) needs { guest.App } {
 }
 
 // ---- the tree ----
+
+/// A controller whose view was embedded on its own, as with a hosting view added in
+/// viewDidLoad. No parent controller will forward appearance callbacks to it.
+priv fn independent_controller(v: u64, window: u64) -> u64 needs { std.Unsafe } {
+    let c = k.r64(v + V_CONTROLLER)
+    if c == 0 || k.r64(c + W_PARENT) != 0 || k.r64(c + W_PRESENTING) != 0 || k.r64(window + WN_ROOT) == c { 0 } else { c }
+}
+
+/// A window change can come from a move of the whole subtree, including reparenting.
+priv fn moved_to_window(v: u64, was: u64, window: u64) needs { guest.App } {
+    if window != 0 {
+        wear(v)
+        let c = independent_controller(v, window)
+        if c != 0 && !is_hidden(window) && !in_sight(c) && !is_going(c) {
+            will_come(c, false)
+            did_show_later(c, 0)
+        }
+    }
+    let _ = guest.tell(v, "didMoveToWindow", [])
+    if window == 0 && was != 0 {
+        let c = independent_controller(v, was)
+        if c != 0 && in_sight(c) && window_of(v) == 0 {
+            will_show(c, false, false)
+            did_show(c, false)
+        }
+    }
+}
 
 /// Puts a view into another at an index, counting from the back.
 pub fn insert_view(parent: u64, v: u64, index: u64) needs { guest.App } {
@@ -481,13 +518,12 @@ pub fn insert_view(parent: u64, v: u64, index: u64) needs { guest.App } {
     mark(v, CHECK_SAFE)
     if has(parent, LAYING) { wants(parent, 0, CHILD_NEEDS) } else { needs_layout(parent) }
     // Whatever was waiting below is now part of this tree.
-    if has(v, NEEDS_LAYOUT | CHILD_NEEDS | SCOPE_DIRTY | CHECK_SAFE | NEEDS_CONSTRAINTS) { wants(v, 0, CHILD_NEEDS) }
+    if has(v, ANY_LAYOUT) { wants(v, 0, CHILD_NEEDS) }
     if has(v, NEEDS_DISPLAY | CHILD_DISPLAY) { wants(v, 0, CHILD_DISPLAY) }
     if has(v, AUTO) { scope_changed(v) }
     let _ = guest.tell(parent, "didAddSubview:", [v])
     if was != window && window != 0 { each_view(v) { x => if !has(x, HAS_ENTERED) { enters(x) } } }
-    if was != window { each_view(v) { x => if window != 0 { wear(x) }
-        let _ = guest.tell(x, "didMoveToWindow", []) } }
+    if was != window { each_view(v) { x => moved_to_window(x, was, window) } }
     let _ = guest.tell(v, "didMoveToSuperview", [])
 }
 /// A view is in a window for the first time. It hears of the traits there, as it knew none before, and
@@ -567,7 +603,7 @@ pub fn remove_view(v: u64) needs { guest.App } {
     if kind_of(parent) == STACK { stack_lost(parent, v) }
     detach(v)
     needs_layout(parent)
-    if window != 0 { each_view(v) { x => let _ = guest.tell(x, "didMoveToWindow", []) } }
+    if window != 0 { each_view(v) { x => moved_to_window(x, window, 0) } }
     let _ = guest.tell(v, "didMoveToSuperview", [])
     objc.release(v)
 }
@@ -1051,6 +1087,12 @@ priv fn view_call(index: u64, f: frame.Frame) needs { guest.App } {
             f.ret(found)
         }
         .NeedsLayout => needs_layout(v)
+        .NeedsProperties => wants(v, NEEDS_PROPERTIES, CHILD_NEEDS)
+        .PropertiesNow => properties_now(v)
+        .PropertiesChanged => {
+            k.w64(v + V_PROPERTY_WATCH, 0)
+            wants(v, NEEDS_PROPERTIES, CHILD_NEEDS)
+        }
         .LayoutNow => {
             begin_steps()
             layout_now(v)
