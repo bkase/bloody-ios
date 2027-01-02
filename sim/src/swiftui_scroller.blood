@@ -66,12 +66,12 @@ const ROOM: u64 = 376
 const TURNS: u64 = 392
 /// What [[swiftui.pulls]] knows of `refreshable`.
 pub const PULL: u64 = 400
-/// How fast the finger was in the last steps but one and two, across and down, and how many steps
-/// there have been.
-const STEPS: u64 = PULL + swiftui.pulls.BYTES
-const COUNT: u64 = STEPS + 32
+/// The last movement and the previous pan velocity, in points per second.
+const STEP: u64 = PULL + swiftui.pulls.BYTES
+const PRIOR: u64 = STEP + 16
+const SAMPLED: u64 = PRIOR + 16
 /// The app has not been told of the phase it is in.
-const UNTOLD: u64 = COUNT + 8
+const UNTOLD: u64 = SAMPLED + 8
 /// How far it can be scrolled down whatever the length of its content: past the field of a search
 /// that hides.
 const HIDES: u64 = UNTOLD + 8
@@ -125,9 +125,6 @@ pub fn number(p: Phase) -> u64 {
 
 /// A finger that has moved this far is scrolling.
 const SLOP: f64 = 10.0
-/// Points per second below which a finger that goes up leaves the content where it is. Apple's has
-/// been seen to stop at 200 and to glide on at 260.
-const LEAST_SPEED: f64 = 230.0
 
 pub const ACROSS: u64 = 0
 pub const DOWN: u64 = 1
@@ -526,14 +523,8 @@ priv fn begin(i: u64, t: swiftui.touch.Touch) needs { guest.App } {
     }
     geo.write_point(s + FROM, place)
     geo.write_point(s + BEGAN, geo.read_point(s + OFFSET))
-    // The finger was already on its way when this became certain: the content goes with it from
-    // where it was about half a step ago.
-    let before = geo.read_point(s + LAST)
-    geo.write_point(s + START, geo.point(before.x + (t.x - before.x) * HELD_FROM, before.y + (t.y - before.y) * HELD_FROM))
-    geo.write_point(s + LAST, geo.point(t.x, t.y))
-    geo.write_point(s + SPEED, geo.point(0.0, 0.0))
-    for j in 0..5u64 { k.w64(s + STEPS + j * 8, 0) }
-    k.w64(s + TIME, sched.now())
+    let from = geo.point(t.start_x, t.start_y)
+    geo.write_point(s + START, scrolling.pan_start(from, geo.point(t.x, t.y), SLOP))
     k.w64(s + MOVED, 1)
     swiftui.pulls.begin(i)
     enter(i, .Interacting)
@@ -542,35 +533,21 @@ priv fn begin(i: u64, t: swiftui.touch.Touch) needs { guest.App } {
 }
 priv fn lets_keys_go(i: u64) -> u64 needs { guest.App } { swiftui.environment.word(swiftui.items.env(i), swiftui.fields.SCROLL_DISMISSES_KEY, 0) }
 
-/// Measured on Apple's with drags of three speeds: 0.445 to 0.47.
-const HELD_FROM: f64 = 0.46
-
-priv fn drag(i: u64, t: swiftui.touch.Touch) needs { guest.App } {
-    let s = state(i)
+/// Include movements while waiting to recognize the pan. Positive speeds
+/// here are in the direction the content offset moves, opposite the finger.
+priv fn measure_speed(s: u64, t: swiftui.touch.Touch) needs { std.Unsafe } {
     let now = sched.now()
-    let seconds = (now - k.r64(s + TIME)).to_f64() / 1.0e9
-    for axis in 0..2u64 {
-        let finger = if axis == ACROSS { t.x } else { t.y }
-        if seconds > 0.0 {
-            let v = (along(s, LAST, axis) - finger) / seconds
-            let (one, two) = (along(s, STEPS, axis), along(s, STEPS + 16, axis))
-            k.wf64(s + SPEED + axis * 8, match k.r64(s + COUNT) {
-                0 => v
-                1 => (v + one) / 2.0
-                _ => scrolling.finger_speed(v, one, two)
-            })
-            k.wf64(s + STEPS + axis * 8, v)
-            k.wf64(s + STEPS + 16 + axis * 8, one)
-            k.wf64(s + LAST + axis * 8, finger)
-        }
-    }
-    if seconds > 0.0 {
-        k.w64(s + TIME, now)
-        k.w64(s + COUNT, k.r64(s + COUNT) + 1)
-    }
-    follow(i, t)
-    // `.interactively`: the keyboard goes with the finger.
-    if swiftui.touch.has_keys() != 0 && lets_keys_go(i) == 2 { let _ = keyboard.push(t.y) }
+    let dt = (now - k.r64(s + TIME)).to_f64() / 1.0e9
+    if dt < 0.004 { return }
+    let was = geo.read_point(s + LAST)
+    let step = geo.point((was.x - t.x) / dt, (was.y - t.y) / dt)
+    let first = k.r64(s + SAMPLED) == 0 || dt > 0.05
+    geo.write_point(s + PRIOR, if first { step } else { geo.read_point(s + SPEED) })
+    geo.write_point(s + SPEED, if first { step } else { scrolling.pan_speed(step, geo.read_point(s + STEP)) })
+    geo.write_point(s + STEP, step)
+    geo.write_point(s + LAST, geo.point(t.x, t.y))
+    k.w64(s + SAMPLED, 1)
+    k.w64(s + TIME, now)
 }
 
 /// The content goes where the finger is.
@@ -601,24 +578,21 @@ priv fn follow(i: u64, t: swiftui.touch.Touch) needs { guest.App } {
 
 /// The finger is gone: the content glides on, to a place that a modifier picks, or comes back from
 /// past its end.
-priv fn let_go(i: u64) needs { guest.App } {
+priv fn let_go(i: u64, released: bool) needs { guest.App } {
     let s = state(i)
-    // A finger that has rested before it went up does not throw anything.
-    let rested = sched.now() - k.r64(s + TIME) > 100_000_000
-    let end = geo.read_point(s + OFFSET)
-    if keyboard.let_it_go(if rested { 0.0 } else { -along(s, SPEED, DOWN) }) { swiftui.touch.take_keys(0) }
-    for axis in 0..2u64 {
-        let v = along(s, SPEED, axis)
-        if rested || !can_move(i, axis) || v.abs() < LEAST_SPEED {
-            v = 0.0
-            k.wf64(s + SPEED + axis * 8, 0.0)
-        }
-        // A view that nothing stops would come to rest here.
-        let far = along(s, OFFSET, axis) + scrolling.glide_length(v, rate(s))
-        if axis == ACROSS { end.x = far } else { end.y = far }
-    }
+    let pan = geo.read_point(s + SPEED)
+    let before = geo.read_point(s + PRIOR)
+    if keyboard.let_it_go(if released { -pan.y } else { 0.0 }) { swiftui.touch.take_keys(0) }
+    let across = released && can_move(i, ACROSS)
+    let down = released && can_move(i, DOWN)
+    let now = geo.point(if across { pan.x } else { 0.0 }, if down { pan.y } else { 0.0 })
+    let prior = geo.point(if across { before.x } else { 0.0 }, if down { before.y } else { 0.0 })
+    let v = scrolling.release_speed(now, prior)
+    geo.write_point(s + SPEED, v)
+    let at = geo.read_point(s + OFFSET)
+    let end = geo.point(scrolling.projected(at.x, v.x, rate(s)), scrolling.projected(at.y, v.y, rate(s)))
     let goal = NOWHERE
-    if swiftui.targets.aim(i, end, geo.read_point(s + SPEED)) is .Some(p) { goal = p }
+    if swiftui.targets.aim(i, end, v) is .Some(p) { goal = p }
     k.w64(s + TURNS, if swiftui.targets.is_paging(i) { 1 } else { 0 })
     // A large title does not stop halfway.
     if goes(i, DOWN) && goal.y == std.f64.INFINITY {
@@ -730,6 +704,9 @@ pub fn touch(i: u64, t: swiftui.touch.Touch) -> swiftui.touch.Reply needs { gues
         .Down => {
             if k.r64(s + LOCKED) != 0 { return .Ignore }
             geo.write_point(s + LAST, geo.point(t.x, t.y))
+            geo.write_point(s + SPEED, geo.point(0.0, 0.0))
+            k.w64(s + SAMPLED, 0)
+            k.w64(s + TIME, sched.now())
             if now != .Decelerating && now != .Animating {
                 enter(i, .Tracking)
                 return .Watch
@@ -740,8 +717,11 @@ pub fn touch(i: u64, t: swiftui.touch.Touch) -> swiftui.touch.Reply needs { gues
             .Take
         }
         .Move => {
+            measure_speed(s, t)
             if now == .Interacting {
-                drag(i, t)
+                follow(i, t)
+                // `.interactively`: the keyboard goes with the finger.
+                if swiftui.touch.has_keys() != 0 && lets_keys_go(i) == 2 { let _ = keyboard.push(t.y) }
                 return .Take
             }
             let across = (t.x - t.start_x).abs()
@@ -750,7 +730,6 @@ pub fn touch(i: u64, t: swiftui.touch.Touch) -> swiftui.touch.Reply needs { gues
             // unless somebody wanted it for that by then.
             let mine = goes_with(i, t.x - t.start_x, t.y - t.start_y)
             if !mine {
-                geo.write_point(s + LAST, geo.point(t.x, t.y))
                 // A finger that goes to the side in a list opens none of its rows.
                 return if across >= SLOP && across > down && k.r64(i + swiftui.items.KIND) != swiftui.scrolls.SCROLL { .Share } else { .Watch }
             }
@@ -769,10 +748,13 @@ pub fn touch(i: u64, t: swiftui.touch.Touch) -> swiftui.touch.Reply needs { gues
             .Take
         }
         .Up | .Cancel => {
-            if now == .Tracking { enter(i, .Idle) }
+            if now == .Tracking {
+                geo.write_point(s + SPEED, geo.point(0.0, 0.0))
+                enter(i, .Idle)
+            }
             if now != .Interacting { return .Ignore }
             if t.phase == .Up { follow(i, t) }
-            let_go(i)
+            let_go(i, t.phase == .Up)
             .Take
         }
     }
