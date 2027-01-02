@@ -3,7 +3,8 @@ docs/PROTOCOL.md for a small made-up app that can be tapped, typed into, scrolle
 
     python3 -I web/test/fake.py [port]
 
-Tests read what the browser sent at /test/received and make things happen at /test/do."""
+Tests read what the browser sent at /test/received and make things happen at /test/do.
+Modified to write the current display list format."""
 import copy, json, os, random, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -19,39 +20,68 @@ EVENTS = {1: "down", 2: "move", 3: "up", 4: "cancel", 5: "key", 6: "scroll"}
 
 
 class List:
-    """Writes an encoded draw.List."""
+    """The subset of draw/src/list.blood used by the counter."""
 
     def __init__(self):
         self.body, self.count = bytearray(), 0
 
-    def op(self, kind, form, *values):
-        self.body += bytes([kind]) + struct.pack("<" + form, *values)
+    def op(self, kind):
+        self.body.append(kind)
         self.count += 1
 
+    def whole(self, n):
+        while n >= 128:
+            self.body.append((n & 127) | 128)
+            n >>= 7
+        self.body.append(n)
+
+    def points(self, *values):
+        # A zero before a coordinate permits the full float. No rounding needed.
+        self.body += struct.pack("<" + "xf" * len(values), *values)
+
     def rect(self, x, y, w, h, radius, color):
-        self.op(3, "5fI", x, y, w, h, radius, color)
+        self.op(3)
+        self.points(x, y, w, h, radius)
+        self.body += struct.pack("<I", color)
 
     def border(self, x, y, w, h, radius, width, color):
-        self.op(4, "6fI", x, y, w, h, radius, width, color)
+        self.op(4)
+        self.points(x, y, w, h, radius, width)
+        self.body += struct.pack("<I", color)
 
     def shadow(self, x, y, w, h, radius, blur, color):
-        self.op(5, "6fI", x, y, w, h, radius, blur, color)
+        self.op(5)
+        self.points(x, y, w, h, radius, blur)
+        self.body += struct.pack("<I", color)
 
     def gradient(self, x, y, w, h, radius, top, bottom):
-        self.op(8, "9f2I", x, y, w, h, radius, 0, 0, 0, 1, top, bottom)
+        self.op(8)
+        self.points(x, y, w, h, radius, 0, 0, 0, 1)
+        self.body += struct.pack("<II", top, bottom)
 
     def text(self, x, y, size, weight, color, text):
         data = text.encode()
-        self.op(6, f"3f3I{len(data)}s", x, y, size, weight, color, len(data), data)
+        self.op(6)
+        self.points(x, y, size)
+        self.whole(weight)
+        self.body += struct.pack("<I", color)
+        self.whole(len(data))
+        self.body += data
 
     def push(self, id, x, y, w, h, clip=False, radius=0.0):
-        self.op(1, "Q10fB", id, x, y, w, h, 1, 0, 0, 1, 1, radius, clip)
+        self.op(1)
+        self.body.append((1 if id else 0) | (8 if clip else 0) | (16 if radius else 0))
+        if id:
+            self.whole(id)
+        self.points(x, y, w, h)
+        if radius:
+            self.points(radius)
 
     def pop(self):
-        self.op(2, "")
+        self.op(2)
 
     def bytes(self):
-        return struct.pack("<I2fI", 0x4C444C42, W, H, self.count) + bytes(self.body)
+        return struct.pack("<4s2fI", b"BDL2", W, H, self.count) + bytes(self.body)
 
 
 class App:

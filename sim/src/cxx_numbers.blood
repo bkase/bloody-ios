@@ -1,5 +1,6 @@
 /// Numbers as text and back: `to_string`, `stoi` and its like, `to_chars` and `from_chars`. What
 /// streams do with numbers is [[cxx.facets]]'s, with what is here.
+/// Modified to format hexadecimal floating-point numbers consistently on both hosts.
 namespace cxx.numbers
 
 @derive(Copy, Eq, Show)
@@ -222,48 +223,52 @@ priv fn chars(v: f64, single: bool, format: u64, precision: Option<i64>) -> Vec<
     let minus = v.to_bits() >> 63 != 0
     let size = if minus { -v } else { v }
     let kind: u8 = match format {
-        HEX => 'a'
         SCIENTIFIC => 'e'
         FIXED => 'f'
         _ => 'g'
     }
-    let text = if format == HEX && single && size > 0.0 && size < LEAST_FLOAT { small_hex(size, precision) } else if format == HEX || precision is .Some(_) { printed(size, kind, precision ?? -1) } else { shortest_text(size, single, format) }
+    let text = if format == HEX { hexadecimal(size, single, precision) } else if precision is .Some(p) { printed(size, kind, p) } else { shortest_text(size, single, format) }
     // A whole number is written out as it is, not with zeros where its digits end.
     if format != HEX && precision is .None && size >= 1.0 && !text.any({ c => c == 'e' || c == '.' }) { text = printed(size, 'f', 0) }
-    // C marks a number to the base 16.
-    let from: u64 = if kind == 'a' && text[1] == 'x' { 2 } else { 0 }
     let out: Vec<u8> = if minus { ['-'] } else { [] }
-    for i in from..text.len() { out.push(text[i]) }
+    out.push_bytes(text)
     out
 }
 
-/// The least `float` that has all its digits. Those below begin with a zero to the base 16, though
-/// as a `double` they would not.
-const LEAST_FLOAT: f64 = 1.1754943508222875e-38
-
-priv fn small_hex(v: f64, precision: Option<i64>) -> Vec<u8> {
-    // All 24 bits behind the point: the last of them is worth 2 to the power of -150.
-    let bits = (v / LEAST_FLOAT * 16_777_216.0).to_u64()
-    let places: u64 = 6
+/// As observed with libc++ to_chars, subnormals keep the minimum normal exponent and a
+/// carry from rounding can leave a leading 2. Host printf implementations differ here.
+priv fn hexadecimal(v: f64, single: bool, precision: Option<i64>) -> Vec<u8> {
+    // Align the 23 or 52 fraction bits to whole hexadecimal digits.
+    let raw = if single { v.to_f32().to_bits().to_u64() << 1 } else { v.to_bits() }
+    let places: u64 = if single { 6 } else { 13 }
+    let one = 1u64 << (4 * places)
+    let exponent = raw >> (4 * places)
+    let bits = (raw & (one - 1)) + (if exponent == 0 { 0 } else { one })
+    let power: i64 = if raw == 0 { 0 } else { std.num.max(1, exponent).to_i64() - (if single { 127 } else { 1023 }) }
     if precision is .Some(p) {
-        while places > std.num.max(p, 0).to_u64() {
-            // To the nearer one, and between two to the even one.
-            let last = bits & 15
-            bits = (bits >> 4) + (if last > 8 || last == 8 && (bits >> 4 & 1) != 0 { 1 } else { 0 })
-            places -= 1
+        if p.to_u64() < places {
+            // Round once, using all discarded bits to distinguish a tie from just above it.
+            let shift = (places - p.to_u64()) * 4
+            let half = 1u64 << (shift - 1)
+            let rest = bits & ((1u64 << shift) - 1)
+            bits >>= shift
+            if rest > half || rest == half && bits & 1 != 0 { bits += 1 }
+            places = p.to_u64()
         }
     } else {
-        while bits & 15 == 0 {
+        while places > 0 && bits & 15 == 0 {
             bits >>= 4
             places -= 1
         }
     }
-    let out: Vec<u8> = [if bits >> (places * 4) != 0 { '1' } else { '0' }]
+    let out: Vec<u8> = ['0' + (bits >> (places * 4)).to_u8()]
     let zeros = std.num.max((precision ?? 0).to_u64(), places) - places
     if places + zeros > 0 { out.push('.') }
     for i in 0..places { out.push(letter((bits >> ((places - 1 - i) * 4) & 15).to_u8(), false)) }
     for _ in 0..zeros { out.push('0') }
-    for c in std.bytes.of_str("p-126") { out.push(c) }
+    out.push('p')
+    out.push(if power < 0 { '-' } else { '+' })
+    out.push_bytes(digits((if power < 0 { -power } else { power }).to_u64(), 10, false))
     out
 }
 
@@ -421,7 +426,19 @@ pub fn call(i: u64, f: frame.Frame) needs { guest.App } {
         }
         .Chars => put_chars(f, chars(if bits == 32 { f.s(0).to_f64() } else { f.d(0) }, bits == 32, 0, .None))
         .CharsAs => put_chars(f, chars(if bits == 32 { f.s(0).to_f64() } else { f.d(0) }, bits == 32, f.x(2) & 7, .None))
-        .CharsPrecise => put_chars(f, chars(if bits == 32 { f.s(0).to_f64() } else { f.d(0) }, bits == 32, f.x(2) & 7, .Some(if f.w(3) < 0 { 6 } else { f.w(3) })))
+        .CharsPrecise => {
+            let v = if bits == 32 { f.s(0).to_f64() } else { f.d(0) }
+            let format = f.x(2) & 7
+            // A negative precision asks for all the hexadecimal places, even the trailing zeros.
+            let p = if f.w(3) >= 0 { f.w(3) } else if format == HEX && bits == 64 { 13 } else { 6 }
+            // Do not make a string of padding that cannot fit in the caller's buffer.
+            if format == HEX && v.is_finite() && p.to_u64() > f.x(1) - f.x(0) {
+                f.ret(f.x(1))
+                f.set(1, EOVERFLOW)
+            } else {
+                put_chars(f, chars(v, bits == 32, format, .Some(p)))
+            }
+        }
         .FromChars => from_chars(f.x(0), f.x(1), f.x(2) & 7, bits == 32, f.x(8))
     }
 }
@@ -461,8 +478,23 @@ test "the shorter of the two ways to write a number" {
     assert as_str(shortest_text(1234567.0, false, GENERAL)) == "1.234567e+06"
     assert as_str(shortest_text(0.0001, false, GENERAL)) == "0.0001"
     assert as_str(shortest_text(16777216.0, true, FIXED)) == "16777216"
-    assert as_str(small_hex(1.401298464324817e-45, .None)) == "0.000002p-126"
-    assert as_str(small_hex(1.1754942106924411e-38, .Some(3))) == "1.000p-126"
+}
+
+test "hexadecimal fractions keep their exponent and round once, ties to even" {
+    assert as_str(hexadecimal(0.0, false, .None)) == "0p+0"
+    assert as_str(hexadecimal(0.125, true, .Some(2))) == "1.00p-3"
+    assert as_str(hexadecimal(1.5, false, .Some(0))) == "2p+0"
+    assert as_str(hexadecimal(1536.0, true, .None)) == "1.8p+10"
+    assert as_str(hexadecimal(f64.from_bits(0x7fef_ffff_ffff_ffff), false, .Some(1))) == "2.0p+1023"
+    assert as_str(hexadecimal(1.401298464324817e-45, true, .None)) == "0.000002p-126"
+    assert as_str(hexadecimal(1.1754942106924411e-38, true, .Some(3))) == "1.000p-126"
+    assert as_str(hexadecimal(f32.from_bits(0x40_0001).to_f64(), true, .Some(0))) == "1p-126"
+    assert as_str(hexadecimal(f64.from_bits(1), false, .None)) == "0.0000000000001p-1022"
+    assert as_str(hexadecimal(f64.from_bits(1), false, .Some(2))) == "0.00p-1022"
+    assert as_str(hexadecimal(f64.from_bits(0x1_2800_0000_0000), false, .Some(2))) == "0.12p-1022"
+    assert as_str(hexadecimal(f64.from_bits(0x1_2800_0000_0001), false, .Some(2))) == "0.13p-1022"
+    assert as_str(hexadecimal(f64.from_bits(0x1_3800_0000_0000), false, .Some(2))) == "0.14p-1022"
+    assert as_str(hexadecimal(f64.from_bits(0xf_ffff_ffff_ffff), false, .Some(0))) == "1p-1022"
 }
 
 test "how far a floating number goes" {

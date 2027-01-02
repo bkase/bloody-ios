@@ -21,14 +21,14 @@ out=../../build/guests
 mkdir -p "$out/sdk/usr/lib"
 
 # C++ apps are compiled with the headers of LLVM's C++ library, which are what Apple's are made from.
-#   -nostdinc++ -nostdlibinc   none of this machine's own headers, neither for C++ nor for C;
+#   -nostdinc++                leave out this machine's own C++ headers
 #   sdk/c/c++config            comes first: its __config_site says what Apple's build of the library
 #                              says, that the names are in std::__1 above all. That the length of short
 #                              strings comes last (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT) the headers know
 #                              by themselves from the target;
 #   sdk/c                      the C library's headers, written here;
 #   -D_LIBCPP_DISABLE_AVAILABILITY  allows APIs introduced after the deployment target.
-cxx="-std=c++20 -nostdinc++ -nostdlibinc -isystem sdk/c/c++config -isystem $llvm/include/c++/v1 -isystem sdk/c -D_LIBCPP_DISABLE_AVAILABILITY"
+cxx="-std=c++20 -nostdinc++ -isystem sdk/c/c++config -isystem $llvm/include/c++/v1 -isystem sdk/c -D_LIBCPP_DISABLE_AVAILABILITY"
 
 if [ "${1:-}" = --linux ]; then
     shift
@@ -40,7 +40,9 @@ if [ "${1:-}" = --linux ]; then
 fi
 
 ../../build/vamp stubs "$out/sdk/usr/lib/libSystem.tbd"
-target="-target arm64-apple-ios17.0-simulator -O2 -Wno-everything"
+# Keep the host SDK out of every guest. Otherwise Apple Clang finds macOS frameworks in
+# __has_include and mixes their declarations with sdk/. Clang's own headers still work.
+target="-target arm64-apple-ios17.0-simulator -nostdlibinc -O2 -Wno-everything"
 objc="-fno-objc-arc -fblocks -fobjc-runtime=ios-17.0 -Isdk"
 if [ $# = 0 ]; then set -- $(find . -maxdepth 1 -name '*.m' -o -maxdepth 1 -name '*.cpp' -o -maxdepth 1 -name '*.mm' | sed 's|^\./||; s|\.[a-z]*$||'); fi
 for g in "$@"; do
@@ -59,9 +61,10 @@ for g in "$@"; do
     # A line `// links: sqlite3 CoreData` names what an app uses besides: libraries of the system, which begin with a
     # small letter and whose names are among ours; and frameworks that ours only come to when an app links them. What
     # those have is in the one library above, so they are empty.
+    # In some locales the range a-z also matches capital letters, including the V of Vision.
     also=""
     for l in $(sed -n 's|^// links: ||p' "$source"); do case $l in
-        [a-z]*)
+        [[:lower:]]*)
             sed "s|/usr/lib/libSystem.B.dylib|/usr/lib/lib$l.dylib|" "$out/sdk/usr/lib/libSystem.tbd" >"$out/sdk/usr/lib/lib$l.tbd"
             also="$also -l$l" ;;
         # Kits whose names are not among ours all the time have a list of their own.
